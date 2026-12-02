@@ -1,11 +1,11 @@
 ---
 title: "Watching a PR with steward"
 sidebarTitle: "Steward"
-description: "Read a pull request's state and decide the agent's next action"
+description: "Watch a pull request, preview the next action with observe mode, and fix checks, conflicts, and threads"
 icon: "code-branch"
 ---
 
-`steward` reads a pull request and tells the agent what to do next — **merge a conflict, fix a check, answer a thread, or wait** — without ever writing to GitHub.
+`steward` reads a pull request and decides what to do next — **merge a conflict, fix a check, answer a thread, or wait**. It never merges, and with `--observe` it only previews.
 
 ```mermaid
 graph LR
@@ -30,9 +30,48 @@ graph LR
     class G,H done
 ```
 
-<Info>
-Requires `pip install praisonai-code` (or `pip install praisonai`) and an authenticated `gh` (`gh auth login`). Use the `praisonai steward` CLI loop or the Python read-and-decide helpers (`read_pr_state`, `next_action`, `watch_pr`). Steward **never merges** a PR.
-</Info>
+There are three ways to use steward:
+
+1. **CLI loop** — `praisonai steward <pr>` watches the PR until it is merged or closed. Add `--observe` to dry-run first.
+2. **Single cycle** — `praisonai steward <pr> --once` for CI, git hooks, or scripts.
+3. **Python API** — `read_pr_state` + `next_action` to build your own loop around the decision logic.
+
+<Note>
+Requires `pip install praisonai-code` (or `pip install praisonai`) and an authenticated `gh` (`gh auth login`). Steward **never merges** a PR.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Preview what steward would do (--observe)">
+
+```bash
+praisonai steward 6786 --once --observe
+# steward: [observe] would fix_check (check:CI/unit)
+```
+
+No model call. No edits, push, or comment. No new attempt recorded.
+
+</Step>
+<Step title="Run one real cycle (--once)">
+
+```bash
+praisonai steward 6786 --once
+```
+
+Runs exactly one check/fix cycle and exits. Suitable for CI.
+
+</Step>
+<Step title="Watch the PR until merged, closed, or --max-days">
+
+```bash
+praisonai steward 6786 --interval 60 --max-days 7 --max-attempts 3 --model gpt-4o-mini
+```
+
+Polls every minute, gives up on any single item after 3 attempts, and stops after 7 days.
+
+</Step>
+</Steps>
 
 ## CLI Usage
 
@@ -49,6 +88,7 @@ praisonai steward 6786 --allow-author MervinPraison --allow-author teammate
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `pr` (positional) | current branch's PR | PR number or URL. |
 | `--observe` | `False` | Dry-run preview: prints the next planned action without mutating the PR or calling an LLM. |
 | `--allow-author` | `None` | Deterministic sender allowlist for review threads and directives (repeatable or comma-separated). Untrusted authors are ignored before any model call. |
 | `--once` | `False` | Run a single poll/fix cycle and exit (useful in CI). |
@@ -57,23 +97,7 @@ praisonai steward 6786 --allow-author MervinPraison --allow-author teammate
 | `--max-days` | `7.0` | Stop watching after this many days. |
 | `--model`, `-m` | `None` | Model override (e.g. `gpt-4o-mini`, `ollama/llama3.2`). |
 
-## Previewing Actions with `--observe`
-
-`--observe` reads the PR and picks the next action, but **never calls the LLM, pushes, replies, or changes anything**. Each decision is printed instead:
-
-```text
-steward: [observe] would fix_check (check:unit)
-steward: [observe] would answer_directive (directive:IC_kwDO...)
-```
-
-Use it for CI smoke tests, or to show what steward *would* do before you give it write access.
-
-```python
-from praisonai_code.ship.steward_loop import watch_pr
-
-summary = watch_pr("6786", once=True, observe=True, on_event=print)
-print(summary.reason, summary.turns)  # "once" 0 — no turns run in observe mode
-```
+The loop also stops on its own when the PR is merged or closed, when you switch branches (if no `pr` was given), or on Ctrl+C.
 
 ## Trusted Sender Allowlist with `--allow-author`
 
@@ -109,7 +133,9 @@ praisonai steward 6786 --allow-author Alice,Bob --allow-author @Cara
 
 In Python, pass `allowed_authors=["alice", "bob"]` to `watch_pr` or `read_pr_state`.
 
-## Quick Start (Python API)
+---
+
+## Python API
 
 <Steps>
 <Step title="Read a PR and see what to do">
@@ -170,8 +196,87 @@ sequenceDiagram
 4. `next_action` picks the first item to work on.
 
 <Warning>
-**`read_pr_state` and `next_action` never mutate.** They only call `gh pr view` and `gh api graphql` (a query, not a mutation). Acting on an `Action` — merging the base in, pushing a fix, replying to a thread — is up to your agent, not this module.
+**`read_pr_state` and `next_action` never mutate.** They only call `gh pr view` and `gh api graphql` (a query, not a mutation). Acting on an `Action` — merging the base in, pushing a fix, replying to a thread — is up to your agent, not this module. The CLI `--observe` flag gives the same read-only guarantee for the whole poll loop.
 </Warning>
+
+---
+
+## Observe mode (dry-run)
+
+`--observe` (or `watch_pr(..., observe=True)`) reports the action steward *would* take, then skips it.
+
+**Skipped:** the model call, local edits, pushes, comments, and new attempt records.
+**Unchanged:** `wait` and `stop` are reported exactly as in a normal run.
+
+| Action | Line printed in observe mode |
+|--------|------------------------------|
+| `merge_base` | `steward: [observe] would merge_base (conflict)` |
+| `fix_check` | `steward: [observe] would fix_check (check:<name>)` |
+| `answer_thread` | `steward: [observe] would answer_thread (thread:<id>)` |
+| `answer_directive` | `steward: [observe] would answer_directive (directive:<id>)` |
+| `wait` | `steward: wait (<detail>)` |
+| `stop` | `steward: <stop detail>`, e.g. `steward: pull request is merged` |
+
+```mermaid
+graph TB
+    Start([poll cycle]) --> Act{action.kind}
+    Act -->|stop| Stop[emit stop<br/>return summary]
+    Act -->|wait| Wait[emit wait]
+    Act -->|merge_base / fix_check / answer_thread| Obs{observe?}
+    Obs -->|True| Preview["emit [observe] would ...<br/>no attempt counted<br/>no turn run"]
+    Obs -->|False| Run["count attempt<br/>run steward turn<br/>emit result"]
+
+    classDef cond fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef preview fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef act fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef start fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Act,Obs cond
+    class Stop,Wait done
+    class Preview preview
+    class Run act
+```
+
+<Tabs>
+<Tab title="One-shot preview">
+
+```bash
+praisonai steward 7 --once --observe
+# steward: [observe] would fix_check (check:CI/test)
+```
+
+Exits `0` after one poll.
+
+</Tab>
+<Tab title="Continuous preview (Python)">
+
+```python
+from praisonai_code.ship.steward_loop import watch_pr
+
+summary = watch_pr("7", observe=True, interval=60, on_event=print)
+# steward: [observe] would fix_check (check:CI/unit)
+# steward: [observe] would fix_check (check:CI/lint)
+# steward: pull request is merged
+
+print(summary.cycles, summary.turns)  # 3 0
+```
+
+`turns` stays `0` and observe mode adds nothing to `summary.attempts` — only counts already recorded on the PR are carried forward.
+
+</Tab>
+<Tab title="PR already merged">
+
+```bash
+praisonai steward 7 --observe
+# steward: pull request is merged
+```
+
+`stop` is reported normally and the loop exits.
+
+</Tab>
+</Tabs>
 
 ---
 
@@ -229,6 +334,22 @@ graph TB
 <AccordionGroup>
 <Accordion title="Attempt cap (max_attempts)">
 `attempts` is a `dict[str, int]` mapping `action.key` to tries. Each item (`conflict`, `check:<name>`, `thread:<id>`) gets at most `max_attempts=3` tries. When every remaining item has been tried that many times, `next_action` returns `wait` with a detail like `gave up on: check:unit, thread:T1`. The cap stops endless retry loops on a failure the agent can't fix.
+</Accordion>
+
+<Accordion title="Observe mode (--observe / observe=True)">
+
+- Signature: `watch_pr(pr=None, *, ..., once=False, observe=False, llm=None, ...)` — `observe` is keyword-only.
+- Prints `steward: [observe] would <kind> (<key>)` for `merge_base`, `fix_check`, and `answer_thread`; `wait` and stop lines are unchanged.
+- Prior attempt counts from the PR are read as usual but never incremented, so `--max-attempts` is never hit by observe polls.
+- No steward turn runs: `summary.turns == 0` no matter how many polls. `--model` is ignored.
+- `--interval`, `--max-days`, the branch-switch guard, and Ctrl+C behave as normal.
+
+CI health check — "what would the bot do next?":
+
+```yaml
+- run: praisonai steward "$PR" --once --observe
+```
+
 </Accordion>
 
 <Accordion title="PR in another repo">
