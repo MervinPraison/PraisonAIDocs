@@ -31,11 +31,13 @@ DOCS_JSON = DOCS / "docs.json"
 ALLOWLIST_PREFIXES = (
     "snippets/",
     "images/",
+    ".well-known/",
 )
 ALLOWLIST_EXACT = {
     "index",       # landing / redirect targets
     "home",
     "to-site",
+    "skill",       # root Agent Skills capability summary (skill.md)
     "features/DOCS_PARITY",
     "js/DOCS_PARITY",
     "rust/DOCS_PARITY",
