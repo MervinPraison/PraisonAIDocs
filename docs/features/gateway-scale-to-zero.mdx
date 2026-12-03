@@ -143,7 +143,7 @@ lifecycle:
 praisonai gateway start --config gateway.yaml
 ```
 
-The gateway serves normally, then quiesces after `idle_minutes` of no inbound or in-flight work. The next client frame wakes it.
+The gateway serves normally, then quiesces after `idle_minutes` of no inbound or in-flight work. The next client frame, channel message, or `POST /_wake` wakes it — the `/_wake` route is built in.
 
 </Step>
 
@@ -183,9 +183,14 @@ sequenceDiagram
     BotOS->>Host: on_quiesce()
     Host-->>BotOS: suspended
     Note over User,Host: ... user returns ...
-    User->>Host: POST /_wake
-    Host->>BotOS: wake()
-    BotOS->>Bot: start() (reconnect transports)
+    alt Host autostart proxy / cron pinger
+        User->>Host: POST /_wake
+        Host->>BotOS: wake()
+        BotOS->>Bot: start() (reconnect transports)
+    else WebSocketGateway channel or /ws traffic
+        User->>Bot: Telegram / webhook / /ws message
+        Bot->>BotOS: notify_inbound() ends dormancy
+    end
     Bot->>User: ready
 ```
 
@@ -198,7 +203,39 @@ sequenceDiagram
 | **Guard 2 — background work** | Any enabled scheduled job keeps the gateway resident |
 | **Guard 3 — idle timeout** | `elapsed < idle_timeout_seconds` blocks dormancy |
 | **Arm gating** | `should_arm` returns `False` when `wake_url=None` — the policy logs and stays always-on rather than quiescing into an unrecoverable state |
-| **Wake idempotency** | `wake()` is a no-op when the gateway is already running |
+| **Self-wake paths** | On `WebSocketGateway`, `/ws` client frames **and** channel inbound (Telegram, webhooks, Slack, Discord, WhatsApp, Signal) both end dormancy. `POST /_wake` is the explicit path for a host autostart proxy or cron pinger. |
+| **Wake idempotency** | `wake()` is a no-op when the gateway is already running. `POST /_wake` returns `was_dormant: true` on the call that caused the wake and `false` on any later call. |
+
+---
+
+## The built-in `/_wake` endpoint (WebSocketGateway)
+
+The `WebSocketGateway` serves `POST /_wake` out of the box — nothing to wire up.
+
+```bash
+curl -X POST https://my-bot.fly.dev/_wake \
+  -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN"
+# {"status": "awake", "was_dormant": true}
+```
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `status` | `str` | Always `"awake"` on `200`. |
+| `was_dormant` | `bool` | `true` if this call caused the wake; `false` if the gateway was already awake. |
+
+Requests without a token, or with a token that lacks `admin` scope, are rejected with `401` / `403`.
+
+<Note>
+`/_wake` uses the same admin-scope token system as `/api/channels/{name}/pause|resume|reconnect` — there is no separate `wake_token`. See [Operator Scopes](/features/gateway-operator-scopes).
+</Note>
+
+<Note>
+The route is idempotent — safe to retry and safe to call from a cron pinger.
+</Note>
+
+<Warning>
+Standalone `BotOS` (outside the gateway) still has no built-in wake route. It has no HTTP server, so nothing can call `wake()` for you. If you run `BotOS` with `wake_url` set, mount your own route that calls `await botos.wake()` — see [Fly Machines auto-suspend](#fly-machines-auto-suspend).
+</Warning>
 
 ---
 
@@ -241,7 +278,7 @@ policy = ScaleToZeroPolicy(
 | `notify_inbound()` | Stamp `_last_inbound_ts`. Optional explicit hook — the idle loop also passively probes session managers. |
 | `turn_started()` | Increment in-flight turn counter (blocks dormancy). |
 | `turn_finished()` | Decrement in-flight turn counter. |
-| `wake()` *(async)* | Idempotent resume — reconnects transports. Call from your wake endpoint handler. |
+| `wake()` *(async)* | Idempotent resume — reconnects transports. On `WebSocketGateway` the built-in `POST /_wake` route already calls this; wire it yourself only when running standalone `BotOS`. |
 
 ### Imports
 
@@ -326,6 +363,25 @@ Enabling or disabling scale-to-zero via a `gateway.yaml` reload takes effect wit
 
 ### Fly Machines auto-suspend
 
+**WebSocketGateway** — no user-written handler is needed; point `wake_url` at the built-in route:
+
+```yaml
+# gateway.yaml
+lifecycle:
+  scale_to_zero:
+    enabled: true
+    idle_minutes: 10
+    wake_url: "https://my-bot.fly.dev/_wake"
+```
+
+```bash
+# Fly's autostart proxy (or a cron pinger) calls:
+curl -X POST https://my-bot.fly.dev/_wake \
+  -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN"
+```
+
+**Standalone `BotOS`** — you still provide the wake route yourself:
+
 ```python
 import httpx
 from praisonaiagents import Agent
@@ -350,11 +406,12 @@ async def suspend_fly_machine():
 botos = BotOS(bots=[Bot("telegram", agent=agent)], idle_policy=policy)
 botos._on_quiesce = suspend_fly_machine
 
-# Your /_wake route must call botos.wake()
+# WebSocketGateway: /_wake is served natively (admin-scope token required).
+# BotOS standalone: you still wire /_wake -> botos.wake() yourself.
 botos.run()
 ```
 
-The `/_wake` route in your web framework calls `await botos.wake()`, which reconnects all transports and the gateway is live again within seconds.
+For standalone `BotOS`, the `/_wake` route in your web framework calls `await botos.wake()`, which reconnects all transports and the bot is live again within seconds.
 
 ### Env-var kill switch
 
@@ -410,12 +467,16 @@ On **`BotOS`**, without a `wake_url` `should_arm` returns `False` and the gatewa
 On the primary **`WebSocketGateway`** (`praisonai gateway start`), the listening socket is treated as an inherent self-wake path: the gateway stays dormant with the socket open and wakes on the next inbound client frame. So `wake_url` is only required when you also set an `on_quiesce` host-suspend hook (Fly / Modal / Daytona), which powers the host down and needs an external endpoint to bring it back. CLI-only `--scale-to-zero` arms and quiesces correctly without a `wake_url`.
 </Accordion>
 
+<Accordion title="Use the admin-scope token, not a shared secret">
+`POST /_wake` rides the existing operator-scope token system — there is no separate `wake_token`. Give your Fly autostart proxy or cron pinger its own token with `scopes: [admin]` (see [Operator Scopes](/features/gateway-operator-scopes)) and send it as `Authorization: Bearer <token>`. Rotate it like any other admin credential.
+</Accordion>
+
 <Accordion title="Keep idle_timeout_minutes ≥ 2 for chat bots">
 Humans pause between messages in the same conversation — typing, thinking, copy-pasting. A timeout under 2 minutes can spin transports down mid-conversation, adding a cold-start delay the user will feel. Start at 5 minutes for interactive bots and tune down once you have usage data.
 </Accordion>
 
 <Accordion title="Wire _on_quiesce after testing your wake path">
-Test that `curl -X POST https://your-bot.example.com/_wake` successfully brings the bot back before you wire `_on_quiesce` to actually suspend the host. That way you can recover from a broken suspend hook without needing to redeploy.
+Test that `curl -X POST https://your-bot.example.com/_wake -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN"` successfully brings the bot back before you wire `_on_quiesce` to actually suspend the host. That way you can recover from a broken suspend hook without needing to redeploy.
 </Accordion>
 
 <Accordion title="Don't disable scheduled jobs to force idle">
