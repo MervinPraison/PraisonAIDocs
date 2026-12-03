@@ -363,6 +363,63 @@ Run with `output="verbose"` to see the warning line on every re-selection — th
 
 ---
 
+## Terminal Errors
+
+Budget limits and interruptions during manager selection stop the run and reach the caller, without retrying.
+
+```mermaid
+sequenceDiagram
+    participant U as 👤 User
+    participant T as PraisonAIAgents
+    participant M as 👔 Manager
+
+    U->>T: team.start()
+    T->>M: pick next task (structured output)
+    M-->>T: raises BudgetExceededError
+    Note over T: no JSON fallback, no retry
+    T->>T: manager_task.status = "failed"
+    T-->>U: same BudgetExceededError re-raised
+```
+
+| Error during manager call | Retry? | JSON fallback? | `manager_task.status` | Reaches caller |
+|---|---|---|---|---|
+| `BudgetExceededError` | No | No | `"failed"` | Yes (same instance) |
+| `InterruptedError` | No | No | `"failed"` | Yes (same instance) |
+| Malformed response (parse error) | Yes, up to `MAX_MANAGER_RETRIES` | Yes | — | Logged; run aborts after the last attempt |
+| Invalid `task_id` / self-select | Yes, up to `MAX_INVALID_SELECTIONS = 3` | — | — | Logged; run aborts |
+
+If the error is raised in the JSON fallback stage instead, it still propagates immediately — both stages run once and nothing is retried. Delegable tasks the manager never reached stay `"not started"`.
+
+```python
+from praisonaiagents import Agent, Task, PraisonAIAgents, BudgetExceededError
+
+researcher = Agent(name="researcher", role="Research topics")
+writer = Agent(name="writer", role="Write content")
+
+team = PraisonAIAgents(
+    agents=[researcher, writer],
+    tasks=[
+        Task(name="research", description="Research AI trends", agent=researcher),
+        Task(name="write", description="Write an article", agent=writer),
+    ],
+    process="hierarchical",
+    manager_llm="gpt-4o-mini",
+)
+
+try:
+    team.start()
+except BudgetExceededError as e:
+    print(f"Stopped at budget: {e}")
+except InterruptedError:
+    print("Run interrupted")
+```
+
+<Note>
+Before PraisonAI PR [#6989](https://github.com/MervinPraison/PraisonAI/pull/6989), terminal errors raised inside the manager's structured-output call were swallowed by the JSON fallback, and the manager retry loop (`MAX_MANAGER_RETRIES`) could retry several times with backoff before giving up. Now `BudgetExceededError` and `InterruptedError` are raised directly from `team.start()` / `team.astart()`.
+</Note>
+
+---
+
 ## OpenAI Strict-Mode Compatibility
 
 Hierarchical process uses OpenAI's strict structured-output API natively — no JSON fallback, no per-turn retry.
@@ -500,6 +557,9 @@ When debugging why the manager stops early, run with `output="verbose"` and read
 
 <Accordion title="Re-running a team is idempotent">
 A second `team.start()` on an already-completed team returns immediately. Marking individual tasks `"not started"` and re-running will re-execute only those. Do not manually delete the synthetic `manager_task` from `self.tasks` — the SDK now tracks and excludes it automatically.
+</Accordion>
+<Accordion title="Catch BudgetExceededError around team.start()">
+Hierarchical runs propagate budget trips directly to the caller. Catch `BudgetExceededError` around `team.start()` / `team.astart()` to record spend and decide whether to rerun with a higher cap — retrying with the same limit would trip again without doing more work.
 </Accordion>
 </AccordionGroup>
 
