@@ -29,15 +29,15 @@ The Interactive TUI provides:
 
 ## Streaming
 
-The interactive CLI consumes real token streaming from `agent.iter_stream()` — every chunk you see is a live model delta, rendered as it arrives, giving you real time-to-first-token instead of a finished string replayed word-by-word.
+The terminal TUI subscribes to the agent's structured stream (`agent.stream_emitter`) for each turn and renders `FIRST_TOKEN` / `DELTA_TEXT` events as they arrive, giving you real time-to-first-token. If the provider cannot stream, the TUI falls back to the step-level `llm_content` display callback and the final answer still arrives — just not token-by-token.
 
 ```mermaid
 graph LR
     subgraph "Interactive Streaming"
-        P[💬 Prompt] --> I["agent.iter_stream()"]
+        P[💬 Prompt] --> I["agent.stream_emitter"]
         I -->|delta by delta| T[📺 Terminal]
-        I -.->|provider can't stream| F["agent.chat()"]
-        F -->|one block| T
+        I -.->|provider can't stream| F["llm_content callback"]
+        F -->|step by step| T
     end
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -52,8 +52,27 @@ graph LR
 ```
 
 <Note>
-If a provider does not support streaming, the CLI transparently falls back to a single non-streamed `agent.chat()` response — the answer still arrives, just as one block. No configuration required.
+If a provider does not support streaming, the TUI transparently falls back to step-level rendering — the answer still arrives, just not token-by-token. Tool events work on both paths. No configuration required.
 </Note>
+
+```mermaid
+graph TB
+    Start[💬 Terminal TUI turn] --> Q1{Agent exposes stream_emitter?}
+    Q1 -->|Yes| Q2{Provider streams DELTA_TEXT?}
+    Q1 -->|No| FB1[📜 llm_content fallback<br/>step-level narrative]
+    Q2 -->|Yes| S[⚡ Token-by-token transcript<br/>+ structured tool events]
+    Q2 -->|No| FB2[📜 Step-level narrative<br/>+ structured tool events if emitted]
+
+    classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fallback fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Q1,Q2 decision
+    class S success
+    class FB1,FB2 fallback
+```
 
 For interactive coding, prefer a provider whose OpenAI-compatible endpoint streams (`openai`, `anthropic`, `gemini`, most LiteLLM providers) — you will see real time-to-first-token. See [Streaming](/features/streaming) for the SDK-level API and provider coverage.
 
@@ -90,9 +109,10 @@ sequenceDiagram
 
     You->>TUI: prompt
     TUI->>Agent: run turn
-    Agent-->>TUI: step 1 narrative (live)
+    Agent-->>TUI: delta_text (token)
     TUI-->>You: assistant message appears
     Agent->>Tools: call tool
+    Agent-->>TUI: tool_progress (last line)
     Tools-->>Agent: tool result
     Agent-->>TUI: step 2 narrative (extends message)
     TUI-->>You: same message grows
@@ -101,7 +121,7 @@ sequenceDiagram
 ```
 
 <Note>
-The primary TUI consumes the existing `llm_content` [display callback](/features/display-callbacks) that the core (`praisonaiagents/llm/llm.py`) emits per LLM step — no new API surface, no configuration.
+The terminal TUI primarily consumes the structured `StreamEvent` channel the core already emits from `praisonaiagents/streaming/events.py` (`FIRST_TOKEN`, `DELTA_TEXT`, `TOOL_CALL_START`, `TOOL_PROGRESS`, `TOOL_CALL_RESULT`). The `llm_content` [display callback](/features/display-callbacks) remains the fallback for providers that do not stream. No new API surface and no configuration — the TUI subscribes and unsubscribes per turn automatically.
 </Note>
 
 The live message becomes the finalised turn — no duplicate assistant message is appended, so `/undo`, `/revert`, and conversation history behave exactly as before. Read-only review turns keep their single-summary behaviour (spinner-only during work) and do not stream intermediate narrative.
@@ -650,22 +670,30 @@ Profiling disabled
 
 ### Streaming Responses
 
-Responses stream token-by-token as real model deltas from `agent.iter_stream()`, similar to Gemini CLI and Claude Code. When a provider cannot stream, the CLI falls back to a single `agent.chat()` call and prints the completed answer as one block. Tool-using turns also stream each LLM step's narrative live into one assistant message — see [Multi-step (tool-using) turns](#multi-step-tool-using-turns) and the [Streaming](#streaming) section above.
+Responses stream token-by-token from the agent's structured stream (`agent.stream_emitter`), similar to Gemini CLI and Claude Code. When a provider cannot stream, the TUI falls back to step-level rendering and the final answer still arrives — just not token-by-token. Tool-using turns also stream each LLM step's narrative live into one assistant message — see [Multi-step (tool-using) turns](#multi-step-tool-using-turns) and the [Streaming](#streaming) section above.
 
 ### Tool Status Indicators
 
-When tools are used, you'll see status indicators:
+Structured tool events drive three live states in the spinner line:
 
 ```bash
-❯ list files in current folder
-⚙ Using list_files...
-✓ list_files complete
+❯ run the tests and summarise the failures
+⚙ Using run_tests...
+⚙ run_tests: FAILED tests/test_auth.py::test_login
+✓ run_tests (412ms)
 
-Here are the files in the current folder:
-- README.md
-- main.py
-- config.yaml
+3 tests failed in tests/test_auth.py — all in the login flow.
 ```
+
+| Indicator | Driven by | What it means |
+|---|---|---|
+| `⚙ Using {tool}...` | `TOOL_CALL_START` | Tool call has started; the tool is added to **Tools used**. |
+| `⚙ {tool}: {last line}` | `TOOL_PROGRESS` | Live sub-status — the last line of the tool's output, truncated to 80 chars. |
+| `✓ {tool} ({N}ms)` | `TOOL_CALL_RESULT` | Tool returned; duration comes from `event.metadata["duration_ms"]`. |
+
+<Note>
+When the provider does not emit structured tool events, the TUI still shows the tool name by matching `"Calling function:"` in display-callback messages, but no duration or live progress is available on that path.
+</Note>
 
 ### Security
 
