@@ -309,7 +309,7 @@ agent = Agent(
 ```
 </Step>
 
-<Step title="Custom Tool Pruning & Image Offload">
+<Step title="Custom Tool Pruning">
 ```python
 from praisonaiagents import Agent, CompactionConfig
 
@@ -318,7 +318,6 @@ agent = Agent(
     context=CompactionConfig(
         tool_prune_before_summarise=True,
         max_tool_result_size=250,  # Smaller limit for aggressive head+tail pruning
-        max_inline_images=2,       # Keep newest 2 inline images; offload older ones
     ),
 )
 ```
@@ -331,7 +330,129 @@ When `tool_prune_before_summarise=True` (the default) and no custom pruner is in
 
 - **Deterministic head+tail pruning:** Oversized older `role == "tool"` payloads are trimmed to `max_tool_result_size` characters (preserving head and tail with a `[pruned N chars]` marker) without making an LLM call or mutating recent preserved tool-call pairs.
 - **Tiered early exit:** If model-free pruning alone brings the conversation back under `max_tokens`, `ContextCompactor.compact()` and `compact_async()` return immediately with `strategy_used=CompactionStrategy.PRUNE` — skipping LLM summarization and keeping every conversation turn intact.
-- **Opt-in inline image offloading (`max_inline_images`):** Set `max_inline_images=N` on `CompactionConfig` or `DefaultToolResultPruner(max_inline_images=N)` to keep only the newest `N` inline `image_url` / `image` blocks and replace older images with compact `[image offloaded]` text placeholders for long vision or browser sessions.
+- **Opt-in inline image offloading:** see [Inline Image Offloading](#inline-image-offloading) below.
+
+### Inline Image Offloading
+
+`max_inline_images` keeps the newest `N` screenshots in vision or browser sessions and replaces older ones with compact text placeholders, before any text-size pruning runs.
+
+```python
+from praisonaiagents import Agent, CompactionConfig
+
+agent = Agent(
+    name="VisionChat",
+    instructions="Analyse screenshots the user uploads.",
+    context=CompactionConfig(max_inline_images=3),
+)
+agent.start("Here's the latest screenshot — what changed since yesterday?")
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Compactor
+    participant Pruner as DefaultToolResultPruner
+    User->>Agent: Upload screenshot #6
+    Agent->>Compactor: needs_compaction(messages)?
+    Compactor->>Compactor: Older images exceed cap → True
+    Compactor->>Pruner: prune(older_messages)
+    Pruner-->>Compactor: Images 1-3 → "[image offloaded]"
+    Compactor-->>Agent: Messages (newest 3 images kept)
+    Agent-->>User: Response
+```
+
+<Tabs>
+<Tab title="Vision Chat">
+The user uploads a screenshot every turn. Without a cap, base64 images pile up and blow the context before summarisation can help.
+
+```python
+from praisonaiagents import Agent, CompactionConfig
+
+agent = Agent(
+    name="VisionChat",
+    instructions="Analyse the user's screenshots.",
+    context=CompactionConfig(max_inline_images=3),
+)
+```
+</Tab>
+<Tab title="Browser Automation">
+A Playwright browser agent screenshots every step. `max_inline_images=1` keeps only the current viewport; older screenshots become placeholders.
+
+```python
+from praisonaiagents import Agent, CompactionConfig
+from praisonaiagents.mcp import MCP
+
+agent = Agent(
+    name="BrowserOp",
+    instructions="Drive the browser and summarise each page.",
+    tools=MCP("npx @playwright/mcp@latest"),
+    context=CompactionConfig(
+        max_inline_images=1,
+        preserve_recent=4,
+    ),
+)
+```
+</Tab>
+</Tabs>
+
+Combine with a larger tool-text budget for long vision sessions:
+
+```python
+from praisonaiagents import Agent, CompactionConfig
+
+agent = Agent(
+    name="LongVision",
+    context=CompactionConfig(
+        max_inline_images=5,
+        max_tool_result_size=1000,      # Larger per-tool-text budget
+        tool_prune_before_summarise=True,
+    ),
+)
+```
+
+Or use the pruner directly (advanced):
+
+```python
+from praisonaiagents.compaction import DefaultToolResultPruner
+
+messages = [
+    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]},
+    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}}]},
+    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,CCC"}}]},
+]
+
+pruner = DefaultToolResultPruner(max_inline_images=2)
+pruned_messages, pruned_count = pruner.prune(messages, max_tool_result_size=500)
+# First image → {"type": "text", "text": "[image offloaded]"}
+```
+
+Both OpenAI-style `{"type": "image_url", ...}` and Anthropic-style `{"type": "image", "source": {...}}` blocks are recognised.
+
+| Image block has | Placeholder emitted |
+|-----------------|---------------------|
+| `path` or `filename` (non-empty str) | `[image offloaded: <ref>]` |
+| neither | `[image offloaded]` |
+
+<Warning>
+- Images inside `preserve_recent` are never offloaded — they count toward the cap, so older images are trimmed to `max(0, max_inline_images - recent_images)`.
+- Extra images **only** inside `preserve_recent` do **not** trigger dialogue truncation — the compactor returns messages unchanged.
+- Anti-thrashing (`max_consecutive_low_savings`) does not block image cleanup, and the low-savings streak is not consumed.
+</Warning>
+
+<Info>
+Image offload runs **before** `max_tool_result_size` is applied, so the placeholder text itself stays within the tool-result budget. When tokens already fit (image-only cleanup), tool text is left untouched and no dialogue is removed.
+</Info>
+
+<Note>
+Image offloading only applies when `ContextCompactor` uses its built-in `DefaultToolResultPruner`. If you inject a custom `tool_pruner`, your pruner is responsible for respecting `max_inline_images`.
+</Note>
+
+| Turn `max_inline_images` ON if… | Leave it `None` if… |
+|---------------------------------|---------------------|
+| Users upload screenshots in a long chat | Text-only conversations |
+| Agent runs a browser tool that screenshots each step | Agent never emits multimodal content |
+| Vision model + long session already brushing against context limit | You need every historical image for downstream reference |
 
 ### Custom Tool Pruner
 
@@ -1032,6 +1153,11 @@ The `0.8` fraction matches the in-loop path convention; `output_reserve` comes f
 | `tool_prune_before_summarise` | `bool` | `True` | Deduplicate tool results before summarisation |
 | `max_tool_result_size` | `int` | `500` | Max size for a single tool result before pruning |
 | `enable_iterative_summary` | `bool` | `True` | Build on previous summaries instead of starting fresh |
+| `max_inline_images` | `Optional[int]` | `None` | Keep only the newest `N` inline images; offload older images to `[image offloaded]` text. `None` keeps all. Must be `>= 0`. See [Inline Image Offloading](#inline-image-offloading). |
+
+<Note>
+**Positional compatibility**: `max_inline_images` is appended **after** `enable_iterative_summary` in the `CompactionConfig` dataclass, so existing positional constructor calls keep working. Prefer keyword arguments regardless.
+</Note>
 
 **Note**: `min_savings_pct` values < 1.0 are auto-scaled (e.g., `0.15` becomes `15.0`).
 
@@ -1058,6 +1184,10 @@ graph TB
     
     ToolPrune -->|Yes| ToolConfig["tool_prune_before_summarise + max_tool_result_size"]
     ToolPrune -->|No| PrefixCustom{"Custom framing?"}
+    ToolConfig --> ImageChoice{"Vision / browser agent<br/>(screenshots in history)?"}
+    ImageChoice -->|Yes| ImageCap["max_inline_images=N"]
+    ImageChoice -->|No| PrefixCustom
+    ImageCap --> FullConfig
     
     PrefixCustom -->|Yes| CustomPrefix["Set compaction_prefix"]
     PrefixCustom -->|No| IterativeChoice{"Iterative summaries?"}
@@ -1066,15 +1196,14 @@ graph TB
     IterativeChoice -->|Yes| FullConfig["CompactionConfig(...)"]
     
     ThreshConfig --> FullConfig
-    ToolConfig --> FullConfig
     CustomPrefix --> FullConfig
     LLMSummarize --> FullConfig
     
     classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef config fill:#10B981,stroke:#7C90A0,color:#fff
     
-    class DefaultOK,Customize,QualityChoice,AntiThresh,ToolPrune,PrefixCustom,IterativeChoice decision
-    class Simple,LLMSummarize,ThreshConfig,ToolConfig,CustomPrefix,NoIterative,FullConfig config
+    class DefaultOK,Customize,QualityChoice,AntiThresh,ToolPrune,ImageChoice,PrefixCustom,IterativeChoice decision
+    class Simple,LLMSummarize,ThreshConfig,ToolConfig,ImageCap,CustomPrefix,NoIterative,FullConfig config
 ```
 
 ---
