@@ -29,7 +29,7 @@ graph LR
 <Steps>
 
 <Step title="Zero-config on Telegram">
-`TelegramBot` already shares one store between its renderer and inbound registry — a long `reply` value round-trips back to your agent exactly.
+`TelegramBot` builds a durable, SQLite-backed store by default and shares it between its renderer and inbound registry — a long `reply` value round-trips back to your agent exactly, even after a restart or a dormancy/wake cycle.
 
 ```python
 from praisonaiagents import Agent
@@ -65,11 +65,22 @@ presentation = MessagePresentation([
 ])
 
 bot = TelegramBot(token=os.environ["TELEGRAM_BOT_TOKEN"], agent=agent)
-# TelegramBot already shares an InMemoryCallbackPayloadStore between renderer
-# and inbound registry, so the user's tap resolves back to `long_url` exactly —
-# no truncation, no hash, the handler sees the original value.
+# TelegramBot wires a durable SQLite-backed store (on by default), so the
+# user's tap resolves back to `long_url` exactly — even after a gateway restart.
 bot.run()
 ```
+</Step>
+
+<Step title="Point the durable store somewhere else">
+The Telegram store lives at `<PRAISONAI_HOME or ~/.praisonai>/state/telegram/<sha256(bot_id)>/callback_payloads.sqlite`. Set `PRAISONAI_HOME` before the bot starts to move it.
+
+```python
+import os
+os.environ["PRAISONAI_HOME"] = "/var/lib/praisonai"
+# TelegramBot now writes to /var/lib/praisonai/state/telegram/<sha256(bot_id)>/callback_payloads.sqlite
+```
+
+If the directory cannot be opened, the bot logs a warning and falls back to `InMemoryCallbackPayloadStore` — rendering keeps working, but over-cap buttons will not survive a restart.
 </Step>
 
 <Step title="Plug your own store">
@@ -149,6 +160,28 @@ graph TD
     class HASH warn
 ```
 
+<Note>
+On Telegram the "Yes" branch is always taken — `TelegramBot` wires the durable store on construction.
+</Note>
+
+A reference persisted before a restart still resolves after it, and the lookup runs off the event loop.
+
+```mermaid
+sequenceDiagram
+    participant Renderer
+    participant SQLite as SQLite (callback_payloads.sqlite)
+    participant User
+    participant Registry
+    participant Worker as Worker thread
+
+    Renderer->>SQLite: put(ref, long value)
+    Note over Renderer,Registry: 🔄 Bot restarts
+    User->>Registry: Tap → select:@ref
+    Registry->>Worker: aget(ref) via asyncio.to_thread
+    Worker->>SQLite: get(ref)
+    SQLite-->>Registry: exact value
+```
+
 ---
 
 ## Configuration
@@ -166,12 +199,36 @@ store = InMemoryCallbackPayloadStore(max_entries=4096)
 | `max_entries` | `int` | `4096` | Maximum stored references. Oldest-inserted evicted first once full. |
 | `CALLBACK_REF_TTL` | `float` | `3600.0` | Seconds a reference stays resolvable (1 hour). Expired entries are purged on write. |
 
+### SqliteCallbackPayloadStore (Telegram default)
+
+`SqliteCallbackPayloadStore` is the durable store `TelegramBot` builds via `build_callback_store("telegram", account_id=<bot_id>)`. It uses SQLite WAL mode, the same as the other `praisonai-bot` durable stores, purges expired rows on every `put`, and evicts oldest-inserted (FIFO) once full. Refs are content-addressed (hash of scope + value), so several bots can share one file without colliding.
+
+```python
+from praisonai_bot.bots._callback_store import (
+    SqliteCallbackPayloadStore,
+    build_callback_store,
+)
+
+store = SqliteCallbackPayloadStore("~/.praisonai/state/telegram/callback_payloads.sqlite")
+store = build_callback_store("telegram", account_id="123456")  # durable, falls back to in-memory
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `path` | `str \| Path` | required | SQLite file path. Parent directories are created. |
+| `max_entries` | `int` | `4096` | Maximum stored references. Oldest-inserted evicted first once full. |
+
+`build_callback_store` resolves `<PRAISONAI_HOME or ~/.praisonai>/state/<platform>/`, adds a `<sha256(account_id)>/` subdirectory when `account_id` is non-empty, and opens `callback_payloads.sqlite` there — the same directory as `ingress.sqlite` and `inbound_dlq.sqlite`. The TTL still comes from `CALLBACK_REF_TTL` (1 hour); the store just honours the `expires_at` it receives.
+
 ### API surface
 
 | Symbol | Kind | Signature | Notes |
 |--------|------|-----------|-------|
 | `CallbackPayloadStoreProtocol` | `Protocol` | `put(ref, value, *, expires_at: float) -> None`; `get(ref) -> Optional[str]` | Runtime-checkable contract. Implement it for any backend. |
-| `InMemoryCallbackPayloadStore` | Class | `__init__(*, max_entries: int = 4096)` | Bounded, per-process default. |
+| `CallbackPayloadStoreProtocol.aget` | Optional method | `async aget(ref) -> Optional[str]` | Optional. `InteractiveRegistry.dispatch` prefers it over `get`, so blocking backends don't stall the event loop. |
+| `InMemoryCallbackPayloadStore` | Class | `__init__(*, max_entries: int = 4096)` | Bounded, per-process store. |
+| `SqliteCallbackPayloadStore` | Class (`praisonai-bot`) | `__init__(path, *, max_entries: int = 4096)`; `put` / `get` / `aget` | Durable SQLite store; Telegram's default. |
+| `build_callback_store` | Function (`praisonai-bot`) | `(platform, *, account_id="") -> CallbackPayloadStoreProtocol` | Durable by default; falls back to in-memory with a warning. |
 | `create_registry(store=None)` | Function | `(Optional[CallbackPayloadStoreProtocol]) -> InteractiveRegistry` | Threads the store into the inbound registry. |
 | `InteractiveRegistry(store=None)` | Class ctor | New `store` kwarg | Same semantics. |
 
@@ -192,6 +249,8 @@ from praisonaiagents.bots import (
 | Value fits inline | Sent inline, no store touched |
 | Value overflows, store attached | Persisted under `@<ref>`, resolved on click |
 | Value overflows, no store | Falls back to `reply:#<sha1[:16]>` (lossy, handler skipped) |
+| Bot restarts before tap (Telegram) | Reference resolves from disk — exact value returned |
+| State directory can't be opened (Telegram) | Falls back to in-memory store, warning logged |
 | Reference unknown / expired | Callback dropped (fails closed), warning logged |
 
 ---
@@ -210,8 +269,8 @@ rendered = renderer.render(presentation, callback_store=store)
 ```
 </Accordion>
 
-<Accordion title="Prefer a durable backend for long-running bots">
-The in-memory store is per-process and clears on restart. Back it with Redis or SQLite when references must survive restarts or span multiple workers.
+<Accordion title="Durable is already the default on Telegram">
+Telegram stores references in `~/.praisonai/state/telegram/<sha256(bot_id)>/callback_payloads.sqlite`; set `PRAISONAI_HOME` to move it. Plug a shared backend such as Redis only when several hosts serve the same bot, since a local SQLite file is not visible across machines. On other channels, pass your own store when references must survive restarts.
 </Accordion>
 
 <Accordion title="Keep callback values short when you can">
@@ -241,6 +300,9 @@ store = InMemoryCallbackPayloadStore(max_entries=16384)
   </Card>
   <Card title="Bot Presentations" icon="table-cells" href="/features/bot-presentations">
     Adapt presentations to each channel's limits
+  </Card>
+  <Card title="Telegram Durable Callback Store" icon="database" href="/features/telegram-durable-callback-store">
+    Telegram buttons that survive a restart — SQLite by default
   </Card>
   <Card title="Telegram Durable Approval" icon="shield" href="/features/telegram-durable-approval">
     Approvals that survive restarts on Telegram
