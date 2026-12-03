@@ -170,7 +170,7 @@ sequenceDiagram
     GW--xClient: disconnect
     Client-->>App: on_state_change("reconnecting")
     Note over Client: backoff delay (initial * multiplier^attempts + jitter)
-    Client->>GW: join (session_id, since=cursor)
+    Client->>GW: join (session_id, since=last consumed cursor)
     GW-->>Client: joined (resumed=true, replayed events)
     Client-->>App: state = "connected"
 ```
@@ -181,13 +181,23 @@ sequenceDiagram
 | **Negotiate** | Server picks `min(client_max, MAX_PROTOCOL_VERSION)` or rejects with `version_unsupported` |
 | **Stream** | Each event carries a monotonic `sequence`; client tracks `_expected_sequence` |
 | **Drop** | `on_state_change("reconnecting")` fires; backoff with jitter (`initial * multiplier^attempts`, clamped to `max`). A server-supplied `retry_after_seconds` from the last rejection is honoured **once** as a lower bound on the next backoff delay, then cleared |
-| **Resume** | Re-`join` with `session_id` + `since=cursor`; server replays from cursor; `presence` + `health` returned |
+| **Resume** | Re-`join` with `session_id` + `since=<last consumed cursor>`; server replays from cursor; `presence` + `health` returned |
 | **Gap** | If received `sequence` ≠ expected, `on_gap(expected, received)` fires; caller can `await client.resync()` |
 | **Server-pushed snapshot** | Client re-anchors its cursor and sequence from the snapshot; for older snapshots without `sequence`, the next live event sets the watermark so `on_gap` is not fired |
 
 <Note>
 Calling `client.connect()` on an instance whose previous loop had a server-supplied `retry_after` floor **clears** that floor before the new loop starts. Reusing a `GatewayClient` after a terminal failure will not inherit a stale backoff from the prior connection cycle — the clear happens on **every** `connect()` call, not only the first.
 </Note>
+
+### Which cursor is sent on reconnect
+
+| Situation | `session_id` sent | `since` sent |
+|-----------|-------------------|--------------|
+| First connect (no session yet) | No | No |
+| Reconnect after a drop | Yes | Last cursor the client consumed |
+| After `client.resync()` | Yes | `0` |
+
+The resume cursor advances on replayed events, snapshots, and live events recorded for the client's own session — so events consumed just before a drop are not replayed again.
 
 ---
 
@@ -376,7 +386,7 @@ client.on_gap = on_gap
 ```
 </Warning>
 
-`client.resync()` resets the cursor to 0 and reconnects, triggering a full state reload from the server.
+`client.resync()` resets the cursor to 0 and reconnects, triggering a full state reload from the server. The next handshake still carries `session_id`, so the gateway resumes the same session from cursor 0 instead of starting a new one.
 
 On a modern `hello` resume, `hello_ok` may carry a `sequence` anchor:
 
@@ -432,6 +442,10 @@ The `joined` payload includes:
 This means a reconnecting client learns current presence and health **without extra requests** — one round trip restores all state.
 
 Two snapshot flows exist. The `joined` payload above restores state in one round trip **at reconnect time**. Separately, a server that has trimmed older events sends a `snapshot` frame (with `messages`, `event_cursor` and `sequence`) — the bundled client absorbs it automatically, and `project()` reprojects without any caller code. Older gateways that omit `sequence` from the snapshot are also supported; the next live sequenced event then sets the gap-detection watermark.
+
+<Note>
+For the same session, the client never resumes ahead of the server: it keeps `min(requested since, server cursor)`. If the reply also carries `resync_required: true`, the client keeps its requested cursor until the promised snapshot re-anchors it. A reply for a different session adopts the server's cursor as-is.
+</Note>
 
 ---
 
@@ -609,7 +623,7 @@ graph LR
 
 The bot keeps responding because:
 1. Events are buffered until the cursor is confirmed
-2. The `since=cursor` on reconnect replays any events delivered while offline
+2. The `since=cursor` on reconnect replays any events delivered while offline — `42` is the last event the client consumed, not the cursor from the previous handshake
 3. Users see continuous responses with no error messages
 
 The diagram above covers the **inbound** side — events the client *receives* during a blip. The next section covers the **outbound** side — a message the user *sends* during a blip.
