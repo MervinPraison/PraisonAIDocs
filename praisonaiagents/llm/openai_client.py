@@ -10,7 +10,10 @@ import base64
 import logging
 import mimetypes
 from praisonaiagents._logging import get_logger
-from ._helpers import _RequestLimitCancelled, _captured_tool_turns, inject_steering, usage_detail, usage_value
+from ._helpers import (
+    _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
+    inject_steering, usage_detail, usage_value,
+)
 import time
 import json
 import asyncio
@@ -42,7 +45,7 @@ def _handle_native_deferred_result(
     messages: List[Dict],
     tool_call_id: Optional[str],
     function_name: str,
-    history_sink: Optional[List[Dict]] = None,
+    history_sink: Optional[Union[List[Dict], Callable[[Dict], None]]] = None,
 ) -> Any:
     """Register a directly-returned ``DeferredToolResult`` on the native path.
 
@@ -54,12 +57,9 @@ def _handle_native_deferred_result(
     ``resolve_deferred(handle_id, value)`` appends a follow-up tool message that
     a subsequent turn will replay, and surface the ``note`` to the model now.
 
-    The re-injection target is ``history_sink`` when provided — this must be the
-    caller's *durable* conversation history (e.g. the agent's ``chat_history``),
-    since the background job typically completes after this native loop has
-    already returned and its per-call ``messages`` copy has been discarded. When
-    no durable sink is given we fall back to ``messages`` (correct only if the
-    handle resolves while the loop is still open), preserving prior behaviour.
+    The history sink can append to the caller's transcript or stage a result
+    until the caller commits the turn. When unset, the loop's messages list
+    receives the result if the handle resolves before that list is discarded.
 
     Returns the value to record for this turn (the deferred ``note`` string when
     deferred, otherwise the unchanged ``tool_result``). Never raises.
@@ -71,9 +71,10 @@ def _handle_native_deferred_result(
         from ..tools.call_executor import get_deferred_resolver
         resolver = get_deferred_resolver()
         sink = history_sink if history_sink is not None else messages
+        append = sink if callable(sink) else sink.append
 
         def _reinject(handle_id: str, value: Any, session_id: Optional[str]) -> None:
-            sink.append({
+            append({
                 "role": "tool",
                 "tool_call_id": tool_call_id,
                 "content": f"[deferred:{function_name}] {value}",
@@ -291,6 +292,16 @@ def _delta_reasoning(chunk):
     return getattr(delta, "reasoning_content", None) or None
 
 
+def _tool_call_message(message, tool_calls):
+    assistant = {"role": "assistant", "content": message.content, "tool_calls": tool_calls}
+    # Some thinking-mode providers require the previous reasoning when
+    # continuing the same turn with tool results.
+    reasoning = getattr(message, "reasoning_content", None)
+    if isinstance(reasoning, str) and reasoning:
+        assistant["reasoning_content"] = reasoning
+    return assistant
+
+
 # Same bound as ParallelToolCallExecutor's default worker count.
 _NATIVE_PARALLEL_TOOL_WORKERS = 5
 
@@ -336,9 +347,7 @@ def process_stream_chunks(chunks):
         
         content_list = []
         reasoning_list = []
-        # Tool-call deltas accumulated by index across the whole stream
-        tool_calls_by_index = {}
-        index_alias = {}  # provider index -> slot, when a server reuses an index
+        stream_tool_calls = _StreamToolCalls()
         finish_reason = None
 
         # First pass: Get initial tool call data
@@ -374,45 +383,10 @@ def process_stream_chunks(chunks):
             if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                 reasoning_list.append(delta.reasoning_content)
             
-            # Handle tool calls: providers may send a full call in a single
-            # delta (Ollama/vLLM) or stream argument fragments addressed by
-            # index (parallel calls), so accumulate per index.
             for tool_call_delta in (getattr(delta, "tool_calls", None) or []):
-                idx = getattr(tool_call_delta, "index", None)
-                tc_id = getattr(tool_call_delta, "id", None)
-                if idx is None:
-                    # No index: a new id opens a call, otherwise continue the last one
-                    if tc_id or not tool_calls_by_index:
-                        idx = max(tool_calls_by_index, default=-1) + 1
-                    else:
-                        idx = max(tool_calls_by_index)
-                else:
-                    raw_idx = idx
-                    idx = index_alias.get(raw_idx, raw_idx)
-                    existing = tool_calls_by_index.get(idx)
-                    if tc_id and existing and existing["id"] and existing["id"] != tc_id:
-                        # Some servers reuse index 0 for every call; a new id
-                        # at a filled index is a new call, not a fragment.
-                        idx = index_alias[raw_idx] = max(tool_calls_by_index) + 1
-                slot = tool_calls_by_index.setdefault(idx, {
-                    "id": None,
-                    "type": "function",
-                    "function": {"name": "", "arguments": ""},
-                })
-                if tc_id:
-                    slot["id"] = tc_id
-                fn = getattr(tool_call_delta, "function", None)
-                if fn is not None:
-                    if getattr(fn, "name", None):
-                        slot["function"]["name"] = fn.name
-                    if getattr(fn, "arguments", None):
-                        slot["function"]["arguments"] += fn.arguments
+                stream_tool_calls.add(tool_call_delta)
 
-        # Drop incomplete tool calls
-        tool_calls = [
-            tool_calls_by_index[i] for i in sorted(tool_calls_by_index)
-            if tool_calls_by_index[i]["id"] and tool_calls_by_index[i]["function"]["name"]
-        ]
+        tool_calls = stream_tool_calls.complete()
 
         combined_content = "".join(content_list) if content_list else ""
         combined_reasoning = "".join(reasoning_list) if reasoning_list else None
@@ -2475,11 +2449,7 @@ class OpenAIClient:
                         # Already an OpenAI object, keep as is
                         serializable_tool_calls.append(tc)
                 
-                messages.append({
-                    "role": "assistant", 
-                    "content": final_response.choices[0].message.content,
-                    "tool_calls": serializable_tool_calls
-                })
+                messages.append(_tool_call_message(final_response.choices[0].message, serializable_tool_calls))
                 
                 # Collect media-bearing follow-ups to flush after all tool
                 # replies for this turn (keeps tool replies consecutive).
@@ -2591,7 +2561,12 @@ class OpenAIClient:
                 
                 # Continue the loop to allow more tool calls
                 # The model will see tool results and can make additional tool calls
-                
+                # A forcing tool_choice ("required" or a named function) applies to
+                # the first request only; keeping it would force a tool call every
+                # round until max_iterations and never produce an answer.
+                if kwargs.get("tool_choice") not in (None, "auto", "none"):
+                    kwargs["tool_choice"] = "auto"
+
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     self._last_stop_reason = "max_steps"
@@ -2753,11 +2728,7 @@ class OpenAIClient:
                             # Already an OpenAI object, keep as is
                             serializable_tool_calls.append(tc)
                     
-                    messages.append({
-                        "role": "assistant", 
-                        "content": final_response.choices[0].message.content,
-                        "tool_calls": serializable_tool_calls
-                    })
+                    messages.append(_tool_call_message(final_response.choices[0].message, serializable_tool_calls))
                     
                     # Collect media-bearing follow-ups to flush after all tool
                     # replies for this turn (keeps tool replies consecutive).

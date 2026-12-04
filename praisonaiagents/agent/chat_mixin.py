@@ -18,7 +18,9 @@ import logging
 import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
-from ..llm._helpers import _RequestLimitCancelled, _capture_tool_turns, _tool_turns_for_response
+from ..llm._helpers import (
+    _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _tool_turns_for_response,
+)
 from .tool_execution import _active_turn_cancel
 from .interrupt import protect_turn
 from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
@@ -38,6 +40,31 @@ _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=N
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
+# Per-call ``(agent, tool_choice, seed)`` for the OpenAI-native route, bound around its
+# dispatch so the call arguments reach the dispatcher without being stored on a shared
+# Agent. Keyed by agent so a nested agent run from a tool does not inherit them.
+_native_call_options = contextvars.ContextVar("praisonai_native_call_options", default=None)
+
+
+@contextlib.contextmanager
+def _bind_native_call_options(agent, tool_choice, seed):
+    token = _native_call_options.set((agent, tool_choice or getattr(agent, '_yaml_tool_choice', None), seed))
+    try:
+        yield
+    finally:
+        _native_call_options.reset(token)
+
+
+def _native_call_kwargs(agent):
+    """Dispatcher kwargs for the ``tool_choice``/``seed`` bound to ``agent``'s current call."""
+    options = _native_call_options.get()
+    if options is None or options[0] is not agent:
+        return {"tool_choice": getattr(agent, 'tool_choice', None)}
+    _, tool_choice, seed = options
+    kwargs = {"tool_choice": tool_choice or getattr(agent, 'tool_choice', None)}
+    if seed is not None:
+        kwargs["seed"] = seed
+    return kwargs
 
 
 def _agent_end_status(db_status: str) -> str:
@@ -2816,6 +2843,10 @@ Your Role: {self.role}"""
             elif callable(self._on_budget_exceeded):
                 self._on_budget_exceeded(current_cost, self._max_budget)
 
+    def _budget_cost(self):
+        with self._cost_lock:
+            return self._total_cost
+
     @contextlib.contextmanager
     def _llm_usage_sink(self, llm=None, tally=None):
         """Route every call ``llm`` (default: the custom LLM) makes in this block into ``_record_llm_usage``.
@@ -2825,8 +2856,7 @@ Your Role: {self.role}"""
         so retrying after ``BudgetExceededError`` sends no further paid request.
         """
         if self._max_budget and self._on_budget_exceeded == "stop":
-            with self._cost_lock:
-                current_cost = self._total_cost
+            current_cost = self._budget_cost()
             if current_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' exceeded budget: ${current_cost:.4f} >= ${self._max_budget:.4f}",
@@ -2835,7 +2865,7 @@ Your Role: {self.role}"""
                     used=current_cost,
                     agent_id=self.name
                 )
-        from ..llm.llm import _usage_sink
+        from ..llm.llm import _bind_deferred_tool_history, _usage_sink
         llm = llm if llm is not None else self.llm_instance
         # A fallback model is priced as itself, not as the primary ``self.llm``.
         model = None if llm is self.llm_instance else getattr(llm, 'model', None)
@@ -2846,7 +2876,8 @@ Your Role: {self.role}"""
             self._record_llm_usage(*usage)
         token = _usage_sink.set((llm, record))
         try:
-            yield
+            with _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
+                yield
         finally:
             _usage_sink.reset(token)
 
@@ -2922,9 +2953,8 @@ Your Role: {self.role}"""
             _est_min_cost = self._estimate_min_call_cost(
                 messages, getattr(self, 'max_tokens', None)
             )
-            with self._cost_lock:
-                _projected_cost = self._total_cost + _est_min_cost
-                _current_cost = self._total_cost
+            _current_cost = self._budget_cost()
+            _projected_cost = _current_cost + _est_min_cost
             if _projected_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' would exceed budget before call: "
@@ -3479,6 +3509,10 @@ Your Role: {self.role}"""
             return {}
         return {'reasoning_effort': native['reasoning_effort']}
 
+    def _append_deferred_tool_message(self, message):
+        """Append the result to the history that owns the tool call."""
+        self._append_to_chat_history(message)
+
     def _execute_unified_chat_completion(
         self, 
         messages, 
@@ -3530,11 +3564,11 @@ Your Role: {self.role}"""
                     cancel_token=cancel_token,
                     messages=messages,
                     tools=tools,
-                    tool_choice=getattr(self, 'tool_choice', None),
                     temperature=temperature,
                     max_tokens=getattr(self, 'max_tokens', None),
                     stream=True,  # Try streaming first
                     **self._native_reasoning_kwargs(getattr(self._unified_dispatcher, 'model', None)),
+                    **_native_call_kwargs(self),
                     response_format=response_format,
                     execute_tool_fn=self._durable_sync_tool_executor(
                         getattr(self, 'execute_tool', None)
@@ -3555,7 +3589,7 @@ Your Role: {self.role}"""
                     # Durable re-injection target for deferred tool results:
                     # background jobs completing after this call must land in the
                     # persistent history a later turn replays, not the loop copy.
-                    deferred_history_sink=getattr(self, 'chat_history', None),
+                    deferred_history_sink=self._append_deferred_tool_message,
                 )
                 return final_response
             except ValueError as e:
@@ -3585,11 +3619,11 @@ Your Role: {self.role}"""
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
-                tool_choice=getattr(self, 'tool_choice', None),
                 temperature=temperature,
                 max_tokens=getattr(self, 'max_tokens', None),
                 stream=stream,
                 **self._native_reasoning_kwargs(getattr(self._unified_dispatcher, 'model', None)),
+                **_native_call_kwargs(self),
                 response_format=response_format,
                 execute_tool_fn=self._durable_sync_tool_executor(
                     getattr(self, 'execute_tool', None)
@@ -3622,7 +3656,7 @@ Your Role: {self.role}"""
                     or None
                 ),
                 # Durable re-injection target for deferred tool results (see above).
-                deferred_history_sink=getattr(self, 'chat_history', None),
+                deferred_history_sink=self._append_deferred_tool_message,
             )
             return final_response
             
@@ -3690,9 +3724,8 @@ Your Role: {self.role}"""
             _est_min_cost = self._estimate_min_call_cost(
                 messages, getattr(self, 'max_tokens', None)
             )
-            with self._cost_lock:
-                _projected_cost = self._total_cost + _est_min_cost
-                _current_cost = self._total_cost
+            _current_cost = self._budget_cost()
+            _projected_cost = _current_cost + _est_min_cost
             if _projected_cost >= self._max_budget:
                 raise BudgetExceededError(
                     f"Agent '{self.name}' would exceed budget before call: "
@@ -3729,6 +3762,7 @@ Your Role: {self.role}"""
                     None,
                 ) or "Blocked by hook"
                 logger.warning(f"Agent {self.name} LLM request blocked by BEFORE_LLM hook: {_block_reason}")
+                self._mark_planned_turn_blocked()
                 return f"[LLM request blocked by hook: {_block_reason}]"
             # Adopt any BEFORE_LLM hook mutations (e.g. PII redactor).
             messages = before_llm_input.messages
@@ -3743,11 +3777,11 @@ Your Role: {self.role}"""
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
-                tool_choice=getattr(self, 'tool_choice', None),
                 temperature=temperature,
                 max_tokens=getattr(self, 'max_tokens', None),
                 stream=stream,
                 **self._native_reasoning_kwargs(getattr(dispatcher, 'model', None)),
+                **_native_call_kwargs(self),
                 response_format=response_format,
                 execute_tool_fn=self._durable_async_tool_executor(
                     getattr(self, 'execute_tool_async', None)
@@ -4349,33 +4383,13 @@ Your Role: {self.role}"""
         # This enables automatic session persistence when session_id is provided
         self._init_session_store()
 
-        # The DB run is now started/ended by the public chat() boundary, but the
-        # prompt string is still needed below for hook input and memory.
-        prompt_str = prompt if isinstance(prompt, str) else str(prompt)
-
-        # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
-        from ..hooks import HookEvent, BeforeAgentInput
-        if self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            before_agent_input = BeforeAgentInput(
-                session_id=getattr(self, '_session_id', 'default'),
-                cwd=os.getcwd(),
-                event_name=HookEvent.BEFORE_AGENT,
-                timestamp=str(time.time()),
-                agent_name=self.name,
-                prompt=prompt_str,
-                conversation_history=self.chat_history,
-                tools_available=[t.__name__ if hasattr(t, '__name__') else str(t) for t in self.tools]
-            )
-            hook_results = self._hook_runner.execute_sync(HookEvent.BEFORE_AGENT, before_agent_input)
-            if self._hook_runner.is_blocked(hook_results):
-                logger.warning(f"Agent {self.name} execution blocked by BEFORE_AGENT hook")
-                return None
-
-            # Update prompt if modified by hooks
-            for res in hook_results:
-                if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
-                    prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+        # Trigger BEFORE_AGENT hook (the helper only builds input if a hook is registered)
+        allowed, hooked_prompt = self._prepare_before_agent_prompt(prompt, tools)
+        if not allowed:
+            return None
+        if hooked_prompt is not prompt:
+            prompt = hooked_prompt
+            llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
@@ -4783,7 +4797,7 @@ Your Role: {self.role}"""
                         # implements the between-iteration checks; without this hop they
                         # are never armed, so /stop reports success while the remaining
                         # tool calls keep executing.
-                        with _capture_tool_turns() as captured:
+                        with _capture_tool_turns() as captured, _bind_native_call_options(self, tool_choice, seed):
                             response = self._chat_completion(messages, temperature=temperature, tools=tools, reasoning_steps=reasoning_steps, stream=stream, task_name=task_name, task_description=task_description, task_id=task_id, response_format=response_format, cancel_token=cancel_token)
                         if not response:
                             # Rollback chat history on response failure
@@ -5047,22 +5061,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
-        # Input-side validators may perform blocking LLM calls. Keep them off
-        # the event loop, before any backend/LLM dispatch, just like tool guards.
-        if hasattr(self, '_validate_input_with_guardrail'):
-            _input_guard = self._guardrail_fn
-            if (_input_guard is None or not hasattr(_input_guard, "validate_input")
-                    or getattr(_input_guard, "_praison_output_only", False)):
-                _in_ok, _in_prompt, _in_err = self._validate_input_with_guardrail(prompt)
-            else:
-                _in_ok, _in_prompt, _in_err = await asyncio.to_thread(
-                    self._validate_input_with_guardrail, prompt
-                )
-            if not _in_ok:
-                logger.warning(f"Agent {self.name}: input blocked by guardrail: {_in_err}")
-                self._last_guardrail_error = _in_err
-                return self._guardrail_blocked_message(_in_err)
-            prompt = _in_prompt
+        allowed, prompt = await self._aprepare_guarded_prompt(prompt)
+        if not allowed:
+            return prompt
 
         # Check if external managed backend is configured (async parity with the
         # sync chat() path). Without this the configured backend is silently
@@ -5195,6 +5196,74 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 self._last_stop_reason = "timeout"
                             _cancel.close()
 
+    async def _aprepare_guarded_prompt(self, prompt):
+        """Apply input validation before dispatch, offloading blocking guards."""
+        if not hasattr(self, "_validate_input_with_guardrail"):
+            return True, prompt
+        guard = self._guardrail_fn
+        if (
+            guard is None
+            or not hasattr(guard, "validate_input")
+            or getattr(guard, "_praison_output_only", False)
+        ):
+            allowed, guarded_prompt, error = self._validate_input_with_guardrail(prompt)
+        else:
+            allowed, guarded_prompt, error = await asyncio.to_thread(
+                self._validate_input_with_guardrail, prompt
+            )
+        if allowed:
+            return True, guarded_prompt
+        logger.warning("Agent %s: input blocked by guardrail: %s", self.name, error)
+        self._last_guardrail_error = error
+        return False, self._guardrail_blocked_message(error)
+
+    def _before_agent_input(self, prompt, tools=None):
+        """Build the BEFORE_AGENT hook input shared by every chat path."""
+        from ..hooks import BeforeAgentInput, HookEvent
+
+        effective_tools = self.tools if tools is None else tools
+        return BeforeAgentInput(
+            session_id=getattr(self, "_session_id", "default"),
+            cwd=os.getcwd(),
+            event_name=HookEvent.BEFORE_AGENT,
+            timestamp=str(time.time()),
+            agent_name=self.name,
+            prompt=prompt if isinstance(prompt, str) else str(prompt),
+            conversation_history=self.chat_history,
+            tools_available=[tool.__name__ if hasattr(tool, "__name__") else str(tool) for tool in effective_tools],
+        )
+
+    def _apply_before_agent_results(self, results, prompt):
+        """Return ``(allowed, prompt)`` after applying BEFORE_AGENT hook results."""
+        if self._hook_runner.is_blocked(results):
+            logger.warning("Agent %s execution blocked by BEFORE_AGENT hook", self.name)
+            return False, prompt
+        for result in results:
+            if result.output and result.output.modified_input and "prompt" in result.output.modified_input:
+                prompt = result.output.modified_input["prompt"]
+        return True, prompt
+
+    def _prepare_before_agent_prompt(self, prompt, tools=None):
+        """Sync counterpart of ``_aprepare_before_agent_prompt``."""
+        from ..hooks import HookEvent
+
+        if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
+            return True, prompt
+        results = self._hook_runner.execute_sync(
+            HookEvent.BEFORE_AGENT, self._before_agent_input(prompt, tools)
+        )
+        return self._apply_before_agent_results(results, prompt)
+
+    async def _aprepare_before_agent_prompt(self, prompt, tools=None):
+        from ..hooks import HookEvent
+
+        if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
+            return True, prompt
+        results = await self._hook_runner.execute(
+            HookEvent.BEFORE_AGENT, self._before_agent_input(prompt, tools)
+        )
+        return self._apply_before_agent_results(results, prompt)
+
     async def _achat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
         """Internal async chat implementation (extracted for trace wrapping)."""
         # Clear any stale per-turn ownership list from a prior turn on this task
@@ -5227,29 +5296,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # IMPORTANT: Original text 'prompt' is stored in history, attachments are NOT
         llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
         
-        # Trigger BEFORE_AGENT hook (only build the input if a hook is actually registered)
-        from ..hooks import HookEvent, BeforeAgentInput
-        if self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            before_agent_input = BeforeAgentInput(
-                session_id=getattr(self, '_session_id', 'default'),
-                cwd=os.getcwd(),
-                event_name=HookEvent.BEFORE_AGENT,
-                timestamp=str(time.time()),
-                agent_name=self.name,
-                prompt=prompt if isinstance(prompt, str) else str(prompt),
-                conversation_history=self.chat_history,
-                tools_available=[t.__name__ if hasattr(t, '__name__') else str(t) for t in (tools or self.tools)]
-            )
-            hook_results = await self._hook_runner.execute(HookEvent.BEFORE_AGENT, before_agent_input)
-            if self._hook_runner.is_blocked(hook_results):
-                logger.warning(f"Agent {self.name} execution blocked by BEFORE_AGENT hook")
-                return None
-
-            # Update prompt if modified by hooks
-            for res in hook_results:
-                if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
-                    prompt = res.output.modified_input["prompt"]
-                    llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
+        allowed, hooked_prompt = await self._aprepare_before_agent_prompt(prompt, tools)
+        if not allowed:
+            return None
+        if hooked_prompt is not prompt:
+            prompt = hooked_prompt
+            llm_prompt = self._build_multimodal_prompt(prompt, attachments) if attachments and cli_backend is None else prompt
 
         if cli_backend is not None:
             return await self._chat_via_cli_backend(
@@ -5332,6 +5384,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # --- Proactive Context Budget Management (async custom LLM path) ---
                 from ..context.policy import CompactionRoute, CompactionStrategy
 
+                history = self.chat_history
+                history_snapshot = list(history)
                 source_view = getattr(self, "_compaction_view", None)
                 saved_view = None
                 try:
@@ -5340,12 +5394,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if getattr(policy, "strategy", None) != CompactionStrategy.SUMMARISE:
                             source_view = None
                     route, compacted_history = await self._compute_context_budget_and_route_async(
-                        messages=self.chat_history,
+                        messages=history_snapshot,
                         tools=tools,
                         system_prompt=None  # Already included in messages from _build_messages()
                     )
                     # Keep compacted history local until success - don't mutate shared state yet
-                    effective_history = compacted_history
+                    effective_history = history if compacted_history is history_snapshot else compacted_history
                     if source_view is not None and route is CompactionRoute.COMPACT_NEEDED:
                         current_view = self._compaction_view
                         if (current_view is not source_view and current_view[1] is source_view[1]
@@ -5441,7 +5495,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if effective_history is not self.chat_history and (
                         not needs_checkpoint or (saved_view is not None and self._compaction_view is saved_view)
                     ):
-                        self._replace_chat_history(effective_history)
+                        self._replace_chat_history(effective_history, previous_history=history_snapshot)
 
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
                         total_time = time.time() - start_time
@@ -5573,7 +5627,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             response_format = self._build_response_format(schema_model)
                         
                         # Use composition instead of runtime class mutation for safety
-                        with _capture_tool_turns() as captured:
+                        with _capture_tool_turns() as captured, _bind_native_call_options(self, tool_choice, seed):
                             response = await self._achat_completion_with_retry(
                                 messages=messages,
                                 temperature=temperature,
@@ -6260,24 +6314,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # bypass a configured rate limit or a blocking BEFORE_AGENT hook.
         if getattr(self, '_rate_limiter', None) is not None:
             self._rate_limiter.acquire()
-        from ..hooks import HookEvent, BeforeAgentInput
-        if self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            hook_results = self._hook_runner.execute_sync(HookEvent.BEFORE_AGENT, BeforeAgentInput(
-                session_id=getattr(self, '_session_id', 'default'),
-                cwd=os.getcwd(),
-                event_name=HookEvent.BEFORE_AGENT,
-                timestamp=str(time.time()),
-                agent_name=self.name,
-                prompt=prompt if isinstance(prompt, str) else str(prompt),
-                conversation_history=self.chat_history,
-                tools_available=[t.__name__ if hasattr(t, '__name__') else str(t) for t in self.tools]
-            ))
-            if self._hook_runner.is_blocked(hook_results):
-                logger.warning(f"Agent {self.name} execution blocked by BEFORE_AGENT hook")
-                return "failed"
-            for res in hook_results:
-                if res.output and res.output.modified_input and "prompt" in res.output.modified_input:
-                    prompt = res.output.modified_input["prompt"]
+        tools = kwargs.get("tools")
+        if isinstance(tools, list) and not tools:
+            tools = self.tools  # Match the streaming tool selection below.
+        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+        if not allowed:
+            return "failed"
 
         durable_context = None
         durable_token = None
@@ -6668,7 +6710,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     # Stream the response chunks without display
                     response_text = ""
-                    tool_calls_data = []
+                    response_reasoning = []
+                    stream_tool_calls = _StreamToolCalls()
                     first_token_emitted = False
                     last_content_time = None
                     # Track the text of the phase currently streaming so a
@@ -6689,6 +6732,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if not chunk.choices:
                             continue
                         delta = chunk.choices[0].delta
+                        reasoning = getattr(delta, "reasoning_content", None)
+                        if isinstance(reasoning, str) and reasoning:
+                            response_reasoning.append(reasoning)
                         
                         # Handle text content
                         if delta.content is not None:
@@ -6722,17 +6768,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Handle tool calls (accumulate but don't yield as chunks)
                         if hasattr(delta, 'tool_calls') and delta.tool_calls:
                             for tool_call_delta in delta.tool_calls:
-                                # Extend tool_calls_data list to accommodate the tool call index
-                                while len(tool_calls_data) <= tool_call_delta.index:
-                                    tool_calls_data.append({'id': '', 'function': {'name': '', 'arguments': ''}})
-                                
-                                # Accumulate tool call data
-                                if tool_call_delta.id:
-                                    tool_calls_data[tool_call_delta.index]['id'] = tool_call_delta.id
-                                if tool_call_delta.function.name:
-                                    tool_calls_data[tool_call_delta.index]['function']['name'] = tool_call_delta.function.name
-                                if tool_call_delta.function.arguments:
-                                    tool_calls_data[tool_call_delta.index]['function']['arguments'] += tool_call_delta.function.arguments
+                                stream_tool_calls.add(tool_call_delta)
                     
                     if _stream_usage is not None:  # one billed call (F-08)
                         self._record_llm_usage(*self._extract_llm_usage(_stream_usage))
@@ -6755,6 +6791,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _open_llm_call = None
                     
                     # Handle any tool calls that were accumulated
+                    tool_calls_data = stream_tool_calls.complete()
                     if tool_calls_data:
                         # Mark where the tool turns begin so the follow-up can
                         # append exactly the assistant tool-call and tool-result
@@ -6778,6 +6815,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             active_stream["text"] = ""
                             # Add assistant message with tool calls to chat history
                             assistant_message = {"role": "assistant", "content": response_text}
+                            if response_reasoning:
+                                assistant_message["reasoning_content"] = "".join(response_reasoning)
                             if tool_calls_data:
                                 assistant_message["tool_calls"] = [
                                     {
@@ -6879,6 +6918,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         tool_result = _handle_native_deferred_result(
                                             tool_result, self.chat_history, tool_call.get('id'),
                                             tool_call['function']['name'],
+                                            history_sink=self._append_deferred_tool_message,
                                         )
                                         # Parity with the non-streaming path, which
                                         # fires 'tool_call' after every tool run.
@@ -6978,6 +7018,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             ))
 
                             followup_text = ""
+                            followup_reasoning = []
                             followup_last_content_time = None
                             _followup_started = time_module.perf_counter()
                             _stream_trace.llm_request(
@@ -6987,7 +7028,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                             _open_llm_call = (_stream_trace, _followup_started)
                             _followup_usage = None
-                            _next_tool_calls = []
+                            _next_stream_calls = _StreamToolCalls()
                             for followup_chunk in self._openai_client.sync_client.chat.completions.create(
                                 **followup_args
                             ):
@@ -6996,15 +7037,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 if not followup_chunk.choices:
                                     continue
                                 _fdelta = followup_chunk.choices[0].delta
+                                reasoning = getattr(_fdelta, "reasoning_content", None)
+                                if isinstance(reasoning, str) and reasoning:
+                                    followup_reasoning.append(reasoning)
                                 for _tcd in (getattr(_fdelta, 'tool_calls', None) or []):
-                                    while len(_next_tool_calls) <= _tcd.index:
-                                        _next_tool_calls.append({'id': '', 'function': {'name': '', 'arguments': ''}})
-                                    if _tcd.id:
-                                        _next_tool_calls[_tcd.index]['id'] = _tcd.id
-                                    if _tcd.function.name:
-                                        _next_tool_calls[_tcd.index]['function']['name'] = _tcd.function.name
-                                    if _tcd.function.arguments:
-                                        _next_tool_calls[_tcd.index]['function']['arguments'] += _tcd.function.arguments
+                                    _next_stream_calls.add(_tcd)
                                 piece = _fdelta.content
                                 if piece:
                                     followup_text += piece
@@ -7033,12 +7070,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_content=followup_text,
                             )
                             _open_llm_call = None
+                            _next_tool_calls = _next_stream_calls.complete()
                             if _next_tool_calls and _tool_round < _max_tool_rounds:
                                 # Another round of tools: run them and ask again.
                                 # Past the budget the calls are ignored even if a
                                 # server returns them without tools offered.
                                 tool_calls_data = _next_tool_calls
                                 response_text = followup_text
+                                response_reasoning = followup_reasoning
                                 continue
                             if followup_text:
                                 self._append_to_chat_history(

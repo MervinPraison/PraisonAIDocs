@@ -21,6 +21,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
+from praisonai_bot.bots._streaming import StreamingConfig
+
 logger = logging.getLogger(__name__)
 
 
@@ -165,6 +167,7 @@ class BotCapabilities:
     # Session
     session_id: Optional[str] = None
     user_id: Optional[str] = None
+    streaming_config: Optional[StreamingConfig] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -319,6 +322,9 @@ class BotHandler:
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
         )
         
+        if channel.streaming and channel.streaming.show_todos and capabilities.stream:
+            capabilities.streaming_config = StreamingConfig.from_dict(channel.streaming.model_dump())
+
         # Start bot based on platform
         if platform == "telegram":
             self.start_telegram(
@@ -449,6 +455,8 @@ class BotHandler:
             _fail(f"Error: Bot adapter import failed. {e}")
 
         kwargs: Dict[str, Any] = dict(extra)
+        if capabilities and capabilities.streaming_config is not None:
+            kwargs.setdefault("streaming", capabilities.streaming_config)
         if channel is not None:
             # Forward the validated channel's adapter-specific configuration so
             # a ``bot start`` YAML routed through this generic facade reaches the
@@ -542,6 +550,8 @@ class BotHandler:
         
         bot = TelegramBot(token=token, agent=agent, config=bot_config)
         
+        if capabilities and capabilities.streaming_config is not None:
+            bot.configure_streaming(capabilities.streaming_config)
         self._print_startup_info("Telegram", capabilities, policy_applied=True)
         
         _run_bot(bot)
@@ -595,6 +605,8 @@ class BotHandler:
         
         bot = DiscordBot(token=token, agent=agent, config=bot_config)
         
+        if capabilities and capabilities.streaming_config is not None:
+            bot.configure_streaming(capabilities.streaming_config)
         self._print_startup_info("Discord", capabilities, policy_applied=True)
         
         _run_bot(bot)
@@ -673,6 +685,8 @@ class BotHandler:
         
         bot = SlackBot(token=token, app_token=app_token, agent=agent, config=bot_config)
         
+        if capabilities and capabilities.streaming_config is not None:
+            bot.configure_streaming(capabilities.streaming_config)
         self._print_startup_info("Slack", capabilities, policy_applied=True)
         
         _run_bot(bot)

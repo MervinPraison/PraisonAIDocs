@@ -13,6 +13,7 @@ Key fixes:
 - Proper app.invalidate() for UI refresh
 """
 
+import contextvars
 import logging
 import os
 import shlex
@@ -30,9 +31,63 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 _debug_initialized = False
+_active_stream_turn = contextvars.ContextVar("praisonai_tui_stream_turn", default=None)
 
 # Sentinel marking a failed registry build so it is not retried every command.
 _REGISTRY_FAILED = object()
+_UNSET = object()
+
+# Default split-pane TUI chords keyed by action id. A ``keybindings`` config
+# section overrides them: a prompt_toolkit key ("c-k"), a list for a multi-key
+# chord (["escape", "p"]), or null/"" to unbind. Unknown ids are ignored.
+DEFAULT_KEYBINDINGS = {
+    "submit": "enter",
+    "interrupt": "c-c",
+    "exit_if_empty": "c-d",
+    "quit": "c-q",
+    "scroll_page_up": "pageup",
+    "scroll_page_down": "pagedown",
+    "scroll_up": "c-up",
+    "scroll_down": "c-down",
+    "scroll_top": "home",
+    "scroll_bottom": "end",
+    "command_palette": "f2",
+}
+
+
+def resolve_keybindings(overrides=None):
+    """Overlay user ``keybindings`` on the defaults as ``{action: keys}``.
+
+    Never raises: malformed sections, unknown actions and bad values are
+    logged and skipped so startup always succeeds.
+    """
+    result = {action: (chord,) for action, chord in DEFAULT_KEYBINDINGS.items()}
+    if overrides is None:
+        return result
+    if not isinstance(overrides, dict):
+        logger.warning("Ignoring 'keybindings' config: expected a mapping")
+        return result
+    for action, chord in overrides.items():
+        if action not in result:
+            logger.warning("Ignoring unknown keybinding action %r", action)
+            continue
+        if chord is None or chord == "" or chord == []:
+            del result[action]
+            continue
+        keys = (chord,) if isinstance(chord, str) else chord
+        if not isinstance(keys, (list, tuple)) or not all(
+            isinstance(k, str) and k for k in keys
+        ):
+            logger.warning("Ignoring invalid keybinding for %r: %r", action, chord)
+            continue
+        result[action] = tuple(keys)
+    return result
+
+
+def _fuzzy_match(query: str, name: str) -> bool:
+    """True when ``query`` characters appear in order within ``name``."""
+    it = iter(name.lower())
+    return all(ch in it for ch in query.lower())
 
 
 def _definitions_fingerprint(workspace=None):
@@ -653,7 +708,9 @@ class AsyncTUI:
                 get_project_session_store,
             )
 
-            get_project_session_store().set_chat_history(session_id, normalised)
+            get_project_session_store(self.config.workspace).set_chat_history(
+                session_id, normalised
+            )
         except Exception as e:  # pragma: no cover - defensive
             logger.debug("Could not persist import to project store: %s", e)
 
@@ -835,7 +892,8 @@ class AsyncTUI:
                             )
 
                             apply_cli_session_continuity(
-                                agent, continuity_id, auto_save=continuity_id
+                                agent, continuity_id, project_path=self.config.workspace,
+                                auto_save=continuity_id,
                             )
                         except Exception as exc:  # pragma: no cover - defensive
                             logger.debug("Session continuity wiring failed: %s", exc)
@@ -1158,6 +1216,32 @@ class AsyncTUI:
             return None
         return self._registry
 
+    @staticmethod
+    def _bind_keys(kb, handlers, overrides=_UNSET) -> None:
+        """Register ``{action: handler}`` on ``kb`` using configured chords.
+
+        ``overrides`` defaults to the resolved config's ``keybindings``
+        section. A chord prompt_toolkit rejects falls back to the default.
+        """
+        if overrides is _UNSET:
+            overrides = None
+            try:
+                from praisonai_code.cli.configuration.resolver import resolve_config
+
+                overrides = resolve_config().extra.get("keybindings")
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug("Keybinding config unavailable: %s", exc)
+        bindings = resolve_keybindings(overrides)
+        for action, handler in handlers.items():
+            keys = bindings.get(action)
+            if keys is None:
+                continue
+            try:
+                kb.add(*keys)(handler)
+            except ValueError as exc:
+                logger.warning("Invalid keybinding %r for %r (%s); using default", keys, action, exc)
+                kb.add(DEFAULT_KEYBINDINGS[action])(handler)
+
     def _resume_session(self, session_id: Optional[str] = None) -> bool:
         """Restore a stored session's conversation into the TUI scrollback.
 
@@ -1173,38 +1257,47 @@ class AsyncTUI:
             from praisonai_code.cli.session import get_session_store
             store = get_session_store()
             if session_id is None:
-                sessions = store.list_sessions()
-                if not sessions:
-                    self.messages.append(ChatMessage(role="system", content="No sessions to continue."))
-                    return False
-                sorted_sessions = sorted(
-                    sessions,
-                    key=lambda s: s.get("updated_at", s.get("created_at", 0)),
-                    reverse=True,
-                )
-                session_id = sorted_sessions[0].get("session_id")
+                # Resolve "most recent" exactly as ``run``/``chat --continue``
+                # do (project + global stores, root sessions first), so the
+                # in-TUI /continue and the one-shot surfaces agree on which
+                # conversation is the last one. The flat unified store is only
+                # a fallback for when the canonical family has nothing.
+                session_id = self._latest_canonical_session_id()
+                if session_id is None:
+                    sessions = store.list_sessions()
+                    if not sessions:
+                        self.messages.append(ChatMessage(role="system", content="No sessions to continue."))
+                        return False
+                    sorted_sessions = sorted(
+                        sessions,
+                        key=lambda s: s.get("updated_at", s.get("created_at", 0)),
+                        reverse=True,
+                    )
+                    session_id = sorted_sessions[0].get("session_id")
+            # The canonical store family holds the authoritative transcript:
+            # ``run``/``code`` append there and the TUI agent auto-saves there,
+            # while the unified store is a TUI-only mirror that misses turns
+            # added by ``run --continue``. Prefer it, and fall back to the
+            # mirror for legacy TUI-only sessions.
+            history = self._load_history_from_project_stores(session_id)
             session = store.load(session_id)
             if session:
-                self.session_id = session.session_id
-                # Load the full stored history (not the default 50-message tail)
-                # so the replay's "… N earlier turns" note reflects the true
-                # total and older turns aren't silently dropped before bounding.
-                history = session.get_chat_history(
-                    max_messages=max(session.message_count, 1)
-                )
-            else:
-                # The bare-launch path (Issue #4910) selects the id from the
-                # project-scoped/global ``DefaultSessionStore`` family
-                # (``find_last_session``/``session_exists_anywhere``/``fork``),
-                # which is a *different* store than the flat unified TUI store
-                # above. Fall back to that same canonical store family so a
-                # ``praisonai -c/--session`` id (or a ``--fork`` child) actually
-                # loads instead of reporting "Could not load session".
-                history = self._load_history_from_project_stores(session_id)
-                if history is None:
-                    self.messages.append(ChatMessage(role="system", content="Could not load session."))
-                    return False
-                self.session_id = session_id
+                mirrored = session.get_chat_history(max_messages=max(session.message_count, 1))
+                canonical_dialogue = [
+                    {"role": msg.get("role"), "content": msg.get("content")}
+                    for msg in (history or ()) if msg.get("role") in ("user", "assistant")
+                ]
+                # A read-only review is saved only in the TUI mirror. Keep
+                # its trailing turns when both stores agree up to that point.
+                count = len(canonical_dialogue)
+                if not history:
+                    history = mirrored
+                elif count and mirrored[:count] == canonical_dialogue:
+                    history = [*history, *mirrored[count:]]
+            elif history is None:
+                self.messages.append(ChatMessage(role="system", content="Could not load session."))
+                return False
+            self.session_id = session_id
             self._conversation_history = history
             # Record the resumed id so the lazily-built agent is wired to the
             # same session store and its prior turns (real conversational
@@ -1227,6 +1320,16 @@ class AsyncTUI:
             self.messages.append(ChatMessage(role="system", content=f"Could not continue session: {e}"))
             return False
 
+    def _latest_canonical_session_id(self) -> Optional[str]:
+        """Most recent root session across the canonical CLI stores, or None."""
+        try:
+            from praisonai_code.cli.state.project_sessions import find_last_session
+
+            return find_last_session(project_path=self.config.workspace)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("Canonical last-session lookup failed: %s", exc)
+            return None
+
     def _load_history_from_project_stores(self, session_id):
         """Load a session transcript from the canonical CLI store family.
 
@@ -1243,7 +1346,7 @@ class AsyncTUI:
             )
         except Exception:
             return None
-        for store in canonical_cli_stores():
+        for store in canonical_cli_stores(project_path=self.config.workspace):
             try:
                 if not store.session_exists(session_id):
                     continue
@@ -1495,16 +1598,28 @@ Tips:
         elif cmd == "sessions":
             # List available sessions
             try:
-                from praisonai_code.cli.session import get_session_store
-                store = get_session_store()
-                sessions = store.list_sessions()
+                # List the same merged project + global view that /continue,
+                # `run --continue` and `session list` resolve from, so a session
+                # created by `run` is visible here too. The flat unified store
+                # is a fallback for when that view is empty or unavailable.
+                sessions = []
+                try:
+                    from praisonai_code.cli.state.project_sessions import (
+                        list_project_sessions,
+                    )
+                    sessions = list_project_sessions(project_path=self.config.workspace)
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.debug("Canonical session listing failed: %s", exc)
+                if not sessions:
+                    from praisonai_code.cli.session import get_session_store
+                    sessions = get_session_store().list_sessions()
                 if not sessions:
                     self.messages.append(ChatMessage(role="system", content="No saved sessions found."))
                 else:
                     lines = ["Available sessions:"]
                     for s in sessions[:10]:
-                        sid = s.get("session_id", "unknown")
-                        title = s.get("title", "Untitled")
+                        sid = s.get("session_id") or s.get("id") or "unknown"
+                        title = s.get("title") or "Untitled"
                         lines.append(f"  {sid}: {title}")
                     if len(sessions) > 10:
                         lines.append(f"  ... and {len(sessions) - 10} more")
@@ -2353,21 +2468,65 @@ Example: /handoff code "refactor the auth module" """
         # Holds the live assistant message that streamed narrative is rendered
         # into as the turn progresses, plus the text seen so far (so a final
         # append can be skipped when the stream already surfaced the response).
-        streamed = {"message": None, "text": ""}
-        
+        streamed = {"message": None, "text": "", "sep": False}
+        # Live sub-status (tool / progress) shown in the spinner line.
+        activity = {"text": ""}
+        # Set once the turn yields structured StreamEvents; the display-callback
+        # fallbacks below then stand down so nothing is rendered twice.
+        structured = {"text": False, "tools": False}
+        stream_turn = object()
+
+        def _note_tool(tool_name):
+            if not tool_name:
+                return
+            if tool_name not in tool_calls:
+                tool_calls.append(tool_name)
+            activity["text"] = f"⚙ Using {tool_name}..."
+
+        def stream_event_callback(event):
+            """Render the core StreamEvent channel: token deltas + tool events."""
+            if _active_stream_turn.get() is not stream_turn:
+                return
+            etype = getattr(getattr(event, "type", None), "value", None)
+            tool_call = getattr(event, "tool_call", None) or {}
+            if etype in ("first_token", "delta_text"):
+                content = getattr(event, "content", None)
+                if read_only or getattr(event, "is_reasoning", False) or not content:
+                    return
+                structured["text"] = True
+                msg = streamed["message"]
+                if msg is None:
+                    msg = ChatMessage(role="assistant", content="")
+                    streamed["message"] = msg
+                    self.messages.append(msg)
+                if streamed["sep"] and msg.content:
+                    msg.content += "\n\n"
+                streamed["sep"] = False
+                msg.content += content
+                streamed["text"] = msg.content
+                # Redraws are throttled by the ~100ms spinner loop in run().
+            elif etype == "tool_call_start":
+                structured["tools"] = True
+                streamed["sep"] = True
+                _note_tool(tool_call.get("name"))
+            elif etype == "tool_call_result":
+                structured["tools"] = True
+                duration = (getattr(event, "metadata", None) or {}).get("duration_ms")
+                suffix = f" ({duration:.0f}ms)" if isinstance(duration, (int, float)) else ""
+                activity["text"] = f"✓ {tool_call.get('name') or 'tool'}{suffix}"
+            elif etype == "tool_progress":
+                lines = (getattr(event, "content", None) or "").strip().splitlines()
+                if lines:
+                    activity["text"] = f"⚙ {tool_call.get('name') or 'tool'}: {lines[-1][:80]}"
+
         def tool_call_callback(message):
-            """Callback triggered when a tool is called."""
+            """Fallback tool visibility when no structured tool events arrive."""
+            if structured["tools"]:
+                return
             if "Calling function:" in message:
-                parts = message.split("Calling function:")
-                if len(parts) > 1:
-                    tool_name = parts[1].strip()
-                    if tool_name and tool_name not in tool_calls:
-                        tool_calls.append(tool_name)
-                        self._status_text = f"⚙ Using {tool_name}..."
-                        self._update_output()
+                _note_tool(message.split("Calling function:", 1)[1].strip())
             elif "Function " in message and " returned:" in message:
-                self._status_text = "Processing result..."
-                self._update_output()
+                activity["text"] = "Processing result..."
 
         def llm_content_callback(content=None, **_kwargs):
             """Render intermediate LLM narrative into the transcript live.
@@ -2378,7 +2537,7 @@ Example: /handoff code "refactor the auth module" """
             Read-only review turns keep the spinner-only behaviour so their
             transcript stays a single summarised message.
             """
-            if read_only or not content or not str(content).strip():
+            if read_only or structured["text"] or not content or not str(content).strip():
                 return
             text = str(content).strip()
             msg = streamed["message"]
@@ -2464,12 +2623,30 @@ Example: /handoff code "refactor the auth module" """
             done = [False]
             
             def execute_llm():
+                emitter = None
+                token = _active_stream_turn.set(stream_turn)
                 try:
+                    # Subscribe to the agent's structured stream for this turn
+                    # only; the display callbacks remain the fallback.
+                    try:
+                        emitter = getattr(
+                            self._get_agent(read_only=read_only), "stream_emitter", None
+                        )
+                        if emitter is not None:
+                            emitter.add_callback(stream_event_callback)
+                    except Exception as exc:
+                        emitter = None
+                        logger.debug("Stream subscription unavailable: %s", exc)
                     result[0] = self._execute_prompt(processed_prompt, read_only=read_only)
                 except Exception as e:
                     error[0] = str(e)
                 finally:
-                    done[0] = True
+                    try:
+                        if emitter is not None:
+                            emitter.remove_callback(stream_event_callback)
+                    finally:
+                        _active_stream_turn.reset(token)
+                        done[0] = True
             
             llm_thread = threading.Thread(target=execute_llm)
             llm_thread.start()
@@ -2479,7 +2656,8 @@ Example: /handoff code "refactor the auth module" """
             while not done[0]:
                 elapsed = time.time() - start_time
                 queue_info = f" | Queue: {len(self._prompt_queue)}" if self._prompt_queue else ""
-                self._status_text = f"{spinner[idx]} Praison AI is thinking... ({elapsed:.1f}s){queue_info}"
+                label = activity["text"] or "Praison AI is thinking..."
+                self._status_text = f"{spinner[idx]} {label} ({elapsed:.1f}s){queue_info}"
                 self._update_output()
                 idx = (idx + 1) % len(spinner)
                 time.sleep(0.1)
@@ -2762,15 +2940,15 @@ Example: /handoff code "refactor the auth module" """
         # e.g. code-review/security-review) and extend with discovered registry
         # commands — custom ``.praisonai/commands/*.md`` and installed skills —
         # so typing ``/`` offers them too. Degrades to built-ins on any failure.
-        commands = list(self._BUILTIN_COMMANDS.keys())
+        command_help = dict(self._BUILTIN_COMMANDS)
         registry = self._get_registry()
         if registry is not None:
             try:
                 for c in registry.list_commands():
-                    if c.name not in commands:
-                        commands.append(c.name)
+                    command_help.setdefault(c.name, c.description or "command")
             except Exception as exc:  # pragma: no cover - defensive
                 logger.debug("Skipping registry completions: %s", exc)
+        commands = list(command_help)
         workspace_files = self._workspace_files
         
         class PraisonCompleter(Completer):
@@ -2794,13 +2972,14 @@ Example: /handoff code "refactor the auth module" """
                 # Show all slash commands when "/" is typed
                 if current_word == "/":
                     for cmd in commands:
-                        yield Completion(f"/{cmd}", start_position=-1, display=f"/{cmd}", display_meta="command")
-                # Filter slash commands
+                        yield Completion(f"/{cmd}", start_position=-1, display=f"/{cmd}", display_meta=command_help[cmd])
+                # Filter slash commands: prefix matches first, then fuzzy
                 elif current_word.startswith("/"):
                     cmd_part = current_word[1:].lower()
-                    for cmd in commands:
-                        if cmd.lower().startswith(cmd_part):
-                            yield Completion(f"/{cmd}", start_position=-len(current_word), display=f"/{cmd}", display_meta="command")
+                    prefix = [c for c in commands if c.lower().startswith(cmd_part)]
+                    fuzzy = [c for c in commands if c not in prefix and _fuzzy_match(cmd_part, c)]
+                    for cmd in prefix + fuzzy:
+                        yield Completion(f"/{cmd}", start_position=-len(current_word), display=f"/{cmd}", display_meta=command_help[cmd])
                 
                 # Show all files when "@" is typed
                 elif current_word == "@":
@@ -2837,10 +3016,9 @@ Example: /handoff code "refactor the auth module" """
             complete_while_typing=True,  # Show completions as you type
         )
         
-        # Key bindings
+        # Key bindings: handlers keyed by action id, chords from config.
         kb = KeyBindings()
-        
-        @kb.add("enter")
+
         def handle_enter(event):
             user_input = input_buffer.text.strip()
             if not user_input:
@@ -2862,7 +3040,6 @@ Example: /handoff code "refactor the auth module" """
             # already-attached file contents and append unrequested files.
             self._queue_or_execute(user_input)
         
-        @kb.add("c-c")
         def handle_ctrl_c(event):
             # If a turn is in flight, request cooperative cancellation so the
             # core chat loop stops at its next step boundary while keeping the
@@ -2874,42 +3051,57 @@ Example: /handoff code "refactor the auth module" """
             else:
                 input_buffer.reset()
         
-        @kb.add("c-d")
         def handle_ctrl_d(event):
             if not input_buffer.text:
                 self._running = False
                 event.app.exit()
-        
-        @kb.add("c-q")
+
         def handle_ctrl_q(event):
             self._running = False
             event.app.exit()
-        
+
         # Scroll bindings for output
-        @kb.add("pageup")
         def handle_pageup(event):
             self._output_buffer.cursor_up(count=10)
-        
-        @kb.add("pagedown")
+
         def handle_pagedown(event):
             self._output_buffer.cursor_down(count=10)
-        
-        @kb.add("c-up")
+
         def handle_ctrl_up(event):
             self._output_buffer.cursor_up(count=3)
-        
-        @kb.add("c-down")
+
         def handle_ctrl_down(event):
             self._output_buffer.cursor_down(count=3)
-        
-        @kb.add("home")
+
         def handle_home(event):
             self._output_buffer.cursor_position = 0
-        
-        @kb.add("end")
+
         def handle_end(event):
             self._output_buffer.cursor_position = len(self._output_buffer.text)
-        
+
+        def handle_palette(event):
+            # Palette = the existing "/" completion menu over the registry;
+            # Enter then runs the chosen command through handle_enter.
+            if input_buffer.text:
+                return
+            input_buffer.text = "/"
+            input_buffer.cursor_position = 1
+            input_buffer.start_completion(select_first=False)
+
+        self._bind_keys(kb, {
+            "submit": handle_enter,
+            "interrupt": handle_ctrl_c,
+            "exit_if_empty": handle_ctrl_d,
+            "quit": handle_ctrl_q,
+            "scroll_page_up": handle_pageup,
+            "scroll_page_down": handle_pagedown,
+            "scroll_up": handle_ctrl_up,
+            "scroll_down": handle_ctrl_down,
+            "scroll_top": handle_home,
+            "scroll_bottom": handle_end,
+            "command_palette": handle_palette,
+        })
+
         # Style
         style = Style.from_dict({
             "output-area": "bg:#0d0d0d",

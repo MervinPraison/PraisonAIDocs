@@ -12,6 +12,7 @@ import logging
 import os
 import tempfile
 import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -206,13 +207,19 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         self._approval_backend = None
         
         # Create adapter-specific registry and register handlers.
-        # A single in-memory callback-payload store is shared between the render
-        # side (render_presentation) and the inbound registry so a reply/select
+        # A single callback-payload store is shared between the render side
+        # (render_presentation) and the inbound registry so a reply/select
         # value too long for Telegram's 64-byte inline-callback cap is persisted
         # under a short ``@<ref>`` on send and resolved back to the exact value
-        # on click, instead of being replaced by an unrecoverable hash.
-        from praisonaiagents.bots import create_registry, InMemoryCallbackPayloadStore
-        self._callback_store = InMemoryCallbackPayloadStore()
+        # on click, instead of being replaced by an unrecoverable hash. The
+        # store is durable (SQLite) so rendered buttons keep working after a
+        # restart or dormancy/wake; it falls back to in-memory if unavailable.
+        from praisonaiagents.bots import create_registry
+        from ._callback_store import build_callback_store
+        # Telegram puts the stable bot account ID before the token separator.
+        self._callback_store = build_callback_store(
+            "telegram", account_id=token.partition(":")[0],
+        )
         self._interactive_registry = create_registry(store=self._callback_store)
         self._register_interactive_handlers()
         self._bot_context: Optional[BotContext] = None
@@ -864,13 +871,16 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     )
                     
                     if streaming_enabled:
-                        # Streaming path
+                        topic_sender = None
+                        if message.thread_id and getattr(update.message, "is_topic_message", False):
+                            topic_sender = partial(self.send_message, thread_id=message.thread_id)
                         streamer = DraftStreamer(
                             adapter=self,
                             channel_id=str(update.message.chat_id),
                             config=self._streaming_config,
                             rate_limiter=self._rate_limiter,
                             platform="telegram",
+                            send_message=topic_sender,
                         )
                         
                         # Start streaming (send placeholder)
@@ -1756,7 +1766,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # codepoints lets an emoji-heavy reply exceed 4096 UTF-16 units and be
         # rejected as "message too long", so use the platform's declared unit
         # (Issue #4319).
-        length_unit = self.platform_capabilities().length_unit
+        length_unit = self.platform_capabilities.length_unit
 
         if _calculate_length(text, length_unit) <= max_len:
             kwargs = {"chat_id": chat_id, "text": text}
@@ -1973,6 +1983,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         reply_to: Optional[int] = None,
         inbound_was_voice: bool = False,
         footer_line: str = "",
+        *,
+        send_text: bool = True,
     ) -> None:
         """Send response, extracting and sending any MEDIA: files.
 
@@ -1989,7 +2001,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         
         # Send text first if present. The footer attaches to the final text
         # reply only; the pre-footer ``text`` is what feeds voice synthesis.
-        if text:
+        if text and send_text:
             await self._send_long_message(
                 chat_id, append_footer(text, footer_line), reply_to=reply_to
             )
@@ -2558,7 +2570,8 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                     btn = {**btn, "web_app": WebAppInfo(**web_app)}
                 return InlineKeyboardButton(**btn)
 
-            rendered = TelegramPresentationRenderer.render(
+            rendered = await asyncio.to_thread(
+                TelegramPresentationRenderer.render,
                 presentation,
                 callback_store=getattr(self, "_callback_store", None),
             )
