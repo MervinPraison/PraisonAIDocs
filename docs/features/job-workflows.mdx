@@ -188,31 +188,49 @@ Path is resolved relative to the workflow file. Uses `sys.executable` to match t
 ```yaml
 - name: Custom logic
   script: |
-    import json
-    data = json.load(open("config.json"))
-    result = "Version: " + data['version']
+    result = "Version: " + vars.get('version', 'unknown')
 ```
 
-Executes Python code using `exec()` in a restricted namespace with safe builtins only.
+Executes Python code in-process after an AST allow-list check, with a restricted builtins namespace.
 
 | Variable | Type | Description |
 |----------|------|-------------|
 | `flags` | dict | Parsed CLI flags |
 | `vars` | dict | Resolved workflow variables |
-| `env` | dict | Copy of `os.environ` |
+| `env` | dict | Filtered environment variables (see below) |
 | `cwd` | str | Workflow's working directory |
 | `result` | — | **Set this** to produce step output |
 
 #### What's available in `script:`
 
-**Safe builtins only**: Basic data types (`int`, `str`, `list`, `dict`), functions (`len`, `range`, `min`, `max`, `print`), etc.
+Only the builtins below are in scope — no `__import__`, `exec`, `eval`, `open`, or `compile`.
 
-**No module imports**: Standard library modules are not available in the namespace. Use `vars` or `flags` to pass data.
+| Category | Allowed |
+|---|---|
+| Primitives | `True`, `False`, `None` |
+| Type constructors | `int`, `float`, `str`, `bool`, `list`, `dict`, `tuple`, `set` |
+| Iteration | `len`, `range`, `enumerate`, `zip`, `map`, `filter`, `sorted`, `reversed` |
+| Math | `min`, `max`, `sum`, `abs`, `round` |
+| Introspection | `isinstance`, `type` *(one-argument form, non-class values only)*, `hasattr`, `getattr`, `repr` |
+| Output | `print` |
 
-**Error types you may see**:
-- `NameError: name 'module' is not defined` — Module not available in namespace
-- `SyntaxError: ...` — Invalid Python syntax
-- `Exception: ...` — Runtime execution error
+**No module imports**: `__import__` is not in the namespace, so `import` statements fail. Use `vars` or `flags` to pass data.
+
+**Attribute access is restricted**: names starting with `_` (dunders and private attributes) and `format` / `format_map` are blocked on every object. `getattr` / `hasattr` also require a plain `str` attribute name.
+
+**Class creation is blocked**: `type(obj)` still works for introspection (`type(1)` → `<class 'int'>`), but the three-argument `type(name, bases, dict)` form raises `TypeError` (only one argument is accepted), and passing a class to `type()` — the route to a metaclass — raises `TypeError: type() of a class is not allowed`. See [PR #7053](https://github.com/MervinPraison/PraisonAI/pull/7053).
+
+**Environment access is filtered**: `env` only contains variables whose names start with `PRAISON`, `HOME`, `USER`, or `PATH`, and never names ending in `KEY`, `SECRET`, `TOKEN`, or `PASSWORD`.
+
+**Error types you may see** (reported as the step error):
+- `Disallowed code node: ...` — Statement not in the allow-list (e.g. loops, `def`, f-strings)
+- `Access to attribute '...' is not allowed.` — Blocked attribute in the source
+- `Syntax error: ...` — Invalid Python syntax
+- `Evaluation error: ...` — Runtime error, e.g. `__import__ not found`, `type() of a class is not allowed`, or `access to attribute '...' is not allowed`
+
+<Warning>
+The `script:` step is an in-process **guard rail**, not an isolation boundary. For untrusted or model-authored workflows, use a real sandbox such as `AgentFlow(run_on="docker")` — see [Sandbox Guarantees](/features/sandbox-guarantees).
+</Warning>
 
 **Examples**:
 
@@ -227,11 +245,21 @@ Executes Python code using `exec()` in a restricted namespace with safe builtins
   script: |
     result = "Version: " + vars.get('version', 'unknown')
 
+# ✅ Works - type() for introspection
+- name: Check type
+  script: |
+    result = str(type(vars.get('value', 0)))  # e.g. "<class 'int'>"
+
 # ❌ Won't work - Imports not available
 - name: Wrong way
   script: |
-    import datetime  # NameError: name 'datetime' is not defined
+    import datetime  # fails: __import__ is not available
     result = datetime.date.today().isoformat()
+
+# ❌ Won't work - Creating a class is blocked
+- name: Create class
+  script: |
+    MyClass = type('MyClass', (), {})  # TypeError: only one argument accepted
 
 # ✅ Pass dates via vars instead
 # In workflow.yml:
