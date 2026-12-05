@@ -1,0 +1,288 @@
+---
+title: "Stream Approval Channel"
+sidebarTitle: "Stream Approval"
+description: "Approve headless agent runs over NDJSON stdin/stdout — one supervising process, no bot needed"
+icon: "shield-check"
+---
+
+`--approval stream` lets a supervising process (CI job, policy engine, dashboard) see every tool call your headless agent wants to make — and answer it — over the same NDJSON stream `praisonai run` already emits.
+
+```mermaid
+graph LR
+    subgraph "Supervisor Process"
+        S[🧑‍⚖️ Supervisor]
+    end
+    subgraph "praisonai run --approval stream --output stream-json"
+        Agent[🤖 Agent] --> Gate{🔒 approval.request}
+        Gate -.stdout.-> S
+        S -.stdin.-> Reply[📩 approval.reply]
+        Reply --> Decision{✅ Decision}
+        Decision -->|allow-once / always| Tool[🛠 Tool runs]
+        Decision -->|deny + reason| Steer[📝 Agent steered]
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef gate fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef reply fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef supervisor fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class Gate,Decision gate
+    class Reply reply
+    class Tool,Steer result
+    class S supervisor
+```
+
+It is the middle ground between full bypass (`--dangerously-skip-approval`, `--trust`) and the non-TTY default (every dangerous tool denied) — with no bot account and no extra install.
+
+## Quick Start
+
+<Steps>
+<Step title="Enable it">
+```bash
+praisonai run --output stream-json --approval stream "edit README.md to add a Quick Start section"
+```
+
+Every "ask" now appears on stdout as an `approval.request` line, and the run waits for an `approval.reply` line on stdin.
+</Step>
+
+<Step title="Answer from a supervisor">
+```python
+import json
+import subprocess
+
+proc = subprocess.Popen(
+    ["praisonai", "run", "--output", "stream-json", "--approval", "stream",
+     "Create notes.txt with a short summary of this folder"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+)
+
+for line in proc.stdout:
+    event = json.loads(line)
+    print(event["event"], event.get("data", {}))
+    if event["event"] == "approval.request":
+        req = event["data"]
+        if req["tool"] == "bash":
+            reply = {"decision": "deny", "reason": "No shell commands in this job"}
+        else:
+            reply = {"decision": "allow-once"}
+        proc.stdin.write(json.dumps({"type": "approval.reply",
+                                     "request_id": req["request_id"], **reply}) + "\n")
+        proc.stdin.flush()
+
+proc.stdin.close()
+proc.wait()
+```
+</Step>
+
+<Step title="Combine with declarative rules">
+```bash
+praisonai run --output stream-json --approval stream \
+  --allow 'read:*' --allow 'bash:git *' \
+  "summarise recent commits into CHANGELOG.md"
+```
+
+`--allow` / `--deny` rules are checked **first**. Only calls that still resolve to "ask" reach your supervisor.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Backend as Stream backend
+    participant Supervisor
+
+    Agent->>Backend: tool call needs approval
+    Backend->>Backend: --allow / --deny / --permissions rule check
+    Backend->>Supervisor: stdout: approval.request
+    Supervisor->>Backend: stdin: approval.reply
+    Backend->>Agent: run tool / deny with reason
+```
+
+`--approval stream` uses the same backend as `--approval console` — declarative rules, "always" persistence, and deny-with-reason steering are unchanged. Only the "ask" step moves from a terminal prompt to stdout/stdin.
+
+| Step | What happens |
+|------|--------------|
+| 1. Rules | A matching `--allow` / `--deny` / `--permissions` rule (or a saved "always" rule) decides — no event emitted |
+| 2. Ask | An `approval.request` event is written to stdout |
+| 3. Reply | The matching `approval.reply` on stdin decides the call |
+
+---
+
+## Request Event (stdout)
+
+One JSON line, same format and `schema_version` as other [stream-json events](/features/run-stream-events):
+
+```json
+{
+  "event": "approval.request",
+  "timestamp": "2026-12-03T16:12:04.123Z",
+  "agent_id": "writer",
+  "data": {
+    "schema_version": 1,
+    "request_id": "7f1c2a9e0b4d4c1e8f3a6b5d2c9e1f07",
+    "tool": "write",
+    "args": {"path": "README.md", "content": "..."},
+    "risk_level": "high",
+    "pattern": "write:README.md",
+    "preview": "--- a/README.md\n+++ b/README.md\n..."
+  }
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `event` | Always `"approval.request"` |
+| `data.schema_version` | Current stream-json schema version |
+| `data.request_id` | Random 32-char hex id — echo it back in your reply |
+| `data.tool` | Tool name (`write`, `edit`, `bash`, `apply_patch`, …) |
+| `data.args` | The tool's arguments |
+| `data.risk_level` | `low`, `medium`, `high`, or `critical` |
+| `data.pattern` | The narrow rule an `always` reply would save (never blanket `tool:*`) |
+| `data.preview` | Unified diff for file tools, a content preview, or `null` |
+
+---
+
+## Reply Line (stdin)
+
+One JSON object per line:
+
+```json
+{"type": "approval.reply", "request_id": "7f1c2a9e0b4d4c1e8f3a6b5d2c9e1f07", "decision": "allow-once"}
+```
+
+| `decision` | Approved? | Saved as a rule? |
+|------------|-----------|------------------|
+| `allow` | ✅ Yes | No |
+| `allow-once` | ✅ Yes | No |
+| `always` | ✅ Yes | ✅ Yes |
+| `deny` (or anything else) | ❌ No | No |
+
+**Fail-closed rules:**
+
+- Unknown decision (`"maybe"`, `"approve"`, …) → **deny**
+- Supervisor closes stdin (EOF) → every pending and future request **denies**
+- Malformed JSON line → ignored
+- Reply with an unknown `request_id`, or `type` other than `approval.reply` → ignored
+- `reason` on an approval → ignored
+
+---
+
+## Deny with a Steering Reason
+
+Add a `reason` to a denial and the agent sees it on its next turn instead of blindly retrying — the same mechanism as the console [reject with a reason](/cli/tool-approval#reject-with-a-reason) flow.
+
+```json
+{"type": "approval.reply", "request_id": "7f1c...", "decision": "deny", "reason": "use staging.env instead"}
+```
+
+The agent receives: `Tool 'write' was denied by the user. Do not retry it as-is. User guidance: use staging.env instead`.
+
+---
+
+## "Always" Persistence
+
+An `always` reply saves an allow rule for the exact `data.pattern` shown in the request — for shell tools a command-prefix scope (e.g. `bash:git status *`), for other tools the first argument (e.g. `write:README.md`).
+
+Rules are stored in your per-project user store under the PraisonAI home directory — never inside the project tree. Future matching calls are allowed by the rule check and **do not** emit a new `approval.request`.
+
+---
+
+## Constraints
+
+- `--approval stream` implies stream-json output. Any other `--output` mode exits `1` with `Error: --approval stream requires stream-json output.`
+- Piped stdin is reserved for replies — it is **not** read as prompt input. Pass the prompt as an argument.
+- `--plan` selects its own approval mode and cannot be combined with `--approval stream` (exits `1`).
+- Deny is the default: unknown decisions, EOF, and unreadable stdin all deny.
+
+---
+
+## Supervisor Example
+
+A complete policy-driven supervisor that allows reads, persists README edits, and denies destructive shell commands with a reason:
+
+```python
+import json
+import subprocess
+import sys
+
+
+def policy(req):
+    tool, args = req["tool"], req["args"]
+    if tool in ("bash", "shell") and "rm " in str(args.get("command", "")):
+        return {"decision": "deny", "reason": "Never delete files; move them to ./trash instead"}
+    if tool in ("write", "edit") and args.get("path") == "README.md":
+        return {"decision": "always"}
+    return {"decision": "allow-once"}
+
+
+proc = subprocess.Popen(
+    ["praisonai", "run", "--output", "stream-json", "--approval", "stream",
+     "Tidy this folder and add a Quick Start section to README.md"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+)
+
+for line in proc.stdout:
+    try:
+        event = json.loads(line)
+    except ValueError:
+        continue
+    name = event.get("event")
+    if name == "approval.request":
+        req = event["data"]
+        reply = policy(req)
+        print(f"[approval] {req['tool']} {req['pattern']} -> {reply['decision']}")
+        proc.stdin.write(json.dumps({"type": "approval.reply",
+                                     "request_id": req["request_id"], **reply}) + "\n")
+        proc.stdin.flush()
+    elif name == "run.result":
+        print(event["data"]["result"])
+    elif name == "run.error":
+        print("error:", event["data"]["error"], file=sys.stderr)
+
+proc.stdin.close()
+sys.exit(proc.wait())
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Always answer with a reason on deny">
+The agent uses the reason to course-correct instead of retrying the same call.
+</Accordion>
+<Accordion title="Prefer --allow / --deny for known-safe tools">
+Don't round-trip through your supervisor for `read:*` — declarative rules decide before any event is emitted.
+</Accordion>
+<Accordion title="Treat EOF as deny">
+If your supervisor crashes or closes stdin, every outstanding request denies automatically — no runaway agent.
+</Accordion>
+<Accordion title="Match on request_id, not order">
+Requests from team members can interleave. Always echo the `request_id` from the event you are answering.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Tool Approval" icon="shield-check" href="/cli/tool-approval">
+Approval prompts, bypass flags, and backends in the CLI.
+</Card>
+<Card title="Run Stream Events" icon="bolt" href="/features/run-stream-events">
+The NDJSON event stream `approval.request` rides on.
+</Card>
+<Card title="Approval Backends" icon="user-check" href="/features/approval-backends">
+Every `--approval` backend side by side.
+</Card>
+<Card title="Declarative Permissions" icon="list-check" href="/features/declarative-permissions">
+`--allow` / `--deny` rules checked before the stream.
+</Card>
+</CardGroup>
