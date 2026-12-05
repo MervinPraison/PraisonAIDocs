@@ -1,0 +1,240 @@
+---
+title: "Scheduled Wakes in a Shared Session"
+sidebarTitle: "Shared-Session Wakes"
+description: "A scheduled wake that joins your chat only commits when it has something to say"
+icon: "shield-check"
+---
+
+Monitors that watch quietly most of the time no longer clutter your chat history — only wakes that actually say something become part of the conversation.
+
+```mermaid
+graph LR
+    Tick[⏰ Scheduled wake] --> Agent[🤖 Agent runs<br/>tools + tokens]
+    Agent --> Check{🔇 NO_REPLY?}
+    Check -->|yes| Drop[🗑️ Dropped<br/>no delivery, no transcript]
+    Check -->|no| Commit[✅ Committed<br/>delivered + added to chat]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef drop fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class Tick input
+    class Agent agent
+    class Check check
+    class Drop drop
+    class Commit ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Simple Usage">
+Point a monitor at the chat you already talk to it in with `session_target="main"`. There is no extra flag — silent wakes are kept out of the transcript automatically.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.scheduler import ScheduleJob, Schedule, DeliveryTarget
+
+agent = Agent(
+    name="Watcher",
+    instructions=(
+        "Check the error log. "
+        "If there is nothing new, reply with exactly: NO_REPLY. "
+        "Otherwise, summarise what changed."
+    ),
+)
+
+job = ScheduleJob(
+    name="error-watch",
+    schedule=Schedule(kind="every", every_seconds=300),
+    message="Check the error log",
+    session_target="main",  # join the chat's ongoing conversation
+    delivery=DeliveryTarget(
+        channel="telegram",
+        channel_id="123456",
+        session_id="telegram:123456",
+    ),
+)
+```
+</Step>
+
+<Step title="Set the session id">
+`session_target="main"` only joins the chat when `delivery.session_id` is set. Without it, the wake falls back to its own `cron_<job_id>` session, like `isolated`.
+
+<Note>
+`session_target` is set on `ScheduleJob` in Python. The `agents.yaml` and `gateway.yaml` schedule blocks do not read it, so YAML schedules always run `isolated`.
+</Note>
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Sched as Scheduler
+    participant Agent
+    participant Chat as Shared transcript
+    participant User
+
+    Sched->>Agent: wake (session_target: main)
+    Agent->>Agent: run tools, count tokens
+    alt reply is NO_REPLY / [SILENT] / SILENT
+        Agent-->>Sched: silence
+        Note over Chat,User: nothing delivered, transcript untouched
+    else visible reply
+        Agent->>Chat: append prompt + reply
+        Sched->>User: deliver reply
+    end
+```
+
+The wake runs on a private copy of the conversation. Only when the reply is visible is that copy committed back to the shared chat.
+
+| Side-effect | Silent wake (`NO_REPLY`) | Visible wake |
+|---|---|---|
+| Delivery to chat | ❌ skipped | ✅ delivered |
+| Shared chat transcript | ❌ no prompt, no reply | ✅ prompt + reply appended |
+| Session store write | ❌ | ✅ |
+| Auto-memory extraction | ❌ | ✅ |
+| Auto-learning | ❌ | ✅ |
+| Learning nudge counter | ❌ | ✅ |
+| Compaction checkpoint on a custom store | ❌ | ✅ |
+| Token/cost accounting | ✅ counted | ✅ counted |
+| `max_budget` check | ✅ enforced | ✅ enforced |
+| Tools still run | ✅ | ✅ |
+| Deferred tool result | ❌ dropped | ✅ appended |
+| CLI-backend resume state advances | ❌ | ✅ |
+| Run status in history | `succeeded` | `succeeded` |
+
+If the model call fails, the error is raised and the wake's prompt is not left half-committed.
+
+---
+
+## Choosing `session_target`
+
+```mermaid
+graph TB
+    Q{💬 Should the wake feel like<br/>part of the conversation?}
+    Q -->|yes| Main[main<br/>joins the chat session]
+    Q -->|no| Iso[isolated<br/>private cron_job_id session]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef opt fill:#6366F1,stroke:#7C90A0,color:#fff
+    class Q q
+    class Main,Iso opt
+```
+
+| `session_target` | Session used | Silent tick | Visible tick |
+|---|---|---|---|
+| `"isolated"` (default) | `cron_<job_id>` | persisted to its own session | persisted to its own session |
+| `"main"` | `delivery.session_id` (or `cron_<job_id>` if unset) | **dropped** from the shared transcript | persisted to the shared session |
+
+See [Pre-Run Gate → Session Routing](/features/scheduler-pre-run-gate#session-routing) for how the session id is chosen.
+
+---
+
+## Concurrency with Attended Turns
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Wake as Scheduled wake
+
+    User->>Agent: chat("...") (attended)
+    Wake->>Agent: wake fires
+    Note over Wake: waits for the attended turn
+    Agent-->>User: reply
+    Wake->>Agent: runs on a private copy
+    Wake-->>Agent: commits only if visible
+```
+
+- A wake waits for an attended sync `chat()` turn to finish before it starts.
+- An attended async `achat()` that compacts history mid-call still keeps a visible wake that committed during that call.
+- A silent wake is never visible to an attended turn — the attended turn reads the real transcript, not the wake's copy.
+- Session auto-save cannot snapshot a wake that has not committed yet.
+
+---
+
+## Deferred Tool Results
+
+A tool that defers its result during a wake follows the wake. If the wake commits, the deferred result lands in the shared transcript when it resolves. If the wake is silent, the deferred result is dropped, so it never surfaces on an unrelated later turn.
+
+---
+
+## Budget and Usage
+
+Silent wakes are free of noise, not free of tokens. Cost always lands on the original agent, so repeated silent wakes still count against `max_budget`:
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+agent = Agent(
+    name="Watcher",
+    instructions="Reply NO_REPLY unless there is new information.",
+    execution=ExecutionConfig(max_budget=1.0),
+)
+# After many silent wakes, agent.total_cost keeps climbing.
+# A wake past the ceiling raises BudgetExceededError — silent or not.
+```
+
+---
+
+## Backward Compatibility
+
+<Note>
+`praisonai-bot` and `praisonaiagents` are released separately. If the installed `praisonaiagents` does not yet ship `praisonaiagents.agent.turn_history.chat_with_transcript_filter`, the executor logs `Shared-session wake '<job_id>' requires a newer praisonaiagents to keep silent replies out of the transcript` on each `main` wake and falls back to the old behaviour: delivery is still skipped, but the silent prompt and reply are added to the transcript. The scheduler keeps running. Upgrade both packages together to get the transcript filter.
+</Note>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Teach the agent the silence contract">
+Tell the agent exactly when to reply `NO_REPLY`. Only an exact marker counts — see [Intentional Silence](/features/bot-intentional-silence) for the accepted tokens.
+</Accordion>
+
+<Accordion title="Pick main for conversation, isolated for notifications">
+Use `session_target: main` when the user should be able to reply to a wake in context. Use `isolated` (the default) for pure cron notifications that should never touch the chat history.
+</Accordion>
+
+<Accordion title="Watch total_cost, not delivery count">
+A monitor that is silent 99% of the time still spends tokens on every wake. Track `agent.total_cost` and set `max_budget`.
+</Accordion>
+
+<Accordion title="Silence filters the transcript, not execution">
+A wake that runs a tool still runs the tool, even if it then replies `NO_REPLY`. Keep side-effecting tools out of monitors, or gate them in the agent's instructions.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Intentional Silence" icon="volume-xmark" href="/features/bot-intentional-silence">
+  What counts as a silence marker
+</Card>
+<Card title="Scheduler Delivery" icon="paper-plane" href="/features/scheduler-delivery">
+  The delivery-suppression half of silence
+</Card>
+<Card title="Pre-Run Gate" icon="filter" href="/features/scheduler-pre-run-gate">
+  Where session_target routing is set
+</Card>
+<Card title="Async Agent Scheduler" icon="clock" href="/features/async-agent-scheduler">
+  The scheduler these wakes run on
+</Card>
+<Card title="Scheduler Monitor Mode" icon="eye" href="/features/scheduler-monitor-mode">
+  no_change (no model turn) vs NO_REPLY (model chose silence)
+</Card>
+<Card title="Agent Max Budget" icon="wallet" href="/features/agent-max-budget">
+  Budget enforcement across wakes
+</Card>
+</CardGroup>
+
+<Card title="Scheduler SDK Reference" icon="code" href="/sdk/praisonai-bot/index">
+  Full executor and scheduler API
+</Card>
