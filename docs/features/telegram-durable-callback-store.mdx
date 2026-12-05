@@ -1,0 +1,177 @@
+---
+title: "Telegram Durable Callback Store"
+sidebarTitle: "Telegram Durable Callback Store"
+description: "Long reply/select values on Telegram survive a bot restart or a dormancy/wake cycle — SQLite by default"
+icon: "database"
+---
+
+Run a Telegram bot and its buttons keep working after a restart — long `reply` / `select` values are stored in SQLite under a short `@<ref>` and resolve back to the exact value when the user taps.
+
+```mermaid
+graph LR
+    Agent[🤖 Agent] --> Renderer[🎨 Renderer]
+    Renderer --> Store[(💾 SQLite Store)]
+    Renderer --> TG[📮 Telegram]
+    TG --> User[👤 User taps]
+    User --> Registry[🔓 Registry aget]
+    Store --> Registry
+    Restart[🔄 Restart] -.-> Store
+    Registry --> Handler[✅ Handler]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef tap fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class Renderer,TG,Registry process
+    class User,Restart tap
+    class Handler result
+    class Store store
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Run the bot — nothing to wire">
+The durable store is already attached when the Telegram bot is constructed.
+
+```python
+from praisonaiagents import Agent
+from praisonai.bots import Bot
+
+agent = Agent(
+    name="linker",
+    instructions="Offer the user a choice of documentation links as buttons.",
+)
+
+bot = Bot("telegram", agent=agent)
+bot.run()
+```
+
+A button whose value overflows Telegram's 64-byte callback cap (for example a 120-byte URL) is persisted to disk on send. Restart the bot, tap the old button, and the handler still receives the full URL.
+</Step>
+
+<Step title="Pick a different state directory">
+Set `PRAISONAI_HOME` before the bot starts.
+
+```bash
+export PRAISONAI_HOME=/var/lib/praisonai
+# → /var/lib/praisonai/state/telegram/<sha256(bot_id)>/callback_payloads.sqlite
+```
+</Step>
+
+<Step title="Plug a shared backend">
+Use a shared backend such as Redis when several hosts serve the same bot — a local SQLite file is not visible across machines. See [Plug your own store](/features/interactive-callback-store#quick-start) for a Redis implementation of `CallbackPayloadStoreProtocol`.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+The value is written on send and read back on tap, so a restart in between doesn't matter.
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Renderer
+    participant SQLite
+    participant Telegram
+    participant User
+    participant Registry
+    participant Handler
+
+    Agent->>Renderer: select(long value)
+    Renderer->>SQLite: put(ref, value, expires_at)
+    Renderer->>Telegram: select:@ref
+    Telegram->>User: Button
+    Note over SQLite,Registry: 🔄 Bot restarts / wakes from dormancy
+    User->>Registry: Tap → select:@ref
+    Registry->>SQLite: aget(ref)
+    SQLite-->>Registry: exact value
+    Registry->>Handler: handler(exact value)
+```
+
+The SQLite read runs on a worker thread, so the Telegram event loop is never blocked. Rendering (and its SQLite write) also runs via `asyncio.to_thread`.
+
+```mermaid
+graph LR
+    Loop[⚡ Event loop] --> Aget[aget ref]
+    Aget --> Thread[🧵 asyncio.to_thread]
+    Thread --> Get[(💾 get ref)]
+    Get --> Loop
+
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Loop,Aget,Thread process
+    class Get store
+```
+
+---
+
+## What survives a restart
+
+| Item | Survives? |
+|------|-----------|
+| Long `reply` values | ✅ |
+| Long `select` values | ✅ |
+| In-memory handler closures | ❌ — only the value round-trips; re-register handlers on start |
+
+---
+
+## Path convention
+
+| Platform | Default path |
+|----------|--------------|
+| Telegram | `~/.praisonai/state/telegram/<sha256(bot_id)>/callback_payloads.sqlite` |
+
+`bot_id` is the numeric part of the token before the `:`. Rotating the token for the same bot keeps its payloads; a different bot gets its own namespace. The file sits beside `ingress.sqlite` and `inbound_dlq.sqlite` from [Delivery Config](/features/delivery-config).
+
+<Note>
+Only Telegram wires this store today. Other channels don't attach a callback store by default.
+</Note>
+
+---
+
+## Failure modes
+
+| Situation | Behaviour |
+|-----------|-----------|
+| Bot restarts before tap | Reference resolves from disk — exact value returned |
+| State directory can't be opened | Warning logged, falls back to `InMemoryCallbackPayloadStore` (buttons work but won't survive a restart) |
+| Reference older than the TTL (default 1 hour) | Callback dropped (fails closed), warning logged |
+| More than `max_entries` (4096) references | Oldest-inserted evicted first |
+
+---
+
+## Configuration Options
+
+There is no YAML key or CLI switch — durable is the default. For custom wiring, `SqliteCallbackPayloadStore` lives in `praisonai_bot.bots._callback_store`.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `path` | `str \| Path` | required | SQLite file path. Parent directories are created. |
+| `max_entries` | `int` | `4096` | Maximum stored references; oldest-inserted evicted first. |
+| `PRAISONAI_HOME` | env var | `~/.praisonai` | Base directory for the default path. |
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Interactive Callback Payload Store" icon="database" href="/features/interactive-callback-store">
+  The backend-generic sibling of this page
+</Card>
+<Card title="Telegram Durable Approval" icon="shield-check" href="/features/telegram-durable-approval">
+  Approvals that survive restarts on Telegram
+</Card>
+<Card title="Interactive Bot Actions" icon="hand-pointer" href="/features/interactive-bot-actions">
+  Wire button and select-menu clicks to handlers
+</Card>
+<Card title="Delivery Config" icon="gear" href="/features/delivery-config">
+  Telegram's ingress.sqlite and inbound_dlq.sqlite
+</Card>
+</CardGroup>
