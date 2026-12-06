@@ -1,145 +1,220 @@
 ---
 title: "Code Mode"
-description: "AI-powered code generation and editing tool"
-icon: "code"
+sidebarTitle: "Code Mode"
+description: "Let an agent run short JavaScript snippets in a worker-hosted VM context"
+icon: "play"
 ---
 
+Code Mode lets an agent **run** JavaScript it writes — it executes code, it does not generate or edit files.
 
 ```mermaid
 graph LR
-    U[Input] --> A[Agent]
-    A --> T[Tool]
-    T --> O[Output]
+    U[📝 User] --> A[🤖 Agent]
+    A -->|code, env, files| T[⚙️ codeMode<br/>Worker + vm context]
+    T -->|output, stdout, stderr| R[✅ Result]
+    R --> A
 
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
+    classDef user fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
+    class U user
     class A agent
-    class U,O tool
     class T tool
+    class R result
 ```
 
-# Code Mode
-
-Code Mode provides AI-powered code generation and editing capabilities for agents.
-
-## Installation
-
-```bash
-npm install praisonai-ts
-```
+<Warning>
+`codeMode` is a **guard rail, not an isolation boundary**. Do not use it to run untrusted code — use a `praisonai-sandbox` backend instead. See [Threat Model](/features/threat-model).
+</Warning>
 
 ## Quick Start
 
 <Steps>
-<Step title="Simple Usage">
+<Step title="Give the agent Code Mode">
 ```typescript
-import { Agent, codeMode } from 'praisonai-ts';
-
-const codeTool = codeMode({
-  language: 'typescript',
-});
+import { Agent, codeMode } from 'praisonai';
 
 const agent = new Agent({
-  name: 'CodeAgent',
-  instructions: 'You help write and edit code.',
-  tools: [codeTool],
+  name: 'Calculator',
+  instructions: 'Use the codeMode tool to compute answers. Return the final value from your code.',
+  tools: [codeMode()],
 });
 
-const response = await agent.chat('Write a function to calculate fibonacci numbers');
+await agent.chat('What is the sum of the squares of 1 to 100?');
 ```
 </Step>
-<Step title="With Configuration">
-Adjust agent instructions, tool options, and provider settings for production — see the Configuration section below.
+<Step title="Set a timeout">
+```typescript
+import { Agent, codeMode } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'Use codeMode for any calculation.',
+  tools: [codeMode({ timeoutMs: 1000 })],
+});
+
+await agent.chat('How many primes are below 10,000?');
+```
+</Step>
+<Step title="Call the tool directly">
+```typescript
+import { codeMode } from 'praisonai';
+
+const tool = codeMode();
+
+const result = await tool.execute({
+  code: 'console.log("hi", env.NAME); return files["data.csv"].split("\\n").length;',
+  env: { NAME: 'Ada' },
+  files: { 'data.csv': 'a,b\n1,2\n3,4' },
+});
+
+console.log(result);
+// { output: '3', stdout: 'hi Ada', stderr: '', exitCode: 0, success: true }
+```
 </Step>
 </Steps>
 
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Host as codeMode (host)
+    participant Worker as Worker thread
+    participant VM as vm context
+
+    Agent->>Host: { code, env, files }
+    Host->>Host: Source-text checks
+    Host->>Worker: setup + code (strings only)
+    Worker->>VM: Setup builds console, env, files
+    Worker->>VM: Run code as async function
+    VM-->>Worker: Result as one JSON string
+    Worker-->>Host: JSON string
+    Host-->>Agent: { output, stdout, stderr, exitCode, success }
+```
+
+| Step | What happens |
+|------|--------------|
+| Check | The code is scanned for blocked patterns (see below). A match fails fast with `exitCode: 1`. |
+| Start | A fresh `Worker` thread hosts a `vm` context with a null-prototype global. `eval`, `new Function` and WebAssembly code generation are disabled. |
+| Setup | `console`, `env` and `files` are built **inside** the context. `env` and `files` cross as JSON — no host object or function enters. |
+| Run | Your code is wrapped in `async function () { ... }` and awaited, so `await` and `return` work. |
+| Report | The result crosses back as a single JSON string. The worker is then terminated. |
+
+---
+
+## Input
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `code` | `string` | Yes | JavaScript function body. Use `return` to set `output`. |
+| `env` | `Record<string, string>` | No | Available in the code as `env`. |
+| `files` | `Record<string, string>` | No | Filename → contents, available in the code as `files`. Nothing is written to disk. |
+
+## Output
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `output` | `string` | The returned value, converted with `String()`. Empty for `undefined` / `null`. |
+| `stdout` | `string` | `console.log` lines joined with `\n`. |
+| `stderr` | `string` | `console.error` / `console.warn` lines, plus the error message on failure. |
+| `exitCode` | `number` | `0` on success, `1` on failure. |
+| `success` | `boolean` | Whether the code completed without error. |
+| `error` | `string` | Present only when `success` is `false`. |
+
+---
+
 ## Configuration
 
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `timeoutMs` | `number` | `30000` | Wall-clock limit. Code that runs after an `await` counts too. |
+| `blockedTools` | `string[]` | — | Reject code whose text contains any of these names. |
+| `allowNetwork` | `boolean` | `false` | When `false`, code mentioning `http`, `https`, `net` requires or `fetch(` is rejected. Setting `true` only removes these checks — the context has no network API of its own. |
+
+<Note>
+`CodeModeConfig` also accepts `allowedTools`, `allowedPaths` and `maxMemoryMb`, but the current tool does not enforce them.
+</Note>
+
+### Blocked patterns
+
+Code is rejected before it runs if its text contains any of: `require('child_process')`, `require('fs')`, `process`, `process.exit`, `eval(`, `Function(`, `.constructor`, `globalThis`. There is no `require` or `import` inside the context.
+
+These checks are kept for backward compatibility. They catch accidents; they are not what keeps code contained.
+
+---
+
+## Common Patterns
+
+<AccordionGroup>
+<Accordion title="Return structured data">
+`output` is a string, so serialise objects yourself:
+
 ```typescript
-interface CodeModeConfig {
-  /** Programming language */
-  language?: 'typescript' | 'javascript' | 'python' | 'go' | 'rust';
-  /** Enable code formatting */
-  format?: boolean;
-  /** Enable linting */
-  lint?: boolean;
-  /** Working directory */
-  workDir?: string;
-}
-```
-
-## Usage Examples
-
-### Generate Code
-
-```typescript
-const codeTool = codeMode({ language: 'python' });
-
-const agent = new Agent({
-  name: 'PythonCoder',
-  instructions: 'You write Python code.',
-  tools: [codeTool],
+await codeMode().execute({
+  code: 'const rows = [1, 2, 3].map(n => ({ n, sq: n * n })); return JSON.stringify(rows);',
 });
-
-await agent.chat('Create a class for managing a todo list');
+// output: '[{"n":1,"sq":1},{"n":2,"sq":4},{"n":3,"sq":9}]'
 ```
-
-### Edit Existing Code
-
+</Accordion>
+<Accordion title="Await async work">
 ```typescript
-const codeTool = codeMode({
-  language: 'typescript',
-  workDir: './src',
+await codeMode().execute({
+  code: 'const v = await Promise.resolve(42); return v * 2;',
 });
-
-const agent = new Agent({
-  name: 'CodeEditor',
-  instructions: 'You help refactor and improve code.',
-  tools: [codeTool],
-});
-
-await agent.chat('Refactor the utils.ts file to use async/await');
+// output: '84'
 ```
 
-## Input/Output Types
-
+A promise that never settles fails at once with `Execution did not complete: awaited a promise that never settles`.
+</Accordion>
+<Accordion title="Handle errors">
 ```typescript
-interface CodeModeInput {
-  /** Action to perform */
-  action: 'generate' | 'edit' | 'explain' | 'review';
-  /** Code or description */
-  content: string;
-  /** Target file path (for edit) */
-  filePath?: string;
-}
+const r = await codeMode().execute({ code: 'throw new Error("bad input");' });
+// { success: false, exitCode: 1, error: 'bad input', stderr: 'bad input', ... }
 
-interface CodeModeResult {
-  /** Generated or edited code */
-  code: string;
-  /** Explanation */
-  explanation?: string;
-  /** File path if saved */
-  filePath?: string;
-  /** Language */
-  language: string;
-}
+const t = await codeMode({ timeoutMs: 500 }).execute({ code: 'while (true) {}' });
+// { success: false, error: 'Execution timeout', ... }
 ```
+</Accordion>
+</AccordionGroup>
 
-## Environment Variables
+---
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `OPENAI_API_KEY` | Yes | For code generation |
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Never treat codeMode as a sandbox">
+The worker and `vm` context remove every known path back to the host, but `vm` is not a security boundary. For model-generated code from untrusted prompts, or code from other people, use `praisonai-sandbox`.
+</Accordion>
+<Accordion title="Keep timeouts short">
+Agents usually need a quick calculation. A `timeoutMs` of a few seconds stops runaway loops without slowing normal use.
+</Accordion>
+<Accordion title="Pass data in, don't fetch it">
+Hand inputs to the code through `env` and `files`. The context has no file system, network or `require`.
+</Accordion>
+<Accordion title="Tell the agent to return a value">
+Only the returned value lands in `output`. Ask the agent to `return` the answer (as JSON for objects) rather than only logging it.
+</Accordion>
+</AccordionGroup>
+
+---
 
 ## Related
 
-
 <CardGroup cols={2}>
-  <Card title="Code Execution" icon="book" href="/js/tools/code-execution">
-    Execute code
+  <Card title="Code Execution" icon="terminal" href="/js/tools/code-execution">
+    Run Python in Vercel Sandbox
   </Card>
-  <Card title="Custom Tools" icon="book" href="/js/customtools">
-    Create custom tools
+  <Card title="Threat Model" icon="shield" href="/features/threat-model">
+    What is and isn't a security boundary
+  </Card>
+  <Card title="Security" icon="lock" href="/security">
+    Hardening history and reporting
+  </Card>
+  <Card title="Custom Tools" icon="wrench" href="/js/customtools">
+    Build your own tools
   </Card>
 </CardGroup>
