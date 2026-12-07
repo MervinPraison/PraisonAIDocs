@@ -1,17 +1,18 @@
 ---
-title: "AgentOS Teams, Flows & WebSocket"
-sidebarTitle: "Teams, Flows & WebSocket"
-description: "Invoke teams and flows over HTTP, and chat with agents over a WebSocket"
+title: "AgentOS Teams, Flows & Chat Streaming"
+sidebarTitle: "Teams, Flows & Streaming"
+description: "Invoke teams and flows over HTTP, and stream agent chat replies over SSE or WebSocket"
 icon: "network-wired"
 ---
 
-AgentOS routes every team and flow you pass in as its own HTTP endpoint, and exposes a chat WebSocket that streams token deltas from the agent.
+AgentOS routes every team and flow you pass in as its own HTTP endpoint, and streams chat replies from `/api/chat/stream` over Server-Sent Events (`POST`) or a WebSocket.
 
 ```mermaid
 graph LR
     Client[📋 Client] --> OS[🧠 AgentOS]
     OS --> Teams[🤖 POST /api/teams/name/run]
     OS --> Flows[🤖 POST /api/flows/name/run]
+    OS --> SSE[📡 POST /api/chat/stream — SSE]
     OS --> WS[💬 WS /api/chat/stream]
 
     classDef client fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -20,13 +21,13 @@ graph LR
 
     class Client client
     class OS os
-    class Teams,Flows,WS surface
+    class Teams,Flows,SSE,WS surface
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="Serve teams, flows, and WebSocket chat">
+<Step title="Serve teams, flows, and streaming chat">
 Pass `teams=` and `flows=` to `AgentOS` — each one becomes its own route, and `/api/chat/stream` is always available.
 
 ```python
@@ -53,7 +54,7 @@ AgentOS(
 </Step>
 
 <Step title="Call every surface">
-Teams and flows are plain `POST` endpoints; the chat stream is a WebSocket.
+Teams and flows are plain `POST` endpoints.
 
 ```bash
 # Team
@@ -65,14 +66,33 @@ curl -X POST http://localhost:8000/api/teams/research_team/run \
 curl -X POST http://localhost:8000/api/flows/writer_flow/run \
   -H "Content-Type: application/json" \
   -d '{"message": "Draft a one-line haiku"}'
+```
 
-# WebSocket chat (streaming by default)
+Stream a chat reply over plain HTTP or a WebSocket — same path, same frames.
+
+<Tabs>
+<Tab title="SSE (HTTP)">
+```bash
+# Works with curl, serverless/edge runtimes, and mobile clients
+curl -N -X POST http://localhost:8000/api/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Hello", "agent_name": "assistant"}'
+
+# data: {"delta": "Hi"}
+# data: {"delta": " there!"}
+# data: {"done": true}
+```
+</Tab>
+<Tab title="WebSocket">
+```bash
 websocat ws://localhost:8000/api/chat/stream
 > {"message": "Hello", "agent_name": "assistant"}
 < {"delta": "Hi"}
 < {"delta": " there!"}
 < {"done": true}
 ```
+</Tab>
+</Tabs>
 </Step>
 </Steps>
 
@@ -100,7 +120,31 @@ sequenceDiagram
     AgentOS-->>Client: {"team": name, "result": ..., "session_id": ...}
 ```
 
-A WebSocket frame clones and binds a per-request agent, then streams its reply as delta frames.
+A `POST /api/chat/stream` request resolves and clones the agent, then streams its reply as SSE `data:` lines.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant SSE as POST /api/chat/stream
+    participant Agent
+
+    Client->>SSE: POST {"message", "agent_name?", "session_id?"}
+    SSE->>Agent: resolve agent → clone + bind_session
+    alt iter_stream and no output guardrail
+        loop each chunk
+            Agent-->>SSE: chunk
+            SSE-->>Client: data: {"delta": "..."}
+        end
+    else fallback (no iter_stream, or output guardrail)
+        Agent-->>SSE: full reply (achat / chat)
+        SSE-->>Client: data: {"response": "..."}
+    end
+    SSE-->>Client: data: {"done": true}
+    Note over SSE,Client: on error → data: {"error": "..."} and the stream ends
+    Note over SSE,Client: on client disconnect → the in-flight model call is stopped
+```
+
+A WebSocket frame clones and binds a per-request agent, then streams its reply as delta frames — the same frames as SSE, sent as JSON messages.
 
 ```mermaid
 sequenceDiagram
@@ -132,19 +176,20 @@ sequenceDiagram
 
 ## Endpoint reference
 
-Three surfaces resolve under the default `/api` prefix (`AgentOSConfig.api_prefix`).
+These surfaces resolve under the default `/api` prefix (`AgentOSConfig.api_prefix`).
 
 | Method | Path | Purpose | Error contract |
 |---|---|---|---|
 | POST | `/api/teams/{team_name}/run` | Invoke a team by name. | `404` if `team_name` doesn't match a `getattr(team, "name", None)` in `self.teams`; `501` if the team exposes no `arun`/`astart`/`run`/`start`; `500` on team error. |
 | POST | `/api/flows/{flow_name}/run` | Invoke a flow by name. | Same as teams but checks `self.flows`. |
+| POST | `/api/chat/stream` | Stream a chat reply over Server-Sent Events. | `401` if a configured `api_key` is missing/invalid; `404` if `agent_name` doesn't match; `400` if no agents are configured; `500` if agent isolation fails. Mid-stream errors arrive as `data: {"error": "..."}`. |
 | WS | `/api/chat/stream` | Chat with an agent over WebSocket. | Closes with code `1008` if a configured launch token is missing/invalid; sends `{"error": "..."}` on bad frames and keeps the socket open. |
 
 ---
 
 ## Request and response shapes
 
-Teams and flows share one request model; the WebSocket exchanges JSON frames.
+Teams and flows share one request model; chat streaming sends the same JSON frames over SSE or WebSocket.
 
 <AccordionGroup>
 <Accordion title="POST /api/teams/{team_name}/run">
@@ -177,6 +222,39 @@ Response:
 ```
 </Accordion>
 
+<Accordion title="POST /api/chat/stream (SSE)">
+Request — same body as `POST /api/chat`:
+
+```json
+{"message": "string", "agent_name": "optional", "session_id": "optional"}
+```
+
+Response headers:
+
+```
+content-type: text/event-stream
+cache-control: no-cache
+x-accel-buffering: no
+```
+
+Response body — one JSON frame per `data:` line:
+
+```
+# streaming (agent has iter_stream and no output guardrail)
+data: {"delta": "He"}
+data: {"delta": "llo"}
+data: {"done": true}
+
+# single-frame fallback (no iter_stream, or an output guardrail is attached)
+data: {"response": "Hello"}
+data: {"done": true}
+
+# error mid-stream (no "done" frame follows)
+data: {"delta": "partial"}
+data: {"error": "boom"}
+```
+</Accordion>
+
 <Accordion title="WS /api/chat/stream frames">
 ```json
 // client → server
@@ -199,7 +277,18 @@ Response:
 
 ---
 
-## Authentication (WebSocket)
+## Authentication
+
+`POST /api/chat/stream` is a normal HTTP route, so the api-key middleware covers it: with `AgentOSConfig(api_key=...)` or `PRAISONAI_AGENTOS_API_KEY` set, requests without `Authorization: Bearer <key>` get `401`.
+
+```bash
+curl -N -X POST http://localhost:8000/api/chat/stream \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Hello"}'
+```
+
+### WebSocket
 
 The HTTP api-key middleware does not run on the WebSocket handshake. When you configure `AgentOSConfig(api_key=...)` or set `PRAISONAI_AGENTOS_API_KEY`, the WS endpoint checks the token itself and rejects unauthenticated clients with close code `1008` before `accept()`. Pass the token via `Authorization: Bearer`, `X-API-Key`, or `?api_key=` in the URL — browsers can only use the query form. Comparison uses `hmac.compare_digest`.
 
@@ -227,7 +316,7 @@ Teams and flows serialise per instance; chat clones its agent per request.
 
 - Each team and flow has a lazy per-instance `asyncio.Lock` — concurrent calls to the *same* instance queue, while different instances run in parallel (teams/flows carry mutable run state and cannot run re-entrantly).
 - Per-request chat uses an isolated agent clone via `_isolate_agent()` (chat history is not shared across callers), including agents with `handoffs`. `clone_for_channel` tags `handoffs=[...]` tool closures with `_praison_handoff_source` and rebinds the delegation tool to the clone, so the handoff graph still works and `chat_history` is never shared across callers. Plain mocks and lightweight callables that don't support isolation still fall back to the template.
-- WebSocket calls use the exact same `_isolate_agent()` helper as `POST /chat`.
+- WebSocket and SSE calls use the exact same `_isolate_agent()` helper as `POST /chat`.
 
 ---
 
@@ -249,6 +338,21 @@ graph TB
     class C,T,F,W answer
 ```
 
+For streamed chat, pick the transport your client supports.
+
+```mermaid
+graph TB
+    Start[Need streamed chat replies?] --> Can{Client supports<br/>WebSocket?}
+    Can -->|Yes, multi-turn on one connection| WS[WS /api/chat/stream]
+    Can -->|No — curl, serverless,<br/>edge, mobile| SSE[POST /api/chat/stream — SSE]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start,Can question
+    class WS,SSE answer
+```
+
 ---
 
 ## Best Practices
@@ -262,6 +366,14 @@ The lookup matches `getattr(team, "name", None)` against the path. Without a `na
 Set `AgentOSConfig(api_key=...)` (or `PRAISONAI_AGENTOS_API_KEY`) so the WebSocket endpoint isn't an unauthenticated back door — the HTTP api-key middleware does not cover the WS handshake.
 </Accordion>
 
+<Accordion title="Use SSE when the client can't open a WebSocket">
+`POST /api/chat/stream` streams one reply per request over plain HTTP — ideal for curl, serverless/edge functions, and mobile SDKs. Use the WebSocket when one connection should carry many messages (interactive chat UIs).
+</Accordion>
+
+<Accordion title="No proxy tuning needed for SSE">
+The response sends `x-accel-buffering: no` and `cache-control: no-cache`, so nginx-style reverse proxies pass frames through instead of buffering them.
+</Accordion>
+
 <Accordion title="Treat WebSocket errors as sticky">
 The socket stays open on `{"error": ...}`, so a retry can send another frame without a new handshake.
 </Accordion>
@@ -271,7 +383,7 @@ Streaming yields tokens before the full response exists, so output guardrails ca
 </Accordion>
 
 <Accordion title="When the client disconnects, the server stops the stream">
-The worker that pumps `iter_stream` is signalled to close as soon as the WebSocket is gone, so a stalled model or tool call does not pin the handler.
+The worker that pumps `iter_stream` is signalled to close as soon as the WebSocket or SSE client is gone, so hanging up a `curl -N` is enough to stop generation — a stalled model or tool call does not keep running in the background.
 </Accordion>
 
 <Accordion title="Construct one instance per concurrent caller">
