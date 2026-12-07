@@ -30,21 +30,22 @@ agent = Agent(name="coder", instructions="Edit project files safely.")
 agent.start("Refactor the auth module.")
 ```
 
-The user runs an agent that edits files; checkpoints snapshot the workspace so you can diff or restore before bad changes land.
+The user runs an agent that edits files; a `before_tool` hook saves a checkpoint before each tool call, so you can diff or restore before bad changes land.
 
 ```mermaid
 graph LR
-    Agent[🤖 Agent run] --> Save[📸 Auto checkpoint]
+    Agent[🤖 Agent run] --> Hook[🪝 before_tool hook]
+    Hook --> Save[📸 service.save]
     Save --> Work[📝 File edits]
     Work --> Restore[⏪ Restore / diff]
     Restore --> Agent
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef hook fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
     class Agent agent
+    class Hook hook
     class Save,Work tool
     class Restore ok
 ```
@@ -56,30 +57,36 @@ graph LR
 ## Quick Start
 
 <Steps>
-  <Step title="Attach checkpoints to an agent">
+  <Step title="Snapshot before every tool call">
     ```python
+    import asyncio
     from praisonaiagents import Agent
     from praisonaiagents.checkpoints import CheckpointService
+    from praisonaiagents.hooks import add_hook
 
     checkpoints = CheckpointService(workspace_dir="./my_project")
-    agent = Agent(
-        name="RefactorBot",
-        instructions="You are a code refactoring assistant.",
-        checkpoints=checkpoints,
-    )
-    agent.start("Refactor the codebase to improve readability")
+
+    @add_hook("before_tool")
+    async def snapshot_before_tool(event_data):
+        await checkpoints.save(f"before {event_data.tool_name}")
+
+    async def main():
+        await checkpoints.initialize()
+        agent = Agent(
+            name="RefactorBot",
+            instructions="You are a code refactoring assistant.",
+        )
+        await agent.astart("Refactor the codebase to improve readability")
+
+    asyncio.run(main())
     ```
+    <Note>
+    `auto_checkpoint=True` is on by default but is an **advisory flag** only — the SDK never auto-saves, and `Agent` does not snapshot on its own. Register a `before_tool` hook (above) or call `await checkpoints.save(...)` yourself. For zero-config automatic snapshots, use [`praisonai run agents.yaml`](#automatic-checkpoints-with-praisonai-run) or the interactive [`/undo`](#in-session-undo-and-revert) surface.
+    </Note>
   </Step>
-  <Step title="Undo the last turn in one line">
+  <Step title="Undo the last change in one line">
     ```python
-    from praisonaiagents import Agent
-    from praisonaiagents.checkpoints import CheckpointService
-
-    checkpoints = CheckpointService(workspace_dir="./my_project")
-    agent = Agent(name="RefactorBot", instructions="Refactor code.", checkpoints=checkpoints)
-    agent.start("Refactor the auth module")
-
-    # Something went wrong — undo the last turn's file edits in one line
+    # Something went wrong — undo the most recent checkpoint
     await checkpoints.rewind()
     ```
   </Step>
@@ -98,6 +105,24 @@ graph LR
     ```
   </Step>
 </Steps>
+
+## Who calls `save()`?
+
+`CheckpointService` snapshots only when something calls `save()` — the SDK never does it on your behalf.
+
+```mermaid
+graph TB
+    Q{How are you running agents?} -->|Python SDK| A[Register a before_tool hook<br/>or call save yourself]
+    Q -->|praisonai run agents.yaml| B[Automatic — see<br/>Automatic Checkpoints with praisonai run]
+    Q -->|praisonai code / TUI| C[Automatic by default — see<br/>In-session /undo and /revert]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef opt fill:#189AB4,stroke:#7C90A0,color:#fff
+    class Q q
+    class A,B,C opt
+```
+
+The `auto_checkpoint` flag exists for host integrations that choose to read it. The core SDK ignores it.
 
 ## Overview
 
@@ -211,19 +236,21 @@ A user rewinds the workspace to a pre-turn state after a bad edit.
 sequenceDiagram
     participant User
     participant Agent
+    participant Hook as before_tool hook
     participant Checkpoints as CheckpointService
 
     User->>Agent: "Refactor auth"
-    Agent->>Checkpoints: save("before turn 1")
+    Agent->>Hook: tool about to run
+    Hook->>Checkpoints: save("before edit_file")
     Agent->>Agent: edit files
     User->>Agent: "This broke tests"
     User->>Checkpoints: rewind()
     Checkpoints->>Checkpoints: save("[pre-restore] auto-save")
-    Checkpoints-->>User: workspace restored to pre-turn-1 state (unsaved work recoverable)
+    Checkpoints-->>User: workspace restored (unsaved work recoverable)
 ```
 
 <Note>
-A checkpoint is not guaranteed to map 1:1 with an agent turn — manual saves and auto-checkpoints both create checkpoints — so `rewind` counts checkpoints, the closest turn-addressable primitive without a stored turn↔checkpoint map.
+Checkpoints map to hook firings or manual `save()` calls, not to agent turns — the `Agent` never saves on its own — so `rewind` counts checkpoints, the closest turn-addressable primitive without a stored turn↔checkpoint map.
 </Note>
 
 <Note>
@@ -490,7 +517,7 @@ service = CheckpointService(
     workspace_dir="/path/to/project",
     storage_dir="~/.praisonai/checkpoints",
     enabled=True,
-    auto_checkpoint=True,
+    auto_checkpoint=True,            # advisory only — the service never saves on its own
     max_checkpoints=100,
     max_file_size=2 * 1024 * 1024,   # 2 MB; 0 disables the cap
 )
@@ -503,7 +530,7 @@ service = CheckpointService(
 | `workspace_dir` | `str` | — | Directory to track. |
 | `storage_dir` | `str` | `~/.praisonai/checkpoints` | Where the shadow-git store lives. |
 | `enabled` | `bool` | `True` | Enable / disable checkpoints. |
-| `auto_checkpoint` | `bool` | `True` | Auto-checkpoint before file modifications. |
+| `auto_checkpoint` | `bool` | `True` | Advisory flag stored on `config` for the host. `CheckpointService` does not act on it and `Agent` does not snapshot automatically — call `await service.save(...)` yourself (e.g. from a `before_tool` hook). |
 | `max_checkpoints` | `int` | `100` | In-memory view limit for `get_checkpoint()` and the search depth of `restore(step=N)`. Shadow git keeps every commit; `delete_all()` reclaims storage by wiping all checkpoints. |
 | `user_name` | `str` | `"PraisonAI Checkpoints"` | Git `user.name` for shadow commits (env: `PRAISONAI_GIT_USER_NAME`). |
 | `user_email` | `str` | `"checkpoints@praison.ai"` | Git `user.email` for shadow commits (env: `PRAISONAI_GIT_USER_EMAIL`). |
@@ -682,6 +709,9 @@ class CheckpointDiff:
 ## Best Practices
 
 <AccordionGroup>
+  <Accordion title="Wire snapshots through a before_tool hook">
+    From the Python SDK, `CheckpointService` does not auto-save. The shortest way to get snapshots around each tool call is a `before_tool` hook that awaits `service.save()`. The `auto_checkpoint=True` default is advisory — it does not drive saving. For zero-setup automatic snapshots, use `praisonai run` or the interactive surfaces instead.
+  </Accordion>
   <Accordion title="Checkpoint before major refactors">
     Save with a descriptive message before large edits so restore targets are obvious in `checkpoint list`.
   </Accordion>
