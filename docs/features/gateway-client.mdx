@@ -673,7 +673,7 @@ sequenceDiagram
     GW->>GW: reserve op:{session}:r-1 → run turn
     GW-->>Client: accepted (request_id=r-1)
     Note over Client,GW: a resend of r-1 is deduped
-    GW-->>Client: final response
+    GW-->>Client: final response (request_id=r-1)
     Client-->>User: reply (turn ran once)
 ```
 
@@ -685,8 +685,8 @@ sequenceDiagram
 | `send(msg, queue=True)` | Queues on disconnect with an auto-generated stable `request_id`; flushes on next connect. |
 | `send(msg, request_id="r-1")` | Attaches the caller-supplied id; the server dedups a resend of the same id. |
 | Server first delivery | Reserves the request, runs the turn, records it on success, and releases it if the turn never ran (agent unavailable, `/stop`, `/cancel`, exception before enqueue). |
-| Server duplicate delivery | Acks `{"status": "duplicate", "request_id": ...}` without re-running. |
-| `accepted` ack | Echoes `request_id` when supplied so the client can correlate. |
+| Server duplicate delivery | Never re-runs the turn; answers with one of the [resend outcomes](#resend-outcomes) below. |
+| `accepted` ack and `final` reply | Both echo `request_id` when supplied so the client can correlate. |
 
 ### Choose your mode
 
@@ -707,6 +707,116 @@ graph TB
     class M3 legacy
 ```
 
+### Correlated finals
+
+A resend after the turn finished gets the same answer back, labelled `replayed: true`, instead of a bare duplicate ack.
+
+```python
+from praisonai.gateway import GatewayClient
+
+client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="assistant")
+await client.connect()
+
+await client.send("Summarise today's meeting notes", request_id="notes-7", queue=True)
+
+async for event in client.events():
+    if event.type == "response" and event.data.get("request_id") == "notes-7":
+        if event.data["status"] == "final":
+            # replayed=True when this answer is a replay of an earlier final
+            print(event.data["content"], event.data.get("replayed", False))
+            break
+```
+
+```mermaid
+sequenceDiagram
+    participant Client as GatewayClient
+    participant GW as Gateway
+
+    Client->>GW: message (request_id=r-1)
+    GW-->>Client: accepted (request_id=r-1)
+    GW-->>Client: final (request_id=r-1)
+    Note over Client: disconnect before the final is processed
+    Client->>GW: reconnect + resend (request_id=r-1)
+    GW-->>Client: final (request_id=r-1, replayed=true)
+    Note over GW: turn not re-run, replay not re-recorded
+```
+
+### Resend outcomes
+
+A resend of a known `request_id` never runs the turn again; the reply depends on the turn's state and who is asking.
+
+```mermaid
+graph TB
+    R[Resend with known request_id] --> A{Can the client see it?<br/>READ scope or same principal}
+    A -->|No| D1[duplicate ack]
+    A -->|Yes| C{Same content?}
+    C -->|No| E[error: request-conflict]
+    C -->|Yes| F{READ scope and<br/>final still retained?}
+    F -->|Yes| P[replayed final]
+    F -->|No — in flight, aged out,<br/>or owner without READ| D2[duplicate ack]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef err fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class R input
+    class A,C,F check
+    class P,D1,D2 ok
+    class E err
+```
+
+| Situation | Reply |
+|-----------|-------|
+| Turn still running | `{"status": "duplicate", "request_id": ...}` |
+| Turn finished, final still in the replay buffer | The original final with `"replayed": true` (no `cursor` / `seq`) |
+| Turn finished, final aged out of the replay buffer | `{"status": "duplicate", "request_id": ...}` |
+| Same id, different content | `{"status": "error", "reason": "request-conflict", "request_id": ...}` |
+| Bad `request_id` (not a string, or over 256 chars) | `{"type": "error", "code": "invalid_request_id"}` — the turn is rejected |
+
+<AccordionGroup>
+<Accordion title="Who sees a replay or a conflict">
+Content is only disclosed to clients allowed to see it; everyone else gets the minimal duplicate ack, so nothing leaks.
+
+| Client | Replayed final | `request-conflict` reason |
+|--------|----------------|---------------------------|
+| Holds `OperatorScope.READ` | ✅ | ✅ |
+| Same principal that sent the original, without READ | ❌ duplicate ack | ✅ |
+| Write-only, different principal | ❌ duplicate ack | ❌ duplicate ack |
+</Accordion>
+</AccordionGroup>
+
+### Request conflicts
+
+Reusing a `request_id` with different content is a client bug; the server refuses it instead of silently returning the wrong answer.
+
+```python
+from praisonai.gateway import GatewayClient
+
+client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="assistant")
+await client.connect()
+
+await client.send("Book the 3pm meeting", request_id="book-1")
+await client.send("Cancel the 3pm meeting", request_id="book-1")  # same id, new content
+
+async for event in client.events():
+    if event.type == "response" and event.data.get("reason") == "request-conflict":
+        print(f"request_id {event.data['request_id']} was reused with different content")
+        break
+```
+
+### `request_id` constraints
+
+`request_id` must be a string of up to 256 characters. Anything else is rejected before the turn runs:
+
+```json
+{"type": "error", "code": "invalid_request_id", "message": "request_id must be a string of up to 256 characters"}
+```
+
+### What survives a restart
+
+Each session remembers up to 128 recent request receipts (oldest dropped first), and they are saved with the session snapshot, so dedup and conflict detection hold across a gateway restart. The final answer itself lives in the normal event replay buffer — if it has aged out, a resend gets the minimal duplicate ack.
+
 ### Return value and correlation
 
 `send()` returns `Optional[str]` — the `request_id` actually used (auto-generated when needed), or `None` when no idempotency key was involved. Persist it to correlate the `accepted` ack and match the eventual `final` response.
@@ -720,7 +830,7 @@ rid = await client.send("Book the 3pm meeting", queue=True)
 <Note>
 **Semantic guarantees** (pinned by the request-idempotency test suite):
 
-1. Same `request_id` → the server dedups (the turn runs once).
+1. Same `request_id` → the server dedups (the turn runs once); a later resend may get the replayed final.
 2. Distinct `request_id`s → both turns run.
 3. Missing `request_id` → legacy behaviour (no dedup — keeps existing clients working).
 4. If the turn never actually ran (agent unavailable, `/stop`, `/cancel`, or the enqueue itself raised), the reservation is released so a later retry with the same id gets a real chance.
