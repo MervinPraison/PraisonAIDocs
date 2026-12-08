@@ -1,0 +1,253 @@
+---
+title: "Text-Diffusion Fine-Tuning"
+sidebarTitle: "Train Text-Diffusion"
+description: "Fine-tune text-diffusion language models (DiffusionGemma, LLaDA, Dream) with unsloth's FastDiffusionModel + DiffusionTrainer"
+icon: "waveform"
+---
+
+Text-diffusion fine-tuning trains language models that write a whole answer at once and refine it over several denoising steps, through unsloth's `FastDiffusionModel` + `DiffusionTrainer`.
+
+```mermaid
+graph LR
+    Data[📋 Chat dataset<br/>messages / Alpaca /<br/>prompt + response] --> T[🧠 praisonai-train llm<br/>task: text-diffusion]
+    T --> F[🖼️ FastDiffusionModel<br/>+ LoRA]
+    F --> D[🌀 DiffusionTrainer<br/>denoising loss]
+    D --> M[✅ LoRA adapter<br/>+ eval.json]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Data input
+    class T,F,D process
+    class M result
+```
+
+One key — `task: text-diffusion` — switches the trainer:
+
+```yaml
+# config.yaml
+task: text-diffusion
+model_name: unsloth/diffusion-gemma-small-bnb-4bit
+max_seq_length: 1024
+dataset:
+  - name: your-dataset.jsonl   # messages / Alpaca / prompt+response
+```
+
+```bash
+praisonai-train llm -c config.yaml
+```
+
+`text-diffusion`, `diffusion-lm`, and `dllm` are three names for the same trainer.
+
+## Install
+
+```bash
+pip install "praisonai-train[llm]"   # needs unsloth >= 2026.12, on a GPU
+```
+
+If unsloth is missing, the run stops with:
+
+```text
+RuntimeError: text-diffusion training needs unsloth's FastDiffusionModel: pip install 'praisonai-train[llm]' (unsloth >= 2026.12, on a GPU)
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Minimal run">
+`task:` picks the trainer; `model_name` picks the family (unsloth recognises DiffusionGemma, LLaDA, and Dream).
+
+```yaml
+task: text-diffusion
+model_name: unsloth/diffusion-gemma-small-bnb-4bit
+max_seq_length: 1024
+dataset:
+  - name: your-dataset.jsonl
+```
+
+```bash
+praisonai-train llm -c config.yaml
+```
+</Step>
+
+<Step title="With a custom sampler and eval">
+The base model and the tuned model are scored on the same held-out prompts with the same sampler, and both scores land in `eval.json`.
+
+```yaml
+task: text-diffusion
+model_name: unsloth/diffusion-gemma-small-bnb-4bit
+max_seq_length: 1024
+dataset:
+  - name: your-dataset.jsonl
+
+sample_steps: 64
+sample_block_length: 32
+sample_temperature: 0.0
+eval_size: 0.1
+eval_max_rows: 50
+```
+
+```bash
+praisonai-train llm -c config.yaml
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Trainer as TextDiffusionTrainer
+    participant Unsloth as FastDiffusionModel
+    participant DT as DiffusionTrainer
+
+    User->>Trainer: praisonai-train llm -c config.yaml
+    Trainer->>Unsloth: from_pretrained(model_name, ...)
+    Unsloth-->>Trainer: model + tokenizer
+    Trainer->>Unsloth: get_peft_model(lora_r, ...)
+    Note over Trainer: Base eval on held-out prompts<br/>(fresh LoRA, B=0 → base output)
+    Trainer->>DT: DiffusionConfig(...) + train_dataset
+    DT-->>Trainer: Denoising loss over several steps per batch
+    Trainer->>Unsloth: generate_text(sampler, steps, block_length, ...)
+    Note over Trainer: Tuned eval on same prompts
+    Trainer-->>User: LoRA adapter + eval.json<br/>(base, tuned, change, rows)
+```
+
+The data is the same chat data the LLM trainer reads: `messages` / `conversations` (ShareGPT), Alpaca `instruction` / `input` / `output`, or `prompt` + `response` / `completion`. Each row trains as the prompt plus the final assistant answer, so the loss covers the answer only. Rows without both a prompt and an answer are skipped. Generation uses the family's own diffusion sampler through `FastDiffusionModel.generate_text`.
+
+### Which trainer?
+
+```mermaid
+graph TB
+    Q{What is your base<br/>model?} -->|Standard LLM<br/>Llama, Qwen, Gemma-2, ...| L[task: unset<br/>LLM trainer]
+    Q -->|Text-diffusion LM<br/>DiffusionGemma, LLaDA, Dream| D[task: text-diffusion]
+    Q -->|Vision-language| V[Vision name heuristic<br/>→ Vision trainer]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef out fill:#10B981,stroke:#7C90A0,color:#fff
+    class Q q
+    class L,D,V out
+```
+
+### Supported families
+
+- **DiffusionGemma** — loads as-is.
+- **LLaDA** — set `trust_remote_code: true` (ships its own code).
+- **Dream** — set `trust_remote_code: true` (ships its own code).
+
+---
+
+## User Flow
+
+1. Pick a text-diffusion base model (for example `unsloth/diffusion-gemma-small-bnb-4bit`) and a dataset of chat rows.
+2. Write a `config.yaml` with `task: text-diffusion`, `model_name:`, and `dataset:`.
+3. Run `praisonai-train llm -c config.yaml`. It adds a fresh LoRA, scores the base model on a held-out slice, trains, scores the tuned model on the same slice, and saves to `outputs/final/`.
+4. The console prints `metric: base -> tuned` for exact match, token F1, and CER. Open `outputs/final/eval.json` for every metric.
+5. Add `hf_model_name:` (and `push_to_hub: true`) to publish the result. Pushes are private unless `hf_private: false`.
+
+---
+
+## Configuration Options
+
+The module docstring in `praisonai_train/train/text_diffusion/trainer.py` is the full reference. These are the keys most runs need.
+
+### Required
+
+| Key | Type | Description |
+|---|---|---|
+| `task` | `str` | `text-diffusion`, `diffusion-lm`, or `dllm` (all route to the same trainer). |
+| `model_name` *(or `model`)* | `str` | Hugging Face id of a text-diffusion LM. |
+| `dataset` | hub id / local file / `{name, split}` / list | Same shapes as the LLM trainer (json, jsonl, csv, parquet). |
+
+Optional data keys: `max_samples` caps the rows read; `system_prompt` is sent first in every prompt.
+
+### Loader
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `max_seq_length` | `int` | `1024` | Training sequence length. |
+| `load_in_4bit` | `bool` | `false` | 4-bit load. |
+| `load_in_8bit` | `bool` | *(unset)* | 8-bit load. |
+| `full_finetuning` | `bool` | *(unset)* | Train full weights and skip LoRA. |
+| `trust_remote_code` | `bool` | *(unset)* | Set `true` for LLaDA and Dream. |
+| `dtype` | `str` | *(unset — unsloth picks)* | `bfloat16`, `float16`, `float32` (also `bf16`, `fp16`, `half`, `fp32`). Any other value raises an error. |
+| `hf_token` | `str` | *(unset)* | Sent as `token=`. |
+| `model_kwargs` | mapping | *(unset)* | Applied last and overrides everything above. |
+
+Any other `FastDiffusionModel.from_pretrained` parameter set at the top level (`device_map`, `revision`, `attn_implementation`, …) is also passed through.
+
+### LoRA
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `lora_r` | `int` | `16` | Rank. `0` disables LoRA. Ignored when `full_finetuning: true`. |
+| `lora_alpha` | `int` | `16` | LoRA scaling. |
+| `lora_dropout` | `float` | `0.0` | LoRA dropout. |
+| `lora_target_modules` | `list[str]` | *(the family's own targets)* | Only set this if you know the backbone's layer names. |
+| `use_gradient_checkpointing` | `bool` | `true` | Saves memory. |
+| `peft_kwargs` | mapping | *(unset)* | Applied last. |
+
+unsloth rejects LoRA options the diffusion path can't support (DoRA, LoftQ).
+
+### Training run
+
+The standard SFT settings, with the same defaults as the LLM trainer: `per_device_train_batch_size` `1`, `gradient_accumulation_steps` `4`, `num_train_epochs` `1`, `max_steps` `0` (train by epochs), `learning_rate` `1e-4`, `warmup_ratio` `0.03`, `logging_steps` `10`, `seed` `3407`, `output_dir` `"outputs"` (the model saves to `outputs/final`, or to `final_model_dir` when set).
+
+Any `DiffusionConfig` field set at the top level (`diffusion_eps`, `diffusion_time_weighting`, `diffusion_mask_token_id`, `diffusion_block_size`, …) is passed through. Unset fields keep the family's reference values. `training_kwargs` (a mapping) overrides all of them.
+
+### Eval and sampler
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `eval_size` | `float` or `int` | `0.1` | Fraction or number of rows held out. `0` turns eval off. |
+| `eval_max_rows` | `int` | `50` | Maximum number of prompts scored. |
+| `eval_max_new_tokens` | `int` | *(2× the reference's tokens + 16)* | Generation length during eval. |
+| `sample_steps` | `int` | *(family default)* | Denoising steps. |
+| `sample_block_length` | `int` | *(family default)* | Sampler block length. |
+| `sample_temperature` | `float` | `0.0` | Sampling temperature. |
+| `sample_kwargs` | mapping | *(unset)* | Extra arguments for the family sampler. |
+
+The base and tuned models use the same sampler settings and the same `seed`. Metrics: exact match, normalised match, CER, token F1, plus per-field F1 when the answers are JSON. `eval.json` holds both scores and the change in each metric.
+
+<Note>
+Tested on CI with stand-ins for `FastDiffusionModel` / `DiffusionTrainer` / `DiffusionConfig` (signatures copied from unsloth 2026.12.4). No GPU run on a real DiffusionGemma, LLaDA, or Dream model has been done yet. If unsloth's real signatures don't match, report it on [PraisonAI #7191](https://github.com/MervinPraison/PraisonAI/pull/7191).
+</Note>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Start with the family's sampler defaults">
+Leave `sample_steps` and `sample_block_length` unset on the first run. unsloth's family profile uses the published settings.
+</Accordion>
+
+<Accordion title="Keep sampler settings fixed between runs">
+Comparing base and tuned is only fair when both use the same `sample_steps`, `sample_block_length`, `sample_temperature`, and `seed`. The trainer does this within a run. Keep these values the same across runs you want to compare.
+</Accordion>
+
+<Accordion title="Set trust_remote_code for LLaDA and Dream">
+These models ship their own modelling code. Without `trust_remote_code: true`, `from_pretrained` refuses to load them.
+</Accordion>
+
+<Accordion title="full_finetuning skips LoRA entirely">
+With `full_finetuning: true`, the `lora_*` keys are ignored, so there's no need to set them.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Vision Fine-Tuning" icon="image" href="/features/praisonai-train-vision">
+The other trainer that runs on a non-standard model type
+</Card>
+<Card title="LLM Fine-Tuning" icon="graduation-cap" href="/train">
+Standard autoregressive LLM fine-tuning with the same config.yaml
+</Card>
+</CardGroup>
