@@ -1,0 +1,322 @@
+---
+title: "Resumable Run Timeline"
+sidebarTitle: "Run Timeline"
+description: "Rerun training where it stopped — each stage runs once, a crash resumes from the last checkpoint"
+icon: "clock-rotate-left"
+---
+
+<Warning>
+Not in praisonai-train 0.2.13. The resumable run timeline (`timeline.json`, `resume:`, checkpoint saving for the non-LLM tasks, skipping half-written checkpoints) is available from the next praisonai-train release; it is on main today. On 0.2.13 these tasks save no checkpoints during training, `resume`, `save_steps` and `save_total_limit` have no effect on them, and a crashed run starts again. For LLM and vision runs, 0.2.13 already supports `resume_from_checkpoint`: see [Checkpoints](/train/checkpoints).
+</Warning>
+
+A training run is a timeline of stages saved in `timeline.json` — rerun the same config and only the stages not yet finished run again.
+
+```mermaid
+graph LR
+    subgraph "A rerun of the same config"
+        BE[📏 base eval ✓] --> TR[⚙️ train]
+        TR --> TE[📏 tuned eval]
+        TE --> SV[💾 save]
+        SV --> RP[📝 report]
+        RP --> PU[☁️ push]
+    end
+
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef running fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef pending fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef push fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class BE done
+    class TR running
+    class TE,SV,RP pending
+    class PU push
+```
+
+<Info>
+Every task trainer uses the timeline: `classification`, `embedding`, `reranker`, `speech`, `tts`, `text-diffusion` and `image`. See [Supported tasks](#supported-tasks).
+</Info>
+
+## Quick Start
+
+<Steps>
+<Step title="Train (resume is on by default)">
+
+```python
+from praisonai_train.train.classification.trainer import ClassificationTrainer
+
+ClassificationTrainer(config={
+    "model_name": "answerdotai/ModernBERT-base",
+    "dataset": "tickets.jsonl",
+}).train()
+```
+
+</Step>
+<Step title="Rerun after a crash">
+
+Run the same lines again. The base eval is not repeated, training resumes from the last checkpoint, and the remaining stages run. Once a run has finished, a rerun returns the stored report at once.
+
+</Step>
+<Step title="Force a fresh run">
+
+```python
+ClassificationTrainer(config={
+    "model_name": "answerdotai/ModernBERT-base",
+    "dataset": "tickets.jsonl",
+    "resume": False,  # ignore the old timeline, delete this config's checkpoints
+}).train()
+```
+
+</Step>
+</Steps>
+
+Swap the import to pick another task — the rerun works the same way:
+
+```python
+from praisonai_train.train.embedding.trainer import EmbeddingTrainer
+from praisonai_train.train.reranker.trainer import RerankerTrainer
+from praisonai_train.train.speech.trainer import SpeechTrainer
+from praisonai_train.train.tts.trainer import TTSTrainer
+from praisonai_train.train.text_diffusion.trainer import TextDiffusionTrainer
+from praisonai_train.train.image.trainer import ImageTrainer
+```
+
+The same works from the CLI:
+
+```yaml
+# config.yaml
+task: classification
+model_name: answerdotai/ModernBERT-base
+dataset: tickets.jsonl
+resume: true          # the default; false for a clean start
+```
+
+```bash
+praisonai-train llm --config config.yaml
+```
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Trainer as ClassificationTrainer
+    participant TL as Timeline
+    participant Disk as timeline.json + checkpoints/
+
+    User->>Trainer: train()
+    Trainer->>TL: open timeline
+    TL->>Disk: read timeline.json
+    Disk-->>TL: previous state (or none)
+    alt report already done
+        TL-->>Trainer: stored report (push to a new repo only)
+    else some stages left
+        loop each stage
+            alt stage done
+                TL-->>Trainer: stored result
+            else missing or failed
+                TL->>Disk: mark "running"
+                Trainer->>Trainer: run the stage
+                TL->>Disk: mark "done" + result (or "failed" + raise)
+            end
+        end
+    end
+    Trainer-->>User: report
+```
+
+| Stage | What runs | On a rerun |
+|-------|-----------|------------|
+| `base_eval` | Score the base model on held-out rows | Skipped once done |
+| `train` | Train, from the newest checkpoint if any | Resumes from the last checkpoint; when done, the trained weights are reloaded if a later stage still has to run |
+| `tuned_eval` | Score the trained model | Skipped once done |
+| `save` | Write the model to `<output_dir>/final` | Skipped once done |
+| `report` | Write and print `eval.json` | Skipped once done — the run is finished |
+| `push:<repo>` | Upload the saved folder to the hub | Once per repo |
+
+The eval stages are left out when there are no held-out rows (`eval_size: 0`). A failed stage is recorded as `"failed"` with its error, the error is raised as usual, and the stage runs again on the next rerun.
+
+### What is on disk
+
+```
+outputs/
+├── timeline.json
+├── checkpoints/<fingerprint>/checkpoint-200
+├── checkpoints/<fingerprint>/checkpoint-400
+└── final/            # model + eval.json
+```
+
+```json
+{
+  "fingerprint": "ab12cd34ef567890",
+  "stages": {
+    "base_eval": {"status": "done", "result": {"accuracy": 0.34}, "started": 1733000000.0, "ended": 1733000005.0},
+    "train": {"status": "done", "result": {"global_step": 8}},
+    "tuned_eval": {"status": "done", "result": {"accuracy": 0.91}},
+    "save": {"status": "done", "result": null},
+    "report": {"status": "done", "result": {"...": "full report"}},
+    "push:me/repo-a": {"status": "done", "result": {"repo": "me/repo-a"}}
+  }
+}
+```
+
+### Partial checkpoints
+
+A checkpoint folder a crash left half-written is skipped on the next rerun — training resumes from the newest complete one. Without this, a `kill -9` or OOM during a save would make the rerun fail with `Can't find a valid checkpoint`.
+
+A `checkpoint-N` folder counts as complete once its last file is written: `trainer_state.json` (HF-based tasks) or `state.pt` (the `image` loop). You never create these yourself — they explain why a folder holding only `README.md` is passed over. Each skipped folder prints one line:
+
+```
+Skipping outputs/checkpoints/<fingerprint>/checkpoint-300: its save did not finish.
+```
+
+---
+
+## Supported Tasks
+
+```mermaid
+graph LR
+    C[📊 classification] --> TL[⏳ Run Timeline]
+    E[🔎 embedding] --> TL
+    R[🧮 reranker] --> TL
+    S[🎙️ speech] --> TL
+    T[🗣️ tts] --> TL
+    D[🌊 text-diffusion] --> TL
+    I[🖼️ image] --> TL
+    TL --> OK[✅ resume where it stopped]
+
+    classDef task fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef timeline fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class C,E,R,S,T,D,I task
+    class TL timeline
+    class OK ok
+```
+
+| Task | Metrics printed in the report |
+|------|-------------------------------|
+| `classification` | `accuracy`, `macro_f1` |
+| `embedding` | `accuracy@1`, `ndcg@10`, `mrr@10`, `recall@10` |
+| `reranker` | `ndcg@10`, `mrr@10`, `map` |
+| `speech` | `wer`, `cer` |
+| `tts` | `loss`, `cer`, `wer` |
+| `text-diffusion` | `exact_match`, `token_f1`, `cer` |
+| `image` | `denoise_loss`, `clip_score` (custom loop — resumes from its own LoRA checkpoints) |
+
+### Task-specific notes
+
+- **Speech** — a resumed run still rebuilds the `examples` list (`reference`, `base`, `tuned` transcriptions) in `eval.json`; the transcriptions are stored with each eval stage.
+- **Text-diffusion** — the per-example held-out comparison also survives a resume. Checkpoint keys your `DiffusionConfig` does not accept are dropped before training — no error.
+
+---
+
+## The Config Fingerprint
+
+The timeline belongs to one config. Its fingerprint is a short hash of the config **without** the keys below, which change neither the data nor the weights:
+
+```
+resume, output_dir, logging_steps, save_steps, save_total_limit,
+report_to, hf_token, hf_model_name, hub_model_id, push_to_hub, hf_private
+```
+
+```mermaid
+graph LR
+    V["logging_steps, save_steps,<br/>hf_model_name, ..."] --> Same[🔁 same timeline continues]
+    S["learning_rate, seed,<br/>model_name, dataset, ..."] --> Fresh[🆕 fresh timeline]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef keep fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef reset fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class V,S config
+    class Same keep
+    class Fresh reset
+```
+
+| Rerun | What happens |
+|-------|--------------|
+| Finished run, same config | Stored report returned at once — no model load, no eval, no training |
+| Finished run, new `hf_model_name` | Only a new `push:<new-repo>` stage runs |
+| Crashed mid-training, same config | Base eval skipped; training resumes from the last `checkpoint-N`; the rest runs |
+| Crashed **during** a checkpoint save, same config | The incomplete `checkpoint-N` is skipped (with a note); training resumes from the newest complete checkpoint |
+| Any other key changed, or `resume: false` | Every stage runs fresh |
+
+Checkpoints live under `checkpoints/<fingerprint>/`, so a changed config does not touch the checkpoints of the old one. A run that does not resume deletes only the checkpoints of its own fingerprint.
+
+---
+
+## Configuration Options
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `resume` | `bool` | `true` | `false` ignores the old timeline and deletes this config's checkpoints |
+| `save_steps` | `int` | `200` | Save a checkpoint every N steps (does not change the fingerprint) |
+| `save_total_limit` | `int` | `2` | Keep this many newest checkpoints (does not change the fingerprint) |
+| `output_dir` | `str` | `outputs` | Holds `timeline.json` and `checkpoints/<fingerprint>/` |
+
+Checkpoints are always saved on a step schedule into the timeline's folder. Values in `training_kwargs` are applied last, so overriding `save_strategy` or `output_dir` there breaks resuming.
+
+---
+
+## Common Patterns
+
+### Publish a finished run to another repo
+
+```python
+ClassificationTrainer(config={
+    "model_name": "answerdotai/ModernBERT-base",
+    "dataset": "tickets.jsonl",
+    "hf_model_name": "me/ticket-router",  # only this push runs
+}).train()
+```
+
+### Save checkpoints more often
+
+```python
+ClassificationTrainer(config={
+    "model_name": "answerdotai/ModernBERT-base",
+    "dataset": "tickets.jsonl",
+    "save_steps": 100,
+    "save_total_limit": 3,
+}).train()
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Use resume: false, not a new output_dir">
+`resume: false` starts fresh and cleans up this config's checkpoints. A new `output_dir` leaves the old timeline and checkpoints behind on disk.
+</Accordion>
+<Accordion title="Push privately first, then publicly">
+Push stages are keyed by repo. Finish a run to a private repo, check it, then rerun with the public repo name — only the new push runs.
+</Accordion>
+<Accordion title="Changing seed starts a fresh run">
+`seed`, `learning_rate`, `model_name`, `dataset` and every other training key change the fingerprint, so the timeline starts over.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Checkpoints" icon="database" href="/train/checkpoints">
+Checkpoint keys, resume and the `checkpoints` command
+</Card>
+<Card title="Hub Privacy" icon="lock" href="/train/hub">
+How pushed repos are named and kept private
+</Card>
+</CardGroup>
+
+<CardGroup cols={3}>
+<Card title="Classification" icon="tags" href="/train/tasks/classification" />
+<Card title="Embedding" icon="magnifying-glass" href="/train/tasks/embedding" />
+<Card title="Reranker" icon="arrow-down-wide-short" href="/train/tasks/reranker" />
+<Card title="Speech" icon="microphone" href="/train/tasks/speech" />
+<Card title="Text-to-Speech" icon="volume-high" href="/train/tasks/tts" />
+<Card title="Text Diffusion" icon="water" href="/train/tasks/text-diffusion" />
+<Card title="Image" icon="image" href="/train/tasks/image" />
+</CardGroup>

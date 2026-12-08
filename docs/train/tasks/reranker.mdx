@@ -1,0 +1,243 @@
+---
+title: "Reranker Training"
+sidebarTitle: "Task: Reranker"
+description: "Fine-tune a cross-encoder reranker that re-orders your top search results, with NDCG and MRR before and after"
+icon: "ranking-star"
+---
+
+`task: reranker` fine-tunes a cross-encoder: a model that reads a query and a passage together and gives one relevance score, used to re-order the top results of an embedding search.
+
+```mermaid
+graph LR
+    subgraph "task: reranker"
+        D[📋 query + passage rows] --> L[🏷️ Labelled rows]
+        L --> B[📏 Score base model]
+        B --> T[⚙️ Train cross-encoder]
+        T --> S[📏 Score tuned model]
+        S --> O[✅ outputs/final + eval.json]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class D input
+    class L,B,T,S process
+    class O output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Install">
+```bash
+pip install "praisonai-train[reranker]"
+```
+</Step>
+
+<Step title="Write config.yaml">
+```yaml
+task: reranker
+model_name: BAAI/bge-reranker-base
+dataset: pairs.jsonl
+negatives_per_query: 3
+```
+</Step>
+
+<Step title="Train">
+```bash
+praisonai-train llm --config config.yaml
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+Every row becomes `(query, passage, label)`. A row's own label is kept; a row with no label is a positive (`1`). Each `negative` passage (text or a list) becomes a `0` row. `negatives_per_query` adds that many random passages from other rows as `0` rows, never one already paired with that query.
+
+```mermaid
+graph TB
+    subgraph "Which loss"
+        L{loss:} -->|bce default| B[Each row on its own<br/>labels 0 to 1]
+        L -->|listnet / lambda| G[Each query's whole list<br/>labels are grades ≥ 0]
+    end
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class L config
+    class B,G result
+```
+
+- The model loads with `CrossEncoder(model_name, num_labels=1)`: a BERT-style reranker (bge-reranker, ms-marco-MiniLM) or any encoder (a new scoring head is added).
+- LoRA is optional (`lora_r`). The scoring head is trained in full beside the adapters.
+- The held-out split is by **query**, so no query is in both training and the score.
+
+<Warning>
+Training validates the data before loading the model. Positive-only pairs need a `label` column, a `negative` column, or `negatives_per_query`. With `listnet` or `lambda`, at least one query must have passages with different grades.
+</Warning>
+
+<Note>
+Causal-LM rerankers such as Qwen3-Reranker score with yes/no token logits. `CrossEncoder` would give them a new random head, so they are not supported yet (the trainer logs a warning).
+</Note>
+
+---
+
+## Dataset Format
+
+Two shapes work. Columns are found by name:
+
+| Role | Accepted column names | Override |
+|------|-----------------------|----------|
+| query (required) | `query`, `anchor`, `question`, `sentence1`, `text1` | `query_column` |
+| passage (required) | `passage`, `document`, `positive`, `pos`, `answer`, `sentence2`, `text2` | `passage_column` |
+| label (optional) | `label`, `labels`, `score`, `relevance` | `label_column` |
+| negative (optional) | `negative`, `neg`, `hard_negative`, `negatives` | `negative_column` |
+
+**Pairs with negatives** (`pairs.jsonl`):
+
+```json
+{"query": "How do I reset my password?", "passage": "Open Settings, choose Security, then click Reset password.", "negative": ["Invoices are listed under Billing, History."]}
+{"query": "Can I change my billing date?", "passage": "Billing dates can be moved once per year from the Billing page.", "negative": ["Passwords must be at least 12 characters."]}
+{"query": "Where do I download invoices?", "passage": "Invoices are listed under Billing, History. Click any row to download a PDF.", "negative": ["Open Settings, choose Security, then click Reset password."]}
+```
+
+**Labelled rows**: `{"query": "...", "passage": "...", "label": 0}`. With `loss: bce` a label is a number from 0 to 1; with `listnet` or `lambda` any finite grade of 0 or more. A missing or null label means 1. An invalid value raises an error with the row number.
+
+---
+
+## Run It
+
+<Tabs>
+<Tab title="CLI">
+```bash
+praisonai-train llm --config config.yaml
+```
+
+Or run the trainer module directly:
+
+```bash
+python -m praisonai_train.train.reranker.trainer train --config config.yaml
+```
+</Tab>
+<Tab title="Python">
+```python
+from praisonai_train.train.reranker.trainer import RerankerTrainer
+
+report = RerankerTrainer(config={
+    "model_name": "BAAI/bge-reranker-base",
+    "dataset": "pairs.jsonl",
+    "negatives_per_query": 3,
+}).train()
+
+print(report["base"], report["tuned"])
+```
+</Tab>
+</Tabs>
+
+### Rerun after a crash
+
+<Note>
+Resumable runs (rerun the same config and finished stages are skipped, training resumes from the last checkpoint) are available from the next praisonai-train release (on main, not in 0.2.13). In 0.2.13 this task saves no checkpoints during training, so a crashed run starts again. See [Run Timeline](/train/timeline).
+</Note>
+
+---
+
+## Configuration Options
+
+| Key | Default | What it does |
+|-----|---------|--------------|
+| `model_name` | required | Reranker or encoder id or folder (`model` also works) |
+| `dataset` | required | Hub id, local `.json`/`.jsonl`/`.csv`/`.parquet`, `{name, split}`, or a list (first entry used) |
+| `max_samples` | all rows | Read at most this many rows |
+| `query_column`, `passage_column`, `label_column`, `negative_column` | found by name | Name the columns yourself |
+| `loss` | `bce` | `bce` (also `binary_cross_entropy`), `listnet`, or `lambda` (also `lambdaloss`) |
+| `negatives_per_query` | `0` | Random negatives added per training query |
+| `eval_negatives` | `9` | Random negatives added per held-out query for the score |
+| `max_seq_length` | `512` | Longest query + passage in tokens |
+| `per_device_train_batch_size` | `16` | Batch size |
+| `num_train_epochs` | `1` | Passes over the data |
+| `max_steps` | by epochs | Stop after this many steps |
+| `learning_rate` | `2e-5` | Learning rate |
+| `warmup_ratio` | `0.1` | Share of steps spent warming up |
+| `logging_steps` | `10` | Log every N steps |
+| `seed` | `3407` | Seed for the split, sampling and training |
+| `eval_size` | `0.1` | Held-out share (or count) of queries. `0` = no score |
+| `lora_r` | not set (full fine-tune) | LoRA rank; setting it turns LoRA on |
+| `lora_alpha` | `lora_r` | LoRA alpha |
+| `lora_dropout` | `0.0` | LoRA dropout |
+| `lora_target_modules` | every Linear layer except heads | LoRA targets |
+| `peft_kwargs` | `{}` | Extra LoRA arguments, merged last (`modules_to_save` defaults to the scoring head) |
+| `model_kwargs` | `{}` | Extra `CrossEncoder` arguments |
+| `training_kwargs` | `{}` | Extra `CrossEncoderTrainingArguments` fields |
+| `output_dir` | `outputs` | Working folder |
+| `final_model_dir` | `<output_dir>/final` | Where the model and `eval.json` go |
+| `hf_model_name` | not set | Push the model to this Hugging Face repo |
+| `push_to_hub` + `hub_model_id` | not set | `hub_model_id` requires `push_to_hub: true`. Set `push_to_hub: false` to keep the run local even when `hf_model_name` is set. |
+| `hf_private` | `true` | Make the pushed repo private |
+| `hf_token` | not set | Token for the push |
+
+---
+
+## What eval.json Contains
+
+Held-out queries are re-ranked (their positives plus negatives, with `eval_negatives` random ones added) by sentence-transformers' `CrossEncoderRerankingEvaluator`. The evaluator skips queries with no positive or no negative. If no eligible queries remain, training still runs and the report omits the base and tuned ranking scores. The run prints `metric: base -> tuned` for NDCG@10, MRR@10 and MAP.
+
+```json
+{
+  "model": "BAAI/bge-reranker-base",
+  "loss": "bce",
+  "train_rows": 3600,
+  "eval_queries": 100,
+  "base":  {"eval_map": 0.62, "eval_mrr@10": 0.63, "eval_ndcg@10": 0.70},
+  "tuned": {"eval_map": 0.79, "eval_mrr@10": 0.80, "eval_ndcg@10": 0.84}
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `loss` | Loss used (`bce`, `listnet` or `lambda`) |
+| `train_rows` | Labelled rows (`bce`) or query lists (`listnet` / `lambda`) trained on |
+| `eval_queries` | Held-out queries scored |
+| `base`, `tuned` | MAP, MRR@10 and NDCG@10 for the base and the tuned model |
+
+The numbers above illustrate the shape only.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Start with negatives_per_query">
+If your data is only question-answer pairs, `negatives_per_query: 3` turns it into training data without extra labelling.
+</Accordion>
+
+<Accordion title="Mine hard negatives from your search">
+Passages your embedding search ranks high but that are wrong make the best `negative` entries.
+</Accordion>
+
+<Accordion title="Use listnet or lambda for graded relevance">
+When you have grades (0 = wrong, 1 = partial, 2 = perfect), a listwise loss learns the whole order per query.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Training Tasks" icon="list-check" href="/train/tasks/overview">
+Every task at a glance
+</Card>
+<Card title="Embedding Task" icon="magnifying-glass" href="/train/tasks/embedding">
+Train the first-stage search model
+</Card>
+<Card title="Retrievers and Rerankers" icon="filter" href="/features/yaml-retrievers-rerankers">
+Plug a reranker into retrieval
+</Card>
+<Card title="praisonai-train Package" icon="graduation-cap" href="/train/install">
+Install and CLI overview
+</Card>
+</CardGroup>

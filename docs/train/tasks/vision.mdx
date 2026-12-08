@@ -1,0 +1,530 @@
+---
+title: "Vision Fine-Tuning"
+sidebarTitle: "Train Vision"
+description: "Fine-tune vision-language models on real tasks: per-row prompts, chat rows, answer-only loss and a held-out eval"
+icon: "image"
+---
+
+`praisonai-train` fine-tunes vision-language models (VLMs) on your own image tasks. Each row can have its own prompt and answer, only the answer is trained on, and a held-out eval writes `eval.json` so you can see whether the model actually improved.
+
+```mermaid
+graph LR
+    subgraph "Vision Fine-Tuning"
+        C[⚙️ config.yaml] --> S{🔍 Route}
+        S -->|vision model / vision: true| V[🖼️ Vision trainer]
+        S -->|otherwise| L[💬 LLM trainer]
+        V --> M[🎯 Answer-only loss]
+        M --> A[🧩 LoRA adapters]
+        A --> O[✅ lora_vision_model]
+        A --> E[📊 eval.json]
+    end
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class C config
+    class S,V,L,M,A process
+    class O,E result
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Install">
+```bash
+pip install "praisonai-train[vision]"    # same stack as [llm]: Unsloth, torch, TRL
+```
+</Step>
+
+<Step title="Write a vision config">
+Point `model_name` at a vision model, list a dataset and hold a few rows out for the eval. A plain config trains locally and publishes nothing.
+
+```yaml
+model_name: unsloth/Qwen2-VL-7B-Instruct
+load_in_4bit: true
+max_seq_length: 2048
+
+dataset:
+  - name: unsloth/Radiology_mini
+    split_type: train
+
+instruction: "You are an expert radiographer. Describe accurately what you see in this image."
+
+eval_size: 0.1        # hold 10% of rows out and score them after training
+eval_base: true       # also score the untrained model, for a before/after
+```
+
+`unsloth/Radiology_mini` has `image` and `caption` columns and no prompt column, so `caption` is the answer and `instruction` is the prompt for every row.
+</Step>
+
+<Step title="Train">
+```bash
+praisonai-train llm -c config.yaml
+# or run the vision trainer directly
+python -m praisonai_train.train_vision train --config config.yaml
+```
+
+`praisonai-train llm` picks the vision trainer from the model name or config — see [Which trainer runs](#which-trainer-runs). A run with neither `num_train_epochs` nor `max_steps` stops after `30` steps.
+</Step>
+
+<Step title="Read the eval">
+A table is printed at the end of training, and the full results are written to `outputs/eval.json`:
+
+```
+Eval on 50 held-out rows
+metric                        base     tuned    change
+exact_match                 0.1200    0.6400   +0.5200
+normalized_exact_match      0.1600    0.7000   +0.5400
+cer                         0.7800    0.1100   -0.6700
+mean_cer                    0.7900    0.1400   -0.6500
+(cer: lower is better; the rest: higher is better)
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+Every row is turned into one chat conversation with its images inline. LoRA adapters are added with Unsloth's `FastVisionModel`, and TRL's `SFTTrainer` trains them with the prompt masked out of the loss.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Trainer as Vision Trainer
+    participant Unsloth as FastVisionModel
+
+    User->>Trainer: train --config config.yaml
+    Trainer->>Trainer: Load rows → {"messages": [...]}
+    Trainer->>Trainer: Hold out eval rows (eval_size / eval_dataset)
+    Trainer->>Unsloth: get_peft_model(lora_r, lora_alpha, ...)
+    Unsloth-->>Trainer: LoRA-adapted model
+    opt eval_base: true
+        Trainer->>Trainer: Score base model on held-out rows
+    end
+    Trainer->>Trainer: SFTTrainer.train() with answer-only loss
+    Trainer->>Trainer: Save lora_vision_model/
+    Trainer->>Trainer: Score tuned model on held-out rows
+    Trainer-->>User: Print table + write outputs/eval.json
+```
+
+<Note>
+The vision trainer reads the `lora_*`, `random_state` and `use_rslora` keys from config. Their defaults are `r=16, lora_alpha=16, lora_dropout=0, random_state=3407, use_rslora=False`.
+</Note>
+
+---
+
+## Dataset Shapes
+
+Two row shapes are accepted. Both become one `{"messages": [...]}` conversation with every image inline, so you can mix datasets of either shape.
+
+```mermaid
+graph TB
+    Q{🔍 What does each row look like?}
+    Q -->|image + question + answer columns| C[📋 Column rows]
+    Q -->|messages / conversations column| H[💬 Chat rows]
+    Q -->|image + caption only| F[📋 Column rows + fixed instruction]
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class C,H,F result
+```
+
+<Tabs>
+<Tab title="Column rows">
+One or more image columns, an optional per-row prompt column and an answer column.
+
+```python
+{"image": "receipts/001.jpg", "question": "Total?", "answer": "42.10"}
+```
+
+```yaml
+dataset:
+  - name: json
+    data_files: train.jsonl
+image_root: ./data          # receipts/001.jpg -> ./data/receipts/001.jpg
+# Optional: columns are auto-detected when these are omitted
+image_column: image
+prompt_column: question
+answer_column: answer
+```
+
+- With no prompt column, `instruction` (or its alias `vision_instruction`) is the prompt for every row — the old behaviour.
+- `image_column` can be a list, e.g. `image_column: [front, back]`, to feed several images per row.
+- A dict or list answer cell is written as JSON, so the model learns to output JSON.
+</Tab>
+
+<Tab title="Chat rows">
+The Hugging Face / TRL vision `messages` format. `conversations` is accepted as an alias for `messages`.
+
+```python
+{"messages": [
+   {"role": "user", "content": [
+      {"type": "image"},
+      {"type": "text", "text": "Total?"}]},
+   {"role": "assistant", "content": [
+      {"type": "text", "text": "42.10"}]}],
+ "images": ["receipts/001.jpg"]}
+```
+
+```yaml
+dataset:
+  - name: json
+    data_files: chat.jsonl
+image_root: ./data
+```
+
+- Each `{"type": "image"}` placeholder is filled in order from the `images` column, so several images per row work.
+- Inline images are kept: `{"type": "image", "image": <path|url|PIL>}` or OpenAI-style `{"type": "image_url", "image_url": {"url": ...}}`.
+- Plain-string `content` becomes a text part.
+</Tab>
+</Tabs>
+
+<Note>
+The `train.jsonl` / `chat.jsonl` examples are local-file illustrations. `name: json` with `data_files` is passed straight to Hugging Face `load_dataset`, so the `csv` and `imagefolder` builders work the same way.
+</Note>
+
+### Dataset keys
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `image_column` | `str` or `list[str]` | auto: `image`, else `images` | Column(s) holding the row's images. |
+| `prompt_column` | `str` | auto: first of `question` / `instruction` / `query` / `prompt` | Per-row prompt. With none, `instruction` is used. |
+| `answer_column` | `str` | auto: first of `answer` / `caption` / `text` / `output` / `response` | The target answer. `caption_column` is accepted as an alias. |
+| `instruction` | `str` | radiographer prompt | Fixed prompt used when a row has no prompt column. `vision_instruction` is an alias. |
+| `system_prompt` | `str` | unset | Added as a system turn when the row has none. |
+| `image_root` | `str` | unset | Joined once to relative image paths. URLs, `data:` URIs and absolute paths are used as supplied. |
+| `dataset[].data_files` / `dataset[].data_dir` | passthrough | unset | Forwarded to `load_dataset` for local `json` / `csv` / `imagefolder` builders. |
+
+---
+
+A scalar `images` field such as `"page.png"` supplies one image. When you run `python -m praisonai_train.train_vision inference`, the sample comes from the first row. The trainer checks the configured image columns in order, then `images`, then the inline images in `messages`. For an image list it uses the first image.
+
+## Answer-Only Loss
+
+In `auto` mode, a compatible collator masks the prompt, system turn and image tokens so only the assistant answer contributes to the loss.
+
+| `train_on_responses_only` | Behaviour |
+|---|---|
+| `auto` (default) | On when the installed `UnslothVisionDataCollator` supports it **and** the turn markers can be read from the processor's chat template. Otherwise a warning is printed and the whole sequence is trained. |
+| `true` | Insist. Fails with an error if the collator lacks the option or the markers cannot be read. |
+| `false` | Old behaviour: train on the whole sequence (only padding and image tokens are masked). |
+
+The trainer looks up the turn markers in the model processor’s chat template. If they can't be read, set them yourself:
+
+```yaml
+train_on_responses_only: true
+response_markers: ["<|im_start|>user", "<|im_start|>assistant"]   # [user opener, assistant opener]
+```
+
+`response_markers` must be exactly two non-empty strings. The LLM trainer has the same feature as [Assistant-only loss](/train/tasks/llm#assistant-only-loss).
+
+---
+
+Use `chat_template_kwargs` to pass model-specific options to the chat template. For example, set `enable_thinking: false` for a template that supports that switch. The trainer forwards those options to the turn-marker probe and evaluation, and to collators that accept `chat_template_kwargs`, including when answer masking is disabled.
+
+---
+
+## Held-Out Eval & Metrics
+
+After training, the tuned model generates a greedy answer for each held-out row and is scored against the reference. Pick the held-out rows in one of two ways:
+
+```mermaid
+graph TB
+    Q{📊 Which rows to score?}
+    Q -->|quick signal from the same data| S[eval_size: 0.1 or 200]
+    Q -->|same fixed set across runs| D[eval_dataset: me/receipts-test]
+    S --> R[✅ outputs/eval.json]
+    D --> R
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class S,D process
+    class R result
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `eval_size` | `float` or `int` | `0` (off) | Below `1` is a fraction of the combined dataset; `1` or more is a row count. Must leave at least one training row. |
+| `eval_dataset` | `str`, `dict` or `list[dict]` | unset | A separate eval set: a Hub id, or dataset entries like `{name, split_type, data_files}`. When set, `eval_size` is ignored. |
+| `eval_base` | `bool` | `false` | Also score the base model before training and report the change. |
+| `eval_max_samples` | `int` | `50` | Maximum held-out rows to generate on. `0` or negative means no limit. |
+| `eval_max_new_tokens` | `int` | `256` | Generation length limit (greedy, `do_sample=False`). |
+
+<Note>
+`eval_base` costs nothing extra to set up: LoRA weights start at zero, so the freshly wrapped model *is* the base model.
+</Note>
+
+### Metrics
+
+| Metric | Meaning | Useful when |
+|---|---|---|
+| `exact_match` | Prediction equals the reference after trimming outer whitespace. | Short, exact answers (totals, labels). |
+| `normalized_exact_match` | Equal after lower-casing, NFKC, removing punctuation and collapsing whitespace. | Answers where case and punctuation don't matter. |
+| `cer` | Character error rate over the whole set (total edit distance ÷ total reference characters). **Lower is better.** | OCR and transcription. |
+| `mean_cer` | Average per-row CER. **Lower is better.** | Spotting a few very bad rows. |
+| `json_valid` | Share of predictions that parse as JSON. | Only when every reference is a JSON object or array. |
+| `json_exact` | Parsed prediction equals the parsed reference. | Structured extraction. |
+| `token_f1` | Token-level F1 between prediction and reference. | Free-text answers where wording differs slightly. |
+| `field_accuracy` / `per_field` | Each leaf field of the reference compared by dotted path (`{a: {b: 1}, c: [2]}` → `a.b`, `c.0`). | Finding which fields the model gets wrong. |
+
+A ```` ```json ```` fence around a prediction is tolerated. The metrics are pure Python with no extra dependencies; the caller API is in `praisonai_train/train/eval_metrics.py`.
+
+### `eval.json`
+
+Written to `output_dir` (default `outputs/`). `base`, `change` and each sample's `base_prediction` appear only with `eval_base: true`.
+
+```json
+{
+  "model_name": "unsloth/Qwen2-VL-7B-Instruct",
+  "tuned": {
+    "n": 50,
+    "exact_match": 0.64,
+    "normalized_exact_match": 0.70,
+    "cer": 0.11,
+    "mean_cer": 0.14,
+    "json_valid": 0.98,
+    "json_exact": 0.62,
+    "field_accuracy": 0.85,
+    "per_field": {"date": 0.74, "total": 0.92, "vendor": 0.88}
+  },
+  "base": {"n": 50, "exact_match": 0.12, "cer": 0.78, "json_valid": 0.0},
+  "change": {"exact_match": 0.52, "cer": -0.67, "json_valid": 0.98},
+  "samples": [
+    {"index": 0, "reference": "42.10", "prediction": "42.10", "base_prediction": "forty two"}
+  ]
+}
+```
+
+<Tip>
+The generation eval is separate from TRL's in-training eval loss. Set `val_split_ratio` (with optional `eval_strategy`, `eval_steps`, `per_device_eval_batch_size`) to log eval loss while training, as on the LLM trainer. Only `eval_size` / `eval_dataset` produce `eval.json`.
+</Tip>
+
+---
+
+## Precision & Loading
+
+The vision loader uses the same precision rules as the LLM trainer.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `load_in_4bit` | `bool` | `true` | Default when no other precision is chosen. `false` with none of the others loads the checkpoint's own dtype. |
+| `load_in_8bit` | `bool` | unset | 8-bit loading. |
+| `load_in_16bit` | `bool` | unset | 16-bit loading. |
+| `load_in_fp8` | `bool` | unset | FP8 loading. |
+| `full_finetuning` | `bool` | unset | Train all weights; skips the LoRA wrapping. |
+| `dtype` | `str` | unset | e.g. `bfloat16`. |
+| `trust_remote_code` / `revision` | `bool` / `str` | unset | Passed to `from_pretrained`. |
+| `hf_token` | `str` | unset | Sent as `token` for gated models. |
+| `model_kwargs` | `dict` | `{}` | Any other `FastVisionModel.from_pretrained` option. `model_name` inside it raises `ValueError`. |
+
+<Warning>
+Set only one of `load_in_4bit` / `load_in_8bit` / `load_in_16bit` / `load_in_fp8`. Combining them fails with `ValueError: Set only one of ..., not several.`
+</Warning>
+
+---
+
+## Resume, Merged Save & Routing
+
+### Resume from a checkpoint
+
+```yaml
+resume_from_checkpoint: true   # newest checkpoint-N in output_dir; fresh run if none
+# resume_from_checkpoint: outputs/checkpoint-200
+```
+
+### Save merged weights locally
+
+```yaml
+merged_save_dir: merged_vision_model
+save_method: merged_16bit
+```
+
+Writes the merged (non-LoRA) model to disk with no Hub account needed.
+
+---
+
+## Configuration Options
+
+Defaults below match the source, so an omitted key trains with the value shown.
+
+### LoRA & adapter targeting
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `finetune_vision_layers` | `bool` | `false` | Train the vision tower's layers. |
+| `finetune_language_layers` | `bool` | `true` | Train the language layers. |
+| `finetune_attention_modules` | `bool` | `true` | Train attention modules. |
+| `finetune_mlp_modules` | `bool` | `true` | Train MLP modules. |
+| `lora_r` | `int` | `16` | LoRA rank. |
+| `lora_alpha` | `int` | `16` | LoRA alpha. |
+| `lora_dropout` | `float` | `0` | LoRA dropout. |
+| `lora_bias` | `str` | `"none"` | LoRA bias mode. |
+| `random_state` | `int` | `3407` | PEFT seed. |
+| `use_rslora` | `bool` | `false` | Enable RS-LoRA. |
+
+### Optimiser & schedule
+
+Same names as the LLM trainer, using TRL's `SFTConfig`. Precision keys are in [Precision & Loading](#precision--loading).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `bf16` / `fp16` | `bool` | *from GPU support* | Mixed-precision training switches. |
+| `optim` | `str` | `adamw_8bit` | Optimiser, e.g. `adamw_torch`, `paged_adamw_8bit`, `adafactor`. |
+| `per_device_train_batch_size` | `int` | `1` | Batch size per device. |
+| `gradient_accumulation_steps` | `int` | `4` | Accumulation steps. |
+| `learning_rate` | `float` | `2e-4` | Learning rate. |
+| `warmup_steps` | `int` | `5` | Warmup steps. |
+| `num_train_epochs` / `max_steps` | | `max_steps: 30` | Epochs are used only when `max_steps` is unset. |
+| `weight_decay`, `lr_scheduler_type`, `logging_steps`, `seed`, `output_dir` | | `0.01`, `linear`, `1`, `3407`, `outputs` | Usual trainer settings. |
+| `max_seq_length` | `int` | `2048` | Maximum sequence length. |
+| `save_strategy`, `save_steps`, `save_total_limit` | | unset | Checkpointing (passed through when set). |
+
+### Which trainer runs
+
+`praisonai-train llm` sends a config to the vision trainer when, in order:
+
+1. `vision: true` (or `false`) is set — this decides.
+2. An image-only key (`image_column`, `vision_instruction`) is set.
+3. `model_name` carries a vision marker (`-vl-`, `-vision`, `visionmodel`, …) and its `config.json` shows an image-taking checkpoint (or cannot be read).
+
+Natively multimodal models such as Qwen3.5, Qwen4 and Gemma 4 train as **text** through the LLM trainer unless you ask for image training with `vision: true`.
+
+### Run control & publishing
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `train` | `bool` | `true` | Set `false` to skip training. YAML `true` and `"true"` both work. |
+| `final_model_dir` | `str` | `lora_vision_model` | Where the trained adapters are saved. |
+| `huggingface_save` | `bool` | `false` | Push merged LoRA to the Hub. Requires `hf_model_name`. |
+| `huggingface_save_gguf` | `bool` | `false` | Push GGUF quantizations to the Hub. Requires `hf_model_name`. |
+| `ollama_save` | `bool` | `false` | Push to Ollama. Requires `ollama_model`. |
+| `hf_model_name` | `str` | — | Target Hub repo. Required when `huggingface_save` / `huggingface_save_gguf` is on. |
+| `ollama_model` | `str` | — | Target Ollama model. Required when `ollama_save` is on. |
+
+<Note>
+Publishing is opt-in: it runs only when the flag **and** its target are both set, as on the LLM trainer. Hub pushes are private by default — see [Hub Privacy](/train/hub). `ollama_push` defaults to `true` when `ollama_save` is on.
+</Note>
+
+---
+
+## Common Patterns
+
+### Receipts to JSON with per-field accuracy
+
+Store the answer as a dict; it is written as JSON for training, and the eval reports `json_valid`, `json_exact` and per-field accuracy.
+
+```python
+# train.jsonl row (local illustration)
+{"image": "r/001.jpg", "question": "Extract the receipt.", "answer": {"vendor": "Acme", "total": "42.10", "date": "2026-01-05"}}
+```
+
+```yaml
+model_name: unsloth/Qwen2-VL-7B-Instruct
+dataset:
+  - name: json
+    data_files: train.jsonl
+image_root: ./data
+eval_size: 100
+```
+
+### Several images per row
+
+Use chat rows with one `{"type": "image"}` placeholder per image:
+
+```python
+{"messages": [
+   {"role": "user", "content": [
+      {"type": "image"}, {"type": "image"},
+      {"type": "text", "text": "What changed between these two scans?"}]},
+   {"role": "assistant", "content": [{"type": "text", "text": "A new nodule in the left lobe."}]}],
+ "images": ["scan_a.png", "scan_b.png"]}
+```
+
+### Before/after comparison on a fixed test set
+
+```yaml
+model_name: unsloth/Qwen2-VL-7B-Instruct
+dataset:
+  - name: unsloth/Radiology_mini
+    split_type: train
+eval_dataset:
+  name: unsloth/Radiology_mini
+  split_type: test
+eval_base: true
+eval_max_samples: 100
+```
+
+### Continue from a checkpoint
+
+```yaml
+model_name: unsloth/Qwen2-VL-7B-Instruct
+dataset:
+  - name: unsloth/Radiology_mini
+    split_type: train
+save_steps: 50
+resume_from_checkpoint: true
+```
+
+### Train and publish a private LoRA
+
+```yaml
+model_name: unsloth/Llama-3.2-11B-Vision-Instruct
+dataset:
+  - name: unsloth/Radiology_mini
+    split_type: train
+huggingface_save: true
+hf_model_name: me/my-vision-model
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep publish keys out of local runs">
+Omit `huggingface_save` / `huggingface_save_gguf` / `ollama_save` entirely for local experiments — no target, no push, no crash. Set the flag and its target only when publishing.
+</Accordion>
+
+<Accordion title="Set LoRA keys intentionally">
+Drop the `lora_*` keys to keep the `r=16, lora_alpha=16, lora_dropout=0` defaults, or set them deliberately — they take effect on the vision path.
+</Accordion>
+
+<Accordion title="Leave train_on_responses_only on auto">
+`auto` masks the prompt whenever it can and warns when it can't. Use `true` only when you want the run to fail rather than silently train on prompts.
+</Accordion>
+
+<Accordion title="Pick eval_size for a quick signal, eval_dataset to compare runs">
+`eval_size` is the fastest way to see whether a run helped. Use `eval_dataset` when you want the same rows scored across runs so the numbers are comparable.
+</Accordion>
+
+<Accordion title="Write JSON targets as dicts, not strings">
+Put the structured answer in the dataset as a dict or list. It is written as JSON for training, and the JSON metrics switch on automatically when every reference is JSON.
+</Accordion>
+
+<Accordion title="Use image_root for local files">
+Keep image paths in your jsonl relative and set `image_root`, so the dataset can move between machines without rewriting paths.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="LLM Fine-Tuning" icon="graduation-cap" href="/train/tasks/llm">
+  Full config reference for the LLM trainer.
+</Card>
+<Card title="Assistant-only Loss" icon="mask" href="/train/tasks/llm#assistant-only-loss">
+  The same answer-only loss on the LLM trainer.
+</Card>
+<Card title="Hub Privacy" icon="lock" href="/train/hub">
+  Private-by-default Hub pushes and visibility options.
+</Card>
+</CardGroup>
