@@ -9,7 +9,8 @@ Schema-validated handoffs ensure data integrity between agents using Pydantic mo
 
 ```python
 from pydantic import BaseModel
-from praisonaiagents import Agent, TypedHandoff
+from praisonaiagents import Agent
+from praisonaiagents.agent import TypedHandoff
 
 class Brief(BaseModel):
     topic: str
@@ -49,7 +50,8 @@ graph LR
 <Step title="Define Schema + Create TypedHandoff">
 ```python
 from pydantic import BaseModel
-from praisonaiagents import Agent, TypedHandoff
+from praisonaiagents import Agent
+from praisonaiagents.agent import TypedHandoff
 
 class ResearchResult(BaseModel):
     summary: str
@@ -77,7 +79,7 @@ print(result.response)
 
 <Step title="Invalid Payload Raises Immediately">
 ```python
-from praisonaiagents import HandoffValidationError
+from praisonaiagents.agent import HandoffValidationError
 
 try:
     handoff.execute_programmatic(researcher, {"summary": "x", "citations": "not-a-list"})
@@ -101,9 +103,14 @@ sequenceDiagram
     TH->>V: validate against input_schema
     alt valid
         V-->>TH: validated model
-        TH->>Target: chat(JSON payload)
-        Target-->>TH: response
-        TH-->>Source: HandoffResult(success=True)
+        TH->>Target: chat(JSON payload, policy-filtered tools)
+        alt target succeeds
+            Target-->>TH: response
+            TH-->>Source: HandoffResult(success=True)
+        else target turn fails
+            Target-->>TH: LLM call fails (no response)
+            TH-->>Source: HandoffResult(success=False, error=...)
+        end
     else invalid
         V-->>TH: ValidationError
         TH-->>Source: raise HandoffValidationError
@@ -114,8 +121,56 @@ sequenceDiagram
 |------|-------------|
 | **Validation** | Payload validated against Pydantic schema |
 | **Serialization** | Valid payload converted to structured JSON |
-| **Handoff** | Target agent receives formatted JSON context |
-| **Error Handling** | Schema mismatches raise `HandoffValidationError` |
+| **Handoff** | Target agent receives formatted JSON context and only policy-allowed tools |
+| **Error Handling** | Schema mismatches raise `HandoffValidationError`; a failed target turn returns `success=False` |
+
+---
+
+## Tool Policy Applies to TypedHandoff
+
+`TypedHandoff` uses the same [tool policy](/features/handoff-tool-policy) pipeline as plain `Handoff` (since [PR #7109](https://github.com/MervinPraison/PraisonAI/pull/7109)).
+
+The target only gets tools shared with the source agent, minus `blocked_tools`, unless you set `HandoffToolPolicy(mode="passthrough")`.
+
+```python
+from pydantic import BaseModel
+from praisonaiagents import Agent, HandoffConfig, HandoffToolPolicy
+from praisonaiagents.agent import TypedHandoff
+
+class Ticket(BaseModel):
+    issue: str
+    priority: int
+
+ops = Agent(name="Ops", instructions="Resolve the ticket.")
+typed = TypedHandoff(
+    agent=ops,
+    input_schema=Ticket,
+    config=HandoffConfig(tool_policy=HandoffToolPolicy(blocked_tools=["shell_exec"])),
+)
+
+support = Agent(name="Support", instructions="Triage tickets.", handoffs=[typed])
+support.start("My deploy is broken, please escalate")
+```
+
+---
+
+## Failure Semantics
+
+If the target agent's LLM call fails (for example a `401 invalid api key`), the typed handoff reports a failure instead of a silent success.
+
+| Path | On target failure |
+|------|-------------------|
+| `execute_programmatic` / `execute_async` | Returns `HandoffResult(success=False, error=...)` and fires `on_error` |
+| Handoff tool called by the LLM | Returns `{"error": "...", "handoff_failed": True}` |
+| `on_complete` | Does **not** fire |
+
+```python
+result = typed.execute_programmatic(support, Ticket(issue="Deploy broken", priority=1))
+if result.success:
+    print(result.response)
+else:
+    print(f"Ops failed: {result.error}")
+```
 
 ---
 
@@ -150,7 +205,8 @@ sequenceDiagram
 ### Research → Writer Pipeline
 ```python
 from pydantic import BaseModel
-from praisonaiagents import Agent, TypedHandoff
+from praisonaiagents import Agent
+from praisonaiagents.agent import TypedHandoff
 
 class ResearchData(BaseModel):
     topic: str
@@ -196,9 +252,13 @@ async def process_requests():
 
 ### Combining with HandoffConfig
 ```python
-from praisonaiagents import HandoffConfig
+from praisonaiagents import HandoffConfig, HandoffToolPolicy
 
-config = HandoffConfig(timeout_seconds=30, detect_cycles=True)
+config = HandoffConfig(
+    timeout_seconds=30,
+    detect_cycles=True,
+    tool_policy=HandoffToolPolicy(blocked_tools=["execute_code"]),
+)
 typed_handoff = TypedHandoff(
     agent=target_agent,
     input_schema=MySchema,
@@ -228,7 +288,7 @@ receiver = Agent(
 When the sending agent calls `TypedHandoff(agent=receiver, input_schema=DeployPayload).execute_programmatic(...)` with an invalid payload, `HandoffValidationError` is raised:
 
 ```python
-from praisonaiagents import HandoffValidationError
+from praisonaiagents.agent import HandoffValidationError
 
 try:
     handoff.execute_programmatic(source_agent, {"service": "api"})  # missing 'version'
@@ -254,6 +314,10 @@ try:
 except HandoffValidationError as e:
     logger.error(f"Schema validation failed: {e.validation_errors}")
 ```
+</Accordion>
+
+<Accordion title="Check HandoffResult.success before trusting output">
+Always check `HandoffResult.success` (or the `handoff_failed` dict in tool hooks) before trusting the sub-agent's output — a failed target turn returns `success=False` with the original error in `result.error`.
 </Accordion>
 
 <Accordion title="Inspect validation_errors for remediation">
