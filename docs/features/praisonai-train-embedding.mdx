@@ -65,6 +65,7 @@ Running `praisonai-train llm` with this same config also sends the run here, bec
 When training finishes, the trainer prints how the base model and the tuned model scored on the held-out pairs:
 
 ```text
+eval_cosine_accuracy@1: 0.7000 -> 0.8100
 eval_cosine_mrr@10: 0.6120 -> 0.7840
 eval_cosine_ndcg@10: 0.6530 -> 0.8110
 eval_cosine_recall@10: 0.8200 -> 0.9300
@@ -102,6 +103,7 @@ graph LR
 | **anchor** | The query or question. Required. |
 | **positive** | The passage that answers the anchor. Required. |
 | **negative** | A passage that looks related but is wrong (a "hard negative"). Optional. |
+| **accuracy@1** | How often the correct passage is the very first result. |
 | **NDCG@10** | Whether the correct passage ranks near the top of the first 10 results. |
 | **MRR@10** | How close the first correct passage is to rank 1. |
 | **Recall@10** | Whether the correct passage appears in the first 10 results at all. |
@@ -232,6 +234,87 @@ Prompt handling landed in [PraisonAI PR #7186](https://github.com/MervinPraison/
 
 ---
 
+## Fair Retrieval Eval
+
+By default the held-out questions are searched only among their own answers — a few hundred passages. That pool is far easier than the one your agent really searches, so scores run high. Give the trainer your real passage pool with `eval_corpus`, and optionally your own question file with `eval_queries`.
+
+On BioASQ with Qwen3-Embedding-0.6B, the default eval reported **0.606 → 0.702** NDCG@10. Searching all **40,221 passages** gave **0.586 → 0.594**, and top-1 accuracy actually **fell from 71.2% to 68.6%**.
+
+```mermaid
+graph TB
+    Q{Have a held-out query set<br/>with multiple relevant passages?}
+    Q -->|Yes| QC[eval_queries + eval_corpus<br/>fair + multi-relevant]
+    Q -->|No, but have a passage pool| C[eval_corpus alone<br/>fair, 1 relevant/pair]
+    Q -->|No, prototype only| N[neither<br/>scores inflated — do not report]
+
+    classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef best fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef ok fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    class Q q
+    class QC best
+    class C ok
+    class N warn
+```
+
+<Tabs>
+<Tab title="Passage pool + questions">
+```yaml config.yaml
+task: embedding
+model_name: Qwen/Qwen3-Embedding-0.6B
+dataset: train-pairs.jsonl
+eval_corpus: passages.jsonl
+eval_queries: questions.jsonl
+```
+
+```json passages.jsonl
+{"id": "d1", "text": "Insulin regulates blood glucose.", "title": "Insulin"}
+{"id": "d2", "text": "The pancreas produces insulin."}
+{"_id": "d3", "passage": "Type 1 diabetes requires insulin therapy."}
+```
+
+```json questions.jsonl
+{"id": "q1", "query": "What is insulin?", "relevant": ["d1", "d2"]}
+{"question": "How is type 1 diabetes treated?", "relevant_ids": ["d3"]}
+{"query": "Which organ makes insulin?", "relevant": "d2"}
+```
+
+Each question can have several correct passages. Because the eval comes fully from these files, **every row of `dataset` is used for training** (`eval_size` is ignored).
+</Tab>
+
+<Tab title="Passage pool only">
+```yaml config.yaml
+task: embedding
+model_name: Qwen/Qwen3-Embedding-0.6B
+dataset: train-pairs.jsonl
+eval_corpus: passages.jsonl
+```
+
+The held-out pairs are searched in the whole pool. Each held-out answer is matched to the passage with the same text; if none matches, it is added to the pool so the right answer is always there.
+</Tab>
+</Tabs>
+
+Both files can be `.jsonl` or `.json` (a list, or an object such as `{"data": [...]}`). Field names from BioASQ, BEIR and MS MARCO work as-is:
+
+| File | Role | Accepted names (first match wins) |
+|---|---|---|
+| `eval_corpus` | id | `id`, `_id`, `doc_id`, `pid`, `corpus_id` |
+| `eval_corpus` | text | `text`, `passage`, `document`, `contents`, `content` |
+| `eval_corpus` | title (optional) | `title`, put in front as `"<title>. <text>"` |
+| `eval_queries` | id (optional) | `id`, `_id`, `qid`, `query_id` (otherwise `q0`, `q1`, …) |
+| `eval_queries` | text | `query`, `question`, `anchor`, `text` |
+| `eval_queries` | relevant ids | `relevant`, `relevant_ids`, `positive_ids`, `documents`, `corpus_ids` (a single id also works) |
+
+<Warning>
+`eval_queries` without `eval_corpus` stops with `ValueError: eval_queries needs eval_corpus (the passages its relevant ids point at).`
+</Warning>
+
+<Note>
+Relevant ids that are not in `eval_corpus` are dropped, and a question left with none is skipped — only a warning is logged. If no question has a relevant id in the pool, the run stops with a `ValueError`. Check your ids match before a long run.
+</Note>
+
+---
+
 ## Configuration Options
 
 Use this diagram to pick the setting for what you want to do:
@@ -286,7 +369,9 @@ graph TB
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `eval_size` | `float` | `0.1` | Fraction held out for the retrieval eval. Set it to `0` to skip evaluation. |
+| `eval_size` | `float` | `0.1` | Fraction held out for the retrieval eval. Set it to `0` to skip evaluation. Ignored when `eval_queries` is set. |
+| `eval_corpus` | `str` (path) | — | Passage pool `{id, text[, title]}` to search. Alone, the held-out pairs are searched in this pool. See [Fair Retrieval Eval](#fair-retrieval-eval). |
+| `eval_queries` | `str` (path) | — | Held-out questions `{query, relevant: [ids]}`. Needs `eval_corpus`. When set, every dataset row is used for training. |
 
 ### LoRA
 
@@ -422,19 +507,21 @@ hf_token: hf_xxx   # or log in with huggingface-cli
 Training writes these files to `output_dir/final/` (or `final_model_dir`):
 
 - **The tuned sentence-transformer**, which you can load with `SentenceTransformer("outputs/final")`.
-- **`eval.json`**, which lists the model, the train and eval row counts, the prompts used, and every base and tuned retrieval metric.
-- **Printed `base -> tuned` lines** for NDCG@10, MRR@10 and Recall@10.
+- **`eval.json`**, which lists the model, the train and eval row counts, the prompts used, how many questions and passages the eval searched (`eval_queries`, `eval_corpus`), and every base and tuned retrieval metric.
+- **Printed `base -> tuned` lines** for accuracy@1, NDCG@10, MRR@10 and Recall@10.
 
 A trimmed `eval.json` looks like this:
 
 ```json
 {
   "model": "Qwen/Qwen3-Embedding-0.6B",
-  "train_rows": 4500,
-  "eval_rows": 500,
+  "train_rows": 4200,
+  "eval_rows": 0,
   "prompts": {"anchor": "Instruct: ...\nQuery:"},
-  "base": {"eval_cosine_ndcg@10": 0.586},
-  "tuned": {"eval_cosine_ndcg@10": 0.589}
+  "eval_queries": 500,
+  "eval_corpus": 40221,
+  "base": {"eval_cosine_accuracy@1": 0.712, "eval_cosine_ndcg@10": 0.586},
+  "tuned": {"eval_cosine_accuracy@1": 0.686, "eval_cosine_ndcg@10": 0.594}
 }
 ```
 
@@ -459,8 +546,12 @@ You don't need to remove repeated passages yourself. The batch sampler already k
 To store vectors at 768 dims but search at 256, train with `matryoshka_dims` so the shorter prefix still ranks well.
 </Accordion>
 
-<Accordion title="Judge by NDCG@10, not training loss">
-Training loss always goes down. The `base -> tuned` NDCG@10 line shows whether retrieval actually got better.
+<Accordion title="Judge by NDCG@10 and accuracy@1, not training loss">
+Training loss always goes down. Read the `base -> tuned` NDCG@10 and accuracy@1 lines together — top-1 can fall while NDCG@10 rises, so don't ship until both agree.
+</Accordion>
+
+<Accordion title="Evaluate on the pool your agent really searches">
+A score on a few hundred passages is not a production score. Set `eval_corpus` to the passages your retriever will search, and use `eval_queries` when questions have several correct passages (BioASQ, BEIR), so recall is not under-counted.
 </Accordion>
 </AccordionGroup>
 
