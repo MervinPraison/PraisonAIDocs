@@ -1,0 +1,244 @@
+---
+title: "Embedding Model Training"
+sidebarTitle: "Task: Embedding"
+description: "Fine-tune a sentence-embedding model on your own question-answer pairs and see the retrieval gain in eval.json"
+icon: "magnifying-glass"
+---
+
+`task: embedding` fine-tunes a sentence-embedding model so search and RAG find the right passage for your own questions.
+
+```mermaid
+graph LR
+    subgraph "task: embedding"
+        D[📋 anchor / positive pairs] --> B[📏 Score base model]
+        B --> T[⚙️ Train with MNRL]
+        T --> S[📏 Score tuned model]
+        S --> O[✅ outputs/final + eval.json]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class D input
+    class B,T,S process
+    class O output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Install">
+```bash
+pip install "praisonai-train[embedding]"
+```
+</Step>
+
+<Step title="Write config.yaml">
+```yaml
+task: embedding
+model_name: BAAI/bge-small-en-v1.5
+dataset: pairs.jsonl
+```
+</Step>
+
+<Step title="Train">
+```bash
+praisonai-train llm --config config.yaml
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+Each row pairs a question (the **anchor**) with the passage that answers it (the **positive**). Training uses MultipleNegativesRankingLoss: the other positives in the same batch act as wrong answers, and a batch sampler keeps duplicate texts apart. An optional **negative** column adds a hard wrong answer per row.
+
+- **Unsloth is optional.** When Unsloth is installed the model loads through `FastSentenceTransformer`, otherwise through plain sentence-transformers. Set `use_unsloth: false` to skip it.
+- **LoRA is optional.** Set `lora_r` to train small adapters instead of the whole model. Targets are every Linear layer of the model except output heads.
+- **Matryoshka.** `matryoshka_dims: [256, 128, 64]` keeps shorter prefixes of the vector useful. The model's full size is added first automatically.
+- **Prompts.** Retrieval models that expect an instruction (a query prompt, a document prompt) get their own prompts on anchors and on positives/negatives, in training and in both scores.
+
+```mermaid
+graph TB
+    subgraph "Which passages the score searches"
+        A{eval_queries + eval_corpus?} -->|yes| Q[Your queries vs your passage pool]
+        A -->|no| C{eval_corpus only?}
+        C -->|yes| P[Held-out pairs vs your passage pool]
+        C -->|no| H[Held-out pairs vs their own positives]
+    end
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,C config
+    class Q,P,H result
+```
+
+<Tip>
+The default score searches only the held-out positives, a small pool, so numbers run high. Give `eval_corpus` (a passage file) for a realistic score.
+</Tip>
+
+---
+
+## Dataset Format
+
+One row per pair. Columns are found by name:
+
+| Role | Accepted column names | Override |
+|------|-----------------------|----------|
+| anchor (required) | `anchor`, `query`, `question`, `sentence1`, `text1` | `anchor_column` |
+| positive (required) | `positive`, `pos`, `answer`, `document`, `passage`, `sentence2`, `text2` | `positive_column` |
+| negative (optional) | `negative`, `neg`, `hard_negative` | `negative_column` |
+
+`pairs.jsonl`:
+
+```json
+{"anchor": "How do I reset my password?", "positive": "Open Settings, choose Security, then click Reset password."}
+{"anchor": "Can I change my billing date?", "positive": "Billing dates can be moved once per year from the Billing page."}
+{"anchor": "Where do I download invoices?", "positive": "Invoices are listed under Billing, History. Click any row to download a PDF."}
+```
+
+**Optional eval files** (`.jsonl`, or a `.json` list):
+
+- `eval_corpus`: one passage per row, `{"id": "...", "text": "..."}`. A `title` field is put in front of the text.
+- `eval_queries`: one query per row, `{"query": "...", "relevant": ["id1", "id2"]}`. Every relevant id must be in `eval_corpus`. With `eval_queries` set, the trainer trains on every row of `dataset` and scores on these queries.
+
+---
+
+## Run It
+
+<Tabs>
+<Tab title="CLI">
+```bash
+praisonai-train llm --config config.yaml
+```
+
+Or run the trainer module directly:
+
+```bash
+python -m praisonai_train.train.embedding.trainer train --config config.yaml
+```
+</Tab>
+<Tab title="Python">
+```python
+from praisonai_train.train.embedding.trainer import EmbeddingTrainer
+
+report = EmbeddingTrainer(config={
+    "model_name": "BAAI/bge-small-en-v1.5",
+    "dataset": "pairs.jsonl",
+}).train()
+
+print(report["base"], report["tuned"])
+```
+</Tab>
+</Tabs>
+
+---
+
+## Configuration Options
+
+| Key | Default | What it does |
+|-----|---------|--------------|
+| `model_name` | required | Embedding model id or folder (`model` also works) |
+| `dataset` | required | Hub id, local `.json`/`.jsonl`/`.csv`/`.parquet`, `{name, split}`, or a list (first entry used) |
+| `max_samples` | all rows | Read at most this many rows |
+| `anchor_column`, `positive_column`, `negative_column` | found by name | Name the columns yourself |
+| `max_seq_length` | `512` | Longest input in tokens |
+| `per_device_train_batch_size` | `32` | Batch size. Bigger batches give more in-batch negatives |
+| `num_train_epochs` | `1` | Passes over the data |
+| `max_steps` | by epochs | Stop after this many steps |
+| `learning_rate` | `2e-5` | Learning rate |
+| `warmup_ratio` | `0.1` | Share of steps spent warming up |
+| `logging_steps` | `10` | Log every N steps |
+| `seed` | `3407` | Seed for the split and training |
+| `pooling_mode` | `mean` | Pooling, used when the model loads through Unsloth |
+| `matryoshka_dims` | not set | Vector sizes to keep useful, e.g. `[256, 128, 64]` |
+| `prompts` | the model's own | `false` turns prompts off; a mapping (`anchor`, `positive`, `negative`, or `query`/`document`) sets a prompt name of the model or literal text per column |
+| `use_unsloth` | auto | `false` forces plain sentence-transformers |
+| `lora_r` | not set (full fine-tune) | LoRA rank; setting it turns LoRA on |
+| `lora_alpha` | `lora_r` | LoRA alpha |
+| `lora_dropout` | `0.0` | LoRA dropout |
+| `lora_target_modules` | every Linear layer except heads | LoRA targets |
+| `peft_kwargs` | `{}` | Extra LoRA arguments, merged last |
+| `eval_size` | `0.1` | Held-out share (or count) of pairs. `0` = no score |
+| `eval_corpus` | not set | Passage file to search in the score |
+| `eval_queries` | not set | Query file with relevant ids (needs `eval_corpus`) |
+| `model_kwargs` | `{}` | Extra arguments for loading the model |
+| `training_kwargs` | `{}` | Extra `SentenceTransformerTrainingArguments` fields |
+| `output_dir` | `outputs` | Working folder |
+| `final_model_dir` | `<output_dir>/final` | Where the model and `eval.json` go |
+| `hf_model_name` | not set | Push the model to this Hugging Face repo |
+| `push_to_hub` + `hub_model_id` | not set | Another way to name the repo to push to |
+| `hf_private` | `true` | Make the pushed repo private |
+| `hf_token` | not set | Token for the push |
+
+---
+
+## What eval.json Contains
+
+`eval.json` is saved next to the model and printed as `metric: base -> tuned` for accuracy@1, NDCG@10, MRR@10 and Recall@10.
+
+```json
+{
+  "model": "BAAI/bge-small-en-v1.5",
+  "train_rows": 900,
+  "eval_rows": 100,
+  "prompts": {},
+  "eval_queries": 100,
+  "eval_corpus": 100,
+  "base":  {"eval_cosine_accuracy@1": 0.61, "eval_cosine_ndcg@10": 0.74, "...": "..."},
+  "tuned": {"eval_cosine_accuracy@1": 0.78, "eval_cosine_ndcg@10": 0.86, "...": "..."}
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `train_rows`, `eval_rows` | Pairs trained on and held out |
+| `prompts` | Prompt text used per column (empty when none) |
+| `eval_queries`, `eval_corpus` | Queries scored and passages searched |
+| `base`, `tuned` | sentence-transformers retrieval scores (accuracy@k, precision@k, recall@k, NDCG@10, MRR@10, MAP@100) for the base and the tuned model |
+
+The numbers above are an illustration of the shape; your values depend on your data.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Use the biggest batch that fits">
+Every other positive in a batch is a wrong answer for each anchor, so a bigger `per_device_train_batch_size` gives a harder, more useful signal.
+</Accordion>
+
+<Accordion title="Add hard negatives when you have them">
+A `negative` column with a near-miss passage teaches the model the difference that matters.
+</Accordion>
+
+<Accordion title="Score against a real passage pool">
+Set `eval_corpus` to your document set so the base-vs-tuned change reflects real search.
+</Accordion>
+
+<Accordion title="Keep the model's prompts">
+Models such as Qwen3-Embedding expect instructions. Leave `prompts` unset so both scores and training use them; turning them off under-rates the base model.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Training Tasks" icon="list-check" href="/features/praisonai-train-tasks">
+Every task at a glance
+</Card>
+<Card title="Reranker Task" icon="ranking-star" href="/features/praisonai-train-task-reranker">
+Re-order the top search results
+</Card>
+<Card title="RAG" icon="database" href="/features/rag">
+Use the tuned embedding model for retrieval
+</Card>
+<Card title="praisonai-train Package" icon="graduation-cap" href="/features/praisonai-train-package">
+Install and CLI overview
+</Card>
+</CardGroup>
