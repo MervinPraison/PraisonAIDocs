@@ -1,0 +1,470 @@
+---
+title: "Text-to-Speech Fine-Tuning"
+sidebarTitle: "Train TTS"
+description: "Fine-tune Orpheus, Sesame CSM, Llasa, Spark-TTS and OuteTTS from one task: tts config"
+icon: "waveform-lines"
+---
+
+Set `task: tts` in your config and `praisonai-train` fine-tunes a text-to-speech model on your own voice clips. One config covers five model families. The trainer picks the family from the model name.
+
+```mermaid
+graph LR
+    subgraph "task: tts"
+        C[⚙️ config.yaml<br/>task: tts] --> D{🔍 model_name<br/>or tts_format?}
+        D -->|orpheus| O[🎙️ Orpheus<br/>SNAC]
+        D -->|csm| S[🗣️ Sesame CSM<br/>Mimi]
+        D -->|llasa| L[🧑‍🎤 Llasa<br/>XCodec2]
+        D -->|spark-tts| K[⚡ Spark-TTS<br/>BiCodec]
+        D -->|outetts| U[🎧 OuteTTS<br/>DAC + Whisper]
+        O --> A[🧩 LoRA adapter]
+        S --> A
+        L --> A
+        K --> A
+        U --> A
+        A --> R[✅ adapter + eval.json]
+    end
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef family fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class C config
+    class D process
+    class O,S,L,K,U family
+    class A,R result
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Write the config">
+```yaml
+# config.yaml: fine-tune Llasa on a voice dataset
+task: tts
+model_name: unsloth/Llasa-1B
+dataset:
+  - name: your-user/your-voice-dataset
+    split: train
+```
+</Step>
+
+<Step title="Train">
+```bash
+praisonai-train llm --config config.yaml
+```
+</Step>
+</Steps>
+
+That's the whole run. The trainer sees `llasa` in the model name, so it uses the **Llasa** family. It turns your audio into XCodec2 ids, trains a LoRA adapter, and saves it to `outputs/final/` with an `eval.json` report next to it.
+
+<Note>
+`task` also accepts `text-to-speech` and `speech-synthesis`. Install the base stack with `pip install 'praisonai-train[tts]'`. Orpheus and CSM work with only that install. Llasa, Spark-TTS and OuteTTS also need their codec package (see [Codec installs](#codec-installs)).
+</Note>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Trainer as praisonai-train
+    participant Codec as Codec (SNAC / XCodec2 / BiCodec / DAC)
+    participant LM as Base LM
+
+    User->>Trainer: praisonai-train llm --config config.yaml
+    Trainer->>Trainer: Pick family (tts_format, else model name / model_type)
+    Trainer->>Codec: encode(waveform) → ids
+    Codec-->>Trainer: [1234, 5678, ...]
+    Trainer->>LM: text tokens + audio tokens (only audio is learned)
+    LM-->>Trainer: trained LoRA adapter
+    Trainer-->>User: outputs/final/ + eval.json (base → tuned)
+```
+
+| Family | `tts_format` | Detected when the name contains | Codec | Rate | Install |
+|---|---|---|---|---|---|
+| **Orpheus** | `orpheus` | `orpheus` | SNAC (`hubertsiuzdak/snac_24khz`) | 24 kHz | `[tts]` |
+| **Sesame CSM** | `csm` | `csm` | Mimi (inside the model) | from the processor | `[tts]` |
+| **Llasa** | `llasa` | `llasa` | XCodec2, one 65 536-entry codebook, 50 ids/s | 16 kHz | extra step |
+| **Spark-TTS** | `spark` | `spark-tts` | BiCodec, 32 global speaker ids + 8 192-entry semantic ids at 50/s | 16 kHz | extra step |
+| **OuteTTS 1.0** | `oute` | `outetts`, `oute-tts` | DAC, 2 codebooks × 1 024 at 75 frames/s + Whisper word aligner | 24 kHz | extra step |
+
+The trainer reads `tts_format` first. If it isn't set, it checks the model name, then the checkpoint's `model_type`, and uses the first match in the order above. If nothing matches, it raises an error that lists the valid `tts_format` values.
+
+Llasa, Spark-TTS and OuteTTS store audio as special named tokens in the LM's own vocabulary (`<|s_N|>`, `<|bicodec_semantic_N|>`, `<|c1_N|>`/`<|c2_N|>`). They share the same training and generation logic and differ only in how they lay out the prompt and the audio tokens. These layouts are copied from Unsloth's TTS notebooks.
+
+---
+
+## Pick a Family
+
+```mermaid
+graph TB
+    Start([📥 I want to fine-tune a TTS model]) --> Q1{Only the base<br/>praisonai-train tts<br/>install?}
+    Q1 -->|Yes| Q2{Sesame CSM<br/>checkpoint?}
+    Q2 -->|Yes| CSM[csm: its processor builds inputs<br/>Mimi codec inside the model]
+    Q2 -->|No| Orpheus[orpheus: Llama over SNAC ids<br/>24 kHz]
+    Q1 -->|No, I can add a codec| Q3{Want word timings +<br/>energy / pitch tokens?}
+    Q3 -->|Yes| Oute[oute: OuteTTS 1.0<br/>DAC + Whisper aligner, 24 kHz]
+    Q3 -->|No| Q4{Want a speaker block<br/>of global ids per clip?}
+    Q4 -->|Yes| Spark[spark: Spark-TTS<br/>BiCodec globals + semantics, 16 kHz]
+    Q4 -->|No| Llasa[llasa: Llama chat turn<br/>XCodec2, 16 kHz]
+
+    classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Q1,Q2,Q3,Q4 question
+    class CSM,Orpheus,Oute,Spark,Llasa answer
+```
+
+---
+
+## Family Variants
+
+Each family turns a `(text, speaker, audio)` row into one token sequence. By default only the audio part is learned. Set `train_on_text: true` to also learn the text tokens.
+
+### Orpheus: Llama over SNAC ids
+
+The prompt is `[start_of_human] text [end_of_text end_of_human] [start_of_ai start_of_speech]`. It's followed by the SNAC ids, which are offset into the LM vocabulary, and then `[end_of_speech end_of_ai]`. Each SNAC frame is written as 7 ids. If a speaker is given, the text becomes `speaker: text`.
+
+```yaml
+task: tts
+model_name: unsloth/orpheus-3b-0.1-ft
+# snac_model: hubertsiuzdak/snac_24khz   # default
+# tts_tokens: {audio_offset: 128266}     # override Orpheus special-token ids
+dataset:
+  - name: your-user/your-voice-dataset
+```
+
+### Sesame CSM: the model's own processor
+
+The CSM processor's chat template builds the inputs and labels from `(speaker, text, audio)`, using the speaker as the role (`"0"` when none). The Mimi codec is inside the model, so no external codec is loaded.
+
+```yaml
+task: tts
+model_name: unsloth/csm-1b
+dataset:
+  - name: your-user/your-voice-dataset
+```
+
+### Llasa: Llama chat turn over XCodec2 ids
+
+```mermaid
+graph LR
+    T[📝 text] --> U["user: Convert the text to speech:<br/><|TEXT_UNDERSTANDING_START|>text<|TEXT_UNDERSTANDING_END|>"]
+    W[🎵 waveform] --> X[XCodec2 encode<br/>→ ids]
+    X --> A["assistant: <|SPEECH_GENERATION_START|><br/><|s_1234|><|s_5678|>...<br/><|SPEECH_GENERATION_END|>"]
+    U --> C[📦 input_ids]
+    A --> C
+    C --> L[🧠 Llama LoRA]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class T,W input
+    class U,A,X,C process
+    class L result
+```
+
+```yaml
+task: tts
+model_name: unsloth/Llasa-1B
+# tts_format: llasa                  # auto-detected from the name
+# xcodec2_model: HKUST-Audio/xcodec2 # default codec checkpoint
+dataset:
+  - name: your-user/your-voice-dataset
+```
+
+By default LoRA targets `q_proj` and `v_proj`.
+
+### Spark-TTS: Qwen LM in `<repo>/LLM` over BiCodec ids
+
+```mermaid
+graph LR
+    T["📝 text"] --> P["<|task_tts|><|start_content|>text<|end_content|>"]
+    W[🎵 waveform] --> B[BiCodec encode<br/>→ globals + semantics]
+    B --> G["<|start_global_token|><br/><|bicodec_global_5|>...<br/><|end_global_token|>"]
+    B --> S["<|start_semantic_token|><br/><|bicodec_semantic_12|>...<br/><|end_semantic_token|><|im_end|>"]
+    P --> C[📦 input_ids]
+    G --> C
+    S --> C
+    C --> Q[🧠 Qwen LoRA<br/>repo/LLM folder]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class T,W input
+    class P,B,G,S,C process
+    class Q result
+```
+
+```yaml
+task: tts
+model_name: unsloth/Spark-TTS-0.5B   # the trainer loads the LLM/ subfolder
+# tts_format: spark                  # auto-detected from "spark-tts"
+# spark_model: /path/to/Spark-TTS-0.5B  # default: the checkpoint the LM came from
+# spark_global_tokens: 32            # default global (speaker) ids per clip
+dataset:
+  - name: your-user/your-voice-dataset
+```
+
+<Note>
+A Spark-TTS checkpoint has two parts. The `LLM/` folder holds the Qwen causal LM, which is what gets fine-tuned. `BiCodec/` and `wav2vec2-...` hold the codec, which stays frozen. Point `model_name` at the top-level repo and the trainer loads `<repo>/LLM` itself. Pointing it at `.../LLM` directly works too.
+</Note>
+
+### OuteTTS 1.0: DAC ids grouped by word
+
+```mermaid
+graph TB
+    T[📝 text] --> N[normalise<br/>NFKC, quotes, dashes]
+    W[🎵 waveform] --> D[DAC encode<br/>75 fps, 2 codebooks]
+    W --> A[Whisper aligner<br/>→ word timings]
+    W --> F[global features<br/>energy / centroid / pitch]
+    N --> P["<|text_start|>text<|text_end|>"]
+    F --> GF["<|global_features_start|>...<|global_features_end|>"]
+    D --> WP["per word:<br/><|word_start|>word<|features|><br/><|t_0.23|><|energy_..|>..<br/><|code|><|c1_N|><|c2_N|>..<br/><|word_end|>"]
+    A --> WP
+    P --> C[📦 input_ids]
+    GF --> C
+    WP --> C
+    C --> L[🧠 Llama LoRA]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class T,W input
+    class N,D,A,F,P,GF,WP,C process
+    class L result
+```
+
+```yaml
+task: tts
+model_name: unsloth/Llama-OuteTTS-1.0-1B
+# tts_format: oute                                   # auto-detected from "outetts"
+# oute_aligner_model: openai/whisper-large-v3-turbo  # default
+# dac_model: /path/to/weights_24khz_1.5kbps_v1.0.pth # default: downloaded from ibm-research/DAC.speech.v1.0
+dataset:
+  - name: your-user/your-voice-dataset
+```
+
+Before encoding, audio is normalised to -18 LUFS when `pyloudnorm` is installed. OuteTTS ignores the speaker column because the voice comes from the clip itself. By default LoRA targets `q_proj` and `v_proj`.
+
+---
+
+## Codec Installs
+
+<Warning>
+XCodec2, Spark-TTS and DAC are **not** installed by `pip install 'praisonai-train[tts]'`, because they pin older torch versions or are not on PyPI. If one is missing, the trainer stops with the exact install line:
+
+**Llasa (XCodec2):**
+```bash
+pip install --no-deps xcodec2==0.1.5 vector_quantize_pytorch==1.17.8 torchtune 'torchao<0.18.0' einx torch_einops_utils
+```
+
+**Spark-TTS (BiCodec):**
+```bash
+git clone https://github.com/SparkAudio/Spark-TTS   # then put it on PYTHONPATH
+pip install omegaconf einx soundfile
+```
+
+**OuteTTS (DAC):**
+```bash
+pip install --no-deps descript-audio-codec descript-audiotools julius && pip install argbind pyloudnorm flatten_dict ffmpy randomname importlib_resources tensorboard einops torchaudio
+```
+</Warning>
+
+---
+
+## Dataset Format
+
+Use one row per clip. Columns are found by alias, or you can name them with `text_column` / `audio_column` / `speaker_column`.
+
+| Role | Accepted column names | Notes |
+|---|---|---|
+| Text | `text`, `sentence`, `transcript`, `transcription`, `normalized_text` | The phrase being spoken. Required. |
+| Audio | `audio`, `speech`, `path`, `audio_path`, `file` | A datasets `Audio` cell, a `{bytes, path}` struct, or a file path. Required. |
+| Speaker | `speaker`, `source`, `speaker_id` | Optional. Orpheus, Llasa and Spark write it as `speaker: text`, CSM uses it as the role, and OuteTTS ignores it. |
+
+`dataset` takes a hub id, a local `.json` / `.jsonl` / `.csv` / `.parquet` file, a `{name, split}` mapping, or a list of mappings (only the first entry is used). Relative audio paths are resolved against `audio_dir`, which defaults to the dataset file's folder. Every clip is converted to mono and resampled to the codec's rate. Clips longer than `max_audio_seconds`, and examples longer than `max_seq_length` tokens, are skipped. The skip count is logged and saved in `eval.json`.
+
+---
+
+## Evaluation: Base vs Tuned
+
+The trainer evaluates the held-out rows (`eval_size`) twice: once with the base model before training, and once with the tuned model after. `eval_loss` is always reported. If you set `eval_asr_model`, the model also speaks some held-out texts, an ASR model transcribes them, and the trainer reports `asr_cer` and `asr_wer`.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Eval as Evaluation
+    participant Model as LM (base, then tuned)
+    participant Codec
+    participant ASR as eval_asr_model
+
+    User->>Eval: eval_asr_model: openai/whisper-large-v3-turbo
+    Eval->>Model: generate audio tokens for a held-out text
+    Model-->>Eval: <|s_...|> tokens
+    Eval->>Codec: decode(ids) → waveform
+    Codec-->>Eval: wav
+    Eval->>ASR: transcribe(wav)
+    ASR-->>Eval: text
+    Eval->>Eval: CER / WER vs the original text
+    Eval-->>User: printed as base → tuned, saved to eval.json
+```
+
+```yaml
+task: tts
+model_name: unsloth/Llasa-1B
+dataset:
+  - name: your-user/your-voice-dataset
+eval_asr_model: openai/whisper-large-v3-turbo
+eval_asr_samples: 8
+```
+
+---
+
+## Configuration Options
+
+**Shared keys:**
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `task` | `str` | — | `tts`, `text-to-speech`, or `speech-synthesis`. |
+| `model_name` (or `model`) | `str` | — | HF id or local folder. Required. |
+| `dataset` | `str` / `dict` / `list` | — | Hub id, local file, or `{name, split}`. Required. |
+| `max_samples` | `int` | — | Cap the number of rows. |
+| `tts_format` | `str` | auto | Force a family: `orpheus`, `csm`, `llasa`, `spark`, `oute`. |
+| `tts_tokens` | `dict` | — | Special-token id overrides (only Orpheus has any). |
+| `tts_codec` | `str` | per family | Force a codec: `snac`, `xcodec2`, `bicodec`, `dac`. |
+| `codec_device` | `str` | `"cpu"` | Device for codec encode/decode. |
+| `text_column` / `audio_column` / `speaker_column` | `str` | auto | Column names (aliases above). |
+| `audio_dir` | `str` | dataset file's folder | Base folder for relative audio paths. |
+| `max_seq_length` | `int` | `2048` | Longer examples are dropped. |
+| `max_audio_seconds` | `float` | `30` | Longer clips are dropped. |
+| `train_on_text` | `bool` | `false` | Also learn the text tokens. |
+| `lora_r` | `int` | `16` | `0` = full fine-tune. |
+| `lora_alpha` | `int` | `16` | LoRA alpha. |
+| `lora_dropout` | `float` | `0.0` | LoRA dropout. |
+| `lora_target_modules` | `list` | per family | Llasa / OuteTTS: `q_proj, v_proj`. Others: all seven Llama projections. |
+| `peft_kwargs` | `dict` | — | Extra LoRA kwargs. |
+| `use_unsloth` | `bool` | auto | Unsloth is used when importable; `false` forces transformers + peft. |
+| `load_in_4bit` | `bool` | `false` | 4-bit loading (Unsloth path). |
+| `model_kwargs` | `dict` | — | Extra kwargs for `from_pretrained`. |
+| `per_device_train_batch_size` | `int` | `1` | Batch size. |
+| `gradient_accumulation_steps` | `int` | `4` | Gradient accumulation. |
+| `num_train_epochs` | `float` | `1` | Epochs. |
+| `max_steps` | `int` | `-1` | Overrides epochs when positive. |
+| `learning_rate` | `float` | `2e-4` | Learning rate. |
+| `warmup_ratio` | `float` | `0.05` | Warmup ratio. |
+| `weight_decay` | `float` | `0.001` | Weight decay. |
+| `lr_scheduler_type` | `str` | `"linear"` | Scheduler. |
+| `logging_steps` | `int` | `10` | Log interval. |
+| `training_kwargs` | `dict` | — | Merged into `TrainingArguments`. |
+| `eval_size` | `float` | `0.1` | Held-out fraction; `0` disables evaluation. |
+| `seed` | `int` | `3407` | Random seed. |
+| `output_dir` | `str` | `"outputs"` | Training output folder. |
+| `final_model_dir` | `str` | `<output_dir>/final` | Where the adapter and `eval.json` are saved. |
+| `eval_asr_model` | `str` | `None` | ASR model id for the speak-and-transcribe eval. |
+| `eval_asr_samples` | `int` | `8` | Held-out texts to speak. |
+| `eval_max_new_tokens` | `int` | `1200` | Audio token budget per spoken text. |
+| `eval_generate_kwargs` | `dict` | — | Extra kwargs for `model.generate` during eval. |
+| `hf_model_name` / `push_to_hub` | `str` / `bool` | — | Push the adapter to the Hub after training. |
+| `hf_private` | `bool` | `true` | Push as a private repo. |
+| `hf_token` | `str` | — | Hub token. |
+
+**Per-family keys:**
+
+| Key | Family | Default | Description |
+|---|---|---|---|
+| `snac_model` | orpheus | `hubertsiuzdak/snac_24khz` | SNAC checkpoint. |
+| `xcodec2_model` | llasa | `HKUST-Audio/xcodec2` | XCodec2 checkpoint. |
+| `spark_model` | spark | the checkpoint the LM came from | Folder holding `BiCodec/` and `wav2vec2-...`. |
+| `spark_global_tokens` | spark | `32` | Global (speaker) ids per clip. |
+| `dac_model` | oute | `ibm-research/DAC.speech.v1.0` → `weights_24khz_1.5kbps_v1.0.pth` | DAC weights path. |
+| `oute_aligner_model` | oute | `openai/whisper-large-v3-turbo` | Whisper model for word timings. |
+
+---
+
+## Common Patterns
+
+<Tabs>
+<Tab title="Local run">
+```yaml
+task: tts
+model_name: unsloth/Llasa-1B
+dataset: your-user/your-voice-dataset
+```
+</Tab>
+<Tab title="Push a private adapter">
+```yaml
+task: tts
+model_name: unsloth/Llama-OuteTTS-1.0-1B
+dataset: your-user/your-voice-dataset
+hf_model_name: your-user/my-oute-voice   # private by default
+```
+</Tab>
+<Tab title="Custom-named checkpoint">
+```yaml
+task: tts
+model_name: ./my-finetuned-tts
+tts_format: spark          # the name doesn't say which family
+dataset: ./clips.jsonl
+```
+</Tab>
+<Tab title="CPU smoke test">
+```yaml
+task: tts
+model_name: unsloth/Llasa-1B
+dataset: ./clips.jsonl
+use_unsloth: false
+max_samples: 8
+max_steps: 1
+```
+</Tab>
+</Tabs>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Pick the family before writing YAML">
+Use the [decision diagram](#pick-a-family). Orpheus and CSM work with only the `[tts]` install. Llasa, Spark-TTS and OuteTTS each need one extra codec install.
+</Accordion>
+<Accordion title="Keep clips short">
+Clips longer than `max_audio_seconds` (30 s by default) are skipped. Split long recordings into sentence-length clips before you train.
+</Accordion>
+<Accordion title="Turn on the ASR eval">
+`eval_loss` alone doesn't tell you whether the speech is understandable. Set `eval_asr_model: openai/whisper-large-v3-turbo` to get `asr_cer` / `asr_wer` for the base and tuned models side by side.
+</Accordion>
+<Accordion title="Move the codec to the GPU on big datasets">
+Codec encoding runs on CPU by default, and on large datasets it takes most of the run time. Set `codec_device: cuda` when a GPU is available.
+</Accordion>
+<Accordion title="Point Spark-TTS at the repo, not LLM/">
+The trainer finds the `LLM/` subfolder and the codec folder on its own, so `model_name: unsloth/Spark-TTS-0.5B` is all you need.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Training Reference" icon="graduation-cap" href="/train">
+    The shared config and CLI for every praisonai-train task.
+  </Card>
+  <Card title="Task: TTS" icon="volume-high" href="/features/praisonai-train-task-tts">
+    Orpheus and CSM quick start with eval.json details.
+  </Card>
+  <Card title="Audio Tools" icon="volume-high" href="/features/audio-tools">
+    Text-to-speech and speech-to-text for agents (inference).
+  </Card>
+  <Card title="Hub Privacy" icon="lock" href="/features/praisonai-train-hub-privacy">
+    Private-by-default Hub uploads.
+  </Card>
+</CardGroup>
