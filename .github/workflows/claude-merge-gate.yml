@@ -2,7 +2,8 @@ name: Claude PR Merge Gate
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    # Avoid the start-of-hour Actions schedule backlog.
+    - cron: '7,37 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -22,8 +23,10 @@ on:
     types: [claude-merge-gate]
 
 concurrency:
-  group: claude-merge-gate-${{ github.repository }}-${{ github.event.inputs.pr_number || github.event.client_payload.pr_number || github.event.workflow_run.head_sha || 'scan' }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+  # Claude issue-comment runs often share main's head SHA across unrelated PRs.
+  # Give upstream runs their own group and deduplicate only the resulting PR dispatch.
+  group: claude-merge-gate-${{ github.repository }}-${{ github.event.inputs.pr_number || github.event.client_payload.pr_number || github.event.workflow_run.id || 'scan' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -36,7 +39,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event != 'issues'
+      ((github.event.workflow_run.name == 'Navigation Consistency' && github.event.workflow_run.event == 'pull_request') ||
+       (github.event.workflow_run.name == 'Claude Assistant' && github.event.workflow_run.event != 'issues'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -73,13 +77,19 @@ jobs:
             const allowed = ['Claude Assistant', 'Navigation Consistency'];
             if (!allowed.includes(wr.name)) return;
             const prNumber = await mergeGate.resolvePrNumberFromWorkflowRun(github, owner, repo, wr);
-            if (!prNumber) return;
+            if (!prNumber) {
+              core.info('No pull request resolved from the completed workflow');
+              return;
+            }
             const fromClaude = wr.name === 'Claude Assistant';
             const check = await mergeGate.evaluatePipelineQuiescent(github, owner, repo, prNumber, core, {
               skipGlobalClaudeRunCheck: fromClaude,
               skipRecentClaudeCooldown: fromClaude,
             });
-            if (!check.ready) return;
+            if (!check.ready) {
+              core.info(`PR #${prNumber} is waiting: ${check.reasons.join(', ')}`);
+              return;
+            }
             await github.rest.repos.createDispatchEvent({
               owner, repo, event_type: 'claude-merge-gate',
               client_payload: { pr_number: prNumber },
