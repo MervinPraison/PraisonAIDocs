@@ -202,6 +202,133 @@ See [Unsloth Surface](/features/praisonai-train-unsloth-surface#expanded-quant-l
 
 ---
 
+## GGUF export route
+
+A GGUF export runs one of two routes, picked automatically or set with `gguf_route:` in `config.yaml`.
+
+```python
+from praisonai_train.train.llm.trainer import TrainModel
+
+trainer = TrainModel.for_export({
+    "final_model_dir": "lora_model",
+    "model_name": "unsloth/Qwen4-35B-A3B",
+    "hf_model_name": "me/my-moe",
+    "quantization_method": "q4_k_m",
+    "gguf_route": "direct",               # skip the BF16 GGUF intermediate
+    "gguf_intermediate": "q8_0",          # type the converter writes before llama-quantize
+    "gguf_merged_dir": "./merged_16bit",  # where the 16-bit merge goes (kept after export)
+})
+model, tokenizer = trainer.load_model()
+trainer.model, trainer.hf_tokenizer = model, tokenizer
+trainer.save_model_gguf()
+```
+
+The same keys in `config.yaml`:
+
+```yaml
+gguf_route: direct
+gguf_intermediate: q8_0
+gguf_merged_dir: ./merged_16bit
+keep_merged: true
+```
+
+| Route | Pipeline | Peak disk (× 16-bit model) | When chosen |
+|---|---|---|---|
+| `unsloth` *(default)* | 16-bit merge → full **BF16 GGUF** → `llama-quantize` | ~2.4× for `q4_k_m` | Default, unless it won't fit and `direct` will. |
+| `direct` | 16-bit merge → `convert_hf_to_gguf.py` (straight to `q8_0`, or the requested type when the converter writes it) → `llama-quantize` | ~1.85× for `q4_k_m`, ~1.5× for `q8_0` | `gguf_route: direct`, **or** unset when unsloth won't fit, direct fits, and llama.cpp is found. |
+
+```mermaid
+graph TB
+    Start[GGUF export] --> Est[Estimate 16-bit model size]
+    Est --> Req{gguf_route set?}
+    Req -->|unsloth| U{unsloth fits?}
+    U -->|yes| RunU[Run unsloth route]
+    U -->|no| FailU[Refuse with direct hint]
+    Req -->|direct| D{llama.cpp found and direct fits?}
+    D -->|yes| RunD[Run direct route]
+    D -->|no| FailD[Refuse with LLAMA_CPP_DIR hint]
+    Req -->|unset| Auto{unsloth fits?}
+    Auto -->|yes| RunU
+    Auto -->|no, direct fits and llama.cpp found| Switch[NOTE: switching to direct]
+    Switch --> RunD
+    Auto -->|no, neither fits| Fail[Refuse with full plan]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+    class Start,Est config
+    class Req,U,D,Auto decision
+    class RunU,RunD,Switch ok
+    class FailU,FailD,Fail bad
+```
+
+The direct route needs a llama.cpp checkout with a build:
+
+| Variable | Purpose | When to set |
+|---|---|---|
+| `LLAMA_CPP_DIR` | llama.cpp checkout with `convert_hf_to_gguf.py` and `build/bin/llama-quantize`. Fallbacks searched after it: `./llama.cpp`, `~/llama.cpp`, `~/.unsloth/llama.cpp`. | `gguf_route: direct` on a machine without llama.cpp in those places. |
+| `LLAMA_CPP_CONVERT` | Explicit path to `convert_hf_to_gguf.py`. Wins over `LLAMA_CPP_DIR`. | The script lives outside a llama.cpp checkout. |
+| `LLAMA_CPP_BIN` | Path to `llama-quantize` (or the directory holding it). Checked before PATH and the checkout. | Pre-built llama.cpp binaries not on PATH. |
+
+### Disk preflight
+
+Before writing anything, `save_model_gguf` / `push_model_gguf` estimate the peak disk the export writes and compare it with the free space on the target volume.
+
+The 16-bit model size comes from the first source that answers:
+
+1. `model_size_gb:` in `config.yaml`.
+2. The loaded model's parameters (4-bit weights counted at full 16-bit size).
+3. The safetensors index (`metadata.total_size`) or `*.safetensors` file sizes in `final_model_dir` / `model_name`. Folders with a `quantization_config` are skipped.
+
+Approximate GGUF size per quant, relative to the 16-bit weights: `f32` 2.0, `f16`/`bf16` 1.0, `q8_0` 0.54, `q6_k` 0.42, `q5_k_m` 0.36, `q4_k_m` 0.31, `q4_0` 0.29, `q3_k_m` 0.25, `q2_k` 0.20, `iq4_xs` 0.27, `iq2_xxs` 0.14. The unsloth route's BF16 GGUF is ~1.07×.
+
+- **unsloth route:** 16-bit merge (1×) + BF16 GGUF (1.07×) + quant GGUF.
+- **direct route:** 16-bit merge (1×) + quant GGUF, plus the intermediate GGUF when the converter can't write the quant itself (anything other than `f32`, `f16`, `bf16`, `q8_0`).
+
+When unsloth won't fit but direct will, the trainer switches and says so:
+
+```text
+NOTE: unsloth's GGUF export will not fit (unsloth route needs 83.3 GB (16-bit merge 35.0 GB, BF16 GGUF (intermediate) 37.4 GB, q4_k_m GGUF 10.8 GB); 70.0 GB free on '/workspace/lora_model'); using the direct llama.cpp route instead (direct route needs 64.7 GB (16-bit merge 35.0 GB, q8_0 GGUF (intermediate) 18.9 GB, q4_k_m GGUF 10.8 GB)).
+```
+
+With `gguf_route: unsloth` set explicitly, the same case is refused:
+
+```text
+Not enough disk for the GGUF export: unsloth route needs 83.3 GB (16-bit merge 35.0 GB, BF16 GGUF (intermediate) 37.4 GB, q4_k_m GGUF 10.8 GB); 70.0 GB free on '/workspace/lora_model'. The direct route fits: set gguf_route: direct (direct route needs 64.7 GB (16-bit merge 35.0 GB, q8_0 GGUF (intermediate) 18.9 GB, q4_k_m GGUF 10.8 GB)). Free space or export to a bigger volume.
+```
+
+When the size can't be read, the check is skipped with `NOTE: model size unknown; skipping the GGUF disk check (set model_size_gb: <GB> to enable it).`
+
+### Memory preflight
+
+Before the 16-bit merge, the trainer checks the merge fits in RAM so a container isn't OOM-killed mid-export.
+
+Headroom is read from cgroup v2 (`memory.max` / `memory.current`), then cgroup v1, then the host (`psutil`, or `sysconf`). `/dev/shm` use is reported, and on the host path subtracted from what's available. Other GPU processes found by `nvidia-smi` are listed as a warning — an export running beside training shares host RAM with it.
+
+| Condition | Behaviour |
+|---|---|
+| Merge needs more than available | Refuse (message below) |
+| Merge needs over 80% of available | `WARNING: the 16-bit merge needs ~X GB, close to the memory left (...)` |
+| Fits, or headroom unknown | Proceed |
+
+```text
+Not enough memory for the 16-bit merge: needs ~35.0 GB of host RAM; cgroup v2: limit 64.0 GB, used 40.0 GB, available 24.0 GB. /dev/shm holds 6.0 GB (counted in the container's memory). Stop other jobs (or clear /dev/shm), raise the memory limit, or set export_check_memory: false to try anyway.
+```
+
+### GGUF export keys
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `gguf_route` | `str` | *unset* | `unsloth` or `direct`. Unset = unsloth, switching to direct only when unsloth won't fit and direct will. |
+| `gguf_intermediate` | `str` | `"q8_0"` | Direct route: type the converter writes before `llama-quantize`. One of `f32`, `f16`, `bf16`, `q8_0`. |
+| `gguf_merged_dir` | `str` | *unset* | Direct route: folder for the 16-bit merge (default `<target>/merged_16bit`). Setting it also keeps the merge. |
+| `keep_merged` | `bool` | `false` | Keep the merged 16-bit folder after a direct-route export. |
+| `model_size_gb` | `float` | *unset* | 16-bit model size in GB, for when it can't be measured. |
+| `export_check_memory` | `bool` | `true` | Set `false` to skip the memory preflight (e.g. an unusual cgroup layout mismeasures). |
+
+---
+
 ## Failure modes → clean errors
 
 Every known failure prints a single actionable message instead of a raw traceback.
@@ -214,6 +341,10 @@ Every known failure prints a single actionable message instead of a raw tracebac
 | `Not enough disk for the Ollama model: X GB free on '...', need ~Y GB` | `$OLLAMA_MODELS` volume too small | `export OLLAMA_MODELS=/big/disk/ollama-models` |
 | `ollama serve did not become ready in 15 seconds. ollama serve output: ...` | Daemon failed to start (port busy, bad `OLLAMA_HOST`) | Inspect the stderr shown in the message |
 | `quantization_method 'q4km' is not valid. Choose one of: ...` | Typo in `--quant` | Pick a value from the list above |
+| `Not enough disk for the GGUF export: ...` | The export's peak disk exceeds free space on the target volume | Free space, export to a bigger volume, or use the route the message suggests — see [GGUF export route](#gguf-export-route) |
+| `Not enough memory for the 16-bit merge: ...` | The merge won't fit in the container's RAM | Stop other jobs, clear `/dev/shm`, or raise the memory limit — see [Memory preflight](#memory-preflight) |
+| `gguf_route: direct needs llama.cpp's convert_hf_to_gguf.py and llama-quantize...` | `gguf_route: direct` set but llama.cpp isn't found | `export LLAMA_CPP_DIR=/path/to/llama.cpp` (with a build), or drop the key to let the trainer pick |
+| `` NOTE: `ollama` is not on PATH... `` | No `ollama` binary — the GGUF and Modelfile were still written | Run the printed `ollama create` on a machine with Ollama — see [Export when Ollama is not installed](#export-when-ollama-is-not-installed) |
 
 <Note>
 The readiness probe honours `OLLAMA_HOST` and confirms `GET /api/version` — a healthy remote or non-default daemon is used instead of being ignored.
@@ -243,6 +374,36 @@ praisonai-train export ollama --model-dir lora_model --ollama my-model --no-push
 | `ollama_push` | bool | `true` | When `false`, stop after `ollama create` and keep the model local (no upload to ollama.com). Honoured by the LLM and vision trainers, including `ollama_save: true` during training. |
 
 Precedence: `--push` / `--no-push` on the CLI > `ollama_push` in `config.yaml` > default (push).
+
+---
+
+## Export when Ollama is not installed
+
+An Ollama export on a machine without the `ollama` binary no longer fails — it writes the GGUF and a ready Modelfile, then prints the commands to finish on another machine.
+
+```bash
+praisonai-train export ollama --model-dir lora_model --ollama my-finetune
+```
+
+```text
+NOTE: `ollama` is not on PATH, so the model was not loaded into Ollama.
+Modelfile written to /workspace/lora_model/gguf/Modelfile. On a machine with Ollama run:
+  ollama create my-finetune:latest -f /workspace/lora_model/gguf/Modelfile
+```
+
+The `.gguf` is built with the [GGUF export route](#gguf-export-route) and goes to `gguf_dir` if set, else `<model-dir>/gguf`. The Modelfile sits beside it with `FROM ./<file>.gguf`, so copy the folder and run the printed `ollama create`. When the GGUF is also pushed to the Hub (`huggingface_save_gguf: true` with a `user/repo` `hf_model_name`), the NOTE adds `Or pull the pushed GGUF straight from Hugging Face:` followed by `ollama run hf.co/<repo>`.
+
+```mermaid
+sequenceDiagram
+    participant Train as Training box (no ollama)
+    participant Hub as Hugging Face
+    participant Serve as Serve box (ollama installed)
+
+    Train->>Train: Write .gguf and Modelfile beside it
+    Train-->>Train: NOTE with the ollama create command
+    Train->>Hub: Push GGUF (when huggingface_save_gguf is on)
+    Serve->>Hub: ollama run hf.co/me/my-finetune
+```
 
 ---
 
