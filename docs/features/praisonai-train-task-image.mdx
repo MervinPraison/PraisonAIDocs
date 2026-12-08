@@ -7,6 +7,8 @@ icon: "palette"
 
 `task: image` trains a LoRA for a text-to-image diffusion model, so it draws your product, your style or your character from a short prompt.
 
+A rerun of the same config resumes where it stopped — finished sections (base eval, train, tuned eval, save, report) are skipped.
+
 ```mermaid
 graph LR
     subgraph "task: image"
@@ -85,6 +87,52 @@ graph TB
 - Training runs for `max_steps` steps (default `500`); epochs are not used.
 - The LoRA goes on the attention layers (`to_q`, `to_k`, `to_v`, `to_out.0`) by default and trains in fp32.
 - The LoRA is saved in the pipeline's own format, so `pipe.load_lora_weights("outputs/final")` reads it.
+
+---
+
+## Resume & Checkpoints
+
+The trainer writes a checkpoint every `save_steps` steps (default `200`) and at the final step, so a rerun of the same config picks up from the last one.
+
+```mermaid
+sequenceDiagram
+    participant Run as Rerun
+    participant TL as timeline.json
+    participant CK as checkpoints/<fingerprint>/
+    participant Train as Train loop
+
+    Run->>TL: open the timeline for this config
+    TL-->>Run: finished sections
+    Run->>Run: skip base_eval (done)
+    Run->>CK: last checkpoint
+    CK-->>Run: checkpoint-N/state.pt
+    Run->>Train: restore weights, optimiser, RNG, data order
+    Train->>Train: continue at step N+1
+    Train->>CK: checkpoint every save_steps
+    Train-->>Run: done at max_steps
+    Run->>TL: record tuned_eval, save, report
+```
+
+No flag is needed. When a checkpoint is found the run prints `Resuming training from <path>`.
+
+| What | Where |
+|------|-------|
+| Section status | `<output_dir>/timeline.json` |
+| Checkpoints | `<output_dir>/checkpoints/<fingerprint>/checkpoint-N/state.pt` |
+
+Each `state.pt` holds the LoRA weights, the AdamW optimiser state, the fp16 `GradScaler`, the torch `Generator` and Python `random` states, the rest of the shuffled data order, and the last finished step. It is written to a `.tmp` folder and renamed, so a crash mid-save never leaves a half-written checkpoint.
+
+The fingerprint is a hash of the config. Logging, saving, hub and `resume` keys are left out of it, so changing `save_steps` or `hf_model_name` keeps the same run; changing `learning_rate`, `max_steps`, `seed` or the data starts a fresh one. `resume: false` also forces a fresh run.
+
+With `hf_model_name` set, the push to the Hub is a section too: the LoRA folder is uploaded once per repo, so a rerun does not upload it again.
+
+<Note>
+Each checkpoint holds the LoRA and its optimiser state. Keep `save_total_limit` (default `2`) low to save disk.
+</Note>
+
+<Tip>
+List the saved checkpoints with [`praisonai-train checkpoints`](/features/praisonai-train-checkpoints). Point it at the fingerprint folder: `praisonai-train checkpoints -d outputs/checkpoints/<fingerprint>`.
+</Tip>
 
 ---
 
@@ -197,6 +245,9 @@ print(report["base"], report["tuned"])
 | `eval_guidance_scale` | the pipeline's own | Guidance scale for samples |
 | `eval_clip_model` | not set (off) | CLIP model id for the CLIP score |
 | `logging_steps` | `10` | Print the loss every N steps |
+| `save_steps` | `200` | Write a checkpoint every N steps (and at the final step) so a rerun can resume |
+| `save_total_limit` | `2` | Keep only the newest N checkpoints under `checkpoints/<fingerprint>/` |
+| `resume` | `true` | `false` ignores the earlier run and starts afresh |
 | `model_kwargs` | `{}` | Extra arguments for `DiffusionPipeline.from_pretrained` |
 | `output_dir` | `outputs` | Working folder |
 | `final_model_dir` | `<output_dir>/final` | Where the LoRA, sample grids and `eval.json` go |
@@ -250,6 +301,30 @@ pipe("a photo of sks mug on the moon").images[0].save("out.png")
 
 ---
 
+## Common Patterns
+
+**Resume a long run after a crash.** Run the same command again; training picks up at the last checkpoint.
+
+```bash
+praisonai-train llm --config config.yaml
+# stopped at step 320
+praisonai-train llm --config config.yaml
+# Resuming training from outputs/checkpoints/<fingerprint>/checkpoint-200
+```
+
+**Checkpoint more often on very long runs.** Lower `save_steps` and keep more checkpoints.
+
+```yaml
+task: image
+model_name: stable-diffusion-v1-5/stable-diffusion-v1-5
+dataset: images.jsonl
+max_steps: 5000
+save_steps: 100
+save_total_limit: 5
+```
+
+---
+
 ## Best Practices
 
 <AccordionGroup>
@@ -263,6 +338,10 @@ Captions like "a photo of sks mug" bind the new look to a word the model does no
 
 <Accordion title="Save memory on SDXL">
 Use `mixed_precision: bf16` (or `fp16`) and `gradient_checkpointing: true`; keep `cache_latents: true`.
+</Accordion>
+
+<Accordion title="Change a key, get a fresh checkpoint tree">
+Checkpoints live under `checkpoints/<fingerprint>/`, and the fingerprint hashes the config (logging, saving, hub and `resume` keys are left out). Change `learning_rate` or `max_steps` and a new tree is started; the old one stays on disk until you remove it.
 </Accordion>
 </AccordionGroup>
 
@@ -282,5 +361,8 @@ Install and CLI overview
 </Card>
 <Card title="Remote Training" icon="server" href="/features/praisonai-train-remote">
 Train on a GPU box over SSH
+</Card>
+<Card title="Checkpoints CLI" icon="list-check" href="/features/praisonai-train-checkpoints">
+List every checkpoint-N a run saved, newest first
 </Card>
 </CardGroup>
