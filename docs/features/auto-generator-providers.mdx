@@ -256,7 +256,7 @@ The OpenAI fallback runs through the core-owned `praisonaiagents.llm.openai_clie
 | Step | What happens |
 |------|-------------|
 | **1. LiteLLM attempt** | Calls `litellm.completion(model=..., response_format=PydanticModel)` |
-| **1a. Transient-error retry** | HTTP 408/429/5xx, timeouts, and connection errors on the LiteLLM leg are retried up to 2× with 1s → 2s exponential backoff, capped at 30s. `Retry-After` is honoured. Terminal errors (auth, bad request, schema) fail fast. |
+| **1a. Transient-error retry** | Classification is delegated to the core SDK's [`classify_error`](/features/llm-error-classification). Rate-limit and transient errors — plus any 5xx HTTP status core doesn't explicitly list — are retried up to 2× with 1s → 2s exponential backoff, capped at 30s. `Retry-After` is honoured (also capped at 30s). Terminal errors (auth, bad request, schema, context limit) fail fast. |
 | **2. Runtime fallback** | If LiteLLM still raises (terminal error, or retries exhausted), logs a warning and continues |
 | **3. OpenAI fallback** | Delegates to the core-owned `OpenAIClient.parse_structured_output(...)`, which calls `beta.chat.completions.parse` under the hood. Inherits `OPENAI_MAX_RETRIES` and `OPENAI_TIMEOUT` automatically. |
 | **3a. Both providers fail** | `OpenAIError` is raised with `__cause__ = LiteLLMError`. The traceback shows both provider failures via Python's `raise ... from` chaining, so users can debug the LiteLLM cause without inspecting log files. |
@@ -277,7 +277,7 @@ A transient rate limit or server error no longer breaks `praisonai --auto` — t
 graph TB
     Call["⚡ LiteLLM call"] -->|Success| Done["✅ agents.yaml"]
     Call -->|Error| Kind{"Transient?"}
-    Kind -->|"No (auth, bad request, schema)"| Fail["⚠️ Fail fast → OpenAI fallback"]
+    Kind -->|"No (auth, bad request, schema, context)"| Fail["⚠️ Fail fast → OpenAI fallback"]
     Kind -->|Yes| Left{"Retries left?"}
     Left -->|Yes| Wait["⏱️ Wait 1s, then 2s\n(max 30s)"]
     Wait --> Call
@@ -297,11 +297,11 @@ graph TB
 | Setting | Value |
 |---------|-------|
 | **Retries** | 2 (3 attempts in total) |
-| **Backoff** | 1s, then 2s |
-| **Max delay** | 30s |
-| **Transient errors** | HTTP `408`, `429`, any `5xx`; `TimeoutError`; `ConnectionError`; any exception whose class name contains `Timeout` or `Connection` |
-| **Terminal errors** | Authentication (`401`), bad request (`400`), schema / validation — fail on the first attempt |
-| **`Retry-After`** | Honoured when the provider sends it, as delta-seconds (`"5"`) or an HTTP-date (`"Wed, 15 Oct 2026 09:00:00 GMT"`) |
+| **Backoff** | 1s, then 2s (exponential) |
+| **Max delay** | 30s — caps both the exponential backoff and any `Retry-After` hint |
+| **Transient errors** | Decided by the core SDK's [`classify_error`](/features/llm-error-classification): HTTP `408`, `429`, `500`, `502`, `503`, `504`, `529`; transient exception classes such as `TimeoutError`, `ConnectionError`, `RateLimitError`, `APIConnectionError`, `APITimeoutError`, `OverloadedError`, `ServiceUnavailableError`; and messages matching a rate-limit or transient pattern. The wrapper also retries any other `5xx` (e.g. gateway errors `520`, `522`). |
+| **Terminal errors** | HTTP `400` (bad request), `401` / `403` (auth), `404` (not found), `413` (context limit — this leg cannot compact), `422` (validation), schema errors — fail on the first attempt so the OpenAI fallback runs immediately |
+| **`Retry-After`** | Honoured when the provider sends it, as delta-seconds (`"5"`) or an HTTP-date (`"Wed, 15 Oct 2026 09:00:00 GMT"`). Capped at 30s; an HTTP-date in the past falls back to normal exponential backoff |
 
 Each retry logs a warning:
 
