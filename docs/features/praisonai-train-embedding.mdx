@@ -1,0 +1,328 @@
+---
+title: "Embedding Fine-Tuning"
+sidebarTitle: "Train Embeddings"
+description: "Fine-tune a sentence-embedding model for retrieval / RAG with one task: embedding config"
+icon: "vector-square"
+---
+
+Fine-tune the embedding model your agent's `knowledge` and `memory` use to search, so it finds the right passages for the questions your users ask. You only need to add `task: embedding` to `config.yaml`.
+
+```mermaid
+graph LR
+    subgraph "Embedding Fine-Tuning"
+        C[⚙️ config.yaml<br/>task: embedding] --> T[🧠 EmbeddingTrainer]
+        T --> E[📊 Retrieval eval<br/>base vs tuned]
+        E --> O[✅ Tuned model + eval.json]
+    end
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class C config
+    class T,E process
+    class O result
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Install">
+```bash
+pip install "praisonai-train[embedding]"
+```
+
+This installs `sentence-transformers>=5.0.0`, `datasets>=3.4.1` and `peft>=0.18.0`.
+</Step>
+
+<Step title="Write your pairs and config">
+Each row pairs a question with the passage that answers it.
+
+```json pairs.jsonl
+{"query": "How do I reset my password?", "pos": "Open Settings → Account → Reset password and follow the email link."}
+{"query": "What is the refund window?", "pos": "Refunds are accepted within 30 days of purchase."}
+{"query": "Do you ship internationally?", "pos": "We ship to over 40 countries; rates are shown at checkout."}
+```
+
+```yaml config.yaml
+task: embedding
+model_name: BAAI/bge-small-en-v1.5
+dataset: pairs.jsonl
+```
+
+To use a dataset from the Hugging Face Hub, put its id in `dataset`, for example `dataset: sentence-transformers/natural-questions`.
+</Step>
+
+<Step title="Train">
+```bash
+python -m praisonai_train.train.embedding.trainer train --config config.yaml
+```
+
+Running `praisonai-train llm` with this same config also sends the run here, because the launcher picks the trainer from `task`.
+</Step>
+
+<Step title="Read the eval report">
+When training finishes, the trainer prints how the base model and the tuned model scored on the held-out pairs:
+
+```text
+eval_cosine_mrr@10: 0.6120 -> 0.7840
+eval_cosine_ndcg@10: 0.6530 -> 0.8110
+eval_cosine_recall@10: 0.8200 -> 0.9300
+```
+
+It saves the full report to `outputs/final/eval.json`.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+The trainer finds your anchor and positive columns, trains with in-batch negatives, and runs the same retrieval test on the model before and after training.
+
+```mermaid
+graph LR
+    D[📋 Dataset] --> R[🔍 Column resolver]
+    R --> L[⚖️ MultipleNegativesRankingLoss<br/>+ optional Matryoshka]
+    L --> T[🧠 SentenceTransformerTrainer<br/>NO_DUPLICATES sampler]
+    T --> E[📊 IR evaluator<br/>base vs tuned]
+    E --> S[✅ save_pretrained + eval.json]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class D input
+    class R,L,T,E process
+    class S output
+```
+
+| Term | Meaning |
+|---|---|
+| **anchor** | The query or question. Required. |
+| **positive** | The passage that answers the anchor. Required. |
+| **negative** | A passage that looks related but is wrong (a "hard negative"). Optional. |
+| **NDCG@10** | Whether the correct passage ranks near the top of the first 10 results. |
+| **MRR@10** | How close the first correct passage is to rank 1. |
+| **Recall@10** | Whether the correct passage appears in the first 10 results at all. |
+
+For each anchor, the trainer treats the other positives in the same batch as wrong answers. The `NO_DUPLICATES` batch sampler keeps repeated texts out of the same batch, so a passage is never marked wrong for a query it actually answers.
+
+---
+
+## Dataset Shapes
+
+`dataset` accepts a Hugging Face Hub id or a local `.json`, `.jsonl`, `.csv` or `.parquet` file. It also accepts `{name: ..., split: ...}`, either on its own or as the first item of a list.
+
+The trainer detects columns by name, and the first matching name wins:
+
+| Role | Accepted column names (first match wins) |
+|---|---|
+| `anchor` | `anchor`, `query`, `question`, `sentence1`, `text1` |
+| `positive` | `positive`, `pos`, `answer`, `document`, `passage`, `sentence2`, `text2` |
+| `negative` | `negative`, `neg`, `hard_negative` |
+
+Pairs:
+
+```json
+{"query": "What is the refund window?", "pos": "Refunds are accepted within 30 days of purchase."}
+```
+
+Triplets with a hard negative:
+
+```json
+{"query": "What is the refund window?", "pos": "Refunds are accepted within 30 days of purchase.", "neg": "Exchanges are accepted within 60 days."}
+```
+
+If your columns use other names, set them explicitly:
+
+```yaml
+task: embedding
+model_name: BAAI/bge-small-en-v1.5
+dataset: tickets.csv
+anchor_column: customer_message
+positive_column: kb_article
+```
+
+---
+
+## Configuration Options
+
+Use this diagram to pick the setting for what you want to do:
+
+```mermaid
+graph TB
+    G{🎯 What do you need?}
+    G -->|Big base model| LR[lora_r]
+    G -->|Shorter vectors| M[matryoshka_dims]
+    G -->|Odd column names| C[anchor_column / positive_column]
+    G -->|Share the model| H[hf_model_name]
+    G -->|Faster eval-free run| E[eval_size: 0]
+
+    classDef goal fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef knob fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class G goal
+    class LR,M,C,H,E knob
+```
+
+### Model & data
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `task` | `str` | — | Set to `embedding`, `embeddings` or `sentence-embedding`. |
+| `model_name` | `str` | — | Embedding model id or local folder. Required. `model` also works as a legacy alias. |
+| `dataset` | `str \| dict \| list` | — | Hub id, local file, or `{name, split}`. Required. |
+| `max_seq_length` | `int` | `512` | Truncation length. |
+| `pooling_mode` | `str` | `"mean"` | Pooling used when loading the model through unsloth. |
+| `max_samples` | `int` | — | Use at most this many rows. |
+| `anchor_column` / `positive_column` / `negative_column` | `str` | — | Explicit column names, which override auto-detection. |
+| `model_kwargs` | `dict` | — | Extra kwargs passed to the model loader. |
+| `use_unsloth` | `bool` | auto | Set `false` to use plain sentence-transformers. |
+
+### Training
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `per_device_train_batch_size` | `int` | `32` | Batch size per device. Larger batches give more in-batch negatives. |
+| `num_train_epochs` | `float` | `1` | Number of epochs. |
+| `max_steps` | `int` | `-1` | Step cap. When set, it takes priority over epochs. |
+| `learning_rate` | `float` | `2e-5` | Learning rate. |
+| `warmup_ratio` | `float` | `0.1` | Warmup fraction. |
+| `seed` | `int` | `3407` | Seed for training and the eval split. |
+| `logging_steps` | `int` | `10` | How often to print the loss. |
+| `training_kwargs` | `dict` | — | Extra kwargs passed to `SentenceTransformerTrainingArguments`. |
+| `output_dir` | `str` | `"outputs"` | Root folder for logs and output. |
+| `final_model_dir` | `str` | `<output_dir>/final` | Folder for the tuned model and `eval.json`. |
+
+### Evaluation
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `eval_size` | `float` | `0.1` | Fraction held out for the retrieval eval. Set it to `0` to skip evaluation. |
+
+### LoRA
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `lora_r` | `int` | — | Setting it turns LoRA on. |
+| `lora_alpha` | `int` | `lora_r` | LoRA alpha. |
+| `lora_dropout` | `float` | `0.0` | LoRA dropout. |
+| `lora_target_modules` | `list[str]` | auto-detected | Overrides the Linear layers found automatically. |
+| `peft_kwargs` | `dict` | — | Extra kwargs merged into the LoRA config. |
+
+### Matryoshka
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `matryoshka_dims` | `int \| list[int]` | — | Turns on `MatryoshkaLoss`. Each dim must be between 1 and the model's dimension. |
+
+### Hub
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `hf_model_name` | `str` | — | Hub repo to push the tuned model to. |
+| `push_to_hub` / `hub_model_id` | `bool` / `str` | — | Another way to push: set `push_to_hub: true` together with `hub_model_id`. |
+| `hf_private` | `bool` | `true` | Pushes are private by default. |
+| `hf_token` | `str` | — | Hub token. |
+
+---
+
+### LoRA
+
+Set `lora_r` to train small adapters instead of every weight in the model:
+
+```yaml
+task: embedding
+model_name: Qwen/Qwen3-Embedding-0.6B
+dataset: pairs.jsonl
+lora_r: 16
+```
+
+The trainer reads the target layers from the model itself, using every Linear layer except output heads (`lm_head`, `score`, `classifier`). That means Qwen3-Embedding, Gemma, BGE and MiniLM all work without you naming layers. To choose the layers yourself, set `lora_target_modules`.
+
+### Matryoshka
+
+Matryoshka training makes shorter prefixes of each vector work on their own, so you can store or search with fewer dimensions:
+
+```yaml
+task: embedding
+model_name: BAAI/bge-base-en-v1.5
+dataset: pairs.jsonl
+matryoshka_dims: [768, 512, 256, 64]
+```
+
+The trainer sorts the list from largest to smallest and removes duplicates. It always adds the model's full dimension, even if you leave it out. A dim of `0` or one larger than the model's dimension raises an error.
+
+### Unsloth acceleration
+
+If unsloth is installed, the trainer uses `FastSentenceTransformer` automatically. To turn it off, set `use_unsloth: false`. For the full GPU stack, see [PraisonAI Train Package](/features/praisonai-train-package).
+
+---
+
+## Pushing to the Hub
+
+Add a repo name to upload the tuned model when training finishes:
+
+```yaml
+task: embedding
+model_name: BAAI/bge-small-en-v1.5
+dataset: pairs.jsonl
+hf_model_name: me/support-embeddings
+hf_token: hf_xxx   # or log in with huggingface-cli
+```
+
+<Warning>
+**Pushes are private by default** (`hf_private: true`), the same as the LLM trainer ([PR #4357](https://github.com/MervinPraison/PraisonAI/pull/4357)). To publish publicly, add `hf_private: false`.
+</Warning>
+
+---
+
+## What You Get
+
+Training writes these files to `output_dir/final/` (or `final_model_dir`):
+
+- **The tuned sentence-transformer**, which you can load with `SentenceTransformer("outputs/final")`.
+- **`eval.json`**, which lists the model, the train and eval row counts, and every base and tuned retrieval metric.
+- **Printed `base -> tuned` lines** for NDCG@10, MRR@10 and Recall@10.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Start from a strong base">
+Start from a good retrieval model such as BGE or Qwen3-Embedding and fine-tune it on your own pairs. A few thousand good pairs usually help more than a large, noisy set.
+</Accordion>
+
+<Accordion title="Keep the NO_DUPLICATES benefit">
+You don't need to remove repeated passages yourself. The batch sampler already keeps duplicates out of the same batch, and the evaluator counts identical passages as one document.
+</Accordion>
+
+<Accordion title="Use Matryoshka for variable-size vectors">
+To store vectors at 768 dims but search at 256, train with `matryoshka_dims` so the shorter prefix still ranks well.
+</Accordion>
+
+<Accordion title="Judge by NDCG@10, not training loss">
+Training loss always goes down. The `base -> tuned` NDCG@10 line shows whether retrieval actually got better.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="PraisonAI Train Package" icon="box" href="/features/praisonai-train-package">
+The standalone training package and its extras
+</Card>
+<Card title="Embedding Providers" icon="vector-square" href="/embeddings/index">
+Use embeddings at inference time
+</Card>
+<Card title="Vision Fine-Tuning" icon="image" href="/features/praisonai-train-vision">
+Sibling trainer for vision-language models
+</Card>
+<Card title="Hub Privacy" icon="lock" href="/features/praisonai-train-hub-privacy">
+Why pushes are private by default
+</Card>
+</CardGroup>
