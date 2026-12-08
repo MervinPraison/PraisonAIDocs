@@ -91,6 +91,56 @@ sequenceDiagram
     LLM-->>User: Response within window
 ```
 
+## Side-effecting tools and overflow safety
+
+On the native OpenAI tool path, a mid-turn context overflow surfaces as an `LLMError` once any tool has run — the turn is never replayed, so a side-effecting tool cannot fire twice.
+
+```python
+from praisonaiagents import Agent
+
+def charge_card(order_id: int) -> str:
+    """Charge the customer's card for an order."""
+    return f"charged order {order_id}"
+
+agent = Agent(
+    name="billing",
+    instructions="Charge orders 100-103 one at a time.",
+    tools=[charge_card],
+    context=True,  # a ContextManager does not make a replay safe
+)
+
+result = agent.start("Charge the four orders")
+# If the window overflows after charge_card ran, result is None and
+# agent._last_error is an LLMError (error_category "context_overflow").
+# charge_card is never called twice for the same order.
+```
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Tool as charge_card
+    participant LLM
+
+    Agent->>LLM: Turn starts (messages fit)
+    LLM->>Agent: tool_call charge_card(100)
+    Agent->>Tool: Run
+    Tool-->>Agent: charged 100
+    Agent->>LLM: Continue turn (context grows)
+    LLM--xAgent: 400 context_length_exceeded
+    Note over Agent: A tool already ran, so no whole-turn replay
+    Agent-->>Agent: Surface LLMError(context_overflow)
+```
+
+| Situation when the overflow hits | What happens |
+|---|---|
+| No tool has run yet this turn (or no tools) | Compress messages and retry once |
+| At least one tool has run this turn | Restart refused, `LLMError` surfaced |
+| LiteLLM path (non-OpenAI providers) | Recovers inside the request loop, unchanged |
+
+<Note>
+The native OpenAI loop has no mid-loop compaction yet, so a very long tool turn ends with the error rather than recovering. To resume work across failures without re-running tools, use [Durable Tool Runs](/features/durable-tool-runs).
+</Note>
+
 ## Local models — window comes from the server
 
 Since [PR #4924](https://github.com/MervinPraison/PraisonAI/pull/4924), when PraisonAI has already probed a locally-served model it uses **the window the server reported**, not the litellm default.
