@@ -1,15 +1,15 @@
 ---
 title: "Multi-GPU Training"
 sidebarTitle: "Multi-GPU"
-description: "Fine-tune across multiple GPUs on one machine with torchrun and DDP"
+description: "Fine-tune across multiple GPUs on one machine with num_gpus, fsdp2 or torchrun"
 icon: "microchip"
 ---
 
-Launch a fine-tune across every GPU on the box with one `torchrun` command — the trainer detects the distributed launch and handles DDP for you.
+Set `num_gpus: 2` in `config.yaml` and run the usual command — praisonai-train starts one process per GPU and handles DDP for you.
 
 ```mermaid
 graph LR
-    Launch[🚀 torchrun<br/>--nproc_per_node=2] --> G0[⚙️ GPU 0<br/>rank 0]
+    Launch[🚀 num_gpus: 2<br/>praisonai-train llm] --> G0[⚙️ GPU 0<br/>rank 0]
     Launch --> G1[⚙️ GPU 1<br/>rank 1]
     G0 --> Disk[💾 Shared checkpoint dir]
     G1 --> Disk
@@ -27,7 +27,7 @@ graph LR
 ```
 
 <Info>
-Multi-GPU is a launch mode, not a config flag. Run the trainer under `torchrun` and it loads the full model per rank, routes Unsloth through its DDP-safe checkpointing path, and lets only rank 0 save and publish.
+From **praisonai-train 0.2.15**, `num_gpus` and `fsdp2` are config keys: `praisonai-train llm` launches `python -m torch.distributed.run --standalone --nproc-per-node=N` for you. Each rank loads the full model, Unsloth uses its DDP-safe checkpointing path, and only rank 0 publishes. Launching `torchrun` yourself still works (see [Manual torchrun launch](#manual-torchrun-launch)).
 </Info>
 
 ## Quick Start
@@ -42,18 +42,9 @@ praisonai-train llm -c config.yaml
 ```
 
 </Step>
-<Step title="Two GPUs">
+<Step title="Two GPUs with num_gpus">
 
-Launch the same config under `torchrun`. `--nproc_per_node` is the number of GPUs.
-
-```bash
-torchrun --nproc_per_node=2 -m praisonai_train.train.llm.trainer train --config config.yaml
-```
-
-</Step>
-<Step title="Two GPUs + checkpointing + resume">
-
-Add checkpoint keys to `config.yaml` so an interrupted run picks up where it left off.
+Add `num_gpus: 2` and run the same command. Each GPU gets a full copy of the model (DDP).
 
 ```yaml
 # config.yaml
@@ -61,7 +52,33 @@ model_name: "unsloth/gemma-2-2b-it-bnb-4bit"
 max_seq_length: 2048
 dataset:
   - name: "yahma/alpaca-cleaned"
+num_gpus: 2
+```
 
+```bash
+praisonai-train llm -c config.yaml
+```
+
+</Step>
+<Step title="Shard the model with fsdp2">
+
+Add `fsdp2: true` to shard the model across GPUs with Unsloth's native FSDP2. It uses `num_gpus`, or every visible GPU when `num_gpus` is unset, and sets `UNSLOTH_FSDP2=1` for you.
+
+```yaml
+num_gpus: 2
+fsdp2: true
+```
+
+```bash
+praisonai-train llm -c config.yaml
+```
+
+</Step>
+<Step title="Add checkpointing + resume">
+
+Add checkpoint keys so an interrupted run picks up where it left off.
+
+```yaml
 save_strategy: "steps"
 save_steps: 50
 save_total_limit: 3
@@ -69,18 +86,64 @@ final_model_dir: "lora_model"
 resume_from_checkpoint: true   # picks the latest checkpoint in output_dir
 ```
 
-```bash
-torchrun --nproc_per_node=2 -m praisonai_train.train.llm.trainer train --config config.yaml
-```
-
 </Step>
 </Steps>
 
 ---
 
+## DDP or FSDP2?
+
+Pick DDP when the model fits on one GPU; pick FSDP2 when it does not.
+
+```mermaid
+graph TD
+    Q{🤔 Model fits on one GPU?} -->|Yes| DDP[⚙️ num_gpus: N<br/>DDP, full copy per GPU]
+    Q -->|No| FSDP[🧩 fsdp2: true<br/>model sharded across GPUs]
+    DDP --> Out[✅ Adapter + merged exports]
+    FSDP --> Ad[✅ LoRA adapter only]
+
+    classDef question fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef mode fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class DDP,FSDP mode
+    class Out,Ad output
+```
+
+| | `num_gpus: N` (DDP) | `fsdp2: true` (FSDP2) |
+|---|---|---|
+| Model per GPU | Full copy | Shard |
+| GPUs used | `N` | `num_gpus`, or every visible GPU |
+| Final save | Rank 0 writes the adapter | **Every rank** joins `save_pretrained`; rank 0 writes |
+| Merged / GGUF / Ollama export in the same run | Yes | No — export from the saved adapter in a single-GPU run |
+
+<Note>
+Under FSDP2 every rank calls `save_pretrained`, because the save gathers the shards to rank 0. Before 0.2.15 only rank 0 saved, and the run hung after the last step.
+</Note>
+
+---
+
+## Refused Before Launch
+
+These setups stop with a clear `ValueError` before any GPU work starts.
+
+| Setup | Why it is refused |
+|-------|-------------------|
+| `num_gpus` below 2, or more than the visible GPUs | Needs at least 2 GPUs that exist. `num_gpus: 1` simply runs one process. |
+| `num_gpus` not a whole number | Must be an integer. |
+| MLX or CPU backend | Multi-GPU needs NVIDIA (CUDA) GPUs. |
+| `task:` set, or a vision model | Multi-GPU runs the LLM trainer only. |
+| `method: distill` | The method does not support multi-GPU. |
+| `fast_inference: true` | vLLM rollouts cannot run under FSDP2, and DDP would start one vLLM engine per rank. Set `fast_inference: false`. |
+| `fsdp2: true` (or `UNSLOTH_FSDP2`) with `merged_save_dir`, `huggingface_save`, `huggingface_save_gguf` or `ollama_save` | FSDP2 saves the LoRA adapter only. |
+| MIG instances | Each process sees one MIG device, so ranks cannot share them. |
+
+---
+
 ## How It Works
 
-`torchrun` spawns one process per GPU; each loads the full model onto its own device, and only rank 0 touches the filesystem and the Hub.
+The launcher (or your own `torchrun`) spawns one process per GPU; under DDP each loads the full model onto its own device, and only rank 0 touches the filesystem and the Hub.
 
 ```mermaid
 sequenceDiagram
@@ -91,7 +154,7 @@ sequenceDiagram
     participant Disk
     participant Hub
 
-    User->>torchrun: torchrun --nproc_per_node=2 ...
+    User->>torchrun: praisonai-train llm (num_gpus: 2)
     torchrun->>Rank0: LOCAL_RANK=0
     torchrun->>RankN: LOCAL_RANK=1
     Rank0->>Rank0: Load full model (device_map {'':0})
@@ -116,7 +179,7 @@ Do **not** set `device_map: "auto"` or `"balanced"` for multi-GPU. Those are sin
 </Warning>
 
 <Note>
-The `torchrun ... -m praisonai_train.train.llm.trainer train` launch is for the LLM trainer. The other tasks run through `praisonai-train llm -c config.yaml` with `task:` set.
+Multi-GPU is for the LLM trainer. The other tasks run on one GPU through `praisonai-train llm -c config.yaml` with `task:` set.
 </Note>
 
 <Tip>
@@ -127,13 +190,14 @@ The `torchrun ... -m praisonai_train.train.llm.trainer train` launch is for the 
 
 ## Environment Variables
 
-`torchrun` sets the distributed variables automatically; you only set your Hugging Face token.
+The launcher sets the distributed variables automatically; you only set your Hugging Face token.
 
 | Variable | Set by | Purpose |
 |----------|--------|---------|
 | `LOCAL_RANK` | `torchrun` | This process's GPU index on the node. |
 | `WORLD_SIZE` | `torchrun` | Total number of processes / GPUs. |
 | `RANK` | `torchrun` | Global process rank (`0` = main process). |
+| `UNSLOTH_FSDP2` | **launcher** | Set to `1` when `fsdp2: true`. |
 | `UNSLOTH_USE_NEW_MODEL` | **trainer** | Set to `1` under DDP before unsloth imports (DDP-safe checkpointing). |
 | `HF_TOKEN` | **you** | Needed only when publishing to Hugging Face. |
 
@@ -145,6 +209,8 @@ The DDP-relevant keys — all optional, all live in `config.yaml`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
+| `num_gpus` | `int` | *unset* (one process) | Number of GPUs (ranks) to launch. `2` or more runs under `torch.distributed.run`. **0.2.15+** |
+| `fsdp2` | `bool` | `false` | Shard the model with Unsloth's native FSDP2 (sets `UNSLOTH_FSDP2=1`). Uses `num_gpus`, or every visible GPU. Adapter-only save. **0.2.15+** |
 | `ddp_find_unused_parameters` | `bool` | `true` (under DDP) | Keep `true` for multimodal / MoE / elastic models; set `false` for a small speedup on dense-text models. |
 | `save_strategy` | `"no" \| "steps" \| "epoch"` | `"steps"` if `save_steps` set, else `"no"` | When rank 0 writes checkpoints. |
 | `save_total_limit` | `int` | *unset* | Keep only the N most recent checkpoints. |
@@ -163,8 +229,12 @@ The DDP-relevant keys — all optional, all live in `config.yaml`.
 
 The most common case — split a run across both cards on a single machine.
 
+```yaml
+num_gpus: 2
+```
+
 ```bash
-torchrun --nproc_per_node=2 -m praisonai_train.train.llm.trainer train --config config.yaml
+praisonai-train llm -c config.yaml
 ```
 
 ### Resume after preemption
@@ -172,13 +242,14 @@ torchrun --nproc_per_node=2 -m praisonai_train.train.llm.trainer train --config 
 Set `resume_from_checkpoint: true` and re-launch the same command — rank 0 loads the latest checkpoint from `output_dir`.
 
 ```yaml
+num_gpus: 2
 save_strategy: "steps"
 save_steps: 50
 resume_from_checkpoint: true
 ```
 
 ```bash
-torchrun --nproc_per_node=2 -m praisonai_train.train.llm.trainer train --config config.yaml
+praisonai-train llm -c config.yaml
 ```
 
 ### Push checkpoints during training
@@ -186,6 +257,7 @@ torchrun --nproc_per_node=2 -m praisonai_train.train.llm.trainer train --config 
 Stream checkpoints to the Hub as they're written — rank 0 handles every push.
 
 ```yaml
+num_gpus: 2
 push_to_hub: true
 hub_model_id: "yourname/gemma-2-2b-lora"
 hub_strategy: "every_save"
@@ -195,8 +267,18 @@ save_steps: 50
 
 ```bash
 export HF_TOKEN="${HF_TOKEN:?Set HF_TOKEN in your shell}"
+praisonai-train llm -c config.yaml
+```
+
+### Manual torchrun launch
+
+Launch `torchrun` yourself when you want to control the launch command. Leave `num_gpus` and `fsdp2` out of the config in this case.
+
+```bash
 torchrun --nproc_per_node=2 -m praisonai_train.train.llm.trainer train --config config.yaml
 ```
+
+For FSDP2, export `UNSLOTH_FSDP2=1` before the same command.
 
 ---
 
@@ -213,6 +295,10 @@ Checkpoints add up fast across many steps. Set `save_total_limit: 3` to keep onl
 
 <Accordion title="Always set final_model_dir to a stable path">
 `final_model_dir` (default `lora_model`) is where rank 0 writes the final adapter and where post-training inference reloads it from. Keep it stable so `load_model` finds the adapter.
+</Accordion>
+
+<Accordion title="Use fsdp2 only when the model does not fit on one GPU">
+DDP (`num_gpus` alone) keeps a full model per GPU and can still merge and export in the same run. FSDP2 saves the LoRA adapter only, so export afterwards in a single-GPU run.
 </Accordion>
 
 <Accordion title="Don't use device_map auto/balanced under torchrun">

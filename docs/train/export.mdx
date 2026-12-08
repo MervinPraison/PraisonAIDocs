@@ -309,21 +309,27 @@ When the size can't be read, the check is skipped with `NOTE: model size unknown
 
 Before the 16-bit merge, the trainer checks the merge fits in RAM so a container isn't OOM-killed mid-export.
 
-Headroom is read from cgroup v2 (`memory.max` / `memory.current`), then cgroup v1, then the host (`psutil`, or `sysconf`). `/dev/shm` use is reported, and on the host path subtracted from what's available. Other GPU processes found by `nvidia-smi` are listed as a warning — an export running beside training shares host RAM with it.
+Headroom is read from cgroup v2 (`memory.max` / `memory.current`), then cgroup v1, then the host (`psutil`, or `sysconf`). From 0.2.15, reclaimable page cache (`inactive_file` in v2, `total_inactive_file` in v1) is not counted as used — the same working-set figure kubelet uses — so a pod that just downloaded a big model no longer looks full. `/dev/shm` use is reported, and on the host path subtracted from what's available. Other GPU processes found by `nvidia-smi` are listed as a warning — an export running beside training shares host RAM with it.
 
-| Condition | Behaviour |
-|---|---|
-| Merge needs more than available | Refuse (message below) |
-| Merge needs over 80% of available | `WARNING: the 16-bit merge needs ~X GB, close to the memory left (...)` |
-| Fits, or headroom unknown | Proceed |
+| Condition | GGUF export | Merged export (`merged_save_dir`, Hub merged push) — 0.2.15+ |
+|---|---|---|
+| Merge needs more than available | Refuse (message below) | `WARNING:` and continue — unsloth keeps part in RAM and writes the rest to disk (slower) |
+| Merge needs over 80% of available | `WARNING: the 16-bit merge needs ~X GB, close to the memory left (...)` | Same warning |
+| Fits, or headroom unknown | Proceed | Proceed |
 
 ```text
 Not enough memory for the 16-bit merge: needs ~35.0 GB of host RAM; cgroup v2: limit 64.0 GB, used 40.0 GB, available 24.0 GB. /dev/shm holds 6.0 GB (counted in the container's memory). Stop other jobs (or clear /dev/shm), raise the memory limit, or set export_check_memory: false to try anyway.
 ```
 
+For merged exports inside a container, the trainer also caps unsloth's RAM budget (`maximum_memory_usage`) to the container's headroom, because unsloth sizes it from the host's free RAM. It prints:
+
+```text
+NOTE: the merge's RAM budget is set to the container's headroom (24.0 GB); the rest is written to disk.
+```
+
 ### Merged exports (no GGUF)
 
-Source builds with PraisonAI #7225 check available disk space and host memory before local 16-bit merges. For a merged Hub export, preflight checks host memory. Both checks use estimates at the start of the merge.
+Local 16-bit merges check free disk and memory first; a merged Hub export checks memory only. Short disk refuses; short memory only warns (0.2.15+).
 
 | Export path | Trigger | Disk check | Memory check |
 |---|---|---|---|
@@ -338,11 +344,31 @@ If the `merged_save_dir` volume is too small, the trainer stops before writing m
 Not enough disk for the 16-bit merge: needs ~70.0 GB, 40.0 GB free on '/workspace/merged'. Free space or set merged_save_dir to a bigger volume.
 ```
 
-The memory check uses the same rules and messages as the [Memory preflight](#memory-preflight). `export_check_memory: false` skips only the memory check; the disk check still runs. If the model size can't be measured, the disk check is skipped (set `model_size_gb` to turn it on).
+The memory check is described in [Memory preflight](#memory-preflight). `export_check_memory: false` skips only the memory check; the disk check still runs. If the model size can't be measured, the disk check is skipped (set `model_size_gb` to turn it on).
 
 <Note>
 These checks are in the LLM trainer only. The vision trainer's `merged_save_dir` merge doesn't run them.
 </Note>
+
+### Adapter-only GGUF (`gguf_lora`)
+
+`gguf_lora: true` writes a GGUF of the LoRA adapter itself, with no merge.
+
+```yaml
+# export.yaml
+gguf_lora: true
+```
+
+```bash
+praisonai-train export gguf --model-dir lora_model --quant auto -c export.yaml
+```
+
+| Rule | Behaviour |
+|---|---|
+| `--quant` / `quantization_method` | One of `f32`, `f16`, `bf16`, `q8_0`, `auto` (default `f16`). `auto` is accepted from 0.2.15. Merged-model types such as `q4_k_m` are refused. |
+| `export ollama` | Refused: `Ollama needs a merged model GGUF, but gguf_lora: true exports only the LoRA adapter.` |
+| `gguf_route: direct` | Refused: the direct route converts a merged model. |
+| Hub push | Prints `It is a LoRA adapter: load it beside its base model (llama.cpp --lora).` instead of an `ollama run` line. |
 
 ### GGUF export keys
 
@@ -371,7 +397,7 @@ Every known failure prints a single actionable message instead of a raw tracebac
 | `quantization_method 'q4km' is not valid. Choose one of: ...` | Typo in `--quant` | Pick a value from the list above |
 | `Not enough disk for the GGUF export: ...` | The export's peak disk exceeds free space on the target volume | Free space, export to a bigger volume, or use the route the message suggests — see [GGUF export route](#gguf-export-route) |
 | `Not enough disk for the 16-bit merge: ...` | The `merged_save_dir` volume is too small for the 16-bit weights | Free space or set `merged_save_dir` to a bigger volume — see [Merged exports](#merged-exports-no-gguf) |
-| `Not enough memory for the 16-bit merge: ...` | A 16-bit merge (GGUF, `merged_save_dir`, or Hub push) won't fit in the container's RAM | Stop other jobs, clear `/dev/shm`, or raise the memory limit — see [Memory preflight](#memory-preflight) |
+| `Not enough memory for the 16-bit merge: ...` | A GGUF export's 16-bit merge won't fit in the container's RAM | Stop other jobs, clear `/dev/shm`, or raise the memory limit — see [Memory preflight](#memory-preflight) |
 | `gguf_route: direct needs llama.cpp's convert_hf_to_gguf.py and llama-quantize...` | `gguf_route: direct` set but llama.cpp isn't found | `export LLAMA_CPP_DIR=/path/to/llama.cpp` (with a build), or drop the key to let the trainer pick |
 | `` NOTE: `ollama` is not on PATH... `` | No `ollama` binary — the GGUF and Modelfile were still written | Run the printed `ollama create` on a machine with Ollama — see [Export when Ollama is not installed](#export-when-ollama-is-not-installed) |
 
