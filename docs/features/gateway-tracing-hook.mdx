@@ -9,45 +9,21 @@ icon: "route"
 The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` still works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
 </Note>
 
-```python
-from praisonaiagents import Agent
-
-agent = Agent(name="Support", instructions="Help the customer.")
-# A WebSocketGateway hosting this agent wraps each turn in an "agent.run" span
-agent.start("Where is my order?")
-```
-
-Open a tracing span around each gateway pipeline stage so latency and failures show up per stage in Jaeger, Tempo, Datadog, or Honeycomb — and carry W3C trace context (`traceparent` / `tracestate`) across process boundaries so the trace tree doesn't break at the gateway.
-
-Today the `WebSocketGateway` fires `agent.run` around every turn; the other stages (`inbound`, `admit`, `llm.call`, `tool.call`, `outbox.enqueue`, `delivery`) are reserved in `GATEWAY_TRACE_STAGES` and will be wired in follow-up PRs.
+A gateway trace hook measures agent turns and records their correlation IDs. With tracing enabled, `WebSocketGateway` emits an `agent.run` span around a turn.
 
 ```mermaid
 graph LR
-    Inbound[📨 Inbound] --> Admit[🚦 Admit]
-    Admit --> Run[🤖 Agent.run]
-    Run --> LLM[🧠 LLM.call]
-    LLM --> Tool[🔧 Tool.call]
-    Tool --> Outbox[📤 Outbox.enqueue]
-    Outbox --> Delivery[✅ Delivery]
-
-    classDef inbound fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef admit fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    Request[User message] --> Gateway[WebSocket gateway]
+    Gateway --> Span[agent.run span]
+    Span --> Turn[Agent turn]
+    Turn --> Reply[Reply]
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Inbound inbound
-    class Admit admit
-    class Run agent
-    class LLM,Tool,Outbox process
-    class Delivery done
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    class Request,Turn input
+    class Gateway,Span process
+    class Reply result
 ```
-
-<Note>
-As of [PR #7128](https://github.com/MervinPraison/PraisonAI/pull/7128), only the `agent.run` stage fires on the live `WebSocketGateway` path. The other stages are part of the protocol today (`GATEWAY_TRACE_STAGES`) and will light up in later PRs. Attaching a hook now is safe and forward-compatible — new stages will appear automatically as each PR lands.
-</Note>
-
-With an exporter attached, code that calls `extract_carrier` / `inject_context` can make an inbound `traceparent` the parent of `agent.run` and propagate the active context to downstream LLM / MCP / tool calls. `WebSocketGateway` does not call these propagation methods yet — use them in your own host code (see Patterns 4 and 5).
 
 ## Quick Start
 
@@ -101,19 +77,17 @@ A production exporter follows the same shape but calls `tracer.start_as_current_
 
 <Step title="Attach to a `WebSocketGateway`">
 
-Pass your hook to the gateway's `trace_hook` parameter — that one argument turns tracing on for every turn.
+Pass the recorder created in the previous step to `trace_hook` and register an agent.
 
 ```python
 from praisonai_bot.gateway.server import WebSocketGateway
-from praisonaiagents.gateway import resolve_trace_hook
-
-tracer = resolve_trace_hook(my_hook)   # or just pass my_hook directly
+from praisonaiagents import Agent
 
 gateway = WebSocketGateway(trace_hook=tracer)
-# or: gateway = WebSocketGateway(trace_hook=None)  # zero-cost default
+gateway.register_agent("support", Agent(name="Support", instructions="Help customers."))
 ```
 
-With `trace_hook=None` the gateway stores `NULL_GATEWAY_TRACE_HOOK` and `agent.run` is a no-op; passing any hook starts producing `agent.run` spans (with `correlation_id`, `session`, and `agent` attributes) around every turn without further wiring.
+The gateway passes the correlation ID, session ID, and agent ID to the hook for each turn. Your hook decides where to record them.
 
 </Step>
 
@@ -128,7 +102,8 @@ from praisonaiagents.gateway import resolve_trace_hook
 tracer = resolve_trace_hook(None)  # swap for a real exporter in production
 
 # inbound.headers e.g. {"traceparent": "00-...-...-01", "tracestate": "..."}
-parent = tracer.extract_carrier(inbound.headers)
+headers = {}  # Supply the inbound request headers in your host.
+parent = tracer.extract_carrier(headers)
 
 agent = Agent(name="Support", instructions="Help the customer.")
 
@@ -220,7 +195,7 @@ Gateways that use the **isolated turn executor** run each turn on a fresh `conte
 
 ## Configuration Options
 
-Core exposes the seam through five top-level symbols on `praisonaiagents.gateway`:
+The tracing API lives in `praisonaiagents.gateway`. The hook provides the carrier methods.
 
 <CardGroup cols={2}>
 <Card title="GatewayTraceHook" icon="plug">
