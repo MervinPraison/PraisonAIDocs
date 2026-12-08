@@ -73,7 +73,7 @@ graph TB
 
 - The model loads with `CrossEncoder(model_name, num_labels=1)`: a BERT-style reranker (bge-reranker, ms-marco-MiniLM) or any encoder (a new scoring head is added).
 - LoRA is optional (`lora_r`). The scoring head is trained in full beside the adapters.
-- The held-out split is by **query**, so no query is in both training and the score.
+- The held-out split is by **query**, so no query is in both training and the score. With `eval_queries` set there is no split (see [What eval.json Contains](#what-eval-json-contains)).
 
 <Warning>
 Training validates the data before loading the model. Positive-only pairs need a `label` column, a `negative` column, or `negatives_per_query`. With `listnet` or `lambda`, at least one query must have passages with different grades.
@@ -155,7 +155,11 @@ Resumable runs (rerun the same config and finished stages are skipped, training 
 | `query_column`, `passage_column`, `label_column`, `negative_column` | found by name | Name the columns yourself |
 | `loss` | `bce` | `bce` (also `binary_cross_entropy`), `listnet`, or `lambda` (also `lambdaloss`) |
 | `negatives_per_query` | `0` | Random negatives added per training query |
-| `eval_negatives` | `9` | Random negatives added per held-out query for the score |
+| `eval_negatives` | `9` | Random negatives added per held-out query for the default score |
+| `eval_queries` | not set | Query file for a real rerank score (same format as `task: embedding`). Needs `eval_corpus` and `eval_retriever`. When set, every row of `dataset` is trained on |
+| `eval_corpus` | not set | Passage file whose ids `eval_queries` names (same format as `task: embedding`) |
+| `eval_retriever` | not set | Embedding model that picks each query's top `eval_top_k` passages to rerank |
+| `eval_top_k` | `20` | Maximum passages the retriever returns per query (must be 1 or more) |
 | `max_seq_length` | `512` | Longest query + passage in tokens |
 | `per_device_train_batch_size` | `16` | Batch size |
 | `num_train_epochs` | `1` | Passes over the data |
@@ -164,7 +168,7 @@ Resumable runs (rerun the same config and finished stages are skipped, training 
 | `warmup_ratio` | `0.1` | Share of steps spent warming up |
 | `logging_steps` | `10` | Log every N steps |
 | `seed` | `3407` | Seed for the split, sampling and training |
-| `eval_size` | `0.1` | Held-out share (or count) of queries. `0` = no score |
+| `eval_size` | `0.1` | Held-out share (or count) of queries for the default score. `0` = no score. Ignored when `eval_queries` is set |
 | `lora_r` | not set (full fine-tune) | LoRA rank; setting it turns LoRA on |
 | `lora_alpha` | `lora_r` | LoRA alpha |
 | `lora_dropout` | `0.0` | LoRA dropout |
@@ -183,7 +187,73 @@ Resumable runs (rerun the same config and finished stages are skipped, training 
 
 ## What eval.json Contains
 
-Held-out queries are re-ranked (their positives plus negatives, with `eval_negatives` random ones added) by sentence-transformers' `CrossEncoderRerankingEvaluator`. The evaluator skips queries with no positive or no negative. If no eligible queries remain, training still runs and the report omits the base and tuned ranking scores. The run prints `metric: base -> tuned` for NDCG@10, MRR@10 and MAP.
+<Note>
+Top-k retrieval evaluation and its four configuration options are available in source builds from `main` that include PraisonAI #7220. With `praisonai-train` 0.2.13, use the default held-out evaluation.
+</Note>
+
+Two ways to score the base and tuned model. Both use sentence-transformers' `CrossEncoderRerankingEvaluator` and print `metric: base -> tuned` for NDCG@10, MRR@10 and MAP.
+
+```mermaid
+graph TB
+    Q{Have a passage corpus<br/>and an embedding retriever?}
+    Q -->|Yes| R[Real top-k rerank<br/>eval_queries + eval_corpus<br/>+ eval_retriever]
+    Q -->|No| D[Default held-out eval<br/>labelled positives and negatives<br/>plus sampled negatives]
+    R --> RNote[Realistic score<br/>reports eval_base_* keys<br/>trains on every row]
+    D --> DNote[Random negatives<br/>can make ranking easier<br/>holds out by query]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warning fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Q config
+    class R,RNote result
+    class D,DNote warning
+```
+
+<Tabs>
+<Tab title="Real top-k rerank">
+Score the reranker the way you will use it: an embedding retriever picks each query's top `eval_top_k` passages from your corpus, and the reranker re-orders them.
+
+```yaml
+task: reranker
+model_name: BAAI/bge-reranker-base
+dataset: pairs.jsonl
+negatives_per_query: 3
+
+eval_queries: queries.jsonl
+eval_corpus: corpus.jsonl
+eval_retriever: sentence-transformers/all-MiniLM-L6-v2
+eval_top_k: 20
+```
+
+The files are the same as for [`task: embedding`](/train/tasks/embedding):
+
+- `eval_corpus`: one passage per row, `{"id": "reset-guide", "text": "Open Settings, choose Security, then click Reset password."}`.
+- `eval_queries`: one query per row, `{"query": "How do I reset my password?", "relevant": ["reset-guide"]}`.
+
+Every relevant id counts. A relevant passage the retriever did not return in its top `eval_top_k` counts as a miss, so the score reflects the whole retrieve-then-rerank pipeline. With `eval_queries` set, no held-out split is made: every row of `dataset` is trained on, so keep these queries out of your training data.
+
+The retriever's own ranking (before the reranker) is reported too, as `eval_base_*` keys inside `base` and `tuned`. They come from the retriever, so they are the same in both blocks: compare them with `eval_ndcg@10` to see what the reranker adds.
+
+```json
+{
+  "model": "BAAI/bge-reranker-base",
+  "loss": "bce",
+  "train_rows": 4000,
+  "eval_queries": 500,
+  "base":  {"eval_map": 0.61, "eval_mrr@10": 0.62, "eval_ndcg@10": 0.70,
+            "eval_base_map": 0.55, "eval_base_mrr@10": 0.56, "eval_base_ndcg@10": 0.62},
+  "tuned": {"eval_map": 0.68, "eval_mrr@10": 0.69, "eval_ndcg@10": 0.74,
+            "eval_base_map": 0.55, "eval_base_mrr@10": 0.56, "eval_base_ndcg@10": 0.62}
+}
+```
+
+<Warning>
+`eval_queries` needs both `eval_corpus` and `eval_retriever`, and `eval_top_k` must be 1 or more. Otherwise the run stops with an error before training.
+</Warning>
+</Tab>
+<Tab title="Default held-out eval">
+With no `eval_queries`, `eval_size` of the queries are held out. Each one's labelled positives are ranked against its negatives plus `eval_negatives` random passages. Queries with no negative are skipped. If none remain, training still runs and the report omits the base and tuned scores.
 
 ```json
 {
@@ -196,12 +266,24 @@ Held-out queries are re-ranked (their positives plus negatives, with `eval_negat
 }
 ```
 
+<Warning>
+Random negatives can make ranking easier than it is with retrieved candidates. Builds with the top-k evaluation feature report:
+
+- `Reranker eval: each held-out query's labelled positives against N random passages ... this is not a real rerank score: set eval_queries + eval_corpus + eval_retriever for one.`
+- `Reranker eval: queries have several relevant passages; relevant ones left unlabelled count as negatives.` (only when a held-out query has more than one positive)
+
+Switch to the real top-k rerank when you have a corpus.
+</Warning>
+</Tab>
+</Tabs>
+
 | Field | Meaning |
 |-------|---------|
 | `loss` | Loss used (`bce`, `listnet` or `lambda`) |
 | `train_rows` | Labelled rows (`bce`) or query lists (`listnet` / `lambda`) trained on |
-| `eval_queries` | Held-out queries scored |
+| `eval_queries` | Queries scored |
 | `base`, `tuned` | MAP, MRR@10 and NDCG@10 for the base and the tuned model |
+| `eval_base_*` | Real top-k rerank only: the retriever's own ranking, before reranking |
 
 The numbers above illustrate the shape only.
 
