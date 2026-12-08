@@ -1,0 +1,267 @@
+---
+title: "Text-Diffusion LLM Training"
+sidebarTitle: "Task: Text Diffusion"
+description: "Fine-tune a text-diffusion language model such as LLaDA, Dream or DiffusionGemma on chat data with Unsloth"
+icon: "wand-magic-sparkles"
+---
+
+`task: text-diffusion` fine-tunes a text-diffusion language model: a model that writes a whole answer at once and refines it over several denoising steps, instead of one word at a time.
+
+```mermaid
+graph LR
+    subgraph "task: text-diffusion"
+        D[💬 chat rows] --> B[📏 Base answers scored]
+        B --> T[⚙️ Unsloth DiffusionTrainer]
+        T --> S[📏 Tuned answers scored]
+        S --> O[✅ outputs/final + eval.json]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class D input
+    class B,T,S process
+    class O output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Install">
+This task needs Unsloth 2026.12 or newer, on a GPU.
+
+```bash
+pip install "praisonai-train[llm]"
+```
+</Step>
+
+<Step title="Write config.yaml">
+```yaml
+task: text-diffusion
+model_name: GSAI-ML/LLaDA-8B-Instruct
+trust_remote_code: true
+dataset: chat.jsonl
+```
+</Step>
+
+<Step title="Train">
+```bash
+praisonai-train llm --config config.yaml
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+Unsloth's `FastDiffusionModel` loads the model with its family recipe, `get_peft_model` adds LoRA to the text backbone, and `DiffusionTrainer` applies the family's denoising loss. Answers are generated with the family's own diffusion sampler.
+
+```mermaid
+sequenceDiagram
+    participant CLI as praisonai-train llm
+    participant Env as Python with Unsloth
+    participant Trainer as DiffusionTrainer
+
+    CLI->>Env: This Python, or the praison_env conda env
+    Env->>Trainer: Load model + LoRA
+    Trainer->>Trainer: Base answers on held-out prompts
+    Trainer->>Trainer: Train on prompt → answer
+    Trainer->>Trainer: Tuned answers, same sampler settings
+    Trainer-->>CLI: outputs/final + eval.json
+```
+
+- **Where it runs.** This is the one task that needs Unsloth. It runs in this Python when Unsloth is installed here, otherwise in an existing `praison_env` conda environment that has Unsloth and `praisonai-train`.
+- **Loss on the answer only.** Each row trains as a prompt (every turn before the last assistant turn) and the final assistant answer.
+- **Fair base score.** The base score is taken with the fresh LoRA already added; its weights start at zero, so it is the base model's own output.
+- **Pass-through keys.** Any `FastDiffusionModel.from_pretrained` parameter (`device_map`, `revision`, `attn_implementation`, ...) or `DiffusionConfig` field (the `diffusion_*` settings) set at the top level of the config is passed through. `model_kwargs` and `training_kwargs` mappings win over everything.
+
+---
+
+## Dataset Format
+
+The same chat data the LLM trainer reads, one conversation per row:
+
+- `messages` or `conversations` (OpenAI or ShareGPT keys),
+- Alpaca `instruction` / `input` / `output`, or
+- `prompt` plus `response` or `completion`.
+
+`chat.jsonl`:
+
+```json
+{"messages": [{"role": "user", "content": "Summarise: The meeting moved to Friday at 3pm."}, {"role": "assistant", "content": "Meeting now Friday, 3pm."}]}
+{"messages": [{"role": "user", "content": "Summarise: Invoices are due within 30 days of delivery."}, {"role": "assistant", "content": "Pay invoices within 30 days."}]}
+{"messages": [{"role": "user", "content": "Summarise: The office is closed on public holidays."}, {"role": "assistant", "content": "Office shut on public holidays."}]}
+```
+
+Rows with no assistant answer are skipped and counted in `skipped_rows`.
+
+---
+
+## Run It
+
+<Tabs>
+<Tab title="CLI">
+```bash
+praisonai-train llm --config config.yaml
+```
+
+Or, inside a Python that has Unsloth:
+
+```bash
+python -m praisonai_train.train.text_diffusion.trainer train --config config.yaml
+```
+</Tab>
+<Tab title="Python">
+```python
+from praisonai_train.train.text_diffusion.trainer import TextDiffusionTrainer
+
+report = TextDiffusionTrainer(config={
+    "model_name": "GSAI-ML/LLaDA-8B-Instruct",
+    "trust_remote_code": True,
+    "dataset": "chat.jsonl",
+}).train()
+
+print(report["change"])
+```
+</Tab>
+</Tabs>
+
+### Rerun after a crash
+
+Run the same config again: finished stages are skipped and training resumes from the last checkpoint under `checkpoints/<fingerprint>/`. A finished run returns its stored report at once. The per-example held-out comparison in `eval.json` is rebuilt on a resumed run too. Checkpoint keys your `DiffusionConfig` does not accept are dropped — no error.
+
+```python
+TextDiffusionTrainer(config={
+    "model_name": "GSAI-ML/LLaDA-8B-Instruct",
+    "trust_remote_code": True,
+    "dataset": "chat.jsonl",
+    "resume": False,  # start fresh instead
+}).train()
+```
+
+<Card title="Resumable Run Timeline" icon="clock-rotate-left" href="/features/praisonai-train-timeline">
+  Rerun the same config and only the missing stages run. A crash resumes training from the last checkpoint.
+</Card>
+
+---
+
+## Configuration Options
+
+| Key | Default | What it does |
+|-----|---------|--------------|
+| `model_name` | required | Text-diffusion model id or folder (`model` also works) |
+| `dataset` | required | Hub id, local `.json`/`.jsonl`/`.csv`/`.parquet`, `{name, split}`, or a list (first entry used) |
+| `max_samples` | all rows | Read at most this many rows |
+| `system_prompt` | not set | Sent first in every prompt (unless the row starts with a system turn) |
+| `max_seq_length` | `1024` | Training sequence length |
+| `load_in_4bit` | `false` | 4-bit loading |
+| `load_in_8bit` | `false` | 8-bit loading |
+| `full_finetuning` | `false` | Train every weight (no LoRA) |
+| `trust_remote_code` | `false` | Needed for models that ship their own code (LLaDA, Dream) |
+| `dtype` | Unsloth picks | `bfloat16`, `float16` or `float32` |
+| `hf_token` | not set | Token for gated models and the push |
+| `lora_r` | `16` | LoRA rank; `0` = no LoRA |
+| `lora_alpha` | `16` | LoRA alpha |
+| `lora_dropout` | `0.0` | LoRA dropout |
+| `lora_target_modules` | the family's own | LoRA targets |
+| `use_gradient_checkpointing` | `true` | Trade compute for memory |
+| `peft_kwargs` | `{}` | Extra LoRA arguments, merged last |
+| `per_device_train_batch_size` | `1` | Batch size |
+| `gradient_accumulation_steps` | `4` | Steps per optimiser update |
+| `num_train_epochs` | `1` | Passes over the data |
+| `max_steps` | `0` (by epochs) | Stop after this many steps |
+| `learning_rate` | `1e-4` | Learning rate |
+| `warmup_ratio` | `0.03` | Share of steps spent warming up |
+| `logging_steps` | `10` | Log every N steps |
+| `seed` | `3407` | Seed for the split, LoRA and sampler |
+| `diffusion_*` | the family's reference value | Any `DiffusionConfig` field, e.g. `diffusion_eps`, `diffusion_time_weighting`, `diffusion_mask_token_id`, `diffusion_block_size` |
+| `eval_size` | `0.1` | Held-out share (or count). `0` = no score |
+| `eval_max_rows` | `50` | Cap on held-out prompts scored |
+| `eval_max_new_tokens` | twice the reference's tokens + 16 | Answer length budget in the score |
+| `sample_steps` | the family's setting | Denoising steps per answer |
+| `sample_block_length` | the family's setting | Sampler block length |
+| `sample_temperature` | `0.0` | Sampler temperature |
+| `sample_kwargs` | `{}` | Extra arguments for the family sampler |
+| `model_kwargs` | `{}` | Extra `from_pretrained` arguments (win over everything) |
+| `training_kwargs` | `{}` | Extra `DiffusionConfig` arguments (win over everything) |
+| `output_dir` | `outputs` | Working folder; holds `timeline.json` and `checkpoints/<fingerprint>/` |
+| `resume` | `true` | Rerun continues where it stopped; `false` starts fresh and deletes this config's checkpoints |
+| `save_steps` | `200` | Save a resumable checkpoint every N steps |
+| `save_total_limit` | `2` | Keep this many newest checkpoints |
+| `final_model_dir` | `<output_dir>/final` | Where the model, tokenizer and `eval.json` go |
+| `hf_model_name` | not set | Push the model to this Hugging Face repo |
+| `push_to_hub` + `hub_model_id` | not set | Another way to name the repo to push to |
+| `hf_private` | `true` | Make the pushed repo private |
+
+---
+
+## What eval.json Contains
+
+The base and the tuned model answer the same held-out prompts with the same sampler settings. Each answer is compared with the reference answer. The run prints `metric: base -> tuned` for exact match, token F1 and CER.
+
+```json
+{
+  "model": "GSAI-ML/LLaDA-8B-Instruct",
+  "task": "text-diffusion",
+  "train_rows": 450,
+  "eval_rows": 50,
+  "skipped_rows": 0,
+  "source": "held-out",
+  "n": 50,
+  "warnings": [],
+  "models": {"base": {"...": "..."}, "tuned": {"...": "..."}},
+  "errors": {},
+  "rows": [{"row": 0, "prompt": "...", "reference": "...", "base": {"output": "...", "token_f1": 0.4}, "tuned": {"output": "...", "token_f1": 0.9}}],
+  "change": {"exact_match": 0.32, "token_f1": 0.41, "cer": -0.28},
+  "base":  {"n": 50, "exact_match": 0.1, "normalized_exact_match": 0.14, "cer": 0.52, "mean_cer": 0.55, "token_f1": 0.46, "errors": 0},
+  "tuned": {"n": 50, "exact_match": 0.42, "normalized_exact_match": 0.5, "cer": 0.24, "mean_cer": 0.26, "token_f1": 0.87, "errors": 0}
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `base`, `tuned` | `exact_match`, `normalized_exact_match`, `cer` and `mean_cer` (lower is better), `token_f1`, generation `errors`. When answers are JSON: `json_valid`, `json_exact`, `field_accuracy`, `per_field`, `json_rows` |
+| `change` | Tuned minus base for each score |
+| `rows` | Every scored prompt with the reference and both answers (each cut to 500 characters) and per-row scores |
+| `errors` | Rows whose generation failed, per model |
+
+The numbers above illustrate the shape only.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Set trust_remote_code for LLaDA and Dream">
+These models ship their own model code; loading fails without `trust_remote_code: true`.
+</Accordion>
+
+<Accordion title="Start with a short run">
+`max_steps: 30` proves the setup and the score before a full run.
+</Accordion>
+
+<Accordion title="Leave the sampler on family defaults">
+`sample_steps` and `sample_block_length` default to each family's published settings. Change them only to compare sampler settings.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Training Tasks" icon="list-check" href="/features/praisonai-train-tasks">
+Every task at a glance
+</Card>
+<Card title="praisonai-train Package" icon="graduation-cap" href="/features/praisonai-train-package">
+Install and standard LLM fine-tuning
+</Card>
+<Card title="Unsloth Surface" icon="bolt" href="/features/praisonai-train-unsloth-surface">
+Unsloth options the LLM trainer passes through
+</Card>
+<Card title="Remote Training" icon="server" href="/features/praisonai-train-remote">
+Train on a GPU box over SSH
+</Card>
+</CardGroup>
