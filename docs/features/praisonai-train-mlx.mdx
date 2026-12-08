@@ -1,0 +1,205 @@
+---
+title: "Fine-tune on Apple Silicon (MLX)"
+sidebarTitle: "Apple Silicon (MLX)"
+description: "Fine-tune LLMs on an M1/M2/M3 Mac — no NVIDIA GPU needed"
+icon: "apple"
+---
+
+Fine-tune LLMs locally on an Apple Silicon Mac — no CUDA, no cloud GPU.
+
+```mermaid
+graph LR
+    subgraph "Apple Silicon Fine-tuning"
+        Cfg[📋 config.yaml<br/>backend: auto] --> Res[🔍 backend resolve]
+        Res -->|M1/M2/M3 + mlx| MLX[🍎 mlx-lm via unsloth]
+        Res -->|NVIDIA GPU| CUDA[⚡ CUDA]
+        Res -->|neither| CPU[❌ refuse]
+        MLX --> LoRA[✅ LoRA adapter]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Cfg input
+    class Res,MLX,CUDA process
+    class CPU warn
+    class LoRA output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Install the MLX extra">
+
+```bash
+pip install "praisonai-train[mlx]"
+```
+
+The extra pulls `unsloth` and `unsloth_zoo[mlx]` only on `darwin` / `arm64`.
+
+</Step>
+<Step title="Train">
+
+```bash
+praisonai-train llm dataset.json --model unsloth/Qwen3-0.6B
+```
+
+No flag needed — on an Apple Silicon Mac with the extra installed, the trainer picks MLX automatically.
+
+</Step>
+<Step title="Try the adapter">
+
+```bash
+praisonai-train infer -d lora_model "Summarise this release."
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as praisonai-train llm
+    participant Backend as backend resolver
+    participant Unsloth
+
+    User->>CLI: dataset.json + model
+    CLI->>Backend: resolve(config)
+    Backend->>Backend: Apple Silicon + MLX installed?
+    Backend-->>CLI: mlx
+    CLI->>Unsloth: FastLanguageModel / SFTTrainer
+    Unsloth->>Unsloth: route to mlx-lm
+    Unsloth-->>User: lora_model/
+```
+
+The trainer keeps one code path. On MLX, unsloth itself routes `FastLanguageModel`, `FastModel` and `SFTTrainer` to `mlx-lm`; only CUDA-only steps (bitsandbytes 4-bit, vLLM, Triton) are unavailable.
+
+---
+
+## The `backend:` key
+
+| `backend:` in `config.yaml` | Behaviour |
+|---|---|
+| `auto` (default when unset) | MLX on Apple Silicon with the `[mlx]` extra installed, else CUDA if an NVIDIA GPU is present, else CPU |
+| `cuda` | Forces the CUDA path |
+| `mlx` | Forces MLX; refuses on a non-Apple-Silicon host or when the `[mlx]` extra is missing |
+| `cpu` | Forces CPU — training is still refused; only useful for `train: false` publish/export runs |
+
+Any other value fails with `backend must be one of auto, cuda, mlx, cpu; got '<value>'.`
+
+```mermaid
+graph TB
+    Q1{backend: set?} -->|cuda / mlx / cpu| Fixed[Use that backend]
+    Q1 -->|auto / unset| Q2{Apple Silicon Mac<br/>+ mlx extra installed?}
+    Q2 -->|Yes| M[🍎 mlx]
+    Q2 -->|No| Q3{NVIDIA GPU?}
+    Q3 -->|Yes| C[⚡ cuda]
+    Q3 -->|No| P[❌ cpu — training refused]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fail fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Q1,Q2,Q3 question
+    class Fixed,M,C ok
+    class P fail
+```
+
+---
+
+## What works on MLX
+
+| Feature | MLX |
+|---|---|
+| LoRA SFT via `FastLanguageModel` / `FastModel` / `SFTTrainer` | ✅ |
+| `save_steps` checkpointing | ✅ |
+| `load_in_4bit` (bitsandbytes) | ❌ CUDA-only |
+| `fast_inference: true` (vLLM) | ❌ CUDA-only |
+| Triton-compiled kernels | ❌ CUDA-only |
+
+<Note>
+MLX's `SFTConfig` has no `save_strategy` — it saves every `save_steps`. The run summary prints `steps @ N steps` when `save_steps` is set, otherwise `no`.
+</Note>
+
+**Verified:** Qwen3-0.6B LoRA SFT on an M2 Max — 20 steps in 16 s, loss 2.08 → 0.003, and the reloaded adapter answered correctly.
+
+---
+
+## Common Patterns
+
+Let the trainer pick (default):
+
+```yaml
+model_name: "unsloth/Qwen3-0.6B"
+max_seq_length: 2048
+backend: auto
+dataset:
+  - name: yahma/alpaca-cleaned
+```
+
+Force MLX so a missing extra fails loudly instead of falling back:
+
+```yaml
+model_name: "unsloth/Qwen3-0.6B"
+max_seq_length: 2048
+backend: mlx
+dataset:
+  - name: yahma/alpaca-cleaned
+```
+
+<Note>
+`backend` is not yet in the trainer's known-keys list, so setting it prints `WARNING: unrecognized config key(s)` — the value is still honoured. Leave it unset to rely on `auto` without the warning.
+</Note>
+
+---
+
+## Troubleshooting
+
+| Error | Cause | Fix |
+|---|---|---|
+| `backend: mlx needs an Apple Silicon Mac with pip install 'praisonai-train[mlx]'  (unsloth + unsloth_zoo[mlx]).` | `backend: mlx` on a non-Apple-Silicon host or without the extra | `pip install "praisonai-train[mlx]"` on an M-series Mac, or use `backend: auto` |
+| `No GPU detected: fine-tuning needs an NVIDIA GPU or an Apple Silicon Mac (MLX). On this Mac: pip install 'praisonai-train[mlx]'  (unsloth + unsloth_zoo[mlx]).` | Auto resolution landed on CPU with `train: true` on a Mac | Install the `[mlx]` extra |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Start with a tiny model">
+Validate end-to-end with Qwen3-0.6B on an 8–16 GB Mac before scaling up.
+</Accordion>
+<Accordion title="Skip CUDA-only options">
+Leave `load_in_4bit` and `fast_inference` off — bitsandbytes and vLLM are CUDA-only. Use non-`bnb-4bit` model names.
+</Accordion>
+<Accordion title="Use save_steps for checkpoints">
+`save_strategy` is ignored on MLX; set `save_steps` to control checkpoint cadence.
+</Accordion>
+<Accordion title="Keep max_seq_length modest">
+Unified memory is shared with the OS — lower `max_seq_length` on 16 GB machines.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="praisonai-train Package" icon="box" href="/features/praisonai-train-package">
+Install flavours and CLI overview
+</Card>
+<Card title="Inference" icon="message" href="/features/praisonai-train-infer">
+Chat with the trained adapter
+</Card>
+<Card title="Training" icon="graduation-cap" href="/train">
+Full fine-tuning guide
+</Card>
+<Card title="Training Tasks" icon="list-check" href="/features/praisonai-train-tasks">
+Other model types via `task:`
+</Card>
+</CardGroup>
