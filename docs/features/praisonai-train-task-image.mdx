@@ -1,0 +1,258 @@
+---
+title: "Image LoRA Training"
+sidebarTitle: "Task: Image"
+description: "Train a LoRA for Stable Diffusion, SDXL or SD3 on your own pictures, with sample grids and loss before and after"
+icon: "palette"
+---
+
+`task: image` trains a LoRA for a text-to-image diffusion model, so it draws your product, your style or your character from a short prompt.
+
+```mermaid
+graph LR
+    subgraph "task: image"
+        D[🖼️ images + captions] --> B[📏 Base: loss + samples_base.png]
+        B --> T[⚙️ Train LoRA]
+        T --> S[📏 Tuned: loss + samples_tuned.png]
+        S --> O[✅ LoRA + eval.json]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class D input
+    class B,T,S process
+    class O output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Install">
+```bash
+pip install "praisonai-train[image]"
+```
+</Step>
+
+<Step title="Write config.yaml">
+```yaml
+task: image
+model_name: stable-diffusion-v1-5/stable-diffusion-v1-5
+dataset: images.jsonl
+max_steps: 500
+```
+</Step>
+
+<Step title="Train">
+```bash
+praisonai-train llm --config config.yaml
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+This task uses diffusers + peft in a plain PyTorch loop; Unsloth is never used (it has no image generation). The model family is read from the pipeline class in the model's `model_index.json`; `image_family` overrides it.
+
+| `image_family` | Pipeline | Trains | Objective |
+|----------------|----------|--------|-----------|
+| `sd`, `sd1`, `sd2` | `StableDiffusionPipeline` | UNet | DDPM (epsilon or v-prediction) |
+| `sdxl` | `StableDiffusionXLPipeline` | UNet | DDPM |
+| `sd3` | `StableDiffusion3Pipeline` | Transformer | Flow matching |
+| `flux`, `qwen-image`, `pixart` | recognised | not yet | The error names what is missing |
+
+```mermaid
+graph TB
+    subgraph "One training step"
+        I[Image] --> V[VAE latents<br/>cached once]
+        V --> N[Add noise]
+        P[Caption] --> E[Prompt encoding<br/>cached once]
+        N & E --> D[Denoiser + LoRA]
+        D --> L[MSE vs target]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class I,P input
+    class V,N,E,D process
+    class L output
+```
+
+- Training runs for `max_steps` steps (default `500`); epochs are not used.
+- The LoRA goes on the attention layers (`to_q`, `to_k`, `to_v`, `to_out.0`) by default and trains in fp32.
+- The LoRA is saved in the pipeline's own format, so `pipe.load_lora_weights("outputs/final")` reads it.
+
+---
+
+## Dataset Format
+
+`dataset` is a Hugging Face id, a `.json` / `.jsonl` / `.csv` / `.parquet` file, or a folder of images. Columns are found by name:
+
+| Role | Accepted column names | Override |
+|------|-----------------------|----------|
+| image (required) | `image`, `file`, `path`, `file_name`, `image_path` | `image_column` |
+| caption (required unless `instance_prompt`) | `text`, `caption`, `prompt` | `caption_column` |
+
+`images.jsonl` (relative paths are read from the data file's folder):
+
+```json
+{"image": "photos/mug-01.jpg", "text": "a photo of sks mug on a wooden desk"}
+{"image": "photos/mug-02.jpg", "text": "a photo of sks mug next to a laptop"}
+{"image": "photos/mug-03.jpg", "text": "a photo of sks mug in a kitchen"}
+```
+
+**Image folder.** Captions come from a `metadata.jsonl` (`file_name` plus a caption field), or from a `<image>.txt` next to each image. For uncaptioned DreamBooth-style folders set `instance_prompt: "a photo of sks mug"`; it becomes the caption of every image without one.
+
+<Warning>
+`praisonai-train llm` rewrites `dataset` into list form, which turns off the folder reader: a folder then loads through the datasets `imagefolder` format, `.txt` side files are not read, and relative paths are read from the folder you run the command in. For a folder with `.txt` captions, run the trainer module directly or from Python (below), or use `metadata.jsonl` or `instance_prompt`.
+</Warning>
+
+---
+
+## Run It
+
+<Tabs>
+<Tab title="CLI">
+```bash
+praisonai-train llm --config config.yaml
+```
+
+Or run the trainer module directly (keeps the image-folder reader):
+
+```bash
+python -m praisonai_train.train.image.trainer train --config config.yaml
+```
+</Tab>
+<Tab title="Python">
+```python
+from praisonai_train.train.image.trainer import ImageTrainer
+
+report = ImageTrainer(config={
+    "model_name": "stable-diffusion-v1-5/stable-diffusion-v1-5",
+    "dataset": "photos/",
+    "instance_prompt": "a photo of sks mug",
+    "max_steps": 500,
+}).train()
+
+print(report["base"], report["tuned"])
+```
+</Tab>
+</Tabs>
+
+---
+
+## Configuration Options
+
+| Key | Default | What it does |
+|-----|---------|--------------|
+| `model_name` | required | diffusers pipeline id or folder (`model` also works) |
+| `dataset` | required | Hub id, data file or image folder |
+| `max_samples` | all rows | Read at most this many rows |
+| `image_column`, `caption_column` | found by name | Name the columns yourself |
+| `instance_prompt` | not set | Caption for every image that has none |
+| `image_family` | from `model_index.json` | `sd`, `sd1`, `sd2`, `sdxl`, `sd3` (or a pipeline class name) |
+| `resolution` | `512` | Square training size in pixels |
+| `center_crop` | `true` | Centre crop after resizing (`false`: random crop) |
+| `random_flip` | `false` | Flip half the images horizontally |
+| `cache_latents` | `true` | Encode every image with the VAE once, before training |
+| `train_batch_size` | `1` | Batch size |
+| `gradient_accumulation_steps` | `1` | Steps per optimiser update |
+| `max_steps` | `500` | Training steps |
+| `learning_rate` | `1e-4` | Learning rate |
+| `max_grad_norm` | `1.0` | Gradient clipping |
+| `seed` | `3407` | Seed for the split, noise and samples |
+| `lora_r` | `16` | LoRA rank |
+| `lora_alpha` | `16` | LoRA alpha |
+| `lora_dropout` | `0.0` | LoRA dropout |
+| `lora_target_modules` | `to_q`, `to_k`, `to_v`, `to_out.0` | LoRA targets |
+| `peft_kwargs` | `{}` | Extra LoRA arguments, merged last |
+| `gradient_checkpointing` | `false` | Trade compute for memory |
+| `mixed_precision` | `no` | `no`, `fp16` or `bf16` |
+| `prediction_type` | the scheduler's own | `epsilon` or `v_prediction` (UNet models) |
+| `device` | best available | `cuda`, `mps` or `cpu` |
+| `eval_size` | `0.1` | Held-out share (or count) for the loss score |
+| `eval_prompts` | held-out captions | Prompts for the sample grids |
+| `eval_num_prompts` | `4` | Held-out captions used when `eval_prompts` is not set |
+| `eval_inference_steps` | `25` | Denoising steps per sample |
+| `eval_guidance_scale` | the pipeline's own | Guidance scale for samples |
+| `eval_clip_model` | not set (off) | CLIP model id for the CLIP score |
+| `logging_steps` | `10` | Print the loss every N steps |
+| `model_kwargs` | `{}` | Extra arguments for `DiffusionPipeline.from_pretrained` |
+| `output_dir` | `outputs` | Working folder |
+| `final_model_dir` | `<output_dir>/final` | Where the LoRA, sample grids and `eval.json` go |
+| `hf_model_name` | not set | Upload the LoRA folder to this Hugging Face repo |
+| `hf_private` | `true` | Make the repo private |
+| `hf_token` | not set | Token for the upload |
+
+<Note>
+`praisonai-train llm --batch-size` sets `per_device_train_batch_size`, which this task does not read. Set `train_batch_size` in the config instead.
+</Note>
+
+---
+
+## What eval.json Contains
+
+Base and tuned are scored the same way: held-out denoising loss (same latents, noise and timesteps for both), sample grids from the same prompts and seeds, and the CLIP score when `eval_clip_model` is set. The run prints `metric: base -> tuned`.
+
+```json
+{
+  "model": "stable-diffusion-v1-5/stable-diffusion-v1-5",
+  "adapter": "UNetAdapter",
+  "train_rows": 18,
+  "eval_rows": 2,
+  "eval_prompts": ["a photo of sks mug on a wooden desk", "a photo of sks mug in a kitchen"],
+  "base":  {"denoise_loss": 0.142, "clip_score": 27.1},
+  "tuned": {"denoise_loss": 0.118, "clip_score": 30.4},
+  "steps": 500
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `adapter` | Family adapter used (`UNetAdapter`, `SDXLAdapter`, `FlowTransformerAdapter`) |
+| `eval_prompts` | Prompts drawn for both grids |
+| `base`, `tuned` | `denoise_loss` (lower is better); `clip_score` (image-prompt match × 100, higher is better) when `eval_clip_model` is set |
+| `steps` | Training steps run |
+
+Next to it: `samples_base.png` and `samples_tuned.png`, the same prompts drawn before and after. A score with no held-out rows is left out. The numbers above illustrate the shape only.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Look at the sample grids">
+The loss barely moves on small sets. `samples_base.png` next to `samples_tuned.png` is the quickest check that the LoRA learnt your subject.
+</Accordion>
+
+<Accordion title="Use a rare token for a subject">
+Captions like "a photo of sks mug" bind the new look to a word the model does not already use.
+</Accordion>
+
+<Accordion title="Save memory on SDXL">
+Use `mixed_precision: bf16` (or `fp16`) and `gradient_checkpointing: true`; keep `cache_latents: true`.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Training Tasks" icon="list-check" href="/features/praisonai-train-tasks">
+Every task at a glance
+</Card>
+<Card title="Vision Fine-Tuning" icon="image" href="/features/praisonai-train-vision">
+Train a model that reads images instead
+</Card>
+<Card title="praisonai-train Package" icon="graduation-cap" href="/features/praisonai-train-package">
+Install and CLI overview
+</Card>
+<Card title="Remote Training" icon="server" href="/features/praisonai-train-remote">
+Train on a GPU box over SSH
+</Card>
+</CardGroup>
