@@ -1,0 +1,245 @@
+---
+title: "Group Relative Policy Optimisation (GRPO)"
+sidebarTitle: "GRPO"
+description: "Train a model to get higher scores from your own Python reward functions with method: grpo"
+icon: "bullseye"
+---
+
+GRPO lets the model practise. For each question it writes several answers, your Python function gives each answer a score, and the model learns to write the higher-scoring ones. You only need questions, not answers.
+
+```mermaid
+graph LR
+    P[📄 Questions] --> G[🧠 Model writes<br/>several answers]
+    G --> S[⭐ Your reward<br/>function scores them]
+    S --> U[🔁 Update toward<br/>better answers]
+    U --> O[✅ Model that<br/>scores higher]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef grade fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class P input
+    class G,U process
+    class S grade
+    class O output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Write the data file">
+
+Save one question per line as `prompts.jsonl`:
+
+```json
+{"prompt": "What is 12 + 30? Answer with a number."}
+{"prompt": "What is the capital of France? Answer in one word."}
+```
+
+</Step>
+<Step title="Write a reward function">
+
+A reward function gets the prompts and the answers, and returns one number per answer. Save it as `myrewards.py` next to `config.yaml`:
+
+```python
+# myrewards.py
+def short_answer(prompts, completions, **kwargs):
+    """1.0 for an answer of 5 words or fewer, less for longer ones."""
+    return [max(0.0, 1.0 - max(0, len(c.split()) - 5) / 20) for c in completions]
+```
+
+</Step>
+<Step title="Write config.yaml">
+
+`reward_funcs` names the function as `module:function`.
+
+```yaml
+model_name: unsloth/gemma-2-2b-it-bnb-4bit
+max_seq_length: 2048
+method: grpo
+reward_funcs:
+  - myrewards:short_answer
+num_generations: 4
+max_completion_length: 128
+max_steps: 100
+dataset:
+  - name: prompts.jsonl
+```
+
+</Step>
+<Step title="Train">
+
+Run it from the folder that holds `myrewards.py`, so Python can import it:
+
+```bash
+PYTHONPATH=. praisonai-train llm -c config.yaml
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant CLI as praisonai-train llm
+    participant R as Reward functions
+    participant T as GRPOTrainer
+
+    CLI->>R: import each module:function
+    R-->>CLI: functions (or every error at once)
+    CLI->>T: prompts + reward functions
+    loop each step
+        T->>T: write num_generations answers per prompt
+        T->>R: score the answers
+        R-->>T: one float per answer
+        T->>T: move toward the better answers in the group
+    end
+    T-->>CLI: lora_model/
+```
+
+| Part | What it does |
+|---|---|
+| Group | The answers to one question are compared with each other. An answer better than its group's average is pushed up. |
+| Reward functions | Your code decides what "better" means. You can list several; their scores are used together. |
+| No reference model | PraisonAI loads no second model for GRPO. |
+
+---
+
+## Data format
+
+One column: `prompt`. GRPO writes its own answers, so you do not give any.
+
+| prompt |
+|---|
+| `"What is 12 + 30? Answer with a number."` |
+
+Other columns in the file are passed to your reward functions as keyword arguments, by column name. A column such as `answer` lets the function check the right answer.
+
+---
+
+## Reward functions
+
+TRL calls each function as `(prompts, completions, **kwargs)` and expects a list of floats, one per completion.
+
+```python
+def my_reward(prompts, completions, **kwargs) -> list[float]:
+    ...
+```
+
+In `config.yaml`, each function is a `module:function` import path:
+
+```yaml
+reward_funcs:
+  - myproject.rewards:short_answer
+  - myproject.rewards:has_number
+```
+
+A single path does not need a list: `reward_funcs: myproject.rewards:short_answer` works too.
+
+Paths are imported before training starts. If several are broken, the error lists every one, so you fix them all in one go. A function that does not take `completions` gives a WARNING, not an error.
+
+You can also use the resolver from Python:
+
+```python
+from praisonai_train.rewards import resolve, resolve_all, require, RewardError
+
+fn = resolve("myrewards:short_answer")
+fns = resolve_all(["myrewards:short_answer", "myrewards:has_number"])
+require("grpo", fns)   # raises RewardError when the list is empty
+```
+
+---
+
+## Configuration
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `method` | `str` | `"sft"` | Set to `"grpo"`. |
+| `reward_funcs` | `str` or `list[str]` | — (required) | Reward functions as `module:function` paths. |
+| `num_generations` | `int` | TRL default | Answers written per prompt. Passed to `GRPOConfig` only when set. |
+| `max_completion_length` | `int` | TRL default | Longest answer, in tokens. Passed only when set. |
+| `beta` | `float` | TRL default | Passed to `GRPOConfig` only when set. |
+| `fast_inference` | `bool` | `false` | Write the answers with vLLM instead of the slower Hugging Face generate. |
+| `gpu_memory_utilization` | `float` | — | vLLM memory share. Used only with `fast_inference: true`. |
+| `max_lora_rank` | `int` | — | Largest LoRA rank vLLM makes room for. Used only with `fast_inference: true`. |
+
+See [vLLM fast rollouts](/train/model-access#vllm-fast-rollouts-grpo) for `fast_inference`.
+
+---
+
+## Common errors
+
+<AccordionGroup>
+<Accordion title="method 'grpo' needs reward_funcs">
+```text
+method 'grpo': method 'grpo' needs reward_funcs: a list of 'module:function' import paths that score completions. Example:
+  reward_funcs:
+    - myproject.rewards:length_penalty
+```
+Add at least one path under `reward_funcs`.
+</Accordion>
+<Accordion title="cannot import '...' for reward function">
+```text
+cannot import 'myrewards' for reward function 'myrewards:short_answer': No module named 'myrewards'. Is it on PYTHONPATH?
+```
+Run from the folder that holds the file, with `PYTHONPATH=.`, or install your module.
+</Accordion>
+<Accordion title="'module' has no 'name'">
+```text
+'myrewards' has no 'shortanswer'. Callables there: short_answer
+```
+The function name is wrong. The message lists the functions the module does have.
+</Accordion>
+<Accordion title="is not a 'module:function' path">
+```text
+reward function 'myrewards.short_answer' is not a 'module:function' path. Example: myproject.rewards:length_penalty
+```
+Use a colon before the function name: `myrewards:short_answer`.
+</Accordion>
+<Accordion title="method 'grpo' needs the column(s) ['prompt']">
+The file has no `prompt` column. Rename it with `rename:` under the dataset entry.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep reward functions small and fast">
+They run on every batch. Several small functions (right answer, length, format) are easier to tune than one big one.
+</Accordion>
+<Accordion title="Start with few generations and steps">
+Use `num_generations: 4` and `max_steps: 100` for a first check, then scale up.
+</Accordion>
+<Accordion title="Turn on fast_inference on a big GPU">
+Writing answers is the slow part of GRPO. `fast_inference: true` uses vLLM for it.
+</Accordion>
+</AccordionGroup>
+
+<Note>
+GRPO runs on Apple Silicon (MLX) with praisonai-train 0.2.14 or later, reward functions included. Use a model name without `bnb-4bit` there. See [Apple Silicon (MLX)](/train/mlx).
+</Note>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Which method?" icon="signpost" href="/train/methods/overview">
+  Compare all ten training methods.
+</Card>
+<Card title="RLOO" icon="rotate" href="/train/methods/rloo">
+  Same inputs, a different way to compare answers.
+</Card>
+<Card title="Reward model" icon="star" href="/train/methods/reward">
+  Train a model that scores answers.
+</Card>
+<Card title="Unsloth Surface" icon="sliders" href="/train/model-access">
+  vLLM fast rollouts and model access.
+</Card>
+</CardGroup>
