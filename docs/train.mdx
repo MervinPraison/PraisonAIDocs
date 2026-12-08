@@ -420,6 +420,56 @@ Silent-behaviour notes worth knowing: `num_samples` applies **before** shuffle; 
 
 ---
 
+## Preflight warnings
+
+Before the model download, `praisonai-train llm` prints a short block of environment `WARNING:` lines for setup problems that otherwise surface minutes into a run — build headers, a C compiler, cache mounts, and offline mode without a cached model.
+
+```mermaid
+graph TB
+    Start[🚀 praisonai-train llm] --> H{Python.h found?}
+    H -->|no| W1[⚠️ WARNING: install python3-dev / set CPATH]
+    H -->|yes| CC{gcc / cc / clang on PATH?}
+    CC -->|no| W2[⚠️ WARNING: install build-essential]
+    CC -->|yes| NE{Cache dir on noexec mount?}
+    NE -->|yes| W3[⚠️ WARNING: move TRITON_CACHE_DIR / UNSLOTH_COMPILE_LOCATION]
+    NE -->|no| Off{HF_HUB_OFFLINE set?}
+    Off -->|yes, model not cached| W4[⚠️ WARNING: hf download model]
+    Off -->|no, or cached| Ok[✅ Continue preflight]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef warn fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start input
+    class H,CC,NE,Off question
+    class W1,W2,W3,W4 warn
+    class Ok success
+```
+
+| Warning | Trigger | Message (paraphrased) | Platforms |
+|---|---|---|---|
+| Missing `Python.h` | No `Python.h` in Python's include dir, `CPATH`, or `C_INCLUDE_PATH` | `Python.h not found (Triton compiles a C helper at the first GPU kernel).` + three fixes: `uv python install 3.12 && uv venv -p 3.12`, `apt install python3-dev`, or `export CPATH=<dir containing Python.h>` | all |
+| Missing C compiler | None of `$CC`, `gcc`, `cc`, `clang` on `PATH` | `No C compiler (gcc/cc/clang) on PATH; Triton needs one. Install build-essential (or gcc).` | all |
+| Noexec cache mount | `TRITON_CACHE_DIR` (default `$TRITON_HOME/.triton/cache`, `TRITON_HOME` defaults to `~`) or `UNSLOTH_COMPILE_LOCATION` (default `./unsloth_compiled_cache`) is on a `noexec` mount — a missing folder is checked via its nearest existing parent | `<VAR> (<path>) is on a noexec mount; compiled helpers there may fail to load. Set <VAR> to a folder on an exec mount.` | Linux only |
+| Offline run without cached model | `HF_HUB_OFFLINE` is `1` / `true` / `yes` / `on`, `model_name` is not a local folder, and neither `config.json` nor `adapter_config.json` is in the local Hugging Face cache | `HF_HUB_OFFLINE is set but no model or adapter config for <model> (revision <rev or main>) was not found in the local Hugging Face cache. Unset HF_HUB_OFFLINE before populating the cache: hf download <model> [--revision <rev>] [--cache-dir <dir>]` | all (skipped when `huggingface_hub` is not installed) |
+
+<Note>
+These are **warnings**, not errors — the run continues. They print only when `train: true` (the default), and a check that does not apply to your host is silently skipped, so a clean preflight on Linux may look different from one on macOS or Windows.
+</Note>
+
+<Note>
+The noexec check is **Linux only** (`os.statvfs(...).f_flag & os.ST_NOEXEC`). macOS and Windows skip it.
+</Note>
+
+<Tip>
+The suggested `hf download` command already includes `--revision` and `--cache-dir` when your config sets them — via `model_kwargs.revision` / `model_kwargs.cache_dir` or top-level `revision:` / `cache_dir:` (`model_kwargs` wins). The revision shows as `main` when none is set.
+</Tip>
+
+The same warnings appear for `praisonai train llm`, because both commands run the same trainer preflight.
+
+---
+
 ## GPU out of memory
 
 If the GPU runs out of memory during training, the run stops and prints an ordered fix.
@@ -1434,7 +1484,7 @@ graph TB
 
 ## Config validation
 
-The trainer runs a preflight pass on load — **before** any model, dataset, GPU, or download is touched — so a non-developer gets a clean, actionable error in seconds instead of a traceback after minutes.
+The trainer runs a preflight pass on load — **before** any model, dataset, GPU, or download is touched — so a non-developer gets clean, actionable errors and environment warnings in seconds instead of a traceback after minutes.
 
 ```mermaid
 graph TB
@@ -1469,16 +1519,20 @@ graph TB
 
 ### Preflight checks
 
-| Check | Trigger | Failure message (paraphrased) |
-|---|---|---|
-| Training dependency versions | `praisonai-train llm` invoked with a missing/stale `torch` / `transformers` / `unsloth` / `trl` / `peft` / `bitsandbytes` | `Training dependencies are missing or too old.` + `Missing: <names>` / `<name> <ver> is older than the required <floor>` + `Install with: pip install -U "<name>>=<floor>" ...` |
-| Required keys | `model_name`, `max_seq_length`, or `dataset` missing | `Config is missing required keys: [...]. Minimal example: ...` |
-| Publish target set | `huggingface_save` / `huggingface_save_gguf` true but `hf_model_name` missing | `hf_model_name is required when huggingface_save or huggingface_save_gguf is enabled.` |
-| Publish target set | `ollama_save: true` but `ollama_model` missing | `ollama_model is required when ollama_save is enabled.` |
-| CUDA available (only when `train: true`, default) | No CUDA GPU | `No CUDA GPU detected. Fine-tuning needs a GPU. On a rented box check the driver; on CPU it cannot run.` |
-| HF credentials | Any publish flag set but neither `HF_TOKEN` nor a cached `huggingface-cli login` | `Publishing to Hugging Face is enabled but no credentials were found. Run \`huggingface-cli login\` or \`export HF_TOKEN=hf_...\`. To train without publishing, set huggingface_save: false.` |
-| Free disk | `output_dir` (or `.`) has < 10 GB free | `Low disk: only X.X GB free on the training disk (need ~10 GB minimum). Free up space or set output_dir to a larger disk.` |
-| Quantization method | `huggingface_save_gguf` or `ollama_save` true and `quantization_method` outside the allowed set | `quantization_method '{val}' is not valid. Choose one of: ...` — the full 35-value list is under [Quantization method](#quantization-method). |
+| Check | Trigger | Severity | Failure message (paraphrased) |
+|---|---|---|---|
+| Training dependency versions | `praisonai-train llm` invoked with a missing/stale `torch` / `transformers` / `unsloth` / `trl` / `peft` / `bitsandbytes` | `ERROR (exit 1)` | `Training dependencies are missing or too old.` + `Missing: <names>` / `<name> <ver> is older than the required <floor>` + `Install with: pip install -U "<name>>=<floor>" ...` |
+| Required keys | `model_name`, `max_seq_length`, or `dataset` missing | `ERROR (exit 1)` | `Config is missing required keys: [...]. Minimal example: ...` |
+| Publish target set | `huggingface_save` / `huggingface_save_gguf` true but `hf_model_name` missing | `ERROR (exit 1)` | `hf_model_name is required when huggingface_save or huggingface_save_gguf is enabled.` |
+| Publish target set | `ollama_save: true` but `ollama_model` missing | `ERROR (exit 1)` | `ollama_model is required when ollama_save is enabled.` |
+| CUDA available (only when `train: true`, default) | No CUDA GPU | `ERROR (exit 1)` | `No CUDA GPU detected. Fine-tuning needs a GPU. On a rented box check the driver; on CPU it cannot run.` |
+| HF credentials | Any publish flag set but neither `HF_TOKEN` nor a cached `huggingface-cli login` | `ERROR (exit 1)` | `Publishing to Hugging Face is enabled but no credentials were found. Run \`huggingface-cli login\` or \`export HF_TOKEN=hf_...\`. To train without publishing, set huggingface_save: false.` |
+| Free disk | `output_dir` (or `.`) has < 10 GB free | `ERROR (exit 1)` | `Low disk: only X.X GB free on the training disk (need ~10 GB minimum). Free up space or set output_dir to a larger disk.` |
+| Quantization method | `huggingface_save_gguf` or `ollama_save` true and `quantization_method` outside the allowed set | `ERROR (exit 1)` | `quantization_method '{val}' is not valid. Choose one of: ...` — the full 35-value list is under [Quantization method](#quantization-method). |
+| Python headers | Triton needs `Python.h` to build its first-kernel helper; not found in any include dir | `WARNING` | `Python.h not found ...` + `apt install python3-dev` / `export CPATH=...` |
+| C compiler | None of `$CC` / `gcc` / `cc` / `clang` on `PATH` | `WARNING` | `No C compiler (gcc/cc/clang) on PATH; Triton needs one. Install build-essential (or gcc).` |
+| Noexec cache | `TRITON_CACHE_DIR` or `UNSLOTH_COMPILE_LOCATION` on a `noexec` mount (Linux) | `WARNING` | `<VAR> (<path>) is on a noexec mount; ... Set <VAR> to a folder on an exec mount.` |
+| Offline cache | `HF_HUB_OFFLINE` set but model / adapter config not in the local HF cache | `WARNING` | `HF_HUB_OFFLINE is set but no model or adapter config for <model> ... hf download <model> [--revision ...] [--cache-dir ...]` |
 
 The required-keys message shows a copy-paste minimal config:
 
@@ -1866,6 +1920,31 @@ Before [#4879](https://github.com/MervinPraison/PraisonAI/pull/4879) the vision 
 
 <Accordion title="Publishing needs credentials + write access — check them once">
 Run `huggingface-cli login` (or `export HF_TOKEN=hf_...`) and namespace the repo under your own username. [Preflight](#preflight-validation) catches missing credentials before the run; a rejected push still [translates 401/403](#publishing-failure-messages) into an actionable fix. For Ollama, register your signing key at ollama.com — a rejected push [prints your public key to copy](#push-failures--key-registration).
+</Accordion>
+
+<Accordion title="Pre-download the model when you plan to run with HF_HUB_OFFLINE">
+A fully offline fine-tune (`HF_HUB_OFFLINE=1`) works only when the base model (or PEFT adapter) is already in the local Hugging Face cache. [Preflight](#preflight-warnings) catches this before the model load and prints the exact command:
+
+```bash
+hf download unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit
+# with a pinned revision:
+hf download unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit --revision main
+# with a custom cache dir:
+hf download unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit --cache-dir /mnt/hf
+```
+
+The revision and cache dir come from your config — `model_kwargs.revision` / `model_kwargs.cache_dir`, falling back to top-level `revision:` / `cache_dir:`.
+</Accordion>
+
+<Accordion title="On rented pods, move cache dirs off /workspace and /dev/shm">
+`/workspace` and `/dev/shm` on many rented GPU pods are mounted `noexec`, so the C helpers Triton and unsloth compile there won't load and the run dies minutes in. Preflight catches this on Linux and names the variable to move. Point the caches at a folder on an exec mount:
+
+```bash
+export TRITON_CACHE_DIR=$HOME/.triton/cache
+export UNSLOTH_COMPILE_LOCATION=$HOME/.cache/unsloth_compiled
+```
+
+Check any mount with `findmnt -T <path>` and look for `noexec`.
 </Accordion>
 
 <Accordion title="Track runs with Weights & Biases">
