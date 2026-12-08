@@ -171,7 +171,7 @@ Keep `max_tokens` small for interactive UIs to bound latency and cost.
 Streaming can fail mid-flight — a context-length overflow, a provider hiccup, a sync adapter that refuses to stream — and when it does, `start(stream=True)` and `iter_stream()` fall back to a single non-streaming `chat()` call so your caller still gets an answer.
 
 <Note>
-**Tool turns + streaming failure = surfaced, not silently retried.** If a stream drops mid-response on a turn that exposes `tools`, PraisonAI no longer falls back to `stream=False` — a tool may already have run server-side. The original error surfaces so you decide. Tool-less streaming turns and pre-dispatch (connect/DNS/TLS) failures still fall back exactly as before. See [Replay-Safe Retries → Streaming → Non-Streaming Fallback is Gated Too](/features/replay-safe-retries#streaming--non-streaming-fallback-is-gated-too).
+**Committed turns are surfaced, not silently retried.** A streamed turn is *committed* the moment it yields its first non-empty text chunk to your code, or starts running a local tool. If the same turn fails after that, the original error is raised — no `chat()` fallback runs, because a replay would either duplicate text you already received or run a tool a second time. Failures **before** the first chunk (including pre-dispatch connect / DNS / TLS errors) still fall back exactly as before. Turns that expose `tools` are additionally covered by the replay-safety gate — see [Replay-Safe Retries → Streaming → Non-Streaming Fallback is Gated Too](/features/replay-safe-retries#streaming--non-streaming-fallback-is-gated-too).
 </Note>
 
 ```mermaid
@@ -195,6 +195,23 @@ sequenceDiagram
     Note over S,C: If chat() also raises,<br/>the raised exception's __cause__<br/>is the original streaming error.
 ```
 
+Once the turn has committed, a later failure skips the fallback entirely:
+
+```mermaid
+sequenceDiagram
+    participant U as Your code
+    participant S as start(stream=True)
+    participant P as provider
+
+    U->>S: start("...", stream=True)
+    S->>P: streamed request
+    P-->>S: chunk "The c"
+    S-->>U: "The c" (turn committed)
+    P--xS: stream drops mid-response
+    Note over S: committed → no chat() fallback
+    S-->>U: raises the original error
+```
+
 The fallback contract:
 
 | Behaviour | What the SDK does |
@@ -203,6 +220,7 @@ The fallback contract:
 | `max_tokens`, `top_p`, and anything else the concrete `chat()` doesn't declare | Filtered out via `inspect.signature(self.chat)` so `chat()` never raises `TypeError`. Subclasses that declare `**kwargs` receive everything. |
 | The original streaming exception | Preserved as `exc.__cause__` on any raised fallback error. |
 | Double fallback | Prevented — the fallback method sets `_praisonai_stream_fallback_exhausted = True` on any raised exception, and the outer `except` in `_start_stream_impl` re-raises rather than running the fallback a second time. |
+| Error after the first yielded chunk **or** after a local tool started | Surfaced — the fallback is skipped. If a local tool ran, `chat_history` keeps the `user → assistant → tool` turns; if only text was yielded, history is rolled back as before. |
 
 ### Internal helpers
 
@@ -213,6 +231,22 @@ One private helper on `ChatMixin` implements the contract above and is what the 
 | `ChatMixin._stream_fallback_chat(prompt, kwargs, streaming_error)` | Introspects `inspect.signature(self.chat)` to keep only the kwargs the concrete `chat()` declares, always forces `stream=False`, then calls `self.chat(prompt, ...)`. On fallback failure it re-raises `from streaming_error` and sets `_praisonai_stream_fallback_exhausted = True` on the raised exception. Subclasses whose `chat()` declares `**kwargs` receive everything. |
 
 This is internal — do not import it from application code. It is named here so debug traces are readable and so subclasses that override `chat()` know that adding parameters to the override signature automatically opts those parameters into the fallback.
+
+Handling a mid-stream disconnect — you get exactly the chunks that arrived, never a replayed answer appended after them:
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="QA", instructions="Answer briefly.")
+
+chunks = []
+try:
+    for chunk in agent.start("Capital of France?", stream=True):
+        chunks.append(chunk)
+        print(chunk, end="", flush=True)
+except Exception as e:
+    print(f"\n[stream failed after {len(chunks)} chunks] {e}")
+```
 
 Debugging a failed fallback:
 
@@ -233,6 +267,10 @@ except Exception as e:
 
 <Note>
 Before PraisonAI PRs [#4731](https://github.com/MervinPraison/PraisonAI/pull/4731) and [#4734](https://github.com/MervinPraison/PraisonAI/pull/4734) (issue [#4719](https://github.com/MervinPraison/PraisonAI/issues/4719)) the fallback forwarded `start()`'s raw kwargs unchanged, so `stream=True` reached the sync adapter and `max_tokens` raised `TypeError` before any request was made. Callers on the desktop (which passes `max_tokens` on every turn) saw the `TypeError` with the original streaming error buried two `__context__` levels deep. Since these PRs, the fallback filters kwargs, forces `stream=False`, chains the original cause via `raise ... from streaming_error`, and marks the raised exception exhausted so the outer handler does not run the fallback again. The executable spec lives in `src/praisonai-agents/tests/test_streaming_fallback_kwargs.py`.
+</Note>
+
+<Note>
+Since PraisonAI PR [#7094](https://github.com/MervinPraison/PraisonAI/pull/7094) (issue [#7093](https://github.com/MervinPraison/PraisonAI/issues/7093)) the fallback is gated on whether the turn has committed. Before #7094, a tool-less turn that dropped mid-answer replayed through `chat()` and the caller received the partial text **plus** the full answer, and a follow-up failure after a local tool ran re-ran that tool. The executable spec lives in `src/praisonai-agents/tests/unit/streaming/test_stream_fallback_committed_turn.py`.
 </Note>
 
 ---
