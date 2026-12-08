@@ -85,40 +85,76 @@ Backward compatible: without `sources=`, `skills.urls`, or an explicit `sync`, n
 
 ## How It Works
 
-Sync shallow-clones the repo (with `GIT_TERMINAL_PROMPT=0` so a credential prompt cannot hang it), resolves the commit, atomically swaps it into a versioned cache, and points `current` at it. Each `git` call has a 120-second deadline. If git fails **or stalls**, the last-good `current` alias is returned so agents keep working offline.
+Sync shallow-clones the repo (with `GIT_TERMINAL_PROMPT=0` so a credential prompt cannot hang it) under a per-source refresh lock, resolves the commit, publishes it into a versioned cache, and repoints `current` at it. The lock makes overlapping syncs safe — an older checkout can never replace a newer one. Each `git` call has a 120-second deadline. If git fails **or stalls**, the last-good cache is returned so agents keep working offline.
 
 ```mermaid
 sequenceDiagram
     participant User
     participant CLI as praisonai skills sync
+    participant Lock as Per-source refresh lock
     participant Git as Git Remote
     participant Cache as ~/.praisonai/cache/remote-skills
     participant Agent
 
     User->>CLI: praisonai skills sync <url>
-    CLI->>Git: shallow clone --depth=1
-    alt Success
-        Git-->>CLI: repo tree
-        CLI->>CLI: resolve commit SHA
-        CLI->>Cache: atomic swap into versioned dir
-        CLI->>Cache: point `current` -> new version
-    else Stalled remote (120s deadline)
-        CLI-->>Cache: fall back to last-good `current`
-    else Network failure
-        CLI-->>Cache: fall back to last-good `current`
+    CLI->>Lock: acquire
+    alt Lock busy (timeout)
+        CLI-->>Cache: fall back to last-good cache
+    else Lock acquired
+        CLI->>Git: shallow clone --depth=1
+        alt Success
+            Git-->>CLI: repo tree
+            CLI->>CLI: resolve commit SHA
+            CLI->>Cache: publish snapshot into <sha>/
+            CLI->>Cache: repoint `current` -> new version (symlink, else copy)
+        else Stalled remote (120s deadline) or network failure
+            CLI-->>Cache: fall back to `current`, then `current.previous`, then newest snapshot
+        end
+        CLI->>Lock: release
     end
-    Agent->>Cache: discover_skills() scans `current`
-    Cache-->>Agent: fresh skills used immediately
+    Agent->>Cache: discover_skills() scans the cache
+    Cache-->>Agent: skills used immediately
 ```
 
 | Step | What happens |
 |------|--------------|
+| Lock | A per-source refresh lock serializes concurrent syncs. A source that stays busy past the lock timeout falls back to its cached copy. |
 | Fetch | Shallow git clone into a temp dir |
-| Version | Resolved commit SHA becomes the cache version dir |
-| Swap | Atomic rename + `current` symlink (falls back to copy on symlink-less filesystems) |
-| Prune | Old versioned dirs removed, `current` kept |
+| Version | Resolved commit SHA (first 16 hex chars) becomes the cache version dir |
+| Publish | Snapshot is staged in a `.snapshot-*` dir and moved into place as `<sha>/`; then `current` is repointed via symlink, or a full copy when symlinks are unavailable |
+| Backup & rollback | If `current` must be moved aside to repoint it (common on Windows), `current.previous` keeps it; a failed publish restores it, a successful one removes it |
+| Cleanup | Abandoned `.snapshot-*` staging dirs from a crashed sync are removed on the next sync |
+| Prune | Old versioned snapshots removed; only the newest kept |
 | Deadline | Each `git` call times out after 120 s, with `GIT_TERMINAL_PROMPT=0` |
-| Offline | If clone fails or times out, `current` from the last good sync is used |
+| Offline fallback | `current` → `current.previous` → newest published snapshot, in that order |
+
+### Windows
+
+Sync works on Windows with or without Developer Mode — no setup required.
+
+```mermaid
+graph TB
+    Start[⚙️ Repoint current] --> Same{Already points<br/>at this version?}
+    Same -->|Yes, symlink or junction| Keep[✅ Leave it in place]
+    Same -->|No| Try[⚙️ Create symlink]
+    Try -->|Allowed| Link[✅ current → symlink]
+    Try -->|No permission| Copy[📋 Copy snapshot]
+    Copy --> Copied[✅ current → local copy]
+
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef fallback fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start,Same,Try process
+    class Copy fallback
+    class Keep,Link,Copied output
+```
+
+<Note>
+Developer Mode is **optional**. Without it, sync publishes a local copy of the cached snapshot in place of a symlink. Everything else — offline fallback, pruning, versioning — behaves identically.
+</Note>
+
+An existing symlink or junction that already points at the synced version is detected and left in place — nothing is rewritten unless the version actually changed. If a copy is interrupted (for example by a permission error), `current` stays intact and the next sync retries.
 
 ---
 
@@ -216,10 +252,10 @@ Put per-project overrides in `./.praisonai/skills/`. The remote cache is lowest 
 
 ### Offline-first
 
-The last-good cache is served automatically on any network failure or stalled remote — no code change needed.
+The last-good cache is served automatically on any network failure, stalled remote, or busy refresh — no code change needed. Recovery tries `current` first, then the `current.previous` backup, then the newest published snapshot — so a crash mid-publish still leaves agents with a usable skill set.
 
 <Warning>
-On a first run (empty cache) with an unreachable or stalled remote, the source returns no skills and a warning is logged. The agent still starts — run `praisonai skills sync` once the network is available.
+This fallback only helps after at least one successful sync on this machine. On a first run (empty cache) with an unreachable or stalled remote, the source returns no skills and a warning is logged. The agent still starts — run `praisonai skills sync` once the network is available.
 </Warning>
 
 ---
@@ -229,6 +265,10 @@ On a first run (empty cache) with an unreachable or stalled remote, the source r
 <AccordionGroup>
 <Accordion title="Pin refs in CI, float in dev">
 Pin `--ref v1.2.0` in CI for reproducible builds; drop the ref in local dev for easy iteration on the latest.
+</Accordion>
+
+<Accordion title="Concurrent syncs are safe">
+Two agents (or an agent and `praisonai skills sync`) can race to warm the same source. The refresh lock lets only one checkout publish at a time, so an older checkout never overwrites a newer one. You don't need to coordinate syncs across processes.
 </Accordion>
 
 <Accordion title="Treat remote content as untrusted">
