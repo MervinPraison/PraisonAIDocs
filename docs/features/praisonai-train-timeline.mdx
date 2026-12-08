@@ -1,0 +1,253 @@
+---
+title: "Resumable Run Timeline"
+sidebarTitle: "Run Timeline"
+description: "Rerun training where it stopped — each stage runs once, a crash resumes from the last checkpoint"
+icon: "clock-rotate-left"
+---
+
+A training run is a timeline of stages saved in `timeline.json` — rerun the same config and only the stages not yet finished run again.
+
+```mermaid
+graph LR
+    subgraph "A rerun of the same config"
+        BE[📏 base eval ✓] --> TR[⚙️ train]
+        TR --> TE[📏 tuned eval]
+        TE --> SV[💾 save]
+        SV --> RP[📝 report]
+        RP --> PU[☁️ push]
+    end
+
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef running fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef pending fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef push fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class BE done
+    class TR running
+    class TE,SV,RP pending
+    class PU push
+```
+
+<Info>
+The timeline is used by `task: classification` today. Other task trainers do not use it yet.
+</Info>
+
+## Quick Start
+
+<Steps>
+<Step title="Train (resume is on by default)">
+
+```python
+from praisonai_train.train.classification.trainer import ClassificationTrainer
+
+ClassificationTrainer(config={
+    "model_name": "answerdotai/ModernBERT-base",
+    "dataset": "tickets.jsonl",
+}).train()
+```
+
+</Step>
+<Step title="Rerun after a crash">
+
+Run the same lines again. The base eval is not repeated, training resumes from the last checkpoint, and the remaining stages run. Once a run has finished, a rerun returns the stored report at once.
+
+</Step>
+<Step title="Force a fresh run">
+
+```python
+ClassificationTrainer(config={
+    "model_name": "answerdotai/ModernBERT-base",
+    "dataset": "tickets.jsonl",
+    "resume": False,  # ignore the old timeline, delete this config's checkpoints
+}).train()
+```
+
+</Step>
+</Steps>
+
+The same works from the CLI:
+
+```yaml
+# config.yaml
+task: classification
+model_name: answerdotai/ModernBERT-base
+dataset: tickets.jsonl
+resume: true          # the default; false for a clean start
+```
+
+```bash
+praisonai-train llm --config config.yaml
+```
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Trainer as ClassificationTrainer
+    participant TL as Timeline
+    participant Disk as timeline.json + checkpoints/
+
+    User->>Trainer: train()
+    Trainer->>TL: open timeline
+    TL->>Disk: read timeline.json
+    Disk-->>TL: previous state (or none)
+    alt report already done
+        TL-->>Trainer: stored report (push to a new repo only)
+    else some stages left
+        loop each stage
+            alt stage done
+                TL-->>Trainer: stored result
+            else missing or failed
+                TL->>Disk: mark "running"
+                Trainer->>Trainer: run the stage
+                TL->>Disk: mark "done" + result (or "failed" + raise)
+            end
+        end
+    end
+    Trainer-->>User: report
+```
+
+| Stage | What runs | On a rerun |
+|-------|-----------|------------|
+| `base_eval` | Score the base model on held-out rows | Skipped once done |
+| `train` | Train, from the newest checkpoint if any | Resumes from the last checkpoint; when done, the trained weights are reloaded if a later stage still has to run |
+| `tuned_eval` | Score the trained model | Skipped once done |
+| `save` | Write the model to `<output_dir>/final` | Skipped once done |
+| `report` | Write and print `eval.json` | Skipped once done — the run is finished |
+| `push:<repo>` | Upload the saved folder to the hub | Once per repo |
+
+The eval stages are left out when there are no held-out rows (`eval_size: 0`). A failed stage is recorded as `"failed"` with its error, the error is raised as usual, and the stage runs again on the next rerun.
+
+### What is on disk
+
+```
+outputs/
+├── timeline.json
+├── checkpoints/<fingerprint>/checkpoint-200
+├── checkpoints/<fingerprint>/checkpoint-400
+└── final/            # model + eval.json
+```
+
+```json
+{
+  "fingerprint": "ab12cd34ef567890",
+  "stages": {
+    "base_eval": {"status": "done", "result": {"accuracy": 0.34}, "started": 1733000000.0, "ended": 1733000005.0},
+    "train": {"status": "done", "result": {"global_step": 8}},
+    "tuned_eval": {"status": "done", "result": {"accuracy": 0.91}},
+    "save": {"status": "done", "result": null},
+    "report": {"status": "done", "result": {"...": "full report"}},
+    "push:me/repo-a": {"status": "done", "result": {"repo": "me/repo-a"}}
+  }
+}
+```
+
+---
+
+## The Config Fingerprint
+
+The timeline belongs to one config. Its fingerprint is a short hash of the config **without** the keys below, which change neither the data nor the weights:
+
+```
+resume, output_dir, logging_steps, save_steps, save_total_limit,
+report_to, hf_token, hf_model_name, hub_model_id, push_to_hub, hf_private
+```
+
+```mermaid
+graph LR
+    V["logging_steps, save_steps,<br/>hf_model_name, ..."] --> Same[🔁 same timeline continues]
+    S["learning_rate, seed,<br/>model_name, dataset, ..."] --> Fresh[🆕 fresh timeline]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef keep fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef reset fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class V,S config
+    class Same keep
+    class Fresh reset
+```
+
+| Rerun | What happens |
+|-------|--------------|
+| Finished run, same config | Stored report returned at once — no model load, no eval, no training |
+| Finished run, new `hf_model_name` | Only a new `push:<new-repo>` stage runs |
+| Crashed mid-training, same config | Base eval skipped; training resumes from the last `checkpoint-N`; the rest runs |
+| Any other key changed, or `resume: false` | Every stage runs fresh |
+
+Checkpoints live under `checkpoints/<fingerprint>/`, so a changed config does not touch the checkpoints of the old one. A run that does not resume deletes only the checkpoints of its own fingerprint.
+
+---
+
+## Configuration Options
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `resume` | `bool` | `true` | `false` ignores the old timeline and deletes this config's checkpoints |
+| `save_steps` | `int` | `200` | Save a checkpoint every N steps (does not change the fingerprint) |
+| `save_total_limit` | `int` | `2` | Keep this many newest checkpoints (does not change the fingerprint) |
+| `output_dir` | `str` | `outputs` | Holds `timeline.json` and `checkpoints/<fingerprint>/` |
+
+Checkpoints are always saved on a step schedule into the timeline's folder. Values in `training_kwargs` are applied last, so overriding `save_strategy` or `output_dir` there breaks resuming.
+
+---
+
+## Common Patterns
+
+### Publish a finished run to another repo
+
+```python
+ClassificationTrainer(config={
+    "model_name": "answerdotai/ModernBERT-base",
+    "dataset": "tickets.jsonl",
+    "hf_model_name": "me/ticket-router",  # only this push runs
+}).train()
+```
+
+### Save checkpoints more often
+
+```python
+ClassificationTrainer(config={
+    "model_name": "answerdotai/ModernBERT-base",
+    "dataset": "tickets.jsonl",
+    "save_steps": 100,
+    "save_total_limit": 3,
+}).train()
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Use resume: false, not a new output_dir">
+`resume: false` starts fresh and cleans up this config's checkpoints. A new `output_dir` leaves the old timeline and checkpoints behind on disk.
+</Accordion>
+<Accordion title="Push privately first, then publicly">
+Push stages are keyed by repo. Finish a run to a private repo, check it, then rerun with the public repo name — only the new push runs.
+</Accordion>
+<Accordion title="Changing seed starts a fresh run">
+`seed`, `learning_rate`, `model_name`, `dataset` and every other training key change the fingerprint, so the timeline starts over.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Checkpointing" icon="database" href="/features/praisonai-train-checkpointing">
+The checkpoint keys of the LLM trainer
+</Card>
+<Card title="Checkpoints CLI" icon="list-check" href="/features/praisonai-train-checkpoints">
+List the checkpoints a run saved
+</Card>
+<Card title="Task: Classification" icon="tags" href="/features/praisonai-train-task-classification">
+The task that uses the timeline
+</Card>
+<Card title="Hub Privacy" icon="lock" href="/features/praisonai-train-hub-privacy">
+How pushed repos are named and kept private
+</Card>
+</CardGroup>
