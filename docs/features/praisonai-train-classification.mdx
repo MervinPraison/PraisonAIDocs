@@ -1,0 +1,399 @@
+---
+title: "Text Classification"
+sidebarTitle: "Classification"
+description: "Fine-tune a BERT, ModernBERT, DeBERTa or decoder-LLM classifier — single- or multi-label, text or text-pair — by setting task: classification in config.yaml"
+icon: "tags"
+---
+
+Fine-tune a text classifier — single-label or multi-label, text or text-pair — by setting `task: classification` in `config.yaml`, then hand it to your agent as a tool.
+
+```mermaid
+graph LR
+    Config[📄 config.yaml<br/>task: classification] --> Mode{One class<br/>per row?}
+    Mode -->|yes| Single[🏷️ single-label]
+    Mode -->|no| Multi[🏷️🏷️ multi-label]
+    Single --> Model[🧠 AutoModelForSequenceClassification<br/>+ optional LoRA]
+    Multi --> Model
+    Model --> Out[✅ saved model + eval.json]
+    Out -.-> Hub[☁️ optional Hub push]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef step fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Config input
+    class Mode config
+    class Single,Multi step
+    class Model process
+    class Out,Hub output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Use the trained classifier from an Agent">
+
+Once trained, the classifier is a normal Hugging Face model. Wrap it in a function and give it to an agent as a tool.
+
+```python
+from praisonaiagents import Agent
+from transformers import pipeline
+
+classify = pipeline("text-classification", model="./outputs/final")
+
+def label_ticket(text: str) -> str:
+    """Classify a support ticket."""
+    return classify(text)[0]["label"]
+
+agent = Agent(
+    name="Triage",
+    instructions="Route the ticket by its predicted label.",
+    tools=[label_ticket],
+)
+agent.start("My invoice is missing a line item.")
+```
+
+</Step>
+
+<Step title="Train it — the simplest run">
+
+Install the extra, write a `config.yaml`, and start training.
+
+```bash
+pip install 'praisonai-train[classification]'
+```
+
+```yaml
+# config.yaml
+task: classification
+model_name: bert-base-uncased
+dataset:
+  - name: SetFit/sst2
+    split: train
+num_train_epochs: 3
+```
+
+```bash
+praisonai-train llm --config config.yaml
+```
+
+The model, tokenizer and `eval.json` land in `outputs/final`.
+
+</Step>
+
+<Step title="Text pairs (NLI, duplicate detection)">
+
+Add a second text column — `sentence1` / `sentence2` / `label` are picked up automatically.
+
+```yaml
+task: classification
+model_name: microsoft/deberta-v3-base
+dataset: pairs.jsonl   # rows: {"sentence1": "...", "sentence2": "...", "label": "entailment"}
+```
+
+</Step>
+
+<Step title="Multi-label">
+
+Each row can have zero, one or many classes.
+
+```yaml
+task: classification
+model_name: answerdotai/ModernBERT-base
+dataset: tickets.jsonl  # rows: {"text": "...", "labels": ["billing", "urgent"]}
+multi_label: true
+threshold: 0.5
+```
+
+</Step>
+
+<Step title="LoRA on a decoder LLM">
+
+Set `lora_r` to train small adapters. The new classification head is still trained in full.
+
+```yaml
+task: classification
+model_name: Qwen/Qwen2.5-0.5B
+dataset: tickets.jsonl
+lora_r: 16
+save_method: merged
+```
+
+A missing pad token is set to the EOS token for you.
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as praisonai-train
+    participant Trainer as ClassificationTrainer
+    participant Model as AutoModelForSequenceClassification
+    participant Out as outputs/final
+
+    User->>CLI: config.yaml (task: classification)
+    CLI->>Trainer: route by task
+    Trainer->>Trainer: find columns, build label list, hold out eval rows
+    Trainer->>Model: load (unsloth FastModel if installed) + optional LoRA
+    Trainer->>Model: evaluate base (random head)
+    Trainer->>Model: HF Trainer.train()
+    Trainer->>Model: evaluate tuned
+    Trainer->>Out: merged model + tokenizer + eval.json
+    Trainer-->>User: prints base -> tuned scores
+    Trainer-->>Out: optional Hub push
+```
+
+| Step | What happens |
+|------|--------------|
+| Route | Any of `classification`, `classifier`, `text-classification`, `sequence-classification` picks this trainer |
+| Load | `AutoModelForSequenceClassification` — or unsloth's `FastModel` when importable (`use_unsloth: false` turns it off) |
+| Train | Hugging Face `Trainer`; single-label uses cross-entropy, multi-label uses BCE |
+| Save | Merged model by default; `save_method: lora` keeps only the adapter |
+
+<Note>
+unsloth's `FastDecisionModel` is intentionally not used — it trains Decision-API models, not a fixed label set. unsloth itself is optional for this task.
+</Note>
+
+You can also run the trainer module directly:
+
+```bash
+python -m praisonai_train.train.classification.trainer train --config config.yaml
+```
+
+---
+
+## Dataset Columns
+
+Columns are found by alias — the first match wins.
+
+| Role | Required | Aliases |
+|------|----------|---------|
+| text | Yes | `text`, `sentence`, `input`, `prompt`, `sentence1`, `content` |
+| text_pair | No | `text_pair`, `sentence2`, `hypothesis` |
+| label | Yes | `label`, `labels`, `class`, `category` |
+
+<Tip>
+Different column names? Set `text_column`, `text_pair_column` or `label_column` to point at them.
+</Tip>
+
+`dataset` can be a Hub id, a local `.json` / `.jsonl` / `.csv` / `.parquet` file, `{name, split}`, or a list of those (the first entry is used).
+
+**Labels** can be strings or numbers. The classes are the sorted distinct values, unless you set `labels:` — then that list gives the names and their order. They are saved in the model config as `id2label` / `label2id`.
+
+---
+
+## Single-label vs Multi-label
+
+```mermaid
+graph TB
+    Q{How many classes<br/>can a row have?} -->|exactly one| S[multi_label: false<br/>argmax picks the class]
+    Q -->|zero, one or many| M[multi_label: true<br/>sigmoid ≥ threshold]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q config
+    class S,M output
+```
+
+With `multi_label: true`, each label is either:
+
+- a list of class names — `["billing", "urgent"]`, or
+- a multi-hot list of `0` / `1` with the same length on every row — `[1, 0, 1]`.
+
+Training uses BCE (`problem_type: multi_label_classification`), and a class is predicted when its sigmoid is at least `threshold`.
+
+---
+
+## Configuration Options
+
+### Required
+
+| Key | Type | Notes |
+|-----|------|-------|
+| `task` | `str` | `classification`, `classifier`, `text-classification` or `sequence-classification` |
+| `model_name` | `str` | Hub id or local folder (`model` is accepted too). BERT, ModernBERT, DeBERTa or any decoder LLM |
+| `dataset` | `str` / `dict` / `list` | Hub id, local json/jsonl/csv/parquet file, `{name, split}`, or a list (first entry used) |
+
+### Columns and labels
+
+| Key | Type | Default | Notes |
+|-----|------|---------|-------|
+| `text_column` | `str` | auto | Override the text column |
+| `text_pair_column` | `str` | auto | Override the second-text column |
+| `label_column` | `str` | auto | Override the label column |
+| `labels` | `list` | `None` | Class names in id order |
+| `multi_label` | `bool` | `false` | Multi-label mode (BCE, sigmoid) |
+| `threshold` | `float` | `0.5` | Multi-label cut-off; must be strictly between 0 and 1 |
+| `max_samples` | `int` | `None` | Cap the number of rows |
+
+### Training
+
+| Key | Type | Default | Notes |
+|-----|------|---------|-------|
+| `max_seq_length` | `int` | `512` | Tokeniser truncation length |
+| `per_device_train_batch_size` | `int` | `16` | |
+| `eval_batch_size` | `int` | `32` | Batch size for evaluation |
+| `num_train_epochs` | `float` | `3` | |
+| `max_steps` | `int` | `None` | Overrides epochs when set |
+| `learning_rate` | `float` | `5e-5` | |
+| `warmup_ratio` | `float` | `0.1` | |
+| `weight_decay` | `float` | `0.01` | |
+| `eval_size` | `float` / `int` | `0.1` | Held-out split; `0` skips evaluation |
+| `seed` | `int` | `3407` | Same head and LoRA init every run |
+| `output_dir` | `str` | `"outputs"` | Trainer output folder |
+| `final_model_dir` | `str` | `<output_dir>/final` | Where the model and `eval.json` are saved |
+| `logging_steps` | `int` | `10` | |
+
+### LoRA (optional)
+
+| Key | Type | Default | Notes |
+|-----|------|---------|-------|
+| `lora_r` | `int` | `None` | Set to enable LoRA (`TaskType.SEQ_CLS`); the head is added to `modules_to_save` |
+| `lora_alpha` | `int` | `lora_r` | |
+| `lora_dropout` | `float` | `0.0` | |
+| `lora_target_modules` | `list` | every Linear layer except heads | |
+| `peft_kwargs` | `dict` | `{}` | Extra `LoraConfig` arguments |
+
+### Backend and saving
+
+| Key | Type | Default | Notes |
+|-----|------|---------|-------|
+| `use_unsloth` | `bool` | on when importable | `false` forces plain transformers |
+| `load_in_4bit` | `bool` | `false` | 4-bit load via unsloth; the adapter is not merged at save time |
+| `save_method` | `"merged"` / `"lora"` | `"merged"` | `"lora"` keeps only the adapter |
+| `model_kwargs` | `dict` | `{}` | Extra `from_pretrained` arguments |
+| `training_kwargs` | `dict` | `{}` | Extra `TrainingArguments`; overrides derived values |
+
+### Hub push (optional)
+
+| Key | Type | Default | Notes |
+|-----|------|---------|-------|
+| `hf_model_name` | `str` | `None` | Repo id to push to |
+| `push_to_hub` | `bool` | `false` | Explicit opt-in; pushes are private by default — see [Hub Privacy](/features/praisonai-train-hub-privacy) |
+
+---
+
+## Evaluation Output
+
+The held-out rows are scored twice: with the **base** model and with the **tuned** one. The base head is random, so it scores near chance — it is reported anyway so the gain is explicit.
+
+```text
+accuracy: 0.5012 -> 0.9134
+macro_f1: 0.3340 -> 0.9121
+```
+
+`eval.json` in the final model folder holds the full report:
+
+```json
+{
+  "model": "bert-base-uncased",
+  "labels": ["0", "1"],
+  "multi_label": false,
+  "train_rows": 6228,
+  "eval_rows": 692,
+  "base": {"n": 692, "accuracy": 0.50, "macro_f1": 0.33, "...": "..."},
+  "base_note": "base head is randomly initialised (near-chance by design)",
+  "tuned": {
+    "n": 692,
+    "accuracy": 0.91,
+    "macro_precision": 0.91,
+    "macro_recall": 0.91,
+    "macro_f1": 0.91,
+    "micro_f1": 0.91,
+    "per_class": {"0": {"precision": 0.9, "recall": 0.92, "f1": 0.91, "support": 340}}
+  }
+}
+```
+
+For multi-label, `accuracy` is the exact-set match.
+
+---
+
+## Common Patterns
+
+**Stable class ids across runs**
+
+```yaml
+task: classification
+model_name: distilbert-base-uncased
+dataset: tickets.csv
+labels: [billing, technical, account, other]
+```
+
+**Custom column names**
+
+```yaml
+task: classification
+model_name: bert-base-uncased
+dataset: reviews.jsonl
+text_column: review_body
+label_column: stars
+```
+
+**Plain transformers, quick smoke test**
+
+```yaml
+task: classification
+model_name: distilbert-base-uncased
+dataset: tickets.jsonl
+use_unsloth: false
+max_seq_length: 128
+max_steps: 50
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Start small">
+Validate the pipeline with `distilbert-base-uncased` or `bert-base-uncased`, a short `max_seq_length` and `max_steps` before scaling up.
+</Accordion>
+
+<Accordion title="Pin the label order">
+Set `labels:` when you need the same class ids every run. Otherwise the sorted distinct values decide the order.
+</Accordion>
+
+<Accordion title="Pick multi-label only when rows really have several classes">
+Use `multi_label: true` when a row can have zero, one or many classes. Tune `threshold` to trade precision for recall.
+</Accordion>
+
+<Accordion title="Prefer LoRA for decoder LLMs">
+`lora_r` keeps memory low; the fresh classification head is still trained in full.
+</Accordion>
+
+<Accordion title="Turn unsloth off where it cannot run">
+Set `use_unsloth: false` on machines where unsloth is unavailable (e.g. macOS) to use the plain transformers path.
+</Accordion>
+
+<Accordion title="Keep merged saves for serving">
+Leave `save_method: merged` for serving. Switch to `lora` only when you hot-swap adapters.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="praisonai-train Package" icon="box" href="/features/praisonai-train-package">
+Overview of the training package
+</Card>
+<Card title="Hub Privacy" icon="lock" href="/features/praisonai-train-hub-privacy">
+Hub pushes are private by default
+</Card>
+<Card title="Preference Tuning" icon="scale-balanced" href="/features/praisonai-train-preference-tuning">
+Same config.yaml shape, different method
+</Card>
+<Card title="Dataset Tooling" icon="database" href="/features/praisonai-train-dataset-tooling">
+Prepare and inspect datasets
+</Card>
+</CardGroup>
