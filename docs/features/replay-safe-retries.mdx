@@ -108,7 +108,7 @@ sequenceDiagram
 
 ## Streaming → Non-Streaming Fallback is Gated Too
 
-When streaming fails, PraisonAI used to silently retry the same request with `stream=False`. On a tool-calling turn that is still a provider replay — the tool may already have run server-side mid-response. The fallback now respects the same replay-safety gate.
+When streaming fails, PraisonAI used to silently retry the same request with `stream=False`. On a tool-calling turn that is still a provider replay — the tool may already have run server-side mid-response. The fallback now respects the same replay-safety gate. On top of that, any streamed turn that has **committed** — yielded text to your code, or started a local tool — is never replayed, whether or not it exposes tools.
 
 ```mermaid
 sequenceDiagram
@@ -132,8 +132,40 @@ Both fallback sites are gated:
 |------|-------|---------------------------|------------------|
 | `LLM.get_response` streaming branch | `praisonaiagents/llm/llm.py` | `use_streaming = False` on any streaming exception | On a tool turn (`formatted_tools` or `execute_tool_fn`), a replay-unsafe streaming failure re-raises instead of reissuing with `stream=False` |
 | `ChatMixin._stream_fallback_chat` | `praisonaiagents/agent/chat_mixin.py` | Reissued `chat()` unconditionally | On a tool turn (request `tools` or instance `self.tools`), a replay-unsafe streaming failure surfaces instead of reissuing |
+| `ChatMixin._start_stream_impl` → `_stream_fallback_chat` | `praisonaiagents/agent/chat_mixin.py` | Reissued `chat()` on tool-less turns even after text was yielded or a local tool ran | On a committed turn (`_yielded_text` or `_tools_ran`), the error surfaces instead of reissuing |
+| `LLM.get_response_stream` streaming branch | `praisonaiagents/llm/llm.py` | `use_streaming = False` and re-issue on a streaming exception | On a committed turn (text delta received, or a local `tool_calls_batch` about to run), the exception re-raises instead of re-issuing |
 
-Tool-less turns and pre-dispatch failures (connect / DNS / TLS) still fall back to non-streaming exactly as before.
+Pre-commit failures — anything before the first yielded chunk and before any local tool runs, including connect / DNS / TLS errors — still fall back to non-streaming exactly as before, unless the replay-safety gate above already blocks them.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Agent
+    participant LLM as LLM (streaming)
+    participant Tool as local tool
+
+    Agent->>LLM: request round 1 (stream=True)
+    LLM-->>Agent: tool_call record_order(...)
+    Agent->>Tool: run record_order (turn committed)
+    Tool-->>Agent: result
+    Agent->>LLM: follow-up request round 2
+    LLM--xAgent: 5xx on follow-up
+    Note over Agent: committed → no chat() fallback,<br/>no history rollback
+    Agent-->>Agent: raise original error
+```
+
+**Chat history after a committed failure:**
+
+| What committed | `agent.chat_history` |
+|---|---|
+| A local tool ran | Kept — the executed `user → assistant → tool` turns stay in history |
+| Only text was yielded | Rolled back, as before |
+
+<Note>
+**Known gap.** On the custom-LLM path (`llm="openai/..."` via LiteLLM), the commit flag only trips on yielded text or a local `tool_calls_batch`. A provider that runs a tool **server-side** before any text and then fails has not committed the turn; it is protected only by the replay-safety tool-turn gate above, not by the commit tracking.
+</Note>
+
+Since PraisonAI PR [#7094](https://github.com/MervinPraison/PraisonAI/pull/7094) (issue [#7093](https://github.com/MervinPraison/PraisonAI/issues/7093)).
 
 ### Agent example
 
@@ -157,6 +189,32 @@ try:
     agent.start("Book me on the next flight to Tokyo", stream=True)
 except Exception as e:
     print("Streaming failed mid-response; verifying booking state before retrying.")
+```
+
+A local tool that already ran is never run twice — even if the follow-up request fails:
+
+```python
+from praisonaiagents import Agent
+
+placed = []
+
+def record_order(item: str, qty: int) -> str:
+    """Record an order."""
+    placed.append((item, qty))
+    return "ok"
+
+agent = Agent(
+    name="Checkout",
+    instructions="Place the order using the record_order tool.",
+    tools=[record_order],
+)
+
+try:
+    for chunk in agent.start("Order 5 widgets", stream=True):
+        print(chunk, end="", flush=True)
+except Exception as e:
+    print(f"\n[stream failed after tool ran] {e}")
+    print(f"orders placed: {placed}")  # exactly one entry
 ```
 
 ---
