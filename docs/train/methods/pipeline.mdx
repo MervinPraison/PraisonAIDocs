@@ -1,0 +1,214 @@
+---
+title: "Training Pipelines"
+sidebarTitle: "Pipelines"
+description: "Chain praisonai-train runs: SFT then DPO then GRPO, CPT then SFT, or teacher answers then SFT, each run starting from the last one's adapter"
+icon: "route"
+---
+
+A pipeline is several training runs in a row, where each run starts from the model the run before it saved. You point `model_name` at the previous run's `final_model_dir`.
+
+```mermaid
+graph LR
+    B[🧠 Base model] --> S[sft<br/>follow instructions]
+    S --> P[dpo / orpo / kto<br/>prefer better answers]
+    P --> R[grpo / rloo<br/>maximise a score]
+    R --> O[✅ Final adapter]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class B input
+    class S,P,R process
+    class O output
+```
+
+The configs on this page are the ones we ran on one NVIDIA RTX A6000 with `Qwen/Qwen3-0.6B`, 4 steps each, to check that every hand-off works. They are a check of the wiring, not a recipe for a good model: train on real data, for real step counts.
+
+## Quick Start: SFT → DPO → GRPO
+
+<Steps>
+<Step title="1. SFT: learn the task">
+
+```yaml sft.yaml
+model_name: Qwen/Qwen3-0.6B
+max_seq_length: 512
+load_in_4bit: false
+lora_r: 8
+lora_alpha: 8
+learning_rate: 2.0e-05
+max_steps: 4
+dataset:
+  - name: data/sft.jsonl          # {"messages": [...]}
+output_dir: out/sft
+final_model_dir: out/sft/final
+```
+
+```bash
+praisonai-train llm -c sft.yaml
+```
+
+</Step>
+<Step title="2. DPO on the SFT model">
+
+```yaml dpo.yaml
+method: dpo
+model_name: out/sft/final         # the SFT adapter
+max_seq_length: 512
+load_in_4bit: false
+lora_r: 8                         # same LoRA settings as the SFT run
+lora_alpha: 8
+learning_rate: 2.0e-05
+max_steps: 4
+dataset:
+  - name: data/pref.jsonl         # {"prompt", "chosen", "rejected"}
+output_dir: out/dpo
+final_model_dir: out/dpo/final
+```
+
+```bash
+praisonai-train llm -c dpo.yaml
+```
+
+The log says `Already have LoRA adapters! We shall skip this step`: the SFT adapter is trained further, not wrapped in a second one.
+
+</Step>
+<Step title="3. GRPO on the DPO model">
+
+```yaml grpo.yaml
+method: grpo
+model_name: out/dpo/final         # the DPO adapter
+max_seq_length: 512
+load_in_4bit: false
+lora_r: 8
+lora_alpha: 8
+learning_rate: 2.0e-05
+max_steps: 4
+per_device_train_batch_size: 4
+num_generations: 4
+max_completion_length: 32
+reward_funcs:
+  - myproject.rewards:short_answer
+importance_sampling_level: sequence   # GSPO; optional
+dataset:
+  - name: data/prompts.jsonl      # {"prompt"}
+output_dir: out/grpo
+final_model_dir: out/grpo/final
+```
+
+```bash
+praisonai-train llm -c grpo.yaml
+```
+
+</Step>
+</Steps>
+
+`importance_sampling_level` as a top-level key is unreleased (on `main`). On 0.2.15, put it under `training_arguments:` instead. See [GRPO variant keys](/train/methods/grpo#variant-keys-unreleased).
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant R1 as Run 1 (sft)
+    participant D as out/sft/final
+    participant R2 as Run 2 (dpo)
+    participant U as Unsloth
+
+    R1->>D: save LoRA adapter + README.md
+    R2->>U: from_pretrained(out/sft/final)
+    U-->>R2: base model + the SFT adapter
+    R2->>U: get_peft_model (same settings)
+    U-->>R2: "Already have LoRA adapters!" (kept, not re-wrapped)
+    R2->>R2: train the same adapter further
+```
+
+| What | Behaviour |
+|---|---|
+| `model_name` | A folder with an adapter loads the base model it names plus that adapter. The saved `adapter_config.json` names the real base model (for example `unsloth/Qwen3-0.6B`), never a local path. |
+| The adapter | Keeps training. It is not reset, and no second adapter is stacked on top. |
+| DPO reference | The reference model is the SFT state, not the bare base model. The DPO output folder holds a `ref/` adapter, and the reward at step 1 is exactly 0, as expected when the policy starts equal to its reference. |
+| Different LoRA settings | See [below](#when-the-lora-settings-differ). |
+
+---
+
+## When the LoRA settings differ
+
+The next run should use the same `lora_r`, `lora_alpha`, `use_rslora`, target modules and `modules_to_save` as the adapter it starts from.
+
+- **0.2.15:** different settings crash after the model loads with `TypeError: Unsloth: Your model already has LoRA adapters. Your new parameters are different.`
+- **On `main` (unreleased):** the run reads the settings from the saved adapter, uses them, and prints which config keys it ignored: `NOTE: model_name is an earlier run's LoRA adapter: training continues that adapter with its own settings (lora_r, ... from the config are ignored).`
+
+---
+
+## CPT then SFT
+
+Teach a base model a field from plain text first, then teach it to answer. See [CPT](/train/methods/cpt) for the CPT config.
+
+```yaml sft_after_cpt.yaml
+model_name: out/cpt/final         # the CPT output
+chat_template: chatml             # a base model has no chat template
+max_seq_length: 512
+dataset:
+  - name: data/sft.jsonl
+output_dir: out/sft_after_cpt
+final_model_dir: out/sft_after_cpt/final
+```
+
+- After a **full-weight** CPT, `model_name` is the full model folder, and the SFT run adds a new LoRA adapter on it.
+- After a **LoRA** CPT (high rank, `use_rslora`, embeddings trainable), the SFT run continues that adapter. Its settings differ from a typical SFT config, so on 0.2.15 copy the CPT run's LoRA settings into the SFT config. On `main` the adapter's own settings are used (see above).
+
+A base model has no chat template, so name one with `chat_template:` for the SFT step.
+
+---
+
+## Offline distillation: teacher answers, then SFT
+
+When the teacher is an API model, or too big to sit next to the student on the GPU, make it write answers first and then train the student on them with SFT.
+
+<Steps>
+<Step title="Generate answers with the teacher">
+Use [`praisonai-train generate`](/train/data#generate) (or any tool) to write a chat dataset of the teacher's answers to your prompts. Check it with `praisonai-train validate`.
+</Step>
+<Step title="SFT the student">
+Train the student with `method: sft` on that file.
+</Step>
+</Steps>
+
+For the online version, where the student learns the teacher's word probabilities during training, see [Distill](/train/methods/distill#online-or-offline).
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Give every run its own final_model_dir">
+`final_model_dir` defaults to `lora_model` in the current folder. Two runs that both leave it unset overwrite each other's adapter. Set `output_dir` and `final_model_dir` per stage.
+</Accordion>
+<Accordion title="Keep the LoRA settings the same across stages">
+On 0.2.15, a run that starts from an adapter must use that adapter's LoRA settings, or it crashes after loading.
+</Accordion>
+<Accordion title="Check each stage before the next">
+Run [`praisonai-train eval`](/train/eval) on each stage's output, so a bad stage does not get trained further.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Which method?" icon="signpost" href="/train/methods/overview">
+  What each method learns from.
+</Card>
+<Card title="Continue from your own model" icon="forward" href="/train/tasks/llm#continue-from-your-own-fine-tuned-model">
+  Train an adapter you saved before, once more.
+</Card>
+<Card title="CPT" icon="book-open" href="/train/methods/cpt">
+  Plain text first, then SFT.
+</Card>
+<Card title="Distill" icon="flask" href="/train/methods/distill">
+  Online distillation from a teacher.
+</Card>
+</CardGroup>
