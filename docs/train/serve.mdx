@@ -1,7 +1,7 @@
 ---
 title: "Serve & MTP Fast-Inference"
 sidebarTitle: "Serve (MTP)"
-description: "Serve a fine-tuned GGUF over OpenAI-compatible HTTP, with optional Multi-Token Prediction for lossless 1.4–2.2× speedup on Gemma-4"
+description: "Serve a fine-tuned GGUF over OpenAI-compatible HTTP, with optional Multi-Token Prediction for lossless 1.4–2.2× speedup when a stock drafter is published"
 icon: "rocket"
 ---
 
@@ -70,7 +70,7 @@ agent.start("Explain MTP in one sentence.")
 
 <Step title="Benchmark and see the MTP win">
 
-`--benchmark` is a one-shot: it prints tokens-per-second plus draft acceptance for Gemma-4, then exits.
+`--benchmark` is a one-shot: it prints tokens-per-second plus draft acceptance (when a drafter is in use), then exits.
 
 ```bash
 praisonai-train serve --gguf gemma4-e4b.gguf --benchmark
@@ -123,7 +123,7 @@ sequenceDiagram
 
     User->>Serve: --gguf gemma4-e4b.gguf
     Serve->>MTP: is_mtp_supported(model_name)
-    MTP-->>Serve: family=gemma-4, size=E4B
+    MTP-->>Serve: True (KNOWN_DRAFTERS row)
     MTP->>Hub: fetch_drafter(unsloth/gemma-4-E4B-it-GGUF)
     Hub-->>MTP: MTP/mtp-gemma-4-E4B-it-Q8_0.gguf (~95 MB)
     Serve->>Llama: --model model.gguf --model-draft mtp.gguf<br/>--spec-type draft-mtp --spec-draft-n-max N
@@ -136,7 +136,7 @@ The drafter is a **separate artifact** and is never contained in a plain `q4_K_M
 |------|--------------|
 | Resolve target | `--gguf` or the first non-drafter `.gguf` under `--model-dir` |
 | Detect family | Base model name from `--base-model`, `--config`, or `config.json` |
-| Fetch drafter | Stock MTP GGUF pulled from the Hub (Gemma-4 table, else `MTP/` in `unsloth/<model>-GGUF`) |
+| Fetch drafter | Stock MTP GGUF pulled from the Hub (`KNOWN_DRAFTERS` table, else a published drafter in `unsloth/<model>-GGUF`) |
 | Launch | `llama-server` starts with the speculative-decoding flags |
 
 The base model name (needed to choose a drafter) is recovered in this order: `--base-model`, then `model_name` in `--config`, then `_name_or_path` in the model directory's `config.json`. With none of them, `serve` warns and serves without a drafter.
@@ -179,7 +179,7 @@ These keys are accepted by the trainer's config (`config.yaml`) alongside `expor
 | `spec_draft_n_max` | `int` | `2` | Passed through to `llama-server --spec-draft-n-max`. |
 
 <Note>
-`mtp_draft_repo` and `mtp_draft_file` are recognized config keys reserved for a custom drafter; the current fetch path resolves the repo and filename automatically (Gemma-4 size map, else `unsloth/<model>-GGUF` discovery).
+`mtp_draft_repo` and `mtp_draft_file` are recognized config keys reserved for a custom drafter; the current fetch path resolves the repo and filename automatically (`KNOWN_DRAFTERS` table, else `unsloth/<model>-GGUF` discovery).
 </Note>
 
 ---
@@ -216,7 +216,7 @@ praisonai-train serve --model-dir lora_model
 
 ### Benchmark before you ship
 
-`--benchmark` prints raw tokens/sec and (for Gemma-4) draft acceptance in one line — confirm the MTP win on your box before flipping traffic over.
+`--benchmark` prints raw tokens/sec and (when a drafter is in use) draft acceptance in one line — confirm the MTP win on your box before flipping traffic over.
 
 ```bash
 praisonai-train serve --gguf gemma4-e4b.gguf --benchmark
@@ -244,19 +244,27 @@ agent.start("Say hello.")
 
 ## Supported models
 
-Drafters are **discovered at runtime**, not read from a fixed list: `serve` (and `export --mtp-draft`) look for `MTP/*.gguf` inside the Hugging Face repo `unsloth/<model>-GGUF`, where `<model>` is the base model id with any quantisation suffix stripped. The asked-for precision is picked, else the closest published one. A new family with a published drafter works without a code change; a Hub or network error never stops serving — it continues without a drafter.
+Drafters are **discovered at runtime** by unsloth's own rules, not read from a fixed list. `serve` (and `export --mtp-draft`) ask the Hugging Face repo `unsloth/<model>-GGUF` — where `<model>` is the base model id with any quantisation suffix stripped — for published-drafter files:
 
-The Gemma-4 sizes are also resolved directly, without a Hub lookup (from `_mtp.py`):
+- A published drafter is named `mtp-<model>…` or legacy `<model>…-MTP`, at the repo root or under `MTP/`. A weight copy under `MTP/` is **not** a drafter.
+- The drafter naming this model wins (e.g. `DeepSeek-V4-Flash-0731` picks `mtp-DeepSeek-V4-Flash-0731-…` over `mtp-DeepSeek-V4-Flash-…`).
+- Then the asked-for precision, then unsloth's precision rank **Q8_0 > Q6_K > Q5_K > Q4_K / Q4_0 > BF16 / F16**.
+- Then a self-contained head over a `-shared` one.
+
+A new family with a published drafter works without a code change; a Hub or network error never stops serving — it continues without a drafter.
+
+A small `KNOWN_DRAFTERS` table in `_mtp.py` resolves these rows directly, without a Hub lookup — a new family is one row:
 
 | Base model family | Base repo (Unsloth GGUF) | Drafter file | Drafter size (~) |
 |-------------------|--------------------------|--------------|------------------|
 | Gemma-4 E2B | `unsloth/gemma-4-E2B-it-GGUF` | `MTP/mtp-gemma-4-E2B-it-Q8_0.gguf` | ~40 MB |
 | Gemma-4 E4B | `unsloth/gemma-4-E4B-it-GGUF` | `MTP/mtp-gemma-4-E4B-it-Q8_0.gguf` | ~95 MB |
 | Gemma-4 12B | `unsloth/gemma-4-12b-it-GGUF` | `MTP/mtp-gemma-4-12b-it-Q8_0.gguf` | — |
+| Other families (Qwen4 MoE, DeepSeek-V4, …) | `unsloth/<model>-GGUF` | Resolved by name via `discover_drafter` | — |
 
-The drafter precision is `Q8_0` by default; `bf16` and `f16` variants resolve to `BF16` / `F16` filenames.
+For `KNOWN_DRAFTERS` rows the drafter precision is `Q8_0` by default; `bf16` and `f16` variants resolve to `BF16` / `F16` filenames. Hub-discovered drafters use whichever precision is published, by the rank above.
 
-Families whose `unsloth/<model>-GGUF` repo has no `MTP/` folder serve without the speculative-decoding pathway — `serve --gguf` still works, just without the speed-up.
+Families whose `unsloth/<model>-GGUF` repo publishes no drafter file (nothing matching `mtp-<model>…` / `<model>…-MTP`, at the root or under `MTP/`) serve without the speculative-decoding pathway — `serve --gguf` still works, just without the speed-up.
 
 ---
 
@@ -275,7 +283,7 @@ Families whose `unsloth/<model>-GGUF` repo has no `MTP/` folder serve without th
 </Note>
 
 <Note>
-**"Lossless" means bitwise-identical.** MTP only changes *how* the tokens are produced (draft + verify), not *which* tokens — a served GGUF returns the same output as plain serving. The 1.4× figure above is measured on the HF-Transformers path; the llama.cpp path lights up as its Gemma-4 support matures.
+**"Lossless" means bitwise-identical.** MTP only changes *how* the tokens are produced (draft + verify), not *which* tokens — a served GGUF returns the same output as plain serving. The 1.4× figure above is measured on the HF-Transformers path; the llama.cpp path lights up as its support for each drafter family matures.
 </Note>
 
 ---
@@ -296,7 +304,7 @@ The default `Q8_0` drafter fits comfortably on CPU inference. For edge devices, 
 </Accordion>
 
 <Accordion title="Pass --base-model when the name can't be recovered">
-If the model directory has no `config.json` `_name_or_path` and you pass no `--config`, `serve` can't pick a drafter. Add `--base-model unsloth/gemma-4-E4B-it` so MTP resolution works.
+If the model directory has no `config.json` `_name_or_path` and you pass no `--config`, `serve` can't pick a drafter. Add `--base-model unsloth/gemma-4-E4B-it` (or e.g. `--base-model unsloth/DeepSeek-V4-Flash`) so MTP resolution works.
 </Accordion>
 
 <Accordion title="No drafter published? Plain serve is still useful">
