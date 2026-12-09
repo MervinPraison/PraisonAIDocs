@@ -152,7 +152,8 @@ Before any model download or GPU load the trainer fails fast with one `ERROR:` l
 | Required keys | `model_name`, `max_seq_length` or `dataset` missing | `Config is missing required keys: [...]` + a minimal example |
 | Publish target | `huggingface_save` / `huggingface_save_gguf` without `hf_model_name`; `ollama_save` without `ollama_model` | `hf_model_name is required when ...` / `ollama_model is required when ollama_save is enabled.` |
 | GPU (only when `train: true`) | `torch.cuda.is_available()` is false | `No CUDA GPU detected. Fine-tuning needs a GPU. On a rented box check the driver; on CPU it cannot run.` |
-| PyTorch has kernels for this GPU (only when `train: true` and `backend: cuda`) | no cubin or PTX in the installed PyTorch build can run on this GPU | `This PyTorch (<ver>) has no kernels for this GPU (sm_<MM>); it was built for <sm_...>, so the first CUDA kernel fails. Install a build for it (Blackwell needs cu128 or newer), e.g. python -m pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu128. ...` — see [PyTorch has no kernels for this GPU](#pytorch-has-no-kernels-for-this-gpu) |
+| CUDA available for `backend: cuda` (only when `train: true`) | `backend: cuda` is set but `torch.cuda.is_available()` is false (CPU-only or ROCm torch) | `backend: cuda was set, but this PyTorch (<ver>) has no CUDA GPU to use. Install a CUDA build of torch, or remove backend: cuda.` |
+| PyTorch has kernels for this GPU (only when `train: true` and `backend: cuda`) | no cubin or PTX in the installed PyTorch build can run on this GPU; a ROCm build (only `gfx*` arches) is not checked | `This PyTorch (<ver>) has no kernels for this GPU (sm_<MM>); it was built for <sm_...>, so the first CUDA kernel fails. Install a build for it (Blackwell needs cu128 or newer), e.g. python -m pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu128. ...` — see [PyTorch has no kernels for this GPU](#pytorch-has-no-kernels-for-this-gpu) |
 | Hugging Face credentials | a publish flag or `push_to_hub` is on, and no token | `` Publishing to Hugging Face is enabled but no credentials were found. Run `hf auth login` or `export HF_TOKEN=hf_...`. To train without publishing, set huggingface_save: false. `` |
 | Checkpoint push | `push_to_hub: true` without `allow_personal_info` | `push_to_hub uploads every checkpoint during training (training_args.bin, local paths) without the personal-info check. Set huggingface_save: true with hf_model_name for a checked push of the final model, or allow_personal_info: true.` — see [Checkpoint pushes](/train/hub#checkpoint-pushes-with-push_to_hub) |
 | Disk | under 10 GB free on `output_dir` (or `.`) | `Low disk: only X.X GB free on the training disk (need ~10 GB minimum). ...` |
@@ -160,7 +161,7 @@ Before any model download or GPU load the trainer fails fast with one `ERROR:` l
 
 Either an env token (`HF_TOKEN`) **or** a cached `hf auth login` satisfies the credentials check. `train: false` skips the GPU check and the training, so publish-only runs work on a CPU laptop.
 
-The kernel check ships in praisonai-train 0.2.14. It runs for CUDA training when PyTorch reports the device capability and build architectures.
+The kernel check ships in praisonai-train 0.2.14. It runs for CUDA training when PyTorch reports the device capability and build architectures. From praisonai-train 0.2.15, it skips ROCm PyTorch builds (arch list of `gfx*` entries only, no `sm_*` / `compute_*`), so a ROCm torch on an AMD GPU is not refused.
 
 <Note>
 Apple Silicon / MLX training and the `backend:` config key ship in `praisonai-train` 0.2.14 (not in 0.2.13), with support for SFT, CPT, DPO, ORPO, CPO, KTO, and GRPO on a Mac — see [Apple Silicon (MLX)](/train/mlx).
@@ -254,6 +255,8 @@ A `no kernel image is available for execution on the device` error is a PyTorch 
 ## PyTorch has no kernels for this GPU
 
 A `no kernel image` CUDA error can mean the installed PyTorch build lacks compatible kernels. From 0.2.14, the LLM preflight checks this before training starts and prints an `ERROR:` line naming your GPU (`sm_103` for B300, `sm_100` for B200, `sm_121` for GB10 / DGX Spark) and the arches your PyTorch was built for.
+
+**Not for ROCm.** A ROCm PyTorch (arch list of `gfx*` entries, e.g. `gfx90a`, `gfx942`) is not a CUDA build, so this check leaves it alone. Training itself still runs through unsloth, where some kernels (bitsandbytes 4-bit, vLLM, Triton paths) are CUDA-only.
 
 Install a build for your operating system, CPU architecture, and GPU. For example, on a Linux x86-64 Blackwell host, a supported PyTorch CUDA 12.8 wheel can be installed with:
 
@@ -539,18 +542,56 @@ Any top-level key that the live `from_pretrained` / `get_peft_model` signature a
 
 ### Precision
 
-4-bit is the default. Set at most one:
+4-bit is the default. Set at most one. The value is `true` for the plain base, or a format name to pick a specific LoRA base:
 
-| Key | Loads |
-|---|---|
-| `load_in_4bit: true` | 4-bit (default) |
-| `load_in_8bit: true` | 8-bit |
-| `load_in_16bit: true` | full 16-bit |
-| `load_in_fp8: true` | FP8 bases |
-| `float8_training: true` | FP8 LoRA base; also takes a recipe name such as `"int8"`, `"fp8_lora"`, `"tensorwise"`. Turns the 4-bit default off. |
-| `full_finetuning: true` | train the base weights, no LoRA |
+| Key | Value | Loads |
+|---|---|---|
+| `load_in_4bit` | `true` | 4-bit (default, NF4) |
+| `load_in_4bit` | `nvfp4` | NVFP4 LoRA base |
+| `load_in_4bit` | `mxfp4` | MXFP4 LoRA base |
+| `load_in_4bit` | `nf4` | NF4 LoRA base (same as `true`, named explicitly) |
+| `load_in_8bit` | `true` | 8-bit |
+| `load_in_8bit` | `int8` | rotated INT8 base (`bnb`, `bitsandbytes`, `llm.int8` are also accepted names) |
+| `load_in_16bit` | `true` | full 16-bit |
+| `load_in_fp8` | `true` | FP8 base (tensor-wise) |
+| `load_in_fp8` | `block` | FP8 base (block-wise) |
+| `float8_training` | `true` or a recipe name (`int8`, `fp8_lora`, `tensorwise`) | FP8 LoRA base. Turns the 4-bit default off. |
+| `full_finetuning` | `true` | train the base weights, no LoRA |
 
-Several at once is refused: `ValueError: Set only one of load_in_4bit / load_in_8bit, not several.` `dtype` (`float16` / `bfloat16`) sets the torch dtype; unset leaves it to unsloth. `infer` and `export` reload with the precision the model was trained under.
+```yaml
+load_in_4bit: nvfp4
+```
+
+Format names are case-insensitive (`NVFP4` and `nvfp4` are the same) and reach unsloth's `from_pretrained` as written, whether set at the top level or inside `model_kwargs`. Several precision keys at once is refused: `ValueError: Set only one of load_in_4bit / load_in_8bit, not several.` `dtype` (`float16` / `bfloat16`) sets the torch dtype; unset leaves it to unsloth. `infer` and `export` reload with the precision the model was trained under.
+
+<Warning>
+In praisonai-train 0.2.15 and earlier, a format name like `load_in_4bit: nvfp4` was silently read as `false` and the 4-bit default stayed on, so the run trained on NF4. Format names need a release after 0.2.15 (they are in the unreleased changelog).
+</Warning>
+
+#### Choosing a LoRA base format
+
+```mermaid
+graph TB
+    Start["📋 Which LoRA base?"] --> Q1{Lowest VRAM?}
+    Q1 -->|Default 4-bit| NF4["⚙️ load_in_4bit: true"]
+    Q1 -->|Newer 4-bit format| Q2{Blackwell GPU?}
+    Q2 -->|Yes| NV["🧪 load_in_4bit: nvfp4"]
+    Q2 -->|Mixed hardware| MX["🧪 load_in_4bit: mxfp4"]
+    Q1 -->|Higher precision| Q3{8-bit or FP8?}
+    Q3 -->|Rotated INT8| I8["🧪 load_in_8bit: int8"]
+    Q3 -->|FP8 block-wise| FB["🧪 load_in_fp8: block"]
+    Q3 -->|FP8 tensor-wise| FT["⚙️ load_in_fp8: true"]
+
+    classDef start fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef plain fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef format fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Q1,Q2,Q3 decision
+    class NF4,FT plain
+    class NV,MX,I8,FB format
+```
 
 `float8_training` reaches unsloth's `from_pretrained` as written (not coerced to `true`/`false`), so a recipe name selects that recipe. It also works inside `model_kwargs`. unsloth refuses it together with 4-bit, so the 4-bit default turns off automatically; an explicit `load_in_4bit: true` still wins and unsloth then raises.
 
@@ -608,6 +649,8 @@ Save mid-run so an interruption never costs the whole training, then resume from
 
 Every method trains through unsloth's `unsloth_train(trainer)` gradient-accumulation fix when the installed unsloth provides it. A resume always goes through `trainer.train(resume_from_checkpoint=...)`, so the checkpoint is honoured; an unsloth without `unsloth_train` (MLX, older releases) uses plain `trainer.train()`. Nothing to configure.
 
+The final folder (`final_model_dir`) also holds `README.md`, the model card for this run. See [Model card](/train/model-card).
+
 List what a run saved with `praisonai-train checkpoints -d outputs`. Full reference: [Checkpointing](/train/checkpoints). Score the result against its base model: [Eval](/train/eval).
 
 ## Multi-GPU
@@ -632,6 +675,7 @@ Publishing is opt-in — set the flag **and** the target.
 | Hugging Face (LoRA adapter as GGUF) | `gguf_lora: true` + `huggingface_save_gguf: true` + `hf_model_name` — see [Export the adapter as a GGUF LoRA](/train/export#export-the-adapter-as-a-gguf-lora) |
 | Ollama | `ollama_save: true` + `ollama_model` (`ollama_push: false` keeps it local; `ollama_push` defaults to `true` in code) |
 | Local merged copy, no Hub | `merged_save_dir: "./merged-model"` (`save_method` default `merged_16bit`). From 0.2.14, disk and RAM are checked first — see [Merged exports](/train/export#merged-exports-no-gguf) |
+| Push despite personal info | `allow_personal_info: true` (or `--allow-personal-info`). Overrides the [privacy guard](/train/hub#privacy-guard); logged. Next release (on main) |
 
 Hub keys (`hf_private`, `save_method`, `commit_message`, `tags`, `push_to_hub`, `hub_model_id`, `hub_strategy`, `allow_personal_info`) are on [Save to Hugging Face](/train/hub). `push_to_hub: true` needs `allow_personal_info: true` (or `--allow-personal-info`): see [Checkpoint pushes](/train/hub#checkpoint-pushes-with-push_to_hub). Step-by-step guides: [Save to Ollama](/train/ollama) and [Save to Hugging Face](/train/hub).
 
