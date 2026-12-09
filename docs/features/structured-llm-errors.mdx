@@ -128,16 +128,22 @@ The new classifier recognizes seven distinct error categories with specific reco
 Budget exhaustion (`BudgetExceededError`) now routes to `permanent` and surfaces immediately without retries. It was previously reachable via `rate_limit`, which burned retry attempts on a billing state that will never recover on its own.
 </Note>
 
+<Note>
+OpenAI returns `insufficient_quota` as an HTTP 429 with a `RateLimitError` class. Before PR [#7271](https://github.com/MervinPraison/PraisonAI/pull/7271) it classified as `rate_limit` and ran the full retry ladder (~47 s / 12 HTTP requests for one turn against an unfunded key). It now routes to `permanent` and surfaces immediately — see [Structured billing codes](#structured-billing-codes).
+</Note>
+
 ---
 
 ## How Errors Are Classified
 
-The classifier picks a category using three signals, in order of precedence — stable signals first, message text last.
+The classifier picks a category using four signals, in order of precedence — stable signals first, message text last.
 
 ```mermaid
 graph LR
-    Error[❌ Exception] --> Status{🔢 HTTP status code?}
-    Status -->|Match| Category[📋 Category]
+    Error[❌ Exception] --> Code{💳 Billing error code?}
+    Code -->|Match| Category[📋 Category]
+    Code -->|No| Status{🔢 HTTP status code?}
+    Status -->|Match| Category
     Status -->|No| Type{🏷️ Exception class name?}
     Type -->|Match| Category
     Type -->|No| Message[🔤 Message regex]
@@ -148,19 +154,30 @@ graph LR
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
     class Error error
-    class Status,Type,Message check
+    class Code,Status,Type,Message check
     class Category result
 ```
 
+0. **Structured provider error code** — `error.code` or `error.type` matching `insufficient_quota`, `billing_not_active` or `billing_hard_limit_reached` → `permanent` (never retried). Checked first so an unfunded 429 is not retried as a rate limit.
 1. **HTTP status code** — read from `error.status_code`, `error.http_status`, `error.status`, an integer `error.code`, or `error.response.status_code`.
 2. **Exception class name** — matched case-insensitively across the class hierarchy (MRO), so provider SDK subclasses are caught without importing those SDKs.
-3. **Message regex** — used only when steps 1 and 2 don't match.
+3. **Message regex** — used only when steps 0–2 don't match.
 
 <Note>
 For `PraisonAIError` subclasses (`LLMError`, `ToolExecutionError`, `NetworkError`, `HandoffError`, …), the message regex runs only on `[error_category] message`, not on the full `str(error)` that also carries `agent_id` and `run_id`. Digits inside a random `run_id` UUID (such as `429`) are no longer read as an HTTP status code. Other exceptions still use `str(error)`. Introduced in [PR #7333](https://github.com/MervinPraison/PraisonAI/pull/7333).
 </Note>
 
 This makes classification reliable across providers whose error messages don't include the expected keyword — a `429` rate limit whose message never says "rate" is still classified as `rate_limit`.
+
+### Structured billing codes
+
+| `error.code` / `error.type` | Category |
+|------------------------------|----------|
+| `insufficient_quota` | `permanent` |
+| `billing_not_active` | `permanent` |
+| `billing_hard_limit_reached` | `permanent` |
+
+Match is on the structured attribute, not on message text. An ordinary `RateLimitError` without one of these codes still classifies as `rate_limit` and is retried. Added in PR [#7271](https://github.com/MervinPraison/PraisonAI/pull/7271).
 
 ### Status code mapping
 
