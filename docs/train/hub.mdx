@@ -208,7 +208,7 @@ NOTE: uploading 36.1 GB to the private repo me/my-model. The Hub checks private 
 ## Privacy guard
 
 <Note>
-From the next praisonai-train release (on main, not in 0.2.14).
+From the next praisonai-train release (on main, not in 0.2.15).
 </Note>
 
 Your push is private by default: personal info is removed from the card, the push stops if a file still holds personal info, and `training_args.bin` is never sent.
@@ -219,7 +219,8 @@ Your push is private by default: personal info is removed from the card, the pus
 | `llm` merged push (`huggingface_save: true`, `praisonai-train export hf`) | Yes |
 | `vision` merged push (train and upload) | Yes |
 | Model card (`README.md`) sent after an `llm` / `vision` push | Yes — scrubbed before upload |
-| GGUF push (`huggingface_save_gguf: true`) on `llm` / `vision` | **Not yet** |
+| GGUF push on `llm` (`huggingface_save_gguf: true`, `praisonai-train export gguf --hf`) | Yes — metadata checked, `Modelfile` scrubbed |
+| GGUF push on `vision` (train and upload) | Yes — metadata checked, `Modelfile` scrubbed |
 
 Every guarded Hub push is scanned first. Card and config files go up as scrubbed copies. Any other text file that still holds a home path, host, user, email, token, IP or SSH target stops the push and names the file and line.
 
@@ -290,8 +291,62 @@ export PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO=1
 </CodeGroup>
 
 <Note>
-For `llm` and `vision`, the merged weights are written to a temporary folder inside `output_dir`, checked, uploaded, then deleted. `output_dir` needs free space for the full 16-bit merged model; the LLM trainer checks this before the merge. Point `output_dir` at a bigger disk if it is short.
+For `llm` and `vision`, the merged weights are written to a temporary folder inside `output_dir`, checked, uploaded, then deleted. `output_dir` needs free space for the full 16-bit merged model; the LLM trainer checks this before the merge. Point `output_dir` at a bigger disk if it is short. A GGUF push stages the export in `output_dir` too — see [GGUF export route](/train/export#gguf-export-route) for how much disk space each route needs.
 </Note>
+
+### GGUF pushes
+
+Your GGUF push is checked too: the file's metadata is scanned for personal info, the `Modelfile` uploaded beside it is scrubbed, and the push stops if anything is found or the file isn't readable. Nothing to turn on.
+
+```bash
+praisonai-train export gguf --model-dir lora_model --hf me/my-model
+```
+
+```mermaid
+graph LR
+    A[🧠 Model] --> E[🗜️ GGUF export<br/>temp folder in output_dir]
+    E --> C{Metadata<br/>leak or unreadable?}
+    C -->|No| M[✂️ Scrub Modelfile]
+    M --> P[☁️ Hub push]
+    C -->|Yes| R[🛑 PersonalInfoError]
+    R -.->|allow_personal_info: true| M
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,R input
+    class E,M process
+    class C question
+    class P output
+```
+
+**What is checked in a GGUF:**
+
+- String metadata is read with a native GGUF parser (the `.gguf` header, not re-running inference) — e.g. `general.name`, `general.description`, `general.tags`.
+- `tokenizer.*` keys are skipped — those are the vocab, up to 128k+ tokens per model, and are never run data. This keeps vocab text from causing false refusals.
+- Nested arrays are walked, so a leak inside a list-of-strings or array-of-arrays cannot hide.
+
+```text
+PersonalInfoError: Not pushed: personal information in model.Q4_K_M.gguf general.description (path). Remove it, or set allow_personal_info: true to push anyway.
+```
+
+<Note>
+**What is scrubbed in a Modelfile:** the `Modelfile` uploaded beside the GGUF is a scrubbed copy. The local `Modelfile` on disk is not touched, so a local `ollama create` still works.
+</Note>
+
+<Warning>
+**Unreadable GGUFs fail closed.** A bad `GGUF` header, a truncated file or an unknown value type refuses the push instead of uploading an unchecked file:
+
+```text
+PersonalInfoError: Not pushed: personal information in model.Q4_K_M.gguf (could not read GGUF metadata: not a GGUF file). Remove it, or set allow_personal_info: true to push anyway.
+```
+
+`allow_personal_info: true` overrides it, like any other refusal.
+</Warning>
+
+When `huggingface_save_gguf: true` builds and pushes in one go, the export is staged in a temporary folder inside `output_dir` and deleted afterwards — even when the push is refused — so no multi-GB files are left behind. A GGUF built on disk first (`export gguf --hf`, or the direct route) is checked the same way and kept where it was written. If the export writes no `.gguf`, the push stops with `GGUF export finished but no .gguf was found to push.`
 
 ---
 
@@ -346,34 +401,11 @@ A private repo needs your token on the machine that loads it: `hf auth login` or
 
 ---
 
-## Add a model card
+## Model card
 
-The model card is the repo's `README.md`: what the model does, the base model, the data, and how to use it. praisonai-train does not write one for you, so add your own after the push:
+praisonai-train writes a Hugging Face model card (`README.md`) into the saved model folder, and the Hub push uploads it with the model. Front matter, eval table, limits, samples, run facts and the base model's license are filled in from the run, and every card is scrubbed of personal information first. See [Model card](/train/model-card) to customise it or turn it off. For `llm` and `vision`, Unsloth's merged and GGUF pushes upload a README of their own, and praisonai-train then uploads the run's card on top of it.
 
-```python
-from huggingface_hub import ModelCard, ModelCardData
-
-data = ModelCardData(
-    base_model="unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit",
-    library_name="transformers",
-    tags=["praisonai", "fine-tuned"],
-)
-card = ModelCard(f"""---
-{data.to_yaml()}
----
-
-# my-model
-
-Fine-tuned with praisonai-train to answer with Python code.
-
-- **Base model:** unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit
-- **Data:** <your dataset>
-- **How to run:** `ollama run hf.co/me/my-model` or `transformers`
-""")
-card.push_to_hub("me/my-model")
-```
-
-Say what the model was trained for and what data it saw. If it was trained on private data, say so, and keep the repo private.
+If the model was trained on private data, say so in the card, and keep the repo private.
 
 ---
 
@@ -411,6 +443,10 @@ Before a push, praisonai-train deletes a **local** folder named exactly like `hf
 
 <Accordion title="Not pushed: personal information in ...">
 The [privacy guard](#privacy-guard) found a home path, host, user, email, token, IP or SSH target in a file it would upload. Open each `path:line` in the message, remove it, and run again. To push anyway, set `allow_personal_info: true`, pass `--allow-personal-info` (to `praisonai-train llm` or the task's trainer module), or export `PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO=1`.
+</Accordion>
+
+<Accordion title="Push refused: 'could not read GGUF metadata'">
+The staged `.gguf` is not readable — a bad `GGUF` header, a truncated file, or an unknown value type. `praisonai-train` refuses rather than uploading an unchecked file. Re-run the export; if the error persists, the artifact is corrupt. To push anyway, set `allow_personal_info: true`.
 </Accordion>
 
 <Accordion title="The model is public by mistake">

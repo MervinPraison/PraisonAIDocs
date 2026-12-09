@@ -268,6 +268,8 @@ graph TB
     class FailU,FailD,Fail bad
 ```
 
+When a GGUF is built for a Hub push in one go (`huggingface_save_gguf: true` on the `unsloth` route), it is staged in a temporary folder inside `output_dir` and deleted afterwards, even when the [privacy guard](/train/hub#privacy-guard) refuses the push, so no multi-GB files are left behind.
+
 The direct route needs a llama.cpp checkout with a build:
 
 | Variable | Purpose | When to set |
@@ -374,15 +376,23 @@ When the size can't be read, the check is skipped with `NOTE: model size unknown
 
 ### Memory preflight
 
-Before the 16-bit merge, the trainer checks the merge fits in RAM so a container isn't OOM-killed mid-export.
+Before a 16-bit merge, the trainer reads the container's memory headroom and either keeps unsloth's RAM budget inside it (merged exports) or refuses (GGUF).
 
-Headroom is read from cgroup v2 (`memory.max` / `memory.current`), then cgroup v1, then the host (`psutil`, or `sysconf`). `/dev/shm` use is reported, and on the host path subtracted from what's available. Other GPU processes found by `nvidia-smi` are listed as a warning — an export running beside training shares host RAM with it.
+Headroom is read from cgroup v2 (`memory.max` / `memory.current`), then cgroup v1, then the host (`psutil`, or `sysconf`). Reclaimable page cache (`inactive_file` / `total_inactive_file` in `memory.stat`) is excluded — the same working-set figure kubelet uses — so a pod right after a big download isn't mistaken for full. `/dev/shm` use is reported, and on the host path subtracted from what's available. Other GPU processes found by `nvidia-smi` are listed as a warning — an export running beside training shares host RAM with it.
 
-| Condition | Behaviour |
-|---|---|
-| Merge needs more than available | Refuse (message below) |
-| Merge needs over 80% of available | `WARNING: the 16-bit merge needs ~X GB, close to the memory left (...)` |
-| Fits, or headroom unknown | Proceed |
+| Route | Merge needs more than available | Over 80% of available | Fits, or headroom unknown |
+|---|---|---|---|
+| Merged 16-bit (`merged_save_dir`, Hub `save_model_merged`) | Warn, then continue (unsloth spills to disk) | `WARNING` | Proceed |
+| GGUF (`save_model_gguf`, `push_model_gguf`) | Refuse (message below) | `WARNING` | Proceed |
+
+Merged exports stream: when the cgroup is narrower than the host, unsloth's `maximum_memory_usage` is scaled to the container's headroom so the merge stays inside it and the rest goes to disk. A short-RAM merged export prints:
+
+```text
+WARNING: the 16-bit merge (~35.0 GB) is larger than the memory left (cgroup v2: limit 64.0 GB, used 40.0 GB, available 24.0 GB). /dev/shm holds 6.0 GB (counted in the container's memory). unsloth keeps part in RAM and writes the rest to disk, so it is slower; stop other jobs first if you can.
+NOTE: the merge's RAM budget is set to the container's headroom (24.0 GB); the rest is written to disk.
+```
+
+The GGUF route's BF16 step doesn't stream, so a short-RAM GGUF export is refused:
 
 ```text
 Not enough memory for the 16-bit merge: needs ~35.0 GB of host RAM; cgroup v2: limit 64.0 GB, used 40.0 GB, available 24.0 GB. /dev/shm holds 6.0 GB (counted in the container's memory). Stop other jobs (or clear /dev/shm), raise the memory limit, or set export_check_memory: false to try anyway.
@@ -390,13 +400,13 @@ Not enough memory for the 16-bit merge: needs ~35.0 GB of host RAM; cgroup v2: l
 
 ### Merged exports (no GGUF)
 
-From praisonai-train 0.2.14, `praisonai-train` checks available disk space and host memory before local 16-bit merges. For a merged Hub export, preflight checks host memory. Both checks use estimates at the start of the merge.
+From praisonai-train 0.2.14, `praisonai-train` checks disk space before local 16-bit merges. From praisonai-train 0.2.15, the merge keeps its RAM budget inside the container instead of refusing. Both use estimates at the start of the merge.
 
 | Export path | Trigger | Disk check | Memory check |
 |---|---|---|---|
-| GGUF (`save_model_gguf` / `push_model_gguf`) | GGUF target set | Full plan (merge + intermediate + quant GGUF) | Merge RAM |
-| Local merged (`save_merged_locally`) | `merged_save_dir` set, `save_method: merged_16bit` | Merge size vs free space on the `merged_save_dir` volume | Merge RAM |
-| Hub merged (`save_model_merged`) | `huggingface_save` + `hf_model_name`, `save_method: merged_16bit` | Merge size vs free space on the `output_dir` volume (the merge is staged there before upload; next release, on main) | Merge RAM |
+| GGUF (`save_model_gguf` / `push_model_gguf`) | GGUF target set | Full plan (merge + intermediate + quant GGUF) — refuses | Refuses when the merge doesn't fit |
+| Local merged (`save_merged_locally`) | `merged_save_dir` set, `save_method: merged_16bit` | Merge size vs free space on the `merged_save_dir` volume — refuses | Warns and scales unsloth's RAM budget to the cgroup |
+| Hub merged (`save_model_merged`) | `huggingface_save` + `hf_model_name`, `save_method: merged_16bit` | Merge size vs free space on `output_dir` (the merge is staged there) — refuses | Warns and scales unsloth's RAM budget to the cgroup |
 | `save_method: lora` or `merged_4bit_forced` | — | — | — |
 
 If the `merged_save_dir` volume is too small, the trainer stops before writing merged weights:
@@ -405,14 +415,14 @@ If the `merged_save_dir` volume is too small, the trainer stops before writing m
 Not enough disk for the 16-bit merge: needs ~70.0 GB, 40.0 GB free on '/workspace/merged'. Free space or set merged_save_dir to a bigger volume.
 ```
 
-The memory check uses the same rules and messages as the [Memory preflight](#memory-preflight). `export_check_memory: false` skips only the memory check; the disk check still runs. If the model size can't be measured, the disk check is skipped (set `model_size_gb` to turn it on).
+Short RAM prints the `WARNING` and `NOTE` shown in [Memory preflight](#memory-preflight), and the trainer passes `maximum_memory_usage` to unsloth so the merge stays inside the cgroup. `export_check_memory: false` skips both the warning and the budget scaling — the merge then runs with unsloth's host-sized default and can be OOM-killed in a tight container, so use it only when the measurement is wrong for your cgroup layout. The disk check still runs. If the model size can't be measured, the disk check is skipped (set `model_size_gb` to turn it on).
 
 <Note>
 These checks are in the LLM trainer only. The vision trainer's `merged_save_dir` merge doesn't run them.
 </Note>
 
 <Note>
-**Privacy** (next release, on main): `export hf` and the LLM / vision merged Hub pushes go through the [privacy guard](/train/hub#privacy-guard) — `README.md` and config files are scrubbed, `training_args.bin` is never uploaded, and the push is refused if a text file holds personal info. GGUF pushes (`export gguf --hf`) are **not yet** covered.
+**Privacy** (next release, on main): `export hf` and the LLM / vision merged Hub pushes go through the [privacy guard](/train/hub#privacy-guard) — `README.md` and config files are scrubbed, `training_args.bin` is never uploaded, and the push is refused if a text file holds personal info. GGUF pushes (`export gguf --hf`) are covered too: the string metadata of every `.gguf` is scanned (the `tokenizer.*` vocab is left alone), the `Modelfile` uploaded beside it is scrubbed, and the push is refused if any metadata holds a leak or the `.gguf` is unreadable. See [Hub → Privacy guard](/train/hub#privacy-guard).
 </Note>
 
 ### GGUF export keys
@@ -424,7 +434,7 @@ These checks are in the LLM trainer only. The vision trainer's `merged_save_dir`
 | `gguf_merged_dir` | `str` | *unset* | Direct route: folder for the 16-bit merge (default `<target>/merged_16bit`). Setting it also keeps the merge. |
 | `keep_merged` | `bool` | `false` | Keep the merged 16-bit folder after a direct-route export. |
 | `model_size_gb` | `float` | *unset* | 16-bit model size in GB, for when it can't be measured. |
-| `export_check_memory` | `bool` | `true` | Set `false` to skip the memory preflight for GGUF and [merged exports](#merged-exports-no-gguf) (e.g. an unusual cgroup layout mismeasures). Disk checks still run. |
+| `export_check_memory` | `bool` | `true` | Set `false` to skip the memory preflight for GGUF and [merged exports](#merged-exports-no-gguf) (e.g. an unusual cgroup layout mismeasures). This also turns off the merged-export RAM budget scaling. Disk checks still run. |
 | `gguf_lora` | `bool` | `false` | Export the LoRA adapter as a GGUF LoRA instead of a merged model GGUF. `quantization_method` must then be `f32`, `f16`, `bf16`, `q8_0` or `auto` (default `f16`). Refuses `gguf_route: direct`, `full_finetuning` and `ollama_save`. See [Export the adapter as a GGUF LoRA](#export-the-adapter-as-a-gguf-lora). |
 
 ---
@@ -443,7 +453,7 @@ Every known failure prints a single actionable message instead of a raw tracebac
 | `quantization_method 'q4km' is not valid. Choose one of: ...` | Typo in `--quant` | Pick a value from the list above |
 | `Not enough disk for the GGUF export: ...` | The export's peak disk exceeds free space on the target volume | Free space, export to a bigger volume, or use the route the message suggests — see [GGUF export route](#gguf-export-route) |
 | `Not enough disk for the 16-bit merge: ...` | The `merged_save_dir` volume is too small for the 16-bit weights | Free space or set `merged_save_dir` to a bigger volume — see [Merged exports](#merged-exports-no-gguf) |
-| `Not enough memory for the 16-bit merge: ...` | A 16-bit merge (GGUF, `merged_save_dir`, or Hub push) won't fit in the container's RAM | Stop other jobs, clear `/dev/shm`, or raise the memory limit — see [Memory preflight](#memory-preflight) |
+| `Not enough memory for the 16-bit merge: ...` | A GGUF 16-bit merge won't fit in the container's RAM (merged-only exports warn and scale the budget instead) | Stop other jobs, clear `/dev/shm`, or raise the memory limit — see [Memory preflight](#memory-preflight) |
 | `gguf_route: direct needs llama.cpp's convert_hf_to_gguf.py and llama-quantize...` | `gguf_route: direct` set but llama.cpp isn't found | `export LLAMA_CPP_DIR=/path/to/llama.cpp` (with a build), or drop the key to let the trainer pick |
 | `quantization_method 'q4_k_m' is not a LoRA GGUF type...` | `gguf_lora: true` with a full-model quant | Use `f32`, `f16`, `bf16`, `q8_0` or `auto` (default `f16`) |
 | `gguf_route: direct converts a merged model; gguf_lora: true exports the adapter itself...` | `gguf_lora: true` with `gguf_route: direct` | Drop `gguf_route` |
@@ -596,7 +606,7 @@ Every `praisonai-train` subcommand, including `export`.
 Install matrix for the standalone trainer.
 </Card>
 <Card title="Multi-GPU Training" icon="server" href="/train/multigpu">
-Fine-tune across every GPU with torchrun.
+Fine-tune across every GPU with `num_gpus` or `fsdp2`.
 </Card>
 <Card title="Save to Hugging Face" icon="cloud-arrow-up" href="/train/hub">
 Adapter, merged or GGUF to the Hub; private by default.
