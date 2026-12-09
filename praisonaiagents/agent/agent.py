@@ -6,6 +6,7 @@ import logging
 from praisonaiagents._logging import get_logger
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import threading
 from typing import List, Optional, Any, Dict, Union, Literal, TYPE_CHECKING, Callable
 from collections import OrderedDict
@@ -13,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _deadline_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -57,6 +58,20 @@ _llm_module = None
 _RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
+
+_SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
+
+
+@contextlib.contextmanager
+def _isolate_agent_histories(agents, branch_agents):
+    """Keep the original agents and isolate only their histories in this scope."""
+    scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
+    token = _SCOPED_CHAT_HISTORY.set(scope)
+    try:
+        yield
+    finally:
+        _SCOPED_CHAT_HISTORY.reset(token)
+
 
 def _get_llm_functions():
     """Lazy load LLM functions (thread-safe)."""
@@ -2673,6 +2688,8 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
+        # Team autonomy and runtime registration can change the live hook list.
+        clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
         if plugin_owners:
             inherited_owners = {
@@ -2704,18 +2721,37 @@ Your Role: {self.role}
     @property
     def chat_history(self):
         """Get chat history (read-only access, use context managers for modifications)."""
-        return self.__chat_history_state.get()
+        return self._history_lock.get()
     
     @chat_history.setter
     def chat_history(self, value):
         """Set chat history (updates the underlying async-safe state with lock)."""
-        with self.__chat_history_state.lock():
-            self.__chat_history_state.value = value
+        state = self._history_lock
+        with state.lock():
+            state.value = value
     
     @property
     def _history_lock(self):
         """Get appropriate lock for chat history based on execution context."""
-        return self.__chat_history_state
+        scope = _SCOPED_CHAT_HISTORY.get()
+        return self.__chat_history_state if scope is None else self._history_state_for(scope)
+
+    def _history_state_for(self, scope):
+        if scope is None:
+            return self.__chat_history_state
+        agent_ids, branch_agents, states, parent = scope
+        key = id(self)
+        if key in states:
+            return states[key]
+        baseline = self._history_state_for(parent)
+        # Parallel branches create a fork only if the agent is used. Match
+        # the live fork if there is one, preserving its original lifecycle.
+        if (key in agent_ids and key not in branch_agents) or any(
+            branch_agents.get(original_id) is self for original_id in agent_ids
+        ):
+            states[key] = AsyncSafeState(list(baseline.get()))
+            return states[key]
+        return baseline
     
     def _append_to_chat_history(self, message: dict):
         """Thread-safe append to chat history using proper locking.
@@ -3460,6 +3496,19 @@ Summary:"""
             t for t in new_tools if getattr(t, "__name__", None) not in existing
         ]
 
+    def _disable_autonomy(self) -> None:
+        """Set the attributes of an agent that runs without autonomy."""
+        self.autonomy_enabled = False
+        self.autonomy_config = {}
+        self._autonomy_trigger = None
+        self._doom_loop_tracker = None
+        self._file_snapshot = None
+        self._snapshot_stack = []
+        self._redo_stack = []
+        self._autonomy_turn_tool_count = 0
+        self._consecutive_no_tool_turns = 0
+        self._doom_recovery_active = False
+
     def _init_autonomy(self, autonomy: Any, verification_hooks: Optional[List[Any]] = None) -> None:
         """Initialize autonomy features (agent-centric escalation/doom-loop).
         
@@ -3474,16 +3523,7 @@ Summary:"""
         self._init_goal_state()
 
         if autonomy is None or autonomy is False:
-            self.autonomy_enabled = False
-            self.autonomy_config = {}
-            self._autonomy_trigger = None
-            self._doom_loop_tracker = None
-            self._file_snapshot = None
-            self._snapshot_stack = []
-            self._redo_stack = []
-            self._autonomy_turn_tool_count = 0
-            self._consecutive_no_tool_turns = 0
-            self._doom_recovery_active = False
+            self._disable_autonomy()
             return
         
         self.autonomy_enabled = True
@@ -3495,14 +3535,8 @@ Summary:"""
             config = AutonomyConfig()
         elif isinstance(autonomy, dict):
             config = AutonomyConfig.from_dict(autonomy)
-            # Extract verification_hooks from dict if provided
-            if "verification_hooks" in autonomy and not verification_hooks:
-                self._verification_hooks = autonomy.get("verification_hooks", [])
         elif isinstance(autonomy, AutonomyConfig):
             config = autonomy
-            # Extract verification_hooks from AutonomyConfig if provided
-            if autonomy.verification_hooks and not verification_hooks:
-                self._verification_hooks = autonomy.verification_hooks
         elif isinstance(autonomy, str):
             # String preset: "suggest", "auto_edit", "full_auto"
             from ..config.presets import AUTONOMY_PRESETS
@@ -3512,28 +3546,21 @@ Summary:"""
                 config = AutonomyConfig.from_dict(preset_config)
             else:
                 # Unknown string preset — disable autonomy
-                self.autonomy_enabled = False
-                self.autonomy_config = {}
-                self._autonomy_trigger = None
-                self._doom_loop_tracker = None
-                self._file_snapshot = None
-                self._snapshot_stack = []
-                self._redo_stack = []
-                self._autonomy_turn_tool_count = 0
-                self._consecutive_no_tool_turns = 0
-                self._doom_recovery_active = False
+                self._disable_autonomy()
                 return
         else:
-            self.autonomy_enabled = False
-            self.autonomy_config = {}
-            self._autonomy_trigger = None
-            self._doom_loop_tracker = None
-            self._file_snapshot = None
-            self._snapshot_stack = []
-            self._redo_stack = []
-            self._autonomy_turn_tool_count = 0
-            self._consecutive_no_tool_turns = 0
-            self._doom_recovery_active = False
+            self._disable_autonomy()
+            return
+
+        if not verification_hooks and config.verification_hooks:
+            self._verification_hooks = config.verification_hooks
+
+        # AutonomyConfig(enabled=False) / {"enabled": False}: nothing below applies,
+        # including what the level would configure.
+        if not config.enabled:
+            self._disable_autonomy()
+            # Keep the explicit off setting when cloning the agent.
+            self._autonomy_config_obj = config
             return
         
         # Preserve ALL AutonomyConfig fields in the dict (G14 fix: no lossy extraction)
@@ -4095,7 +4122,8 @@ Summary:"""
             # CancelledError propagates.
             await asyncio.to_thread(self._take_pre_autonomous_snapshot)
 
-            # Execute the autonomous loop
+            # Include stop signals from the enclosing workflow or background task.
+            interrupt = _TurnCancelToken(self.interrupt_controller)
             while iterations < effective_max_iter:
                 iterations += 1
                 await execute_callback('autonomy_iteration', iteration=iterations,
@@ -4108,8 +4136,8 @@ Summary:"""
                     return _timed_out
                 
                 # G2: Check for interrupt request (cooperative cancellation)
-                if self.interrupt_controller and self.interrupt_controller.is_set():
-                    reason = self.interrupt_controller.reason or "unknown"
+                if interrupt.is_set():
+                    reason = interrupt.reason or "unknown"
                     return AutonomyResult(
                         success=False,
                         output=f"Task interrupted: {reason}",
@@ -5523,11 +5551,13 @@ Summary:"""
         Lazy-loaded RAG instance for advanced retrieval with citations.
         
         Returns RAG instance configured with agent's knowledge and retrieval_config.
-        Returns None if no knowledge is configured.
+        Returns None if no knowledge is configured. Unlike ``agent.query()``,
+        calls on this instance are not scoped to the agent automatically.
         
         Usage:
             agent = Agent(knowledge=["doc.pdf"], retrieval_config={"citations": True})
-            result = agent.rag.query("What is the main finding?")
+            result = agent.rag.query("What is the main finding?",
+                                     user_id=agent.user_id, agent_id=agent.agent_id)
             print(result.answer)
             for citation in result.citations:
                 print(f"[{citation.id}] {citation.source}")
@@ -5754,7 +5784,7 @@ Summary:"""
             ImportError: If RAG module is not available
             
         Usage:
-            agent = Agent(knowledge=["doc.pdf"], rag_config={"include_citations": True})
+            agent = Agent(knowledge=["doc.pdf"], retrieval_config={"citations": True})
             result = agent.rag_query("What is the main finding?")
             print(result.answer)
             for citation in result.citations:
