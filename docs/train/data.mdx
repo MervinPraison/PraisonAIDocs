@@ -1028,39 +1028,219 @@ for batch in stream_of_batches():
 
 ## from-docs (0.2.17+)
 
+Turn your own PDF, text, Markdown, reStructuredText and HTML files into Q&A training rows with any OpenAI-compatible model.
+
 <Note>
 From praisonai-train 0.2.17.
 </Note>
 
-Turn your own documents into question-and-answer training data. It reads PDF, text, Markdown and HTML files, cuts them into chunks, and asks a model to write questions and answers from each chunk. This is the same idea as Unsloth's synthetic-data guide (Meta's synthetic-data-kit), as one command.
+```mermaid
+graph LR
+    Docs[📂 PDF / TXT / MD / RST / HTML] --> Chunk[✂️ Chunks]
+    Chunk --> LLM[🤖 Chat model]
+    LLM --> Guard[🛡 Grounded + dedup]
+    Guard --> Rows[✅ JSONL]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Docs input
+    class Chunk,LLM,Guard process
+    class Rows result
+```
+
+Want an Agent that answers questions about your own documents? This command turns the documents into the training rows that teach it. It is the same idea as Unsloth's synthetic-data guide (Meta's synthetic-data-kit), as one command. Local Ollama (`http://localhost:11434/v1`) is the default model server.
+
+### Quick Start
+
+<Steps>
+<Step title="Turn one file into Q&A rows">
 
 ```bash
-praisonai-train from-docs manual.pdf notes.md --out data.jsonl --format qa --model llama3.2
+pip install "praisonai-train[docs]"   # only needed for PDFs
+praisonai-train from-docs manual.pdf --out data.jsonl --model llama3.2
 ```
 
-It talks to any OpenAI-compatible server. Local Ollama (`http://localhost:11434/v1`) is the default. For another server set `OPENAI_BASE_URL` and `OPENAI_API_KEY`, or pass `--endpoint`.
+</Step>
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--format` | `qa` | `qa`: rows `{instruction, input, output}`. `sft`: rows `{messages: [...]}` |
-| `--model`, `-m` | `llama3.2` | Chat model on the server |
-| `--pairs` | 3 | Questions asked per chunk |
-| `--chunk-size`, `--overlap` | 3000, 200 | Characters per chunk, and shared with the next chunk |
-| `--max-rows` | none | Stop after this many rows |
-| `--min-grounded` | 0.6 | Share of the answer's words that must appear in the chunk |
-| `--system` | none | System prompt added to `sft` rows |
+<Step title="Fine-tune on the exported dataset">
 
-Quality guards: an answer whose words are mostly not in the chunk is dropped (the model made it up), and a question is kept once. If every model call fails the command stops and prints the cause. If no row survives, nothing is written. PDFs need `pip install pypdf` (or `praisonai-train[docs]`); a scanned PDF with no text is refused.
-
-Both formats load directly in `praisonai-train llm` SFT, and `qa` passes `praisonai-train validate`:
-
-```yaml
-model_name: unsloth/Llama-3.2-1B-Instruct
-dataset:
-  - name: data.jsonl
+```bash
+praisonai-train llm data.jsonl --model unsloth/Llama-3.2-1B-Instruct
 ```
 
-`data.jsonl.meta.json` records the model, format, chunk counts and rows per file. Small local models write short answers: the prompt asks for full sentences, and `validate` drops answers under 20 characters.
+</Step>
+
+<Step title="Or use the Python API">
+
+```python
+from praisonai_train.data import from_docs
+
+rows, stats = from_docs.build_rows(["manual.pdf", "notes.md"], fmt="qa", model="llama3.2")
+print(stats["rows"], "rows from", stats["documents"], "documents")
+```
+
+</Step>
+</Steps>
+
+### CLI flags
+
+| Flag | Short | Type | Default | Description |
+|------|-------|------|---------|-------------|
+| `FILES` (positional, N ≥ 1) | — | paths | **required** | `.pdf`, `.txt`, `.md`, `.markdown`, `.rst`, `.text`, `.html`, `.htm` |
+| `--out` | `-o` | path | **required** | Output JSONL |
+| `--format` | — | `qa` \| `sft` | `qa` | `qa` = Alpaca `{instruction, input, output}`; `sft` = chat `{messages: [...]}` |
+| `--model` | `-m` | str | `llama3.2` | Chat model id on the endpoint |
+| `--endpoint` | — | URL | env `OPENAI_BASE_URL` or `http://localhost:11434/v1` | OpenAI-compatible base URL |
+| `--pairs` | — | int | `3` | Q&A pairs asked per chunk |
+| `--chunk-size` | — | int | `3000` | Characters per chunk |
+| `--overlap` | — | int | `200` | Characters shared by neighbouring chunks |
+| `--max-rows` | — | int | — | Stop after N rows |
+| `--min-grounded` | — | float | `0.6` | Share of the answer's content words (4+ letters, or digits) that must also appear in the chunk |
+| `--system` | — | str | — | System prompt added to `sft` rows |
+
+For a hosted server set `OPENAI_BASE_URL` and `OPENAI_API_KEY`, or pass `--endpoint`.
+
+### How it runs
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as from-docs
+    participant Chat as Chat model
+    participant Disk
+
+    User->>CLI: praisonai-train from-docs manual.pdf --out data.jsonl
+    CLI->>CLI: read_document() every file (fail fast on scanned PDF)
+    CLI->>CLI: chunk_text(size=3000, overlap=200)
+    loop each chunk
+        CLI->>Chat: write 3 Q&A pairs from this text
+        Chat-->>CLI: pairs JSON
+        CLI->>CLI: parse_pairs, grounded(), dedup
+    end
+    CLI->>Disk: data.jsonl (atomic) + data.jsonl.meta.json
+    CLI-->>User: wrote N rows -> data.jsonl
+```
+
+### Behaviour worth knowing
+
+- **All documents are read up front, before any model call.** A bad path, an unsupported extension or a scanned PDF with no text fails fast with `ValueError`.
+- **Grounded-answer filter** — an answer whose content words appear in the chunk less than `min_grounded` of the time is dropped as `ungrounded` (the model made it up). Words shorter than 4 characters are ignored unless they are numbers.
+- **Dedup on the normalised question** — a question is kept once; repeats count toward `duplicates`.
+- **Chunk boundaries** — chunks are cut at a paragraph, then a line, then a word. Each next chunk starts `overlap` characters earlier, on a word boundary.
+- **JSON mode with fallback** — each request asks for `response_format={"type": "json_object"}`; on HTTP 400 it retries without, so servers without JSON mode still work.
+- **Fail-closed on a dead endpoint** — if every model call fails, the command prints the last error and the endpoint URL, exits `1`, and writes nothing.
+- **Zero rows exits `1`** — same contract as `generate`, `validate` and `from-trials`: nothing is written and an existing `--out` file is left intact. The message is `error: no rows generated; nothing written. Try a larger model, a lower --min-grounded, or more text.`
+- **Atomic write** — rows go to a sibling temp file that replaces `--out` on success, with the same symlink and file-mode handling as `generate` and `validate`.
+- **PDF support is optional** — text, Markdown, reStructuredText and HTML need nothing extra. A `.pdf` without `pypdf` raises `RuntimeError("Reading a PDF needs pypdf: pip install pypdf")`.
+- **Short answers** — small local models write short answers; the prompt asks for full sentences, and `validate` drops answers under 20 characters.
+
+### Output format
+
+Both formats load in `praisonai-train llm` SFT without renaming, and `qa` passes `praisonai-train validate`.
+
+**`--format qa`** (Alpaca):
+
+```jsonl
+{"instruction":"What is PraisonAI?","input":"","output":"PraisonAI is …"}
+```
+
+**`--format sft`** (chat; the system turn appears only with `--system`):
+
+```jsonl
+{"messages":[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"What is PraisonAI?"},{"role":"assistant","content":"PraisonAI is …"}]}
+```
+
+Chain it straight into QC and training:
+
+```bash
+praisonai-train from-docs manual.pdf notes.md --out data.jsonl --model llama3.2
+praisonai-train validate data.jsonl --out data.clean.jsonl
+praisonai-train llm data.clean.jsonl --model unsloth/Llama-3.2-1B-Instruct
+```
+
+### Which format to pick
+
+```mermaid
+graph TB
+    Start[📝 from-docs] --> Q1{Need a system prompt<br/>or chat-shaped rows?}
+    Q1 -->|yes| SFT[💬 --format sft<br/>messages rows]
+    Q1 -->|no| QA[📋 --format qa<br/>instruction / input / output]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start input
+    class Q1 decision
+    class SFT,QA result
+```
+
+### Python API — `build_rows()`
+
+`build_rows()` returns the rows and the run stats; it does not write files.
+
+```python
+from praisonai_train.data import from_docs
+
+rows, stats = from_docs.build_rows(
+    ["manual.pdf", "notes.md"],
+    fmt="qa",
+    model="llama3.2",
+    pairs_per_chunk=3,
+    chunk_size=3000,
+    overlap=200,
+    min_grounded=0.6,
+    max_rows=None,
+    system=None,
+)
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `paths` | `Sequence[str]` | required | Document paths (all read before any model call) |
+| `fmt` | `"qa"` \| `"sft"` | `"qa"` | Alpaca rows or chat rows; anything else raises `ValueError` |
+| `chat` | `Callable[[list[dict]], str]` \| `None` | `None` | Your own chat function; omit to build one from `model` / `endpoint` |
+| `model` | `str` | `"llama3.2"` | Model id on the endpoint |
+| `endpoint` | `str` \| `None` | `None` | Base URL; falls back to `OPENAI_BASE_URL`, then `http://localhost:11434/v1` |
+| `pairs_per_chunk` | `int` | `3` | Pairs asked per chunk (`≥ 1`) |
+| `chunk_size` | `int` | `3000` | Characters per chunk (`≥ 100`) |
+| `overlap` | `int` | `200` | Chunk overlap in characters (`< chunk_size`) |
+| `min_grounded` | `float` | `0.6` | Grounded-answer share floor |
+| `max_rows` | `int` \| `None` | `None` | Stop after N kept rows |
+| `system` | `str` \| `None` | `None` | System prompt added to `sft` rows |
+| `on_chunk` | `Callable[[int, int], None]` \| `None` | `None` | Progress callback `(done, total)` before each chunk's model call |
+
+Arguments after `paths` are keyword-only. `stats` has `documents`, `chunks`, `rows`, `duplicates`, `ungrounded`, `failed_chunks`, `format`, `model` and `sources` (`{path: rows_kept}`).
+
+Helpers for custom pipelines, on the same module:
+
+| Helper | Does |
+|--------|------|
+| `read_document(path) -> str` | Text of one file; `ValueError` for missing files, unknown extensions or no text, `RuntimeError` when `pypdf` is missing |
+| `chunk_text(text, size=3000, overlap=200) -> list[str]` | Cuts at paragraph, then line, then word boundaries |
+| `make_chat(model="llama3.2", endpoint=None, api_key=None, timeout=300, temperature=0.3)` | One-shot OpenAI-compatible `chat(messages) -> str` with the JSON-mode fallback |
+| `parse_pairs(raw) -> list[tuple[str, str]]` | Reads a JSON object (`pairs`, `qa_pairs` or `questions` key), a bare list, or either inside a code fence |
+| `grounded(answer, chunk, minimum=0.6) -> bool` | Whether enough of the answer's content words appear in the chunk |
+
+### Provenance sidecar
+
+Every successful run writes `{out}.meta.json` with the full `stats` dict:
+
+```json
+{
+  "documents": 2,
+  "chunks": 14,
+  "rows": 37,
+  "duplicates": 3,
+  "ungrounded": 2,
+  "failed_chunks": 0,
+  "format": "qa",
+  "model": "llama3.2",
+  "sources": {"manual.pdf": 30, "notes.md": 7}
+}
+```
 
 ---
 
@@ -1229,6 +1409,13 @@ It surfaces `wrong_target_script` — failed translations whose output is still 
 
 <Accordion title="Prefer from-trials over generate when you have real agent trajectories">
 `generate` synthesises rows from a teacher LLM; `from-trials` mines your own verified agent runs. When you already have a scored trials report, `praisonai-train from-trials` keeps only the attempts that passed — reinforcing behaviour you measured rather than behaviour a teacher imagined. Treat it as rejection sampling: it amplifies verified wins, so it inherits the scorer's bias and cannot teach behaviour the agent never exhibited.
+</Accordion>
+<Accordion title="Lower --min-grounded for creative writing corpora">
+The `0.6` default suits factual Q&A. For narrative or opinion text, where good answers paraphrase more, try `--min-grounded 0.4`.
+</Accordion>
+
+<Accordion title="Prefer praisonai-train[docs] over bare pypdf">
+`from-docs` needs `pypdf` only for PDFs. The `[docs]` extra pins a working version (`pypdf>=4.0`), and `praisonai-train[all]` already includes it.
 </Accordion>
 </AccordionGroup>
 
