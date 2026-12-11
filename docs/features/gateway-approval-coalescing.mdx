@@ -1,0 +1,225 @@
+---
+title: "Gateway Approval Coalescing"
+sidebarTitle: "Approval Coalescing"
+description: "One prompt, not N — identical approval requests in the same Agent turn share a single gateway card"
+icon: "layer-group"
+---
+
+When an agent fires several identical tool calls at once, the gateway shows one approval card instead of flooding the chat.
+
+```mermaid
+graph LR
+    subgraph "Gateway Approval Coalescing"
+        Agent[🤖 Agent turn] --> Call1[🔧 Tool call #1]
+        Agent --> Call2[🔧 Tool call #2 identical]
+        Agent --> Call3[🔧 Tool call #3 identical]
+        Call1 --> Leader[👤 One chat prompt]
+        Call2 -.->|wait| Leader
+        Call3 -.->|wait| Leader
+        Leader --> Decision{✅ / ❌}
+        Decision --> Fanout[📣 Outcome fans out]
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef choice fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class Call1,Call2,Call3,Leader tool
+    class Decision choice
+    class Fanout ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Nothing to configure">
+Use the gateway approval backend. Identical parallel tool calls in one turn now share a single prompt — coalescing is on by default.
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents.approval import ApprovalConfig
+from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
+
+def notify(channel: str) -> str:
+    """Post a status update to a channel."""
+    return f"posted to {channel}"
+
+agent = Agent(
+    name="Notifier",
+    instructions="Post the status update to #ops.",
+    tools=[notify],
+    execution=ExecutionConfig(parallel_tool_calls=True),
+    approval=ApprovalConfig(
+        backend=GatewayApprovalBackend(timeout=60),
+        all_tools=True,
+    ),
+)
+
+agent.start("Post the status update to #ops three times, in parallel.")
+```
+
+If the model emits three `notify(channel="#ops")` calls in the same turn, the reviewer sees **one** Approve/Deny card.
+</Step>
+
+<Step title="Approve once vs. approve always">
+The tap decides how many of the duplicate calls run.
+
+| Tap | Result |
+|---|---|
+| **Approve** (`allow_always=False`) | Only the first call runs. The duplicates are denied and told not to retry. |
+| **Approve always** (`allow_always=True`) | The grant lands in the allowlist, so every duplicate call runs. |
+| **Deny** | Every duplicate is denied with the same reason. |
+</Step>
+</Steps>
+
+<Note>
+Coalescing is **gateway-backend-only** and **turn-scoped**. It lives inside `GatewayApprovalBackend`; console, callback, and auto-approve backends are unchanged. Two different turns never share a prompt.
+</Note>
+
+---
+
+## How It Works
+
+The first call in a turn becomes the **leader** and renders the prompt. Every identical call that arrives while it is pending becomes a **follower** and waits on the leader's decision.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Backend as GatewayApprovalBackend
+    participant Human
+
+    User->>Agent: request
+    Agent->>Backend: call #1 (leader)
+    Backend->>Human: 🔒 one approval card
+    Agent->>Backend: call #2 (identical → follower)
+    Agent->>Backend: call #3 (identical → follower)
+    Note over Backend: followers wait silently
+    Human->>Backend: Approve / Approve always / Deny
+    Backend-->>Agent: leader decision
+    Backend-->>Agent: follower decisions (see matrix)
+    Agent-->>User: reply
+```
+
+Two calls are **identical** when all of these match:
+
+| Field | Example |
+|---|---|
+| `tool_name` | `notify` |
+| `arguments` | `{"channel": "#ops"}` |
+| `risk_level` | `high` |
+| `agent_name` | `Notifier` |
+| `session_id` | the chat session |
+| `authorized_reviewers` | compared as a set |
+| `context` | request context |
+
+Identity is based on arguments, not request id — `notify(channel="#ops")` and `notify(channel="#dev")` produce two prompts.
+
+---
+
+## Decision Matrix
+
+| Leader decision | Allow-always? | What happens to followers |
+|---|---|---|
+| Approved + `allow_always=True` | yes — registered in the allowlist | Followers re-check the allowlist and return **approved** (`reason="allow-always"`). All duplicate calls proceed. |
+| Approved + `allow_always=False` (one-call grant) | no | **Only the leader proceeds.** Followers are **denied** with `reason="Matching pending request handled by the first call. Do not retry the duplicate."` |
+| Denied | — | Followers denied with the **same reason and approver** the human gave the leader. |
+| Leader timed out | — | Followers get the leader's timeout denial (`reason="Approval timed out after {timeout}s"`, `approver="gateway:timeout"`). |
+| Leader cancelled or failed (e.g. `/stop`, registration error) | — | Pending request is removed from the manager and the error re-raises on the leader. Followers return `approved=False, reason="Approval request did not complete"` (fail-closed). |
+| Follower cancelled | — | Only that follower is cancelled; leader (and other followers) are unaffected. |
+
+<Note>
+A follower whose own wait exceeds `timeout` also returns `reason="Approval request did not complete"`.
+</Note>
+
+---
+
+## When Coalescing Does Not Apply
+
+| Situation | Behaviour |
+|---|---|
+| Different arguments | Separate prompts |
+| Different turns | Separate prompts |
+| `request_approval` called outside an Agent turn | Separate prompts — no turn to coalesce on |
+| Another backend in the same turn | Separate prompts — only the turn's configured backend coalesces |
+| Older core SDK without `get_active_approval_turn` | Separate prompts — the old one-prompt-per-call path, no breakage |
+
+There is no config knob: no `BotConfig`, YAML, or CLI toggle.
+
+---
+
+## Common Patterns
+
+<AccordionGroup>
+<Accordion title="Fan-out to many chats">
+An agent sends the same message to many destinations through one tool call each. Every call has different `arguments`, so each destination prompts on its own — pass the destinations as one list argument if you want a single approval.
+
+```python
+def broadcast(channels: list[str], message: str) -> str:
+    """Send one message to several channels."""
+    return f"sent to {len(channels)} channels"
+```
+</Accordion>
+
+<Accordion title="Parallel tool execution">
+The planner retries the same `get_weather(city="Paris")` call three times in parallel. The reviewer sees one card; tap **Approve always** to let all three run, or **Approve** to run only the first.
+</Accordion>
+
+<Accordion title="Mixed arguments">
+`get_weather(city="Paris")` and `get_weather(city="Tokyo")` in the same turn produce **two** prompts — coalescing never merges calls that do different things.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Prefer allow_always for safe, truly-identical calls">
+A plain **Approve** grants exactly one call. If the duplicates are safe and you want them all to run, tap **Approve always**.
+</Accordion>
+
+<Accordion title="Don't rely on coalescing for safety">
+Coalescing removes duplicate cards; it does not widen grants. One plain approval still runs only one call, and every follower outcome is fail-closed.
+</Accordion>
+
+<Accordion title="Vary a meaningful argument for separate decisions">
+If each call needs its own decision, make the arguments differ (for example a target id). Different arguments always prompt separately.
+</Accordion>
+
+<Accordion title="Upgrade the core SDK to pick coalescing up">
+Older `praisonaiagents` versions keep the one-prompt-per-call behaviour. Upgrade both `praisonaiagents` and `praisonai-bot` to get coalescing.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## How It Relates to Other Approval Features
+
+| Feature | Solves |
+|---|---|
+| [Reusable Approval Scopes](/features/reusable-approval-scopes) | Dedupes **sequential** identical approvals via grants |
+| **Approval Coalescing** | Dedupes **concurrent, in-flight** identical approvals in one turn |
+| [Approval Turn Liveness](/features/gateway-approval-turn-liveness) | `/stop` cancels the leader; every follower resolves fail-closed |
+| [Approval Durability](/features/gateway-approval-durability) | Persists resolved decisions across restarts — orthogonal |
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Gateway Approval Turn Liveness" icon="hourglass-end" href="/features/gateway-approval-turn-liveness">
+/stop unblocks a parked approval
+</Card>
+<Card title="Gateway Scoped Approvals" icon="shield-halved" href="/features/gateway-scoped-approvals">
+Limit who can approve
+</Card>
+<Card title="Reusable Approval Scopes" icon="repeat" href="/features/reusable-approval-scopes">
+Approve once, reuse the grant
+</Card>
+<Card title="Gateway Approval Durability" icon="database" href="/features/gateway-approval-durability">
+Decisions survive restarts
+</Card>
+</CardGroup>
