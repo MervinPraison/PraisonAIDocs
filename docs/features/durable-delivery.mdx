@@ -237,6 +237,113 @@ Introduced in [PraisonAI PR #3521](https://github.com/MervinPraison/PraisonAI/pu
 
 ---
 
+## Resumable chunk delivery (multi-part replies)
+
+When the gateway delivers through its durable outbox, a long reply that splits across several platform messages resumes at the first unsent chunk after a failure — users never see the opening of the reply twice. Introduced in [PraisonAI PR #7083](https://github.com/MervinPraison/PraisonAI/pull/7083) (fixes [#7079](https://github.com/MervinPraison/PraisonAI/issues/7079)).
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="assistant", instructions="Write a detailed daily report.")
+
+# Run this agent on a schedule through the gateway. If its long result splits
+# into 3 Telegram messages and the transport drops on chunk 3, the outbox
+# resumes at chunk 3 on the next drain — chunks 1 and 2 are never re-sent.
+```
+
+```mermaid
+graph LR
+    subgraph "Resumable chunk delivery"
+        Reply[📝 Long reply] --> Plan[🧩 Plan chunks]
+        Plan --> Outbox[("💾 Outbox row<br/>chunks + chunks_sent")]
+        Outbox --> Send1[📤 c1 ✅]
+        Send1 --> Send2[📤 c2 ✅]
+        Send2 --> Send3[📤 c3 ❌]
+        Send3 -->|retry resumes at c3| Resume[⚡ c3 ✅]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fail fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Reply input
+    class Plan,Send1,Send2 process
+    class Outbox store
+    class Resume success
+    class Send3 fail
+```
+
+- **Before:** a failure mid-split replayed the whole reply, so Telegram/Discord/Slack users received the leading chunks again.
+- **Now:** the outbox row stores the chunk plan and a confirmed-chunk cursor; a retry or restart sends only what is still missing.
+
+<Note>
+This is on by default for every gateway outbox drain — scheduled-job results and lost-run restart notices. There is no config knob to enable, and nothing to change in your code.
+</Note>
+
+### What a Telegram user sees
+
+A support bot's reply splits into 3 chunks of ≤ 4096 chars. Chunks 1 and 2 land; chunk 3 hits a transient `ConnectionError`.
+
+| | Next drain sends | User receives |
+|---|---|---|
+| Before PR #7083 | c1, c2, c3 (re-planned) | c1 → c2 → c1 → c2 → c3 |
+| After PR #7083 | c3 only (`chunks_sent = 2`) | c1 → c2 → c3 |
+
+```mermaid
+sequenceDiagram
+    participant User as 👤 User
+    participant Router as 🧭 Router
+    participant Outbox as 💾 Outbox
+    participant Transport as 📱 Platform
+
+    Router->>Router: redact + notification policy
+    Router->>Outbox: plan chunks<br/>(chunks, chunk_text_hash)
+    Outbox->>Transport: send chunk 1
+    Transport-->>Outbox: 200 OK → chunks_sent = 1
+    Outbox->>Transport: send chunk 2
+    Transport-->>Outbox: 200 OK → chunks_sent = 2
+    Outbox->>Transport: send chunk 3
+    Transport-->>Outbox: ❌ connection reset
+    Note over Outbox: row stays non-terminal<br/>chunks_sent = 2
+
+    Note over Outbox: ...next drain (same process or after restart)...
+    Outbox->>Transport: send chunk 3 (resume at cursor)
+    Transport-->>Outbox: 200 OK → chunks_sent = 3
+    Outbox-->>User: c1 → c2 → c3 (no duplicates)
+```
+
+### What is stored on the outbox row
+
+| Payload key | Type | What it holds |
+|---|---|---|
+| `chunks` | `list[str]` | The exact chunk plan computed on first send, so later retries reuse the identical split. |
+| `chunk_text_hash` | `str` (sha256) | Hash of the reply text used to build the plan. Stops a changed text from reusing a stale plan. |
+| `chunks_sent` | `int` | Cursor — number of chunks confirmed delivered. The next drain starts at this index. |
+
+Progress is saved only by the worker that currently holds the row's claim, so a stale worker can't overwrite another worker's cursor.
+
+### Interruptions handled
+
+- **Retry** — a transport blip on chunk `i` in the same process; the next drain sends `i..end`.
+- **Restart** — the gateway restarts, even with a different `max_message_length` (say 4096 → 2000); the stored plan is reused, not re-split, so landed chunks are not re-sent.
+- **Cancel** — `asyncio.CancelledError` mid-send leaves `chunks_sent` at the last confirmed chunk; the next drain continues from there.
+
+If the reply text changed between planning and a resume (for example a redaction rule changed), the row stops with:
+
+```
+ValueError: Outbound text policy changed after planning
+```
+
+It never silently sends a different head.
+
+### Ordering and retries
+
+Redaction and the notification policy run **before** chunk planning. Thread routing, rate limiting between chunks, and the reply-wide idempotency key are unchanged. For split messages the **outbox owns retries** — Outbound Resilience parking is suppressed inside an outbox-managed send, so there is no second retry knob to look for.
+
+---
+
 ## Effectively-Once Delivery
 
 Adapters that can confirm whether a prior send actually landed can upgrade durable delivery from at-least-once to effectively-once.
@@ -531,6 +638,10 @@ Returns `None` when no hint is present — callers fall back to the policy backo
 ### `deliver_chunked()`
 
 Splits a long message at paragraph boundaries and sends each chunk separately. Returns the number of chunks sent.
+
+<Note>
+When the gateway sends a split reply through its outbox, delivery resumes at the first unsent chunk after a failure or restart (since PR #7083). See [Resumable chunk delivery](#resumable-chunk-delivery-multi-part-replies).
+</Note>
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
