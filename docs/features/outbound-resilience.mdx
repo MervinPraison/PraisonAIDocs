@@ -27,11 +27,15 @@ bot = SlackBot(token="xoxb-...", agent=agent)
 bot.start()
 
 # If the gateway crashes mid-send, the reply is parked in the outbound DLQ.
-# On the next boot, it is automatically redelivered with a marker:
+# On the next boot, it is automatically redelivered. Most redeliveries get a
+# duplicate-warning prefix:
 #
 #   ♻️ Recovered after restart — this reply may be a duplicate.
 #
 #   <original reply text>
+#
+# For a reply already at its channel's size limit (e.g. a full-length Telegram
+# reply), the prefix is dropped on that one reply so delivery is preserved.
 #
 # No operator step, no code change — symmetric with the inbound journal.
 ```
@@ -162,13 +166,22 @@ Every gateway-managed channel redelivers any reply parked by a crash on a previo
 
 The gateway schedules `WebSocketGateway._replay_outbound_dlq(bot)` about 5 seconds after each channel task starts (a grace period for the transport to connect), then calls `OutboundDLQ.redeliver(send)` — draining parked replies oldest-first through the adapter's own `send_message`, so the platform's normal retry/backoff still applies. A redelivery that fails again is kept for the next boot, bounded by the DLQ's existing TTL / `max_size` / `attempts` invariants. Failure never blocks channel start — the behaviour degrades to today's "parked until manual replay".
 
-Users receive redelivered replies with a **visible duplicate marker** so an ambiguous redelivery is never silent:
+Most redelivered replies carry a **visible duplicate marker** so an ambiguous redelivery is never silent:
 
 > ♻️ Recovered after restart — this reply may be a duplicate.
 >
 > &lt;original reply text&gt;
 
-The marker is prepended idempotently — a parked reply that already starts with it is not double-marked. When something is recovered you'll see this line in the gateway log:
+The marker is only added when the labelled reply still fits under the channel's message length limit — the adapter's `max_message_length`, counted in its `length_unit` (see [Bot Platform Capabilities](/features/bot-platform-capabilities)). Delivery beats marker visibility:
+
+| Parked reply | Replay sends |
+|---|---|
+| Already starts with the marker | Original text unchanged — never double-marked |
+| Channel declares no positive `max_message_length` | Marker + original text |
+| Marker + text fits under the limit | Marker + original text |
+| Marker + text would exceed the limit | Original text at the channel's cap, **no marker** |
+
+Reply-to and thread routing are preserved either way. When something is recovered you'll see this line in the gateway log:
 
 ```
 Outbound crash-recovery: redelivered N parked repl(y/ies) on start (marked as possible duplicates)
@@ -187,7 +200,11 @@ sequenceDiagram
     Boot->>DLQ: _replay_outbound_dlq(bot)
     DLQ->>DLQ: redeliver(send) — oldest first
     loop each parked reply
-        DLQ->>Bot: send_message(♻️ marker + text)
+        alt labelled fits under max_message_length
+            DLQ->>Bot: send_message(♻️ marker + text)
+        else labelled exceeds limit
+            DLQ->>Bot: send_message(original text at limit)
+        end
         Bot->>Platform: send
         alt success
             Platform-->>Bot: 200 OK
@@ -201,10 +218,14 @@ sequenceDiagram
 ```
 
 <Note>
+**Telegram example.** Telegram counts `length_unit="utf16"` with a 4096 cap. A parked reply of 2048 emoji (4096 UTF-16 units — exactly at the cap) now replays successfully: the marker is dropped on that one reply because marker + text would exceed 4096, and the original text is sent unchanged. A shorter reply still gets the marker.
+</Note>
+
+<Note>
 Only the exact reply the drainer is currently redelivering is suppressed from re-parking. A genuinely-new reply that fails **concurrently** during the boot drain is still parked — the durable-outbound contract holds even mid-recovery.
 </Note>
 
-Automatic crash-recovery introduced in [PraisonAI #3862](https://github.com/MervinPraison/PraisonAI/issues/3862).
+Automatic crash-recovery introduced in [PraisonAI #3862](https://github.com/MervinPraison/PraisonAI/issues/3862). Limit-aware marker introduced in [PraisonAI #7386](https://github.com/MervinPraison/PraisonAI/pull/7386) (refs [#7081](https://github.com/MervinPraison/PraisonAI/issues/7081)).
 
 Separate from this boot-time DLQ drainer, `ChannelSupervisor` also re-drains the durable outbox when a channel recovers from a transient outage — see [Channel supervision → Recovery-triggered outbox re-drain](/features/gateway-channel-supervision#recovery-triggered-outbox-re-drain).
 
