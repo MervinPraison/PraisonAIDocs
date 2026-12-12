@@ -252,7 +252,11 @@ class StreamingConfigSchema(BaseModel):
         default=False,
         description="Show transient task text for Telegram, Discord, or Slack bot start.",
     )
-    
+    # Draft mode: hold the first post until this many answer chars exist (0 = off).
+    stream_min_initial_chars: int = Field(default=0, ge=0)
+    # Keep a posted preview visible at least this long before the final edit (0 = off).
+    stream_min_preview_dwell_ms: int = Field(default=0, ge=0)
+
     @field_validator("mode")
     @classmethod
     def validate_streaming_mode(cls, v: str) -> str:
@@ -941,6 +945,10 @@ class GatewayServerSchema(BaseModel):
     overflow_policy: Optional[str] = None
     # Per-user inbound request budget (#6215). 0 = unlimited (default).
     per_user_per_minute: Optional[int] = Field(None, ge=0)
+    # Shared admission state (#7061): ``{store: {backend: sqlite, path: ...}}``
+    admission: Optional[Dict[str, Any]] = Field(
+        None, description="Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+    )
     preauth_max_connections_per_ip: Optional[int] = Field(None, ge=0)
     max_unauthorized_frames: Optional[int] = Field(None, ge=0)
     # Graceful-drain windows (#2375 / #2533)
@@ -1199,10 +1207,12 @@ class GatewayConfigSchema(BaseModel):
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
             from praisonaiagents.rooms import RoomConfig
+            from ._room import _validate_routing
 
             for name, data in v.items():
                 try:
                     RoomConfig.from_dict(str(name), data or {})
+                    _validate_routing((data or {}).get("routing", "mentions"))
                 except (TypeError, ValueError) as e:
                     raise ValueError(f"rooms.{name}: {e}") from e
         return v
