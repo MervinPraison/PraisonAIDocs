@@ -288,6 +288,100 @@ print(policy.enabled)   # True when max_requests > 0
 
 ---
 
+## Shared Budget Across Workers
+
+Gateway workers on one host can share one `per_user_per_minute` budget per user through a local SQLite file ([PR #7395](https://github.com/MervinPraison/PraisonAI/pull/7395), part of [#7061](https://github.com/MervinPraison/PraisonAI/issues/7061)). Without it, each worker enforces the budget on its own — a user who lands on a different worker between messages gets `N × workers` turns per minute instead of `N`.
+
+Agent code does not change:
+
+```python
+from praisonai_bot.bots import BotOS
+from praisonaiagents import Agent
+
+agent = Agent(name="Support", instructions="Help users")
+bot = BotOS(agent=agent, platforms=["telegram"], per_user_per_minute=20)
+bot.run()
+```
+
+Add one block to `gateway.yaml` — every worker on this host reads the same file:
+
+```yaml
+gateway:
+  per_user_per_minute: 20
+  admission:
+    store: { backend: sqlite, path: /var/lib/praisonai/admission.sqlite }
+    # or the shorthand: store: /var/lib/praisonai/admission.sqlite
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant A as Worker A
+    participant B as Worker B
+    participant SQLite as admission.sqlite
+
+    User->>A: Message 1
+    A->>SQLite: Count alice in this window
+    SQLite-->>A: 1 of 20 · allow
+    A-->>User: Reply
+
+    User->>B: Message 2 (lands on another worker)
+    B->>SQLite: Count alice in this window
+    SQLite-->>B: 2 of 20 · allow
+    B-->>User: Reply
+
+    Note over A,B: Both workers see the same budget
+```
+
+Semantics match the in-process policy: the same 60-second window with no lockout, and the same `AdmissionRejected("Rate limit reached …", retry_after=N)` error. Internally the shared path uses `SharedRateLimitPolicy`, which uses wall-clock time so separate processes agree on windows. Expired rows are deleted as requests arrive, so the file stays small.
+
+```mermaid
+graph TB
+    Q{More than one gateway<br/>worker on this host?} -->|No| Skip[Leave admission out —<br/>in-process budget]
+    Q -->|Yes| Need{Same local filesystem<br/>for every worker?}
+    Need -->|Yes| Use[gateway.admission.store: local path]
+    Need -->|No, multi-host| NotYet[Not supported yet — #7061.<br/>Enforce a global cap upstream]
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef use fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Q,Need question
+    class Skip ok
+    class Use use
+    class NotYet warn
+```
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `gateway.admission` | mapping | `null` | Omit (or leave without `store`) to keep the budget in-process per worker. Only `store` is accepted inside it. |
+| `gateway.admission.store` | mapping **or** string | — | `{ backend, path }`, or a string path as shorthand for `{ backend: sqlite, path: <value> }`. |
+| `gateway.admission.store.backend` | string | `"sqlite"` | Only `"sqlite"` is supported today. |
+| `gateway.admission.store.path` | string | **required** | Local file every worker on this host can open. Network filesystems are not supported. |
+
+A bad block fails fast at startup with `Invalid gateway admission config: …` — unknown keys, a non-mapping, a non-`sqlite` backend, a missing or empty path, or a file SQLite cannot open. The gateway never silently falls back to an in-process budget.
+
+### Store failures
+
+The shared check runs off the event loop, so waiting on another worker's lock does not stall other turns. If the store itself fails (for example `database is locked`), the turn is **rejected**, not admitted:
+
+```
+AdmissionRejected("Rate check temporarily unavailable — please retry.", retry_after=1.0)
+```
+
+with a `WARNING` on `praisonai_bot.bots._admission`: `AdmissionGate: shared rate check unavailable (<error>)`. This differs from the in-process policy, which logs and admits on policy errors — the shared path refuses briefly rather than let the budget leak. Admission resumes on its own once the store recovers.
+
+### Not covered yet
+
+- **Multi-host deployments** — SQLite needs local file locking; sharing one file over NFS / EFS / SMB will not enforce the budget.
+- **`max_concurrent_runs`, `queue_depth` and debounce** — still per worker.
+- **Other backends** — `backend: redis` is not implemented.
+
+These are tracked in [#7061](https://github.com/MervinPraison/PraisonAI/issues/7061).
+
+---
+
 ## Decision Table
 
 Per `(scope, identity)` key:
@@ -403,7 +497,7 @@ The gateway's built-in limiters (`gateway/rate_limiter.py`, `bots/_rate_limit.py
   </Accordion>
 
   <Accordion title="Implement the protocol for per-tenant or distributed limits">
-    `SlidingWindowRateLimitPolicy` uses in-process state. For per-tenant pricing, multi-process gateways, or Redis-backed distributed limits, implement `RateLimitPolicyProtocol` yourself — the seam is intentional. The `check` method is the only surface you need to implement.
+    `SlidingWindowRateLimitPolicy` uses in-process state. **For multiple gateway workers on one host**, point every worker at a shared SQLite file with `gateway.admission.store` — see [Shared Budget Across Workers](#shared-budget-across-workers) — no custom code needed. For multi-host gateways, per-tenant pricing, or Redis-backed distributed limits, implement `RateLimitPolicyProtocol` yourself — the seam is intentional. The `check` method is the only surface you need to implement.
   </Accordion>
 
   <Accordion title="Keep identity and scope cardinality bounded">
