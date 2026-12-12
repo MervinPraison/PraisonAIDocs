@@ -131,7 +131,7 @@ graph LR
 
 ## Secret Redaction
 
-Sensitive values in `tool_input` are replaced with `***REDACTED***` before the JSONL line is written — on by default, no configuration needed.
+Sensitive values in `tool_input`, and in `tool_output` when `include_output=True`, are replaced with `***REDACTED***` before the JSONL line is written — on by default, no configuration needed.
 
 ```mermaid
 graph LR
@@ -167,9 +167,44 @@ Before / after on disk:
 ```
 </CodeGroup>
 
-<Warning>
-Redaction runs on `tool_input` only. When `include_output=True`, tool outputs are written verbatim (truncated at `max_output_chars`) with **no** redaction — keep secrets out of tool return values.
-</Warning>
+### Tool output
+
+When `include_output=True`, the same `redactor` runs on `tool_output`, followed by the outbound secret scrub. JSON-looking strings are decoded first so key-name redaction still applies.
+
+```mermaid
+graph LR
+    Raw[📤 tool_output] --> Decode{🔍 Looks like<br/>JSON?}
+    Decode -->|Yes| ParseRedact[🧼 json.loads<br/>→ redactor<br/>→ json.dumps]
+    Decode -->|No / fails| Stringify[🧼 deepcopy<br/>→ redactor<br/>→ str]
+    ParseRedact --> Outbound[🛡️ redact_outbound]
+    Stringify --> Outbound
+    Outbound --> Truncate[✂️ max_output_chars]
+    Truncate --> Line[✅ JSONL line]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Raw input
+    class Decode check
+    class ParseRedact,Stringify,Outbound,Truncate process
+    class Line output
+```
+
+<CodeGroup>
+```json Before redaction
+{"tool_output": "{\"status\": \"ok\", \"api_key\": \"sk-live-abc123\"}"}
+```
+
+```json After redaction (what is written)
+{"tool_output": "{\"status\": \"ok\", \"api_key\": \"***REDACTED***\"}"}
+```
+</CodeGroup>
+
+<Note>
+Output redaction has two stages: your `redactor` (the same callable used for `tool_input`), then the [outbound secret scrub](/features/outbound-secret-scrub) (`praisonaiagents.secrets.redact_outbound`), which catches provider-prefix secrets the key-name denylist can miss. Both run **before** `max_output_chars` truncation, so a long payload may be cut mid-`***REDACTED***`. If any step raises, the whole `tool_output` field becomes `***REDACTED***` and a `WARNING` is logged. `redactor=None` disables **both** stages — outputs are then written unredacted.
+</Note>
 
 <Note>
 **File permissions.** The audit file is created with mode `0o600` (owner read/write only) regardless of umask. This is enforced on the first append even if the file already exists.
@@ -184,7 +219,7 @@ Redaction runs on `tool_input` only. When `include_output=True`, tool outputs ar
 | `log_path` | `str` | `~/.praisonai/audit.jsonl` | Append-only JSONL path |
 | `include_output` | `bool` | `False` | Include truncated tool output |
 | `max_output_chars` | `int` | `500` | Max output chars when `include_output=True` |
-| `redactor` | `Callable[[Any], Any] \| None` | built-in denylist redactor | Applied to `tool_input` before writing. Pass `None` to disable redaction entirely. |
+| `redactor` | `Callable[[Any], Any] \| None` | built-in denylist redactor | Applied to `tool_input`, and to `tool_output` when `include_output=True`, before writing. Pass `None` to disable redaction entirely (outputs then also skip the outbound scrub). |
 | `sensitive_keys` | `frozenset[str] \| None` | `_DEFAULT_SENSITIVE_KEYS` | Override the denylist. Only takes effect with the default redactor; a custom `redactor` is used exactly as supplied. |
 
 ```python
@@ -260,7 +295,7 @@ add_hook("after_tool",
 from praisonai.security import AuditLogHook
 from praisonaiagents.hooks import add_hook
 
-# NOT recommended in production — secrets are written verbatim.
+# NOT recommended in production — secrets are written unredacted (input and output).
 add_hook("after_tool",
          AuditLogHook(redactor=None).create_after_tool_hook())
 ```
@@ -289,7 +324,7 @@ add_hook("after_tool",
     Call `get_audit_log().close()` in your shutdown handler to flush the file handle. Long-running daemons that skip this may lose the last buffered line on crash.
   </Accordion>
   <Accordion title="Keep output logging selective">
-    Leave `include_output=False` unless you need forensic replay. When enabled, tune `max_output_chars` to avoid bloating the JSONL with large tool payloads. Redaction covers `tool_input` only — outputs are written verbatim.
+    Leave `include_output=False` unless you need forensic replay. When enabled, tune `max_output_chars` to avoid bloating the JSONL with large tool payloads.
   </Accordion>
   <Accordion title="Verify redaction after enabling">
     Grep your audit file for known-sensitive strings once, especially if your tools use exotic key names not in the default denylist. If you see leaks, extend `sensitive_keys` or supply a custom `redactor` on a directly-instantiated `AuditLogHook`.
@@ -315,5 +350,8 @@ add_hook("after_tool",
   </Card>
   <Card title="Logging Configuration" icon="terminal" href="/features/logging-configuration">
     Turn on DEBUG to see fallback diagnostics
+  </Card>
+  <Card title="Outbound Secret Scrub" icon="shield-check" href="/features/outbound-secret-scrub">
+    Provider-prefix secret scrubbing applied to audit output
   </Card>
 </CardGroup>
