@@ -32,10 +32,10 @@ The user expects a bot reply; durable delivery queues outbound messages, retries
 graph LR
     subgraph "Durable Outbound Delivery"
         Agent[🤖 Agent] --> Send[📤 send_durable]
-        Send --> Queue[💾 OutboundQueue]
-        Queue --> Retry[🔁 deliver_with_retry]
+        Send --> Claim[💾 Enqueue + Claim]
+        Claim --> Retry[🔁 deliver_with_retry]
         Retry -->|success| Sent[✅ mark_sent]
-        Retry -->|transient fail| Later[⏳ drain_pending]
+        Retry -->|transient fail / long Retry-After| Later[⏳ drain_pending]
         Later --> Retry
     end
 
@@ -47,7 +47,7 @@ graph LR
 
     class Agent agent
     class Send,Retry process
-    class Queue storage
+    class Claim storage
     class Sent success
     class Later pending
 ```
@@ -112,6 +112,21 @@ success = await delivery.send(
     idempotency_key="msg-123",
 )
 ```
+
+<Note>
+`send()` returns `True` when the message was sent **or** the same key was already delivered. `False` means this call cannot confirm delivery — any pending or failed row for that key is left for `drain_pending()` to finish.
+</Note>
+
+```python
+# First call delivers.
+await delivery.send(channel_id="12345", content="Hello", idempotency_key="msg-1")
+
+# A webhook redelivery reuses the key: returns True, nothing is re-sent.
+await delivery.send(channel_id="12345", content="Hello", idempotency_key="msg-1")
+
+# Same key, different channel: returns False and logs a warning.
+await delivery.send(channel_id="67890", content="Hello", idempotency_key="msg-1")
+```
 </Step>
 </Steps>
 
@@ -125,29 +140,38 @@ sequenceDiagram
     participant Queue as 💾 OutboundQueue
     participant Platform as 📱 Platform API
 
-    Bot->>Queue: enqueue(key, channel, payload)
-    Queue-->>Bot: tracking key
-    Bot->>Platform: attempt delivery
-    alt success
-        Platform-->>Bot: 200 OK
-        Bot->>Queue: mark_sent(key)
-    else transient failure
-        Platform-->>Bot: 429 (retry_after: 30)
-        Bot->>Queue: mark_failed(key, permanent=False)
-        Note over Queue: status = 'failed'
-        Bot->>Queue: drain_pending()
-        Note over Queue: drain gates by max(backoff, server_retry_after)
-        Queue->>Platform: retry after 30s
-        Platform-->>Queue: 200 OK
-        Queue->>Queue: mark_sent(key)
-    else permanent failure
-        Platform-->>Bot: 400 Bad Request
-        Bot->>Queue: mark_failed(key, permanent=True)
-        Note over Queue: status = 'permanent_failure'
+    Bot->>Queue: enqueue + claim (status='sending', one transaction)
+    Queue-->>Bot: tracking key + decision
+    alt claimed (new row)
+        Bot->>Platform: attempt delivery within the 300s claim
+        alt success
+            Platform-->>Bot: 200 OK
+            Bot->>Queue: mark_sent(key)
+        else transient failure, retry fits in claim
+            Platform-->>Bot: 503
+            Note over Bot: inline backoff, then retry
+        else retry would outlast the claim
+            Platform-->>Bot: 429 (retry_after: 400)
+            Bot->>Queue: mark_failed(key, permanent=False)
+            Note over Queue: drain_pending() honours the stored wait
+        else permanent failure
+            Platform-->>Bot: 400 Bad Request
+            Bot->>Queue: mark_failed(key, permanent=True)
+            Note over Queue: status = 'permanent_failure'
+        else initial attempt times out
+            Bot->>Queue: mark_failed(key, keep_recovered=True)
+            Note over Queue: status = 'recovered', reconciled before replay
+        end
+    else already sent (same key, same target)
+        Note over Bot: send() returns True, no re-dispatch
+    else still in flight or pending
+        Note over Bot: send() returns False, drain_pending() finishes it
+    else conflict (same key, different target)
+        Note over Bot,Queue: warning logged, send() returns False
     end
 ```
 
-Each message moves through statuses: `pending` → `sending` → `sent` (or `failed` / `permanent_failure`).
+Each message moves through statuses: `sending` → `sent` (or `failed` / `permanent_failure`). Rows added directly with `enqueue()` (or via a custom outbox) start as `pending` → `sending` → `sent`.
 
 ### State Machine
 
@@ -171,6 +195,43 @@ status = 'sending'  (crash)  ──►  status = 'recovered'  (on restart)
 
 <Note>
 Status-update writes (`mark_sent`, `mark_failed`, `_claim_entry`) now call `conn.commit()`. Without this, a terminal status could be lost on a crash, causing an already-delivered message to be redelivered. This is a reliability fix — no API change is required.
+</Note>
+
+### Initial-send claim window
+
+The SQLite-backed `OutboundQueue` claims each new row in the same transaction that writes it, so a concurrent caller and the drain worker cannot both deliver the same message.
+
+- The row is written as `sending`, so `drain_pending()` leaves it alone while the first send runs.
+- Inline retries run inside a **300-second claim window**. A retry whose next wait (policy backoff **or** platform `Retry-After`) would outlast the window is deferred — the row is marked `failed` and `drain_pending()` honours the stored wait.
+- If the initial attempt times out, the row becomes `recovered`, so a [reconciler](#effectively-once-delivery) can confirm delivery before any replay.
+- A second `send()` with the same `idempotency_key` **to the same target** never re-dispatches. It returns `True` if the row is already `sent`, `False` otherwise — without waiting.
+- A second `send()` with the same key **to a different target** is rejected with a `WARNING` and returns `False`. The first row stays authoritative.
+
+```mermaid
+graph TB
+    Call([delivery.send key=K target=T]) --> Enq{Row exists for K?}
+    Enq -->|No| New[Insert as sending, claim 300s]
+    Enq -->|Yes, same target, sent| ReturnTrue[return True — already delivered]
+    Enq -->|Yes, same target, not sent| ReturnFalse[return False — drain owns it]
+    Enq -->|Yes, different target| Warn[warn + return False]
+    New --> Try[Try send within claim]
+    Try -->|succeeds| MarkSent[mark_sent]
+    Try -->|fails, short wait| Try
+    Try -->|fails, long wait or timeout| DeferDrain[hand off to drain_pending]
+
+    classDef choice fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef work fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Enq choice
+    class ReturnTrue,MarkSent ok
+    class ReturnFalse,Warn,DeferDrain bad
+    class New,Try work
+```
+
+<Note>
+Subclasses of `OutboundQueue` and duck-typed outbox backends keep the previous enqueue-then-send behaviour.
 </Note>
 
 ### Age-gated dead-lettering (attempts + wall-clock)
@@ -579,7 +640,7 @@ await delivery.send(
 )
 ```
 
-If the webhook is redelivered and `send()` is called again with the same key, the outbox skips the enqueue (SQLite `UNIQUE` constraint) and marks the existing row sent.
+If the webhook is redelivered and `send()` is called again with the same key, the SQLite `UNIQUE` constraint stops a second row and nothing is re-sent. The call returns `True` if the first send already landed, or `False` if it is still in flight, pending, or the key belongs to a different target — see [Initial-send claim window](#initial-send-claim-window).
 
 ### When the Outbox Drains
 
@@ -837,7 +898,7 @@ outbox = OutboundQueue(path="/tmp/outbox.sqlite")
 </Accordion>
 
 <Accordion title="Call drain_pending() exactly once per adapter start">
-Multiple concurrent drainers fight over the same rows via SQLite's `status = 'sending'` claim mechanism. A 5-minute claim timeout releases stale claims, but concurrent drainers still produce redundant work and log noise.
+Multiple concurrent drainers fight over the same rows via SQLite's `status = 'sending'` claim mechanism. The 300-second claim window releases stale claims, but concurrent drainers still produce redundant work and log noise.
 
 ```python
 # ✅ Good: single drain at startup
@@ -848,6 +909,10 @@ async def on_start():
 asyncio.create_task(delivery.drain_pending())
 asyncio.create_task(delivery.drain_pending())
 ```
+</Accordion>
+
+<Accordion title="Treat a False return from send() as handed off">
+A `False` from `send()` means the row is held by a concurrent sender, waiting for `drain_pending()`, or rejected as a cross-target key conflict. Don't call `send()` again in a tight retry loop — the next startup or channel-recovery drain completes the delivery.
 </Accordion>
 
 <Accordion title="Only lower dead_letter_min_age with a specific reason">
