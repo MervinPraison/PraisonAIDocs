@@ -330,6 +330,10 @@ class MemoryMixin:
             self.chat_history = []
             # Reset auto-save index to prevent stale index causing message loss
             self._auto_save_last_index = 0
+            # A new conversation starts a fresh tool-loop window: identical tool
+            # calls in earlier, independent conversations are not a loop.
+            if getattr(self, "_loop_detector_history", None):
+                self._loop_detector_history.clear()
 
     def prune_history(self, keep_last: int = 5) -> int:
         """
