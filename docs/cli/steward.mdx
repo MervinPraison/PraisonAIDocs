@@ -5,16 +5,18 @@ description: "Watch a pull request, preview the next action with observe mode, a
 icon: "code-branch"
 ---
 
-`steward` reads a pull request and decides what to do next — **merge a conflict, fix a check, answer a thread, or wait**. It never merges, and with `--observe` it only previews.
+`steward` reads a pull request and decides what to do next — **stop on a maintainer signal, merge a conflict, fix a check, answer a thread, apply an `@praisonai` directive, or wait**. It never merges, and with `--observe` it only previews.
 
 ```mermaid
 graph LR
     subgraph "Steward — Read & Decide"
-        A[📥 gh pr view] --> B[🔍 read state]
+        A[📥 gh pr view + comments + labels] --> B[🔍 read state]
         B --> C{🧭 next_action}
+        C -->|stop label / @praisonai stop| S[✋ stop signal]
         C -->|CONFLICTING| D[🔀 merge_base]
         C -->|failing check| E[🛠 fix_check]
         C -->|open thread| F[💬 answer_thread]
+        C -->|@praisonai directive| I[🎯 answer_directive]
         C -->|nothing| G[⏸ wait]
         C -->|closed/merged| H[🛑 stop]
     end
@@ -26,8 +28,8 @@ graph LR
 
     class A,B read
     class C decide
-    class D,E,F act
-    class G,H done
+    class D,E,F,I act
+    class S,G,H done
 ```
 
 There are four ways to use steward:
@@ -225,10 +227,11 @@ sequenceDiagram
     Steward-->>Agent: Action(kind, key, detail)
 ```
 
-1. `read_pr_state` runs `gh pr view [pr] --json number,url,state,mergeable,headRefName,baseRefName,statusCheckRollup`.
+1. `read_pr_state` runs `gh pr view [pr] --json number,url,state,mergeable,headRefName,baseRefName,statusCheckRollup,labels,comments`.
 2. Failing checks are those whose CheckRun `conclusion` or StatusContext `state` is in `{"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}`. Each becomes a stable key: `workflowName/name` for a CheckRun inside a GitHub Actions workflow (e.g. `CI Python/test`), otherwise just `name` / `context`. Duplicates are collapsed, order is kept; `null` entries and checks with no name are skipped.
 3. One GraphQL query fetches the viewer and the PR's review threads.
-4. `next_action` picks the first item to work on.
+4. Labels and PR comments are scanned for [stop signals](#stop-signals), `@praisonai` directives, and prior attempt records.
+5. `next_action` picks the first item to work on.
 
 <Warning>
 **`read_pr_state` and `next_action` never mutate.** They only call `gh pr view` and `gh api graphql` (a query, not a mutation). Acting on an `Action` — merging the base in, pushing a fix, replying to a thread — is done by [`run_steward_turn`](#act-on-the-action). The CLI `--observe` flag gives the same read-only guarantee for the whole poll loop.
@@ -320,22 +323,28 @@ praisonai steward 7 --observe
 | Order | Condition | Returned action |
 |-------|-----------|-----------------|
 | 0 | `state.state != "OPEN"` (MERGED or CLOSED) | `Action("stop", detail="pull request is merged")` / `"... closed"` |
-| 1 | `state.mergeable == "CONFLICTING"` | `Action("merge_base", key="conflict", detail=f"merge {state.base} in")` |
-| 2 | Each entry in `state.failing` (in order) | `Action("fix_check", key=f"check:{entry}", detail=entry)` — `entry` is `workflowName/name`, or `name` / `context` |
-| 3 | Each thread in `state.threads` | `Action("answer_thread", key=f"thread:{t.id}", detail=t.body)` |
-| 4 | Nothing to do, or every item skipped by the cap | `Action("wait", detail="nothing to do")` or `detail="gave up on: ..."` |
+| 1 | `state.stopped` is `True` (stop label or `@praisonai stop` comment) | `Action("stop", detail=state.stop_reason)` |
+| 2 | `state.mergeable == "CONFLICTING"` | `Action("merge_base", key="conflict", detail=f"merge {state.base} in")` |
+| 3 | Each entry in `state.failing` (in order) | `Action("fix_check", key=f"check:{entry}", detail=entry)` — `entry` is `workflowName/name`, or `name` / `context` |
+| 4 | Each thread in `state.threads` | `Action("answer_thread", key=f"thread:{t.id}", detail=t.body)` |
+| 5 | Each `(cid, instruction)` in `state.directives` | `Action("answer_directive", key=f"directive:{cid}", detail=instruction)` |
+| 6 | Nothing to do, or every item skipped by the cap | `Action("wait", detail="nothing to do")` or `detail="gave up on: ..."` |
 
 ```mermaid
 graph TB
     Start([PRState]) --> Q1{state == OPEN?}
     Q1 -->|No| Stop[stop]
-    Q1 -->|Yes| Q2{mergeable == CONFLICTING?}
+    Q1 -->|Yes| Q0{stopped?}
+    Q0 -->|Yes| Stop
+    Q0 -->|No| Q2{mergeable == CONFLICTING?}
     Q2 -->|Yes| Merge[merge_base]
     Q2 -->|No / UNKNOWN| Q3{any failing check?}
     Q3 -->|Yes| Fix[fix_check]
     Q3 -->|No| Q4{any open thread?}
     Q4 -->|Yes| Answer[answer_thread]
-    Q4 -->|No| Wait[wait]
+    Q4 -->|No| Q5{any pending directive?}
+    Q5 -->|Yes| Directive[answer_directive]
+    Q5 -->|No| Wait[wait]
 
     classDef cond fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef action fill:#8B0000,stroke:#7C90A0,color:#fff
@@ -343,12 +352,78 @@ graph TB
     classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
 
     class Start start
-    class Q1,Q2,Q3,Q4 cond
-    class Merge,Fix,Answer action
+    class Q0,Q1,Q2,Q3,Q4,Q5 cond
+    class Merge,Fix,Answer,Directive action
     class Stop,Wait done
 ```
 
 `UNKNOWN` mergeability counts as neither mergeable nor conflicting — with no failing checks or threads, you get `wait`.
+
+---
+
+## Stop Signals
+
+Maintainers can halt steward from GitHub itself — no shell access needed.
+
+| Signal | Effect | Cleared by |
+|--------|--------|------------|
+| `openship-stop` label | `stopped=True`, reason `stopped by 'openship-stop' label` | Remove the label |
+| `steward-stop` label | Same, reason names the matching label | Remove the label |
+| `@praisonai stop` / `pause` / `halt` comment | `stopped=True`, reason `stopped by @praisonai stop comment` | A later `@praisonai resume` / `start` / `steward` comment |
+
+```mermaid
+graph TB
+    Start([PR comments + labels]) --> Q1{openship-stop or steward-stop label?}
+    Q1 -->|Yes| Stop1[stopped by label]
+    Q1 -->|No| Q2{latest @praisonai stop/resume comment?}
+    Q2 -->|stop / pause / halt| Stop2[stopped by comment]
+    Q2 -->|resume / start| Run[running]
+    Q2 -->|none| Run
+
+    classDef cond fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef run fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Q1,Q2 cond
+    class Stop1,Stop2 stop
+    class Run run
+```
+
+<Note>
+A stop **label wins over a `resume` comment** — labels are checked after comments are parsed. Remove the label to resume.
+</Note>
+
+---
+
+## Directives (`@praisonai <instruction>`)
+
+Any other PR comment that mentions `@praisonai` becomes a steering directive for the agent.
+
+```text
+PR comment:  @praisonai please rename foo to bar
+next_action: Action("answer_directive", key="directive:<comment-id>", detail="please rename foo to bar")
+```
+
+- **Untrusted data** — directive text is fenced in the agent prompt, and the never-merge guard still refuses merge, approve, and force-push. `@praisonai merge this` cannot ship a merge.
+- **Runs once** — after steward posts a `Steward pushed ... (answer_directive, directive:<id>)` or `Steward attempted (directive:<id>)` comment, that directive drops out of `state.directives`.
+- **No self-triggering** — comments starting with `Steward ` are never scanned for `@praisonai` mentions.
+- **`@praisonai review`** is not a directive — it belongs to on-demand code review.
+- Combine with [`--allow-author`](#trusted-sender-allowlist-with-allow-author) to accept directives only from trusted logins.
+
+---
+
+## Stateless CI Circuit Breaker
+
+Each `--once` run in GitHub Actions starts with no memory, so steward rebuilds attempt counts from the PR's own comments.
+
+```text
+Steward pushed `<sha>` (<kind>, <key>):   ← after a pushed fix
+Steward attempted (<key>):               ← after a --once turn that pushed nothing
+```
+
+`read_pr_state` counts these lines (first line of comments by steward's own account or the GitHub Actions bot) into `state.prior_attempts`, and `watch_pr` merges them into `attempts` before calling `next_action`. So `--max-attempts 3` holds across separate CI runs instead of resetting every time.
 
 ---
 
@@ -443,7 +518,7 @@ Any other `action.kind` raises `ValueError`.
 
 <AccordionGroup>
 <Accordion title="Attempt cap (max_attempts)">
-`attempts` is a `dict[str, int]` mapping `action.key` to tries. Each item (`conflict`, `check:<workflowName/name>` or `check:<name>` / `check:<context>`, `thread:<id>`) gets at most `max_attempts=3` tries. When every remaining item has been tried that many times, `next_action` returns `wait` with a detail like `gave up on: check:CI Python/unit, thread:T1`. The cap stops endless retry loops on a failure the agent can't fix.
+`attempts` is a `dict[str, int]` mapping `action.key` to tries. Each item (`conflict`, `check:<workflowName/name>` or `check:<name>` / `check:<context>`, `thread:<id>`, `directive:<comment-id>`) gets at most `max_attempts=3` tries. When every remaining item has been tried that many times, `next_action` returns `wait` with a detail like `gave up on: check:CI Python/unit, thread:T1`. The cap stops endless retry loops on a failure the agent can't fix.
 
 <Note>
 If you persist `attempts` across runs with bare check names (e.g. `check:unit`), they won't match a GitHub Actions check, which is now keyed as `check:CI Python/unit`. Reset the dict, or key it from the live `action.key` returned by `next_action`.
@@ -453,7 +528,7 @@ If you persist `attempts` across runs with bare check names (e.g. `check:unit`),
 <Accordion title="Observe mode (--observe / observe=True)">
 
 - Signature: `watch_pr(pr=None, *, ..., once=False, observe=False, llm=None, ...)` — `observe` is keyword-only.
-- Prints `steward: [observe] would <kind> (<key>)` for `merge_base`, `fix_check`, and `answer_thread`; `wait` and stop lines are unchanged.
+- Prints `steward: [observe] would <kind> (<key>)` for `merge_base`, `fix_check`, `answer_thread`, and `answer_directive`; `wait` and stop lines are unchanged.
 - Prior attempt counts from the PR are read as usual but never incremented — observe polls never count toward `--max-attempts` (items already capped by earlier real runs still show as `wait (gave up on: ...)`).
 - No steward turn runs: `summary.turns == 0` no matter how many polls. `--model` is ignored.
 - `--interval`, `--max-days`, the branch-switch guard, and Ctrl+C behave as normal.
@@ -482,6 +557,10 @@ CI health check — "what would the bot do next?":
 | `base` | `str` | Base branch |
 | `failing` | `list[str]` | Keys of failing checks: `workflowName/name` for CheckRuns inside a workflow, otherwise `name` / `context`. `null` or nameless entries are skipped. |
 | `threads` | `list[Thread]` | Open review threads waiting on you |
+| `stopped` | `bool` (default `False`) | `True` when a stop label or `@praisonai stop` comment is active |
+| `stop_reason` | `str` (default `""`) | Why it stopped, e.g. `"stopped by 'openship-stop' label"` |
+| `prior_attempts` | `dict[str, int]` (default `{}`) | Attempt counts rebuilt from earlier `Steward pushed` / `Steward attempted` comments |
+| `directives` | `list[tuple[str, str]]` (default `[]`) | Pending `@praisonai` directives as `(comment_id, instruction)` |
 
 </Accordion>
 
@@ -489,7 +568,7 @@ CI health check — "what would the bot do next?":
 
 **`Thread`**: `id` (GraphQL thread id), `path`, `line` (`int | None`), `author` (last commenter), `body` (last comment).
 
-**`Action`**: `kind` (`stop`, `merge_base`, `fix_check`, `answer_thread`, `wait`), `key` (attempt-counter key, default `""`), `detail` (human-readable detail, default `""`). `run_steward_turn` acts on `merge_base`, `fix_check`, `answer_thread` and `answer_directive`; `wait` and `stop` are model-free no-ops.
+**`Action`**: `kind` (`stop`, `merge_base`, `fix_check`, `answer_thread`, `answer_directive`, `wait`), `key` (attempt-counter key such as `conflict`, `check:<workflowName/name>`, `thread:<id>`, or `directive:<comment-id>`; default `""`), `detail` (human-readable detail, default `""`). `run_steward_turn` acts on `merge_base`, `fix_check`, `answer_thread` and `answer_directive`; `wait` and `stop` are model-free no-ops.
 
 </Accordion>
 
