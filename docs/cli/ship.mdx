@@ -68,7 +68,7 @@ praisonai ship [TARGET] [OPTIONS]
 | `--effort` | `high` | Self-review effort level: `low`, `medium`, `high`, `xhigh`, or `max`. |
 | `--model` | unset | Model for PR text and self-review (for example `gpt-4o-mini` or `ollama/qwen3.5:9b`). |
 | `--review` / `--no-review` | `--review` | Run self-review on the PR diff after opening or targeting the PR. |
-| `--post-review` | off | Post non-empty self-review findings as a Markdown comment on the PR. |
+| `--post-review` | off | Post non-empty self-review findings on the PR. Findings on diff lines become **inline** review comments (`event=COMMENT`, never `APPROVE`); the rest go in the review summary. Falls back to a single summary comment if PR metadata is unavailable. |
 | `--watch` | off | Hand off to `praisonai steward` to watch the PR after shipping. |
 | `--reviewer` | none | Request a GitHub reviewer (`gh pr edit --add-reviewer`). |
 
@@ -89,7 +89,7 @@ praisonai ship [TARGET] [OPTIONS]
     Uses `write_pr_text` (with lockfile stripping and commit-list fallback) to generate an imperative title and concise summary, then opens a **draft** PR into the default branch. Reuses the existing PR if the branch already has one (no model call). Stops with `no commits ahead of '<base>'; commit before opening a pull request` when the branch has no commits beyond the default branch, so an empty PR is never opened.
   </Step>
   <Step title="Self-review and optional Steward hand-off">
-    Runs `review_diff` (unless `--no-review`), optionally comments findings with `--post-review`, requests any `--reviewer`, and starts `watch_pr` when `--watch` is passed.
+    Runs `review_diff` (unless `--no-review`) with any repo `REVIEW.md` / `.praisonai/REVIEW.md` read from the PR's base branch, plus an adversarial verification pass on `high`/`xhigh`/`max` effort. With `--post-review`, findings are posted as inline PR review comments. Also requests any `--reviewer`, and starts `watch_pr` when `--watch` is passed.
   </Step>
 </Steps>
 
@@ -536,23 +536,97 @@ print(text.body)
 #### Diff self-review (`review_diff`)
 
 ```python
-from praisonai_code.ship.review import review_diff, review_severity
+from praisonai_code.ship.review import load_review_guidelines, review_diff, review_severity
 
 diff = open("change.diff").read()
-findings = review_diff(diff, effort="high")
+guidelines = load_review_guidelines(base="main")
+findings = review_diff(diff, effort="high", guidelines=guidelines or None)
 for f in findings:
     print(f.severity, f"{f.path}:{f.line}", f.title, "->", f.fix)
 print("overall:", review_severity(findings))
 ```
 
+| Parameter | Type | Default | What it does |
+|---|---|---|---|
+| `diff` | `str` | required | Unified diff to review. |
+| `effort` | `str` | `"high"` | `low` (up to 3, important only), `medium` (5), `high` (10), `xhigh` (20), or `max` (all). |
+| `agent` | `Agent \| None` | `None` | Custom reviewer `Agent` (defaults to the built-in tool-free reviewer). |
+| `llm` | `str \| None` | `None` | Model name when `agent` is `None`. |
+| `guidelines` | `str \| None` | `None` | Keyword-only. Repo conventions added to the prompt (capped at 8,000 chars). Usually from `load_review_guidelines()`. |
+| `verify` | `bool \| None` | `None` | Keyword-only. Force the adversarial verification pass on or off. `None` runs it for `high`/`xhigh`/`max` when no custom `agent` is passed. |
+
 - `ReviewFinding` fields: `severity` (`important` = a bug or hard-coded secret this change adds, `nit`, `pre_existing`), `path`, `line`, `title`, `fix`.
 - Added hard-coded secrets, credentials, passwords and API keys are always flagged `important`, at every effort level including `low`.
-- `effort`: `low` (up to 3, important only), `medium` (5), `high` (10), `xhigh` (20), or `max` (all).
 - `review_severity(findings)` returns `"high"` (any `important`), `"minimal"` (only nits/pre-existing), or `"none"`.
+- The verifier keeps only findings backed by the diff. If the verifier itself fails, the original findings are returned unchanged, so a verifier error never empties a review.
 
 <Warning>
-The diff is untrusted input. `review_diff` and `write_pr_text` strip lockfiles, truncate diffs at 20,000 characters, fence them and instruct the model not to follow instructions inside them. Keep any custom reviewer `agent` tool-free.
+The diff is untrusted input. `review_diff` and `write_pr_text` strip lockfiles, truncate diffs at 20,000 characters, fence them and instruct the model not to follow instructions inside them. `guidelines` text is fenced as untrusted markdown too. Keep any custom reviewer `agent` tool-free.
 </Warning>
+
+#### Repo review guidelines (`REVIEW.md`)
+
+Add a `REVIEW.md` (or `.praisonai/REVIEW.md`) to your repo and `praisonai ship` adds it to the self-review prompt. Ship reads it from the PR's base branch.
+
+```mermaid
+graph LR
+    A[load_review_guidelines] --> B{origin/base}
+    B -->|missing| C{base}
+    C -->|missing| D{local file}
+    B -->|found| Z[Guidelines]
+    C -->|found| Z
+    D -->|found| Z
+    D -->|missing| E[Empty string]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A config
+    class B,C,D tool
+    class Z,E success
+```
+
+Lookup order (first non-empty wins):
+
+1. `origin/<base>:REVIEW.md`, then `<base>:REVIEW.md`
+2. `origin/<base>:.praisonai/REVIEW.md`, then `<base>:.praisonai/REVIEW.md`
+3. Local `REVIEW.md`, then local `.praisonai/REVIEW.md`
+
+<Note>
+Reading `origin/<base>` first means a PR that edits `REVIEW.md` cannot change the rules for its own review. Content is capped at 8,000 characters.
+</Note>
+
+#### Inline PR review comments (`post_inline_review`)
+
+This is what `--post-review` calls.
+
+```python
+from praisonai_code.ship.orchestrate import post_inline_review
+from praisonai_code.ship.review import review_diff, review_severity
+
+diff = open("change.diff").read()
+findings = review_diff(diff, effort="high")
+posted = post_inline_review("42", findings, review_severity(findings), diff)
+print("posted:", posted)
+```
+
+```mermaid
+sequenceDiagram
+    participant Ship as praisonai ship
+    participant GH as GitHub
+
+    Ship->>GH: POST /pulls/{n}/reviews (event=COMMENT)
+    Note right of GH: Inline comments on diff lines,<br/>other findings in summary
+    alt Metadata or post fails, or no finding on a diff line
+        Ship->>GH: gh pr comment (summary)
+    end
+```
+
+- Posts a review with `event=COMMENT`; it never approves a PR.
+- Comments are pinned to the PR head commit on the new-file side of the diff.
+- Findings outside the diff hunks are listed under **Additional findings** in the review summary.
+- Returns `True` if a review or fallback comment was posted. Empty `findings` posts nothing and returns `False`.
 
 #### PR state & watch loop (`watch_pr`, `read_pr_state`, `next_action`)
 
