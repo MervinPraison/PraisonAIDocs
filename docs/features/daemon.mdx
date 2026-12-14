@@ -17,6 +17,8 @@ agent.start("Start the agent daemon and listen for incoming tasks.")
 
 The user runs repeated `praisonai run` commands; the warm daemon forwards work to hot provider and MCP connections.
 
+With `PRAISONAI_DAEMON_AUTOSTART=1`, an eligible `run` that finds no runtime also spawns one in the background (loopback-bound, token-gated, idle-bounded) — the current run still stays in-process, and the **next** eligible run attaches warm.
+
 
 ```mermaid
 graph LR
@@ -36,6 +38,13 @@ graph LR
         F2 --> E2
     end
 
+    subgraph "With PRAISONAI_DAEMON_AUTOSTART=1 (first run)"
+        A3[praisonai run] --> B3{Lockfile?}
+        B3 -->|No| F3[In-Process Run]
+        F3 --> S3[Spawn daemon<br/>in background]
+        F3 --> E3[Result]
+    end
+
     classDef cold fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef warm fill:#10B981,stroke:#7C90A0,color:#fff
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
@@ -46,8 +55,10 @@ graph LR
     class D1,A2 agent
     class B2,C2 runtime
     class D2 warm
-    class F2 cold
-    class E1,E2 warm
+    class F2,F3,S3 cold
+    class A3 agent
+    class B3 runtime
+    class E1,E2,E3 warm
 
     classDef tool fill:#189AB4,color:#fff
 
@@ -94,6 +105,60 @@ praisonai daemon stop
 ```
 </Step>
 </Steps>
+
+---
+
+## Opt-in Autostart
+
+Set `PRAISONAI_DAEMON_AUTOSTART=1` once in your shell, and the first eligible `praisonai run` leaves a warm runtime behind for every run that follows — no `praisonai daemon start` needed.
+
+<Steps>
+<Step title="Opt in">
+```bash
+export PRAISONAI_DAEMON_AUTOSTART=1
+```
+Accepted values: `1`, `true`, `yes`, `on` (case-insensitive). Unset — or anything else — keeps the default behaviour (no autostart).
+</Step>
+
+<Step title="Run normally">
+```bash
+praisonai run "Write a haiku about clouds"   # in-process; spawns a warm runtime in the background
+praisonai run "Now make it rhyme"            # attaches warm — no cold start
+```
+The **first** run still runs in-process, so first-run latency is unchanged. The background spawn is detached and non-blocking.
+</Step>
+
+<Step title="Confirm via status">
+```bash
+praisonai daemon status
+```
+```
+✓ Warm runtime running at http://127.0.0.1:54321 (pid 12345, v4.x.y, auto-started).
+```
+The `, auto-started` tag distinguishes autostarted runtimes from ones started with `praisonai daemon start`.
+</Step>
+</Steps>
+
+Autostart fires under the **same conditions** under which `praisonai run` attaches warm: if the current run could attach, it spawns a runtime for the next one. Runs using any flag in [When `run` Stays In-Process](#when-run-stays-in-process) never trigger it.
+
+```mermaid
+graph TB
+    Q{Want a warm runtime?}
+    Q -->|Yes, start it lazily| A[Set PRAISONAI_DAEMON_AUTOSTART=1]
+    Q -->|Yes, start it now| B[praisonai daemon start --background]
+    Q -->|No| C[Do nothing — defaults unchanged]
+
+    A --> A1[First run: in-process<br/>spawns daemon in background]
+    A --> A2[Later eligible runs: warm]
+    B --> B1[All eligible runs: warm]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef warm fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef cold fill:#F59E0B,stroke:#7C90A0,color:#fff
+    class Q config
+    class A,A1,A2,B,B1 warm
+    class C cold
+```
 
 ---
 
@@ -152,7 +217,7 @@ sequenceDiagram
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--json` | `bool` | `False` | Output JSON for scripting. Returns `{running, host, port, pid, base_url}`. |
+| `--json` | `bool` | `False` | Output JSON for scripting. Returns `{running, host, port, pid, base_url, version, compatible, origin}`. |
 
 ```bash
 praisonai daemon status --json
@@ -163,9 +228,14 @@ praisonai daemon status --json
   "host": "127.0.0.1",
   "port": 54321,
   "pid": 12345,
-  "base_url": "http://127.0.0.1:54321"
+  "base_url": "http://127.0.0.1:54321",
+  "version": "4.x.y",
+  "compatible": true,
+  "origin": "auto"
 }
 ```
+
+`origin` is `"auto"` for a runtime spawned by `PRAISONAI_DAEMON_AUTOSTART`, `"manual"` for one started with `praisonai daemon start`, and `null` for a daemon from an older version that predates the field.
 
 ### `praisonai daemon stop`
 
@@ -219,6 +289,9 @@ After upgrading, `--continue` just gets faster. Nothing else changes.
 | `--mcp`, `--tools`, `--toolset` | Per-invocation tool overrides need in-process state. |
 | `--approval`, `--approve-all-tools` | Approval flow requires interactive in-process handling. |
 | `--memory` | Memory store is managed in-process. |
+| `--allow-local-tools` | Project-local tool overrides need in-process state. |
+| `--instructions` | Per-invocation instruction sources change agent config. |
+| `--durable` | The run journal is opened by the in-process agent. |
 | `--permissions` overrides | Security policy must be enforced locally. |
 | `--fork` | The forked session id is minted in-process; subsequent turns against the forked id attach warm. |
 | `--thinking`, `--worktree` | Reasoning-effort and isolated git-worktree runs need in-process state. |
@@ -266,7 +339,7 @@ else
   praisonai daemon start --background
 fi
 ```
-The `--json` flag returns `{running, host, port, pid, base_url}` — safe for `jq` or any JSON parser.
+The `--json` flag returns `{running, host, port, pid, base_url, version, compatible, origin}` — safe for `jq` or any JSON parser.
 </Accordion>
 
 <Accordion title="Using a specific model">
@@ -291,6 +364,15 @@ praisonai run "summarize this document"
 - **File-permissioned lockfile**: `runtime.json` is written with mode `0600` (owner read/write only) using an atomic `O_CREAT|O_TRUNC` open with mode bits set up-front — the token is never written with loose permissions even briefly.
 - **Idle timeout**: The daemon auto-shuts down after `--idle-timeout` seconds (default 30 minutes), limiting its exposure window.
 - **PID liveness check**: `daemon stop` pings the runtime before sending SIGTERM to guard against signalling an unrelated process that inherited the same PID.
+</Warning>
+
+<Warning>
+**The warm runtime keeps the environment it was spawned with** (API keys, base URL) until it idles out. After rotating a key or changing `OPENAI_BASE_URL`, restart it:
+
+```bash
+praisonai daemon stop
+# with PRAISONAI_DAEMON_AUTOSTART=1, the next eligible run spawns a fresh one
+```
 </Warning>
 
 ---
@@ -325,7 +407,10 @@ Explicit runs that pass `--tools` / `--toolset` / `--mcp` / `--instructions` sti
 | `--session`, `--continue`, `--fork` | Session continuity requires stateful context |
 | `--memory` | Memory backend must be initialized per-session |
 | `--approval` | Approval backends need a live terminal or channel |
-| `--tools`, `--toolset` | Per-invocation tool overrides change agent config |
+| `--mcp`, `--tools`, `--toolset` | Per-invocation tool overrides change agent config |
+| `--instructions` | Per-invocation instruction sources change agent config |
+| `--allow-local-tools` | Project-local tool overrides need in-process state |
+| `--durable` | The run journal is opened by the in-process agent |
 | `--attach` | Live session tagging for multi-terminal observation |
 | `--output json`, `--stream` | Structured output modes attach directly to the process |
 | `--trace`, `--profile` | Tracing and profiling require direct process access |
@@ -420,6 +505,10 @@ praisonai daemon status
 praisonai daemon start --background
 ```
 Starting a daemon when one is already running prints a warning and exits cleanly — there is no risk of running two daemons accidentally.
+</Accordion>
+
+<Accordion title="Autostart didn't happen">
+Autostart is skipped when the current run can't attach warm (any flag in [When `run` Stays In-Process](#when-run-stays-in-process)) or when `--output` is `actions`, `json`, `stream`, or `stream-json`. It also no-ops if a runtime is already running, if another autostart launched within the last 30 seconds, or if `PRAISONAI_DAEMON_AUTOSTART` is not `1`/`true`/`yes`/`on`. Check `praisonai daemon status --json` — `origin` is `"auto"` for autostarted runtimes and `"manual"` otherwise.
 </Accordion>
 </AccordionGroup>
 
