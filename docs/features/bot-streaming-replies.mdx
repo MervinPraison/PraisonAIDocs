@@ -421,6 +421,8 @@ graph TB
 | `strip_reasoning_tags` | `bool` | `True` | Strip `<think>…</think>` and `<reasoning>…</reasoning>` spans from streamed and final output. Default ON — set to `false` to opt out |
 | `activity_phrases` | `Optional[Dict[str, str]]` | `None` | Opt-in privacy-safe activity surface for `progress` mode. When set, the progress line is drawn exclusively from this catalogue (keyed by tool *category*: `web`, `search`, `shell`, `code`, `file`, `mcp`, `default`). Tool names, args, command strings, URLs and file paths are never interpolated. Unset (default) preserves today's `Running <tool>...` behaviour — see [Privacy-safe activity surface](#privacy-safe-activity-surface) |
 | `show_todos` | `bool` | `False` | Show tasks added during the current reply inline above the growing answer, with `◻️/⏳/✅/✕` status icons. Off by default. Respects the edit rate limit, redactor, and message length cap; ignored when `activity_phrases` is set — see [Live todo progress in replies](#live-todo-progress-in-replies) |
+| `stream_min_initial_chars` | `int` | `0` | **Draft mode only, opt-in.** Hold the first live post until the answer (reasoning tags stripped) reaches this many characters. `0` posts the placeholder immediately (today's behaviour). A turn that finishes before the threshold is delivered as one final message with no placeholder and no edit — see [First-post debounce](#first-post-debounce) |
+| `stream_min_preview_dwell_ms` | `int` | `0` | **Opt-in.** Before the final edit, wait until the last shown preview has been visible for at least this many milliseconds. `0` edits immediately (today's behaviour). Only applies when a live message exists — see [Preview dwell before final edit](#preview-dwell-before-final-edit) |
 
 ### Per-bot configure_streaming
 
@@ -1012,6 +1014,194 @@ Phrases win and `show_todos` becomes a no-op.
 
 ---
 
+## First-post debounce
+
+A `draft`-mode bot posts a `🤔 Thinking...` placeholder on every turn, so even a one-second answer sends an empty notification first. `stream_min_initial_chars` holds the first post until there is something to read. It is off by default (`0`), so existing bots are unaffected.
+
+```mermaid
+graph LR
+    subgraph "Fast turn (answer < threshold)"
+        A1[📱 User] --> B1[🧠 Agent produces 30 chars]
+        B1 --> C1[📨 One final message<br/>no placeholder, no ping]
+    end
+
+    subgraph "Long turn (answer ≥ threshold)"
+        A2[📱 User] --> B2[🧠 Agent produces 200+ chars]
+        B2 --> C2[💬 First preview appears<br/>once threshold hits]
+        C2 --> D2[✨ Progressive edits]
+        D2 --> E2[✅ Final edit]
+    end
+
+    classDef user fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef wait fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class A1,A2 user
+    class B1,B2 process
+    class C2,D2 wait
+    class C1,E2 ok
+```
+
+### Quick Start
+
+<Steps>
+<Step title="Enable in YAML">
+```yaml
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    streaming:
+      mode: draft
+      stream_min_initial_chars: 40
+```
+</Step>
+
+<Step title="Or enable in Python">
+```python
+from praisonaiagents import Agent
+from praisonai.bots import TelegramBot, StreamingConfig, StreamingMode
+
+agent = Agent(name="Helper", instructions="Answer briefly.")
+
+bot = TelegramBot(token="YOUR_TELEGRAM_BOT_TOKEN", agent=agent)
+bot.configure_streaming(StreamingConfig(
+    mode=StreamingMode.DRAFT,
+    stream_min_initial_chars=40,
+))
+bot.start()
+```
+
+`DiscordBot` and `SlackBot` take the same `StreamingConfig`.
+</Step>
+</Steps>
+
+### Interaction flow
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Bot
+    participant Streamer as DraftStreamer
+    participant Agent
+
+    User->>Bot: Send message
+    Bot->>Streamer: start()
+    Note over Streamer: stream_min_initial_chars=40<br/>defer first post
+    Streamer-->>Bot: "" (no placeholder sent)
+    Bot->>Agent: Run (stream=True)
+    loop Deltas arrive
+        Agent->>Streamer: DELTA_TEXT
+        alt buffer < 40 chars (stripped)
+            Note over Streamer: hold — no post yet
+        else buffer ≥ 40 chars
+            Streamer->>Bot: send_message(first preview)
+            Streamer->>Bot: edit_message(next previews)
+        end
+    end
+    Agent->>Streamer: finalize(answer)
+    alt First post never happened
+        Streamer->>Bot: send_message(final answer)
+    else First post happened
+        Streamer->>Bot: edit_message(final answer)
+    end
+    Bot-->>User: Final reply
+```
+
+### What the user sees
+
+- **Short turn:** one message with the answer — no `🤔 Thinking...` ping, no edit.
+- **Long turn:** the first preview appears once the threshold is reached, then edits continue as before.
+
+### How it interacts with other settings
+
+- Only applies in `draft` mode (and `auto` when it resolves to `draft`). No effect in `off`, `progress`, or status-text mode.
+- `<think>` / `<reasoning>` spans don't count toward the threshold when `strip_reasoning_tags` is on.
+- A todo update (with `show_todos`) also triggers the first post. `min_interval` is still respected.
+- `finalize` and `abort` wait for an in-flight first post so it is edited or deleted, never left behind.
+- If the first post fails, the usual flood back-off applies and the answer is still sent as a new message.
+
+### Choosing a value
+
+```mermaid
+graph TB
+    Q{What annoys your users?} --> A[Empty '🤔 Thinking...'<br/>pings on short turns]
+    Q --> B[Preview flashes<br/>and is gone]
+    Q --> C[Both]
+
+    A --> A1[stream_min_initial_chars: 40]
+    B --> B1[stream_min_preview_dwell_ms: 500]
+    C --> C1[Set both]
+
+    classDef q fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef opt fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q,A,B,C q
+    class A1,B1,C1 opt
+```
+
+Not sure? Start with `40`. Chat platforms with push notifications benefit from `60`–`120`. Internal tools with no notification cost can leave it at `0`.
+
+---
+
+## Preview dwell before final edit
+
+On a fast turn the preview can be replaced by the final answer before the user can read it. `stream_min_preview_dwell_ms` keeps the last shown preview on screen for at least that long. It is off by default (`0`).
+
+### Quick Start
+
+<Steps>
+<Step title="Enable in YAML">
+```yaml
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    streaming:
+      mode: draft
+      stream_min_preview_dwell_ms: 500
+```
+</Step>
+
+<Step title="Or enable in Python">
+```python
+from praisonaiagents import Agent
+from praisonai.bots import TelegramBot, StreamingConfig, StreamingMode
+
+agent = Agent(name="Helper", instructions="Answer briefly.")
+
+bot = TelegramBot(token="YOUR_TELEGRAM_BOT_TOKEN", agent=agent)
+bot.configure_streaming(StreamingConfig(
+    mode=StreamingMode.DRAFT,
+    stream_min_preview_dwell_ms=500,
+))
+bot.start()
+```
+</Step>
+</Steps>
+
+### How it works
+
+```mermaid
+sequenceDiagram
+    participant Streamer as DraftStreamer
+    participant Clock as monotonic clock
+    participant Bot
+
+    Note over Streamer: Preview shown at t0
+    Note over Streamer: finalize(answer) at t1
+    Streamer->>Clock: remaining = dwell − (t1 − t0)
+    alt remaining > 0
+        Streamer->>Clock: sleep(remaining)
+    end
+    Streamer->>Bot: edit_message(final answer)
+```
+
+- Only applies when a live message exists — status-text mode and a never-posted deferred draft have nothing to dwell on.
+- The wait happens inside `finalize`, so it can delay the final answer by up to the dwell time. Keep it short.
+- Pairs well with `stream_min_initial_chars` for a calmer draft surface.
+
+---
+
 ## Flood-control
 
 Your Telegram bot is streaming a long answer during peak hours. Telegram starts returning 429 after the third edit. The streamer doubles its edit interval (1.5s → 3s → 6s → capped at `max_interval`). After `disable_progressive_edits_after` consecutive failures it stops editing entirely and waits — when `finalize()` fires it delivers the completed answer as a fresh message. The user never sees a stuck placeholder, never sees a partial reply, and the rest of your bot's chats are unaffected because the backoff is per-stream.
@@ -1094,6 +1284,9 @@ channels:
       flood_backoff_factor: 2.0
       max_interval: 30.0
       strip_reasoning_tags: true
+      # Opt-in, draft mode (default 0 = off). See First-post debounce.
+      stream_min_initial_chars: 40
+      stream_min_preview_dwell_ms: 500
       # Privacy-safe activity surface (opt-in). Draws the progress line
       # exclusively from these phrases; tool names/args/URLs never leak.
       activity_status:
@@ -1249,6 +1442,13 @@ sequenceDiagram
     end
 ```
 </Accordion>
+<Accordion title="Suppress empty 'Thinking...' pings with `stream_min_initial_chars`">
+Set `stream_min_initial_chars: 40` (or higher) in `draft` mode so a turn that finishes before the threshold is delivered as one final message with no placeholder. Long turns still stream once the buffer crosses the threshold.
+</Accordion>
+
+<Accordion title="Give users time to read fast previews with `stream_min_preview_dwell_ms`">
+With a tight `min_interval`, the first preview can be replaced within milliseconds. Set `stream_min_preview_dwell_ms: 500` so a posted preview stays readable before the final edit lands.
+</Accordion>
 </AccordionGroup>
 
 ---
@@ -1256,6 +1456,14 @@ sequenceDiagram
 ## Troubleshooting
 
 <AccordionGroup>
+<Accordion title="My bot pings users with '🤔 Thinking...' for short replies">
+Expected default behaviour — `draft` mode posts the placeholder immediately. Opt into [first-post debounce](#first-post-debounce) with `stream_min_initial_chars: 40` so fast turns send a single message with no empty ping.
+</Accordion>
+
+<Accordion title="Users say the preview 'flashed and disappeared'">
+A low `min_interval` can replace the first preview almost instantly. Set [`stream_min_preview_dwell_ms`](#preview-dwell-before-final-edit) to `500`–`1000` so the preview stays readable before the final edit.
+</Accordion>
+
 <Accordion title="Used to see `<think>` or `<reasoning>` spans in your chat?">
 Fixed in [PR #2356](https://github.com/MervinPraison/PraisonAI/pull/2356). Reasoning-tag filtering is now on by default. Upgrade `praisonai` to get the fix automatically.
 </Accordion>

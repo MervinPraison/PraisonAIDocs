@@ -81,6 +81,16 @@ PYTHONPATH=. praisonai-train llm -c config.yaml
 
 ---
 
+### Vision models
+
+`method: grpo` also runs on the vision trainer: the prompt is the image plus the question, and reward functions read the `answer` column. The keys on this page apply unchanged. The vision differences are that `num_generations` defaults to `4`, `fast_inference` cannot be combined with `finetune_vision_layers: true`, and `per_device_train_batch_size × gradient_accumulation_steps × WORLD_SIZE` must be divisible by `num_generations`.
+
+<Card title="Vision GRPO / GSPO" icon="image" href="/train/tasks/vision#reinforcement-learning-grpo--gspo">
+  Quick start, dataset shape and errors for vision models.
+</Card>
+
+---
+
 ## How It Works
 
 ```mermaid
@@ -140,7 +150,40 @@ reward_funcs:
 
 A single path does not need a list: `reward_funcs: myproject.rewards:short_answer` works too.
 
-Paths are imported before training starts. If several are broken, the error lists every one, so you fix them all in one go. A function that does not take `completions` gives a WARNING, not an error.
+`praisonai-train llm --dry-run` validates `reward_funcs` before any GPU time: it resolves every `builtin:<name>` and refuses unknown ones, and it checks that every `module:function` path has a valid identifier on each side. Custom modules are imported for real when training starts, and if several are broken the error lists every one so you fix them all in one go. With `--remote-host`, custom module paths are left to the remote machine — only built-ins and path syntax are checked locally. A function that does not take `completions` gives a WARNING, not an error.
+
+### Built-in rewards
+
+<Note>
+Built-in rewards need `praisonai-train>=0.2.16`. On 0.2.15, `builtin:correctness` is parsed as the Python module name `builtin` and fails to import. See the praisonai-train [CHANGELOG](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-train/CHANGELOG.md) for the 0.2.16 release notes.
+</Note>
+
+Five ready-made reward functions are named `builtin:<name>`. They score the common reasoning recipe: the model writes `<reasoning>...</reasoning>` and then `<answer>...</answer>`, and the dataset has an `answer` column next to `prompt`.
+
+| Name | Score | When |
+|---|---|---|
+| `builtin:correctness` | `2.0` | The text inside the last `<answer>` equals the `answer` column. For a GSM8K-style answer like `"... #### 42"`, only the part after `####` is compared. |
+| `builtin:int_answer` | `0.5` | The `<answer>` is a whole number. |
+| `builtin:strict_format` | `0.5` | Exactly `<reasoning>` then `<answer>`, with each tag on its own line. |
+| `builtin:soft_format` | `0.5` | A `<reasoning>` block followed by an `<answer>` block, any spacing. |
+| `builtin:xml_count` | `0.125` each | For each of the four tag lines that appears exactly once. |
+
+Anything else scores `0.0`. Mix them freely with your own `module:function` paths:
+
+```yaml
+method: grpo
+reward_funcs:
+  - builtin:correctness
+  - builtin:strict_format
+  - builtin:xml_count
+  - myproject.rewards:short_answer
+```
+
+```json
+{"prompt": "Answer in <reasoning></reasoning><answer></answer> tags. What is 6 x 7?", "answer": "42"}
+```
+
+Your prompts (or the chat template's system message) must ask for the tags; the rewards only score them. An unknown name stops with `no built-in reward '<name>'. Built-ins: correctness, int_answer, strict_format, soft_format, xml_count`.
 
 You can also use the resolver from Python:
 
@@ -168,6 +211,49 @@ require("grpo", fns)   # raises RewardError when the list is empty
 | `max_lora_rank` | `int` | — | Largest LoRA rank vLLM makes room for. Used only with `fast_inference: true`. |
 
 See [vLLM fast rollouts](/train/model-access#vllm-fast-rollouts-grpo) for `fast_inference`.
+
+### Variant keys
+
+These keys are new in 0.2.16. They are checked when the config loads, so a wrong value stops the run before any download. Numbers must be finite: `.nan` or `.inf` in `epsilon`, `epsilon_high`, `delta`, `temperature`, `top_p` or `reward_weights` stops with `<key>: expected a finite number`. Unset keys keep TRL's defaults (shown here from TRL 1.15).
+
+| Key | TRL default | Allowed | What it changes |
+|---|---|---|---|
+| `loss_type` | `dapo` | `grpo`, `dr_grpo`, `dapo`, `bnpo`, `cispo`, `sapo`, `luspo`, `vespo` | The loss formula. `luspo` needs `importance_sampling_level: sequence`. |
+| `importance_sampling_level` | `token` | `token`, `sequence` | `sequence` gives one importance ratio per answer instead of one per token. This is GSPO. |
+| `epsilon` | `0.2` | a number > 0 | Lower clipping bound. |
+| `epsilon_high` | unset (same as `epsilon`) | a number > 0 | Upper clipping bound, when it should differ from the lower one. |
+| `delta` | unset | a number ≥ 0 | Extra upper clip on the importance ratio. |
+| `scale_rewards` | `group` | `group`, `batch`, `none` (`true` = `group`, `false` = `none`) | How rewards are scaled before the advantage is computed. |
+| `reward_weights` | all `1.0` | a list of numbers, one per reward function | How much each reward function counts. |
+| `mask_truncated_completions` | `false` | `true`, `false` | Leave answers cut off at `max_completion_length` out of the loss. |
+| `temperature` | `1.0` | a number > 0 | Sampling temperature for the answers. |
+| `top_p` | `1.0` | a number > 0 and ≤ 1 | Nucleus sampling for the answers. |
+
+The same fields still work under `training_arguments`, but there they are not checked. Setting one key both at the top level and in `training_arguments` with different values stops with `<key> is set both as a top-level key and in training_arguments; keep one.`
+
+### GSPO recipe
+
+GSPO is not a `loss_type`. It is GRPO with sequence-level importance sampling:
+
+```yaml
+method: grpo
+reward_funcs:
+  - myproject.rewards:contains_answer
+importance_sampling_level: sequence
+```
+
+`loss_type: gspo` stops with `loss_type: 'gspo' is not allowed. Allowed: grpo, dr_grpo, dapo, bnpo, cispo, sapo, luspo, vespo. GSPO is importance_sampling_level: sequence, not a loss_type.`
+
+Two reward functions, with the first counting twice as much:
+
+```yaml
+reward_funcs:
+  - myproject.rewards:correct
+  - myproject.rewards:well_formatted
+reward_weights: [2.0, 1.0]
+```
+
+`reward_weights` must have one value per reward function, or the run stops before training.
 
 ---
 
@@ -200,8 +286,52 @@ reward function 'myrewards.short_answer' is not a 'module:function' path. Exampl
 ```
 Use a colon before the function name: `myrewards:short_answer`.
 </Accordion>
+<Accordion title="Bad reward_funcs (from --dry-run)">
+```text
+Bad reward_funcs
+  no built-in reward 'nope'. Built-ins: correctness, int_answer, strict_format, soft_format, xml_count
+  'invalid.module:invalid-fn' is not a 'module:function' path
+```
+Dry-run checks every `builtin:` name and every path shape in one go, and exits `1`. Fix the names or paths it lists.
+</Accordion>
 <Accordion title="method 'grpo' needs the column(s) ['prompt']">
 The file has no `prompt` column. Rename it with `rename:` under the dataset entry.
+</Accordion>
+<Accordion title="loss_type: '...' is not allowed">
+```text
+loss_type: 'gspo' is not allowed. Allowed: grpo, dr_grpo, dapo, bnpo, cispo, sapo, luspo, vespo. GSPO is importance_sampling_level: sequence, not a loss_type.
+```
+Use a value from the list. For GSPO, set `importance_sampling_level: sequence`. `importance_sampling_level` and `scale_rewards` give the same message with their own allowed values.
+</Accordion>
+<Accordion title="loss_type: luspo needs importance_sampling_level: sequence">
+```text
+loss_type: luspo needs importance_sampling_level: sequence.
+```
+Add `importance_sampling_level: sequence`.
+</Accordion>
+<Accordion title="is out of range">
+```text
+top_p: 1.5 is out of range (allowed: > 0 and <= 1).
+```
+`epsilon`, `epsilon_high` and `temperature` must be above 0, `delta` 0 or more, `top_p` above 0 and at most 1.
+</Accordion>
+<Accordion title="reward_weights has N values but there are M reward functions">
+```text
+reward_weights has 1 values but there are 2 reward functions; give one weight per function.
+```
+Give one weight per entry in `reward_funcs`, in the same order. This is checked after the reward functions are imported, before the model loads.
+</Accordion>
+<Accordion title="is set both as a top-level key and in training_arguments">
+```text
+epsilon is set both as a top-level key and in training_arguments; keep one.
+```
+Remove the key from one of the two places.
+</Accordion>
+<Accordion title="apply to method: grpo or rloo">
+```text
+epsilon apply to method: grpo or rloo, not sft.
+```
+These keys only work with `method: grpo` or `method: rloo`. Remove them or change `method:`.
 </Accordion>
 </AccordionGroup>
 
@@ -220,7 +350,7 @@ Use `num_generations: 4` and `max_steps: 100` for a first check, then scale up.
 Writing answers is the slow part of GRPO. `fast_inference: true` uses vLLM for it.
 </Accordion>
 <Accordion title="Skip PatchFastRL from older tutorials">
-Unsloth applies `PatchFastRL` when it is imported, so you need no separate `PatchFastRL("GRPO", ...)` call. praisonai-train 0.2.15 does not add one either.
+Unsloth applies `PatchFastRL` when it is imported, so you need no separate `PatchFastRL("GRPO", ...)` call. praisonai-train does not add one either.
 </Accordion>
 </AccordionGroup>
 

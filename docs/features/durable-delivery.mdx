@@ -32,10 +32,10 @@ The user expects a bot reply; durable delivery queues outbound messages, retries
 graph LR
     subgraph "Durable Outbound Delivery"
         Agent[🤖 Agent] --> Send[📤 send_durable]
-        Send --> Queue[💾 OutboundQueue]
-        Queue --> Retry[🔁 deliver_with_retry]
+        Send --> Claim[💾 Enqueue + Claim]
+        Claim --> Retry[🔁 deliver_with_retry]
         Retry -->|success| Sent[✅ mark_sent]
-        Retry -->|transient fail| Later[⏳ drain_pending]
+        Retry -->|transient fail / long Retry-After| Later[⏳ drain_pending]
         Later --> Retry
     end
 
@@ -47,7 +47,7 @@ graph LR
 
     class Agent agent
     class Send,Retry process
-    class Queue storage
+    class Claim storage
     class Sent success
     class Later pending
 ```
@@ -112,6 +112,21 @@ success = await delivery.send(
     idempotency_key="msg-123",
 )
 ```
+
+<Note>
+`send()` returns `True` when the message was sent **or** the same key was already delivered. `False` means this call cannot confirm delivery — any pending or failed row for that key is left for `drain_pending()` to finish.
+</Note>
+
+```python
+# First call delivers.
+await delivery.send(channel_id="12345", content="Hello", idempotency_key="msg-1")
+
+# A webhook redelivery reuses the key: returns True, nothing is re-sent.
+await delivery.send(channel_id="12345", content="Hello", idempotency_key="msg-1")
+
+# Same key, different channel: returns False and logs a warning.
+await delivery.send(channel_id="67890", content="Hello", idempotency_key="msg-1")
+```
 </Step>
 </Steps>
 
@@ -125,29 +140,38 @@ sequenceDiagram
     participant Queue as 💾 OutboundQueue
     participant Platform as 📱 Platform API
 
-    Bot->>Queue: enqueue(key, channel, payload)
-    Queue-->>Bot: tracking key
-    Bot->>Platform: attempt delivery
-    alt success
-        Platform-->>Bot: 200 OK
-        Bot->>Queue: mark_sent(key)
-    else transient failure
-        Platform-->>Bot: 429 (retry_after: 30)
-        Bot->>Queue: mark_failed(key, permanent=False)
-        Note over Queue: status = 'failed'
-        Bot->>Queue: drain_pending()
-        Note over Queue: drain gates by max(backoff, server_retry_after)
-        Queue->>Platform: retry after 30s
-        Platform-->>Queue: 200 OK
-        Queue->>Queue: mark_sent(key)
-    else permanent failure
-        Platform-->>Bot: 400 Bad Request
-        Bot->>Queue: mark_failed(key, permanent=True)
-        Note over Queue: status = 'permanent_failure'
+    Bot->>Queue: enqueue + claim (status='sending', one transaction)
+    Queue-->>Bot: tracking key + decision
+    alt claimed (new row)
+        Bot->>Platform: attempt delivery within the 300s claim
+        alt success
+            Platform-->>Bot: 200 OK
+            Bot->>Queue: mark_sent(key)
+        else transient failure, retry fits in claim
+            Platform-->>Bot: 503
+            Note over Bot: inline backoff, then retry
+        else retry would outlast the claim
+            Platform-->>Bot: 429 (retry_after: 400)
+            Bot->>Queue: mark_failed(key, permanent=False)
+            Note over Queue: drain_pending() honours the stored wait
+        else permanent failure
+            Platform-->>Bot: 400 Bad Request
+            Bot->>Queue: mark_failed(key, permanent=True)
+            Note over Queue: status = 'permanent_failure'
+        else initial attempt times out
+            Bot->>Queue: mark_failed(key, keep_recovered=True)
+            Note over Queue: status = 'recovered', reconciled before replay
+        end
+    else already sent (same key, same target)
+        Note over Bot: send() returns True, no re-dispatch
+    else still in flight or pending
+        Note over Bot: send() returns False, drain_pending() finishes it
+    else conflict (same key, different target)
+        Note over Bot,Queue: warning logged, send() returns False
     end
 ```
 
-Each message moves through statuses: `pending` → `sending` → `sent` (or `failed` / `permanent_failure`).
+Each message moves through statuses: `sending` → `sent` (or `failed` / `permanent_failure`). Rows added directly with `enqueue()` (or via a custom outbox) start as `pending` → `sending` → `sent`.
 
 ### State Machine
 
@@ -171,6 +195,43 @@ status = 'sending'  (crash)  ──►  status = 'recovered'  (on restart)
 
 <Note>
 Status-update writes (`mark_sent`, `mark_failed`, `_claim_entry`) now call `conn.commit()`. Without this, a terminal status could be lost on a crash, causing an already-delivered message to be redelivered. This is a reliability fix — no API change is required.
+</Note>
+
+### Initial-send claim window
+
+The SQLite-backed `OutboundQueue` claims each new row in the same transaction that writes it, so a concurrent caller and the drain worker cannot both deliver the same message.
+
+- The row is written as `sending`, so `drain_pending()` leaves it alone while the first send runs.
+- Inline retries run inside a **300-second claim window**. A retry whose next wait (policy backoff **or** platform `Retry-After`) would outlast the window is deferred — the row is marked `failed` and `drain_pending()` honours the stored wait.
+- If the initial attempt times out, the row becomes `recovered`, so a [reconciler](#effectively-once-delivery) can confirm delivery before any replay.
+- A second `send()` with the same `idempotency_key` **to the same target** never re-dispatches. It returns `True` if the row is already `sent`, `False` otherwise — without waiting.
+- A second `send()` with the same key **to a different target** is rejected with a `WARNING` and returns `False`. The first row stays authoritative.
+
+```mermaid
+graph TB
+    Call([delivery.send key=K target=T]) --> Enq{Row exists for K?}
+    Enq -->|No| New[Insert as sending, claim 300s]
+    Enq -->|Yes, same target, sent| ReturnTrue[return True — already delivered]
+    Enq -->|Yes, same target, not sent| ReturnFalse[return False — drain owns it]
+    Enq -->|Yes, different target| Warn[warn + return False]
+    New --> Try[Try send within claim]
+    Try -->|succeeds| MarkSent[mark_sent]
+    Try -->|fails, short wait| Try
+    Try -->|fails, long wait or timeout| DeferDrain[hand off to drain_pending]
+
+    classDef choice fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef work fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Enq choice
+    class ReturnTrue,MarkSent ok
+    class ReturnFalse,Warn,DeferDrain bad
+    class New,Try work
+```
+
+<Note>
+Subclasses of `OutboundQueue` and duck-typed outbox backends keep the previous enqueue-then-send behaviour.
 </Note>
 
 ### Age-gated dead-lettering (attempts + wall-clock)
@@ -234,6 +295,113 @@ outbox = OutboundQueue(
 ```
 
 Introduced in [PraisonAI PR #3521](https://github.com/MervinPraison/PraisonAI/pull/3521).
+
+---
+
+## Resumable chunk delivery (multi-part replies)
+
+When the gateway delivers through its durable outbox, a long reply that splits across several platform messages resumes at the first unsent chunk after a failure — users never see the opening of the reply twice. Introduced in [PraisonAI PR #7083](https://github.com/MervinPraison/PraisonAI/pull/7083) (fixes [#7079](https://github.com/MervinPraison/PraisonAI/issues/7079)).
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="assistant", instructions="Write a detailed daily report.")
+
+# Run this agent on a schedule through the gateway. If its long result splits
+# into 3 Telegram messages and the transport drops on chunk 3, the outbox
+# resumes at chunk 3 on the next drain — chunks 1 and 2 are never re-sent.
+```
+
+```mermaid
+graph LR
+    subgraph "Resumable chunk delivery"
+        Reply[📝 Long reply] --> Plan[🧩 Plan chunks]
+        Plan --> Outbox[("💾 Outbox row<br/>chunks + chunks_sent")]
+        Outbox --> Send1[📤 c1 ✅]
+        Send1 --> Send2[📤 c2 ✅]
+        Send2 --> Send3[📤 c3 ❌]
+        Send3 -->|retry resumes at c3| Resume[⚡ c3 ✅]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fail fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Reply input
+    class Plan,Send1,Send2 process
+    class Outbox store
+    class Resume success
+    class Send3 fail
+```
+
+- **Before:** a failure mid-split replayed the whole reply, so Telegram/Discord/Slack users received the leading chunks again.
+- **Now:** the outbox row stores the chunk plan and a confirmed-chunk cursor; a retry or restart sends only what is still missing.
+
+<Note>
+This is on by default for every gateway outbox drain — scheduled-job results and lost-run restart notices. There is no config knob to enable, and nothing to change in your code.
+</Note>
+
+### What a Telegram user sees
+
+A support bot's reply splits into 3 chunks of ≤ 4096 chars. Chunks 1 and 2 land; chunk 3 hits a transient `ConnectionError`.
+
+| | Next drain sends | User receives |
+|---|---|---|
+| Before PR #7083 | c1, c2, c3 (re-planned) | c1 → c2 → c1 → c2 → c3 |
+| After PR #7083 | c3 only (`chunks_sent = 2`) | c1 → c2 → c3 |
+
+```mermaid
+sequenceDiagram
+    participant User as 👤 User
+    participant Router as 🧭 Router
+    participant Outbox as 💾 Outbox
+    participant Transport as 📱 Platform
+
+    Router->>Router: redact + notification policy
+    Router->>Outbox: plan chunks<br/>(chunks, chunk_text_hash)
+    Outbox->>Transport: send chunk 1
+    Transport-->>Outbox: 200 OK → chunks_sent = 1
+    Outbox->>Transport: send chunk 2
+    Transport-->>Outbox: 200 OK → chunks_sent = 2
+    Outbox->>Transport: send chunk 3
+    Transport-->>Outbox: ❌ connection reset
+    Note over Outbox: row stays non-terminal<br/>chunks_sent = 2
+
+    Note over Outbox: ...next drain (same process or after restart)...
+    Outbox->>Transport: send chunk 3 (resume at cursor)
+    Transport-->>Outbox: 200 OK → chunks_sent = 3
+    Outbox-->>User: c1 → c2 → c3 (no duplicates)
+```
+
+### What is stored on the outbox row
+
+| Payload key | Type | What it holds |
+|---|---|---|
+| `chunks` | `list[str]` | The exact chunk plan computed on first send, so later retries reuse the identical split. |
+| `chunk_text_hash` | `str` (sha256) | Hash of the reply text used to build the plan. Stops a changed text from reusing a stale plan. |
+| `chunks_sent` | `int` | Cursor — number of chunks confirmed delivered. The next drain starts at this index. |
+
+Progress is saved only by the worker that currently holds the row's claim, so a stale worker can't overwrite another worker's cursor.
+
+### Interruptions handled
+
+- **Retry** — a transport blip on chunk `i` in the same process; the next drain sends `i..end`.
+- **Restart** — the gateway restarts, even with a different `max_message_length` (say 4096 → 2000); the stored plan is reused, not re-split, so landed chunks are not re-sent.
+- **Cancel** — `asyncio.CancelledError` mid-send leaves `chunks_sent` at the last confirmed chunk; the next drain continues from there.
+
+If the reply text changed between planning and a resume (for example a redaction rule changed), the row stops with:
+
+```
+ValueError: Outbound text policy changed after planning
+```
+
+It never silently sends a different head.
+
+### Ordering and retries
+
+Redaction and the notification policy run **before** chunk planning. Thread routing, rate limiting between chunks, and the reply-wide idempotency key are unchanged. For split messages the **outbox owns retries** — Outbound Resilience parking is suppressed inside an outbox-managed send, so there is no second retry knob to look for.
 
 ---
 
@@ -532,6 +700,10 @@ Returns `None` when no hint is present — callers fall back to the policy backo
 
 Splits a long message at paragraph boundaries and sends each chunk separately. Returns the number of chunks sent.
 
+<Note>
+When the gateway sends a split reply through its outbox, delivery resumes at the first unsent chunk after a failure or restart (since PR #7083). See [Resumable chunk delivery](#resumable-chunk-delivery-multi-part-replies).
+</Note>
+
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `adapter` | adapter instance | _(required)_ | Bot adapter with `send_message(channel_id, content)`. |
@@ -579,7 +751,7 @@ await delivery.send(
 )
 ```
 
-If the webhook is redelivered and `send()` is called again with the same key, the outbox skips the enqueue (SQLite `UNIQUE` constraint) and marks the existing row sent.
+With the built-in `OutboundQueue`, if the webhook is redelivered and `send()` is called again with the same key, the SQLite `UNIQUE` constraint stops a second row and nothing is re-sent. The call returns `True` if the first send already landed, or `False` if it is still in flight, pending, or the key belongs to a different target — see [Initial-send claim window](#initial-send-claim-window).
 
 ### When the Outbox Drains
 
@@ -837,7 +1009,7 @@ outbox = OutboundQueue(path="/tmp/outbox.sqlite")
 </Accordion>
 
 <Accordion title="Call drain_pending() exactly once per adapter start">
-Multiple concurrent drainers fight over the same rows via SQLite's `status = 'sending'` claim mechanism. A 5-minute claim timeout releases stale claims, but concurrent drainers still produce redundant work and log noise.
+Multiple concurrent drainers fight over the same rows via SQLite's `status = 'sending'` claim mechanism. The 300-second claim window releases stale claims, but concurrent drainers still produce redundant work and log noise.
 
 ```python
 # ✅ Good: single drain at startup
@@ -848,6 +1020,10 @@ async def on_start():
 asyncio.create_task(delivery.drain_pending())
 asyncio.create_task(delivery.drain_pending())
 ```
+</Accordion>
+
+<Accordion title="Treat a False return from send() as handed off">
+A `False` from `send()` means the row is held by a concurrent sender, waiting for `drain_pending()`, or rejected as a cross-target key conflict. Don't call `send()` again in a tight retry loop — the next startup or channel-recovery drain completes the delivery.
 </Accordion>
 
 <Accordion title="Only lower dead_letter_min_age with a specific reason">

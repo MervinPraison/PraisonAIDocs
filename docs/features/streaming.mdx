@@ -222,6 +222,37 @@ The fallback contract:
 | Double fallback | Prevented — the fallback method sets `_praisonai_stream_fallback_exhausted = True` on any raised exception, and the outer `except` in `_start_stream_impl` re-raises rather than running the fallback a second time. |
 | Error after the first yielded chunk **or** after a local tool started | Surfaced — the fallback is skipped. If a local tool ran, `chat_history` keeps the `user → assistant → tool` turns; if only text was yielded, history is rolled back as before. |
 
+### OpenAI unverified-organisation fallback
+
+OpenAI rejects `stream=True` on newer models with HTTP 400 `"must be verified to stream"` when the organisation is not verified; the SDK detects this and re-sends the same request with `stream=False`.
+
+```mermaid
+graph TB
+    E[Streaming call raises] --> Q1{Unverified-org<br/>stream error?}
+    Q1 -->|yes, no text yielded yet| F[Re-send with stream=False<br/>log INFO once per model]
+    Q1 -->|yes, text already yielded| R[Raise original error]
+    Q1 -->|no| G[Generic chat fallback above]
+    F --> A[Full answer as one chunk]
+
+    classDef err fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef step fill:#189AB4,stroke:#7C90A0,color:#fff
+    class E,R err
+    class F,A ok
+    class Q1,G step
+```
+
+| Behaviour | What the SDK does |
+|---|---|
+| Retry / backoff | None — `resolve_failover_decision` short-circuits this error, and the non-streaming call runs immediately. |
+| Paths covered | LiteLLM Chat Completions, LiteLLM Responses API, native OpenAI Chat Completions, native OpenAI Responses API — sync and async. |
+| Request params | Kept as-is (`tools`, `tool_choice`, `response_format`, reasoning params, sampling knobs, `extra_body`); only `stream_options` is stripped. |
+| Reasoning content | Preserved — on the Responses API path a reasoning `DELTA_TEXT` event is emitted before the text. |
+| Committed turn | If the stream already yielded text, the fallback is skipped and the original error raises. |
+| Log | One `INFO` line per model per LLM instance: `OpenAI organization is not verified for streaming on <model>; falling back to non-streaming response. To enable streaming, verify at https://platform.openai.com/settings/organization/general` |
+
+Verify your organisation at [platform.openai.com/settings/organization/general](https://platform.openai.com/settings/organization/general) to restore token-by-token streaming.
+
 ### Internal helpers
 
 One private helper on `ChatMixin` implements the contract above and is what the regression tests drive directly.
@@ -1136,6 +1167,61 @@ agent = Agent(name="Writer", instructions="Write product copy")
 for chunk in agent.iter_stream("Announce our new espresso machine"):
     print(chunk, end="", flush=True)
 ```
+
+---
+
+## Streaming also runs the full after-turn pipeline
+
+A completed streamed turn runs the same after-turn pipeline as `chat()` — memory persistence, `AFTER_AGENT` hooks, auto-memory, auto-learning, and skill review all fire once the stream ends ([PR #7480](https://github.com/MervinPraison/PraisonAI/pull/7480)). Before this fix, streamed turns were never written to memory.
+
+```mermaid
+graph LR
+    A[🤖 Stream chunks] --> B[🏁 Stream ends]
+    B --> C[🪝 AFTER_AGENT]
+    C --> D[💾 Memory write]
+    D --> E[🧠 Auto-memory]
+    E --> F[📚 Auto-learning + nudge]
+    F --> G[✅ Skill review]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,B agent
+    class C,D,E,F process
+    class G done
+```
+
+```python
+from praisonaiagents import Agent
+
+a = Agent(name="writer", instructions="You help the user.", memory={"user_id": "u-stream"})
+"".join(a.start("my codename is ORANGE-PANDA", stream=True))
+
+# A fresh agent on the same user_id can now recall the streamed turn
+b = Agent(name="recall", instructions="Answer from memory.", memory={"user_id": "u-stream"})
+print(b.start("what's my codename?"))
+```
+
+| Event / step | Fires on a completed stream? |
+|---|---|
+| `BEFORE_AGENT` | Yes |
+| `BEFORE_LLM` | **No — not yet** |
+| `AFTER_LLM` | **No — not yet** |
+| `BEFORE_TOOL_DEFINITIONS` | **No — not yet** |
+| `AFTER_AGENT` | Yes |
+| Memory turn persistence | Yes |
+| `auto_memory` extraction | Yes |
+| Auto-learning + nudge | Yes |
+| Skill review | Yes |
+
+<Warning>
+**`AFTER_AGENT` is observe-only for already-yielded text.** On a stream, a hook that rewrites the response (e.g. redaction) updates the stored chat history and persisted memory, but chunks already yielded to the caller are unchanged. The SDK logs a `WARNING` when this happens. Use `chat()` if a hook must rewrite what the user sees.
+</Warning>
+
+- **Fallback:** if a stream falls back to `chat()`, the after-turn pipeline runs through `chat()` only — never twice.
+- **Pipeline failure:** the pipeline runs after the stream's own error handling, so a failure there never triggers a duplicate fallback request.
+- **Failed stream:** a failed turn fires `ON_ERROR` as its terminal event instead — see [Hook Events → Error Events](/features/hook-events#error-events).
 
 ---
 

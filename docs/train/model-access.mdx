@@ -138,6 +138,12 @@ revision: "main"             # a branch, tag, or commit SHA
 Config `hf_token` authenticates the model download. Publishing to the Hub is checked separately: it needs the `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) env var or a cached `hf auth login`. See [Hub Privacy & Upload Options](/train/hub).
 </Note>
 
+The same `hf_token` and Hub approval apply to [`task: text-diffusion`](/train/tasks/text-diffusion#gated-models-diffusiongemma) models such as DiffusionGemma. If access is missing, builds from `main` stop with a message pointing at the model page:
+
+```text
+Access to the model at https://huggingface.co/<model_name> requires approval. Request access on the model page, then run `hf auth login` or set HF_TOKEN for that account.
+```
+
 ---
 
 ## PEFT selectors
@@ -257,7 +263,7 @@ dataset:
 Use `merged_4bit_forced`, not `merged_4bit`. Unsloth 2026.12.5 refuses plain `merged_4bit` with `Merging into 4bit will cause your model to lose accuracy if you plan to merge to GGUF or others later on. ... change save_method to merged_4bit_forced`. Merge to 4-bit only as the last save.
 </Warning>
 
-The compressed formats (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) are Unsloth's FP8 / FP4 exports for vLLM. They are not limited to gpt-oss. Unsloth writes the 16-bit merge to `merged_save_dir` and the compressed copy next to it in `<merged_save_dir>-<format>`, for example `./merged-model-mxfp4`. It installs llm-compressor on first use. Use them with `merged_save_dir` (a local folder). A Hub push with a compressed `save_method` uploads only the 16-bit merge today.
+The compressed formats (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) are Unsloth's FP8 / FP4 exports for vLLM. They are not limited to gpt-oss. Unsloth writes the 16-bit merge to `merged_save_dir` and the compressed copy next to it in `<merged_save_dir>-<format>`, for example `./merged-model-mxfp4`. They need llm-compressor, which pins `torch` and `transformers` tightly (0.12.0 needs `transformers>=5.9,<=5.10.1` and `torch>=2.10,<=2.12`) — see [Compressed save methods need llmcompressor](#compressed-save-methods-need-llmcompressor). From 0.2.17, praisonai-train checks that `llmcompressor` imports before training starts and stops with the install line, so the run is not lost; until your stack fits those pins, use `save_method: merged_16bit`. Use them with `merged_save_dir` for a local folder. A Hub push with a compressed `save_method`: from 0.2.16 it uploads the compressed copy and no longer leaves it behind in `output_dir` (0.2.15 and earlier upload the 16-bit merge only) — see [Compressed formats](/train/hub#compressed-formats-fp8-fp4).
 
 <Note>
 With `save_method: merged_16bit` (the default), praisonai-train 0.2.14+ checks free space on `merged_save_dir` and the RAM the merge needs. If either is short, it stops before writing merged weights. See [Merged exports](/train/export#merged-exports-no-gguf).
@@ -265,11 +271,48 @@ With `save_method: merged_16bit` (the default), praisonai-train 0.2.14+ checks f
 
 Every run calls the merge step; it does nothing unless `merged_save_dir` is set. Contrast this with the Hub-push flow in [Export a trained model](/train/export), which needs a repo id, a write token, and a network.
 
+### Compressed save methods need llmcompressor
+
+From praisonai-train 0.2.17, a compressed `save_method` with a merge target (`merged_save_dir`, or a Hub push via `huggingface_save` + `hf_model_name`) checks that `llmcompressor` imports before training starts, and refuses the run if it does not.
+
+```mermaid
+graph TB
+    Q{Need vLLM FP8/FP4 export?}
+    Q -->|No| M[save_method: merged_16bit<br/>no extra deps]
+    Q -->|Yes, local or Hub| C{llmcompressor importable?}
+    C -->|Yes| OK[save_method: fp8 / mxfp4 / nvfp4 / mxfp8<br/>runs]
+    C -->|No| Refuse[Preflight refuses<br/>before training]
+    Refuse --> Fix["uv pip install 'llmcompressor>=0.6.0,<=0.12.0'"]
+
+    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef dec fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+    class M,Fix cfg
+    class OK ok
+    class Q,C dec
+    class Refuse bad
+```
+
+Install it in the same environment as your `torch` and `transformers`:
+
+```bash
+uv pip install 'llmcompressor>=0.6.0,<=0.12.0'
+```
+
+llmcompressor 0.12.0 needs `transformers>=5.9,<=5.10.1` and `torch>=2.10,<=2.12`. On a newer stack (`transformers > 5.10.1` or `torch > 2.12`), downgrade to those bounds before installing, or use `save_method: merged_16bit`, which has no such dependency. Before this check, Unsloth installed llm-compressor after training; on a newer stack (for example torch 2.13 + transformers 5.17 on DGX Spark) it picked a broken build (such as `0.7.2a`, failing on `cannot import name 'TORCH_INIT_FUNCTIONS'`) and the run was lost at the merge.
+
+<Note>
+No check runs when neither `merged_save_dir` nor a Hub push is set — there is nothing to merge, so `llmcompressor` isn't needed.
+</Note>
+
 ---
 
 ## vLLM fast rollouts (GRPO)
 
 `fast_inference` swaps GRPO's HF-generate loop for vLLM rollouts — one line.
+
+From 0.2.16, add `vllm_standby: true` to set `UNSLOTH_VLLM_STANDBY=1` before unsloth loads; see [Unsloth environment flags](/train/tasks/llm#unsloth-environment-flags). Unsloth's own loader option `unsloth_vllm_standby: true` is forwarded to `from_pretrained` too, and Unsloth refuses it when that variable is not `1`.
 
 ```mermaid
 sequenceDiagram
@@ -326,6 +369,10 @@ gguf_packed: true                 # keep it quantized; omit to dequantize to 16-
 max_seq_length: 2048
 ```
 
+<Note>
+The `[llm]` extra already includes `gguf>=0.10.0`, so `pip install "praisonai-train[llm]"` is all you need — no separate `pip install gguf`.
+</Note>
+
 ```mermaid
 graph LR
     C[config.yaml] --> L["from_pretrained(gguf_file, gguf_packed)"]
@@ -355,6 +402,16 @@ These combinations stop before any download:
 | `gguf_packed: true` + `full_finetuning` or `load_in_fp8` | `gguf_file with gguf_packed does not support full_finetuning. Drop full_finetuning, or drop gguf_packed to dequantize to 16-bit.` |
 | `gguf_file` on Apple Silicon (MLX) | `gguf_file does not load on Apple Silicon (MLX reads safetensors only); use the safetensors model_name, or train the GGUF on an NVIDIA GPU.` |
 </Warning>
+
+If `gguf_file` is set but the `gguf` package is missing or older than 0.10.0 (a stale environment), the trainer stops before asking Unsloth to load the model:
+
+```text
+Loading gguf_file requires gguf.
+Missing: gguf
+Install with: pip install -U "gguf>=0.10.0"
+```
+
+An old version prints `gguf 0.9.0 is older than the required 0.10.0` instead of `Missing: gguf`. Training without `gguf_file` never needs `gguf`.
 
 To ship the trained adapter as a GGUF LoRA, see [Export the adapter as a GGUF LoRA](/train/export#export-the-adapter-as-a-gguf-lora).
 
