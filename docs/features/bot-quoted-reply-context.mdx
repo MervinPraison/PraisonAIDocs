@@ -5,13 +5,15 @@ description: "Agents see what a user replied to or quoted, so \"do the second on
 icon: "reply-all"
 ---
 
-When a user replies to or quotes an earlier message on Telegram, the referenced text is folded into the agent turn as a compact quoted block so the agent honours the referent.
+When a user replies to or quotes an earlier message on Telegram, the referenced text is folded into the agent turn as a compact quoted block so the agent honours the referent — including when the bot's own rich message is quoted and Telegram sends only the message id.
 
 ```mermaid
 graph LR
     subgraph "Quoted Reply Context"
-        A[💬 User taps Reply<br/>on earlier message] --> B[🔎 Adapter resolves<br/>reply_to_message / quote span]
-        B --> C["📝 Prompt: [In reply to: …]<br/>+ new text"]
+        A[💬 User taps Reply<br/>on earlier message] --> B{🔎 Adapter resolves<br/>reply_to / quote span}
+        B -->|Inbound carries text| C["📝 Prompt: [In reply to: …]<br/>+ new text"]
+        B -->|Body missing<br/>+ bot authored| F[💾 Sent-message index<br/>fallback]
+        F --> C
         C --> D[🧠 Agent honours<br/>the referent]
     end
 
@@ -21,7 +23,7 @@ graph LR
     classDef output fill:#10B981,stroke:#7C90A0,color:#fff
 
     class A input
-    class B process
+    class B,F process
     class C prompt
     class D output
 ```
@@ -37,6 +39,17 @@ User: (taps Reply on the bot's message) do the second one
 do the second one
 
 # Agent replies with the right referent — "Staging it — here's the plan…"
+```
+
+Replies to the bot's rich or interactive messages work too, even when Telegram sends only the message id:
+
+```text
+Bot:  [Presentation: 3 action buttons — Migrate now / Stage / Roll back]
+User: (taps Reply on the presentation) do the second one
+
+# What the agent sees (body recovered from the sent-message index)
+[In reply to: "<rendered text of the presentation>"]
+do the second one
 ```
 
 ## Quick Start
@@ -78,19 +91,26 @@ print(msg.prompt_text)
 
 ## How It Works
 
-The adapter resolves the referenced text inbound, then `prompt_text` renders it above the new text before the message reaches the agent.
+The adapter resolves the referenced text from the inbound update. When the update carries only an id and the replied-to message was the bot's own, it falls back to a bounded in-memory sent-message index. `prompt_text` then renders the quote above the new text before the message reaches the agent.
 
 ```mermaid
 sequenceDiagram
     participant User
     participant Telegram
     participant Adapter as Telegram adapter
+    participant Index as Sent-message index
     participant Hook as MESSAGE_RECEIVED
     participant Agent
 
     User->>Telegram: (Reply on bot msg) "do the second one"
     Telegram->>Adapter: update with reply_to_message + quote?
-    Adapter->>Adapter: _resolve_quoted_ref → QuotedRef(text=…, author="bot")
+    alt Inbound echoes quoted body
+        Adapter->>Adapter: _resolve_quoted_ref → QuotedRef(text=…)
+    else Body missing & replied-to is the bot
+        Adapter->>Index: get (chat_id, message_id)
+        Index-->>Adapter: last sent / edited text (if recorded)
+        Adapter->>Adapter: QuotedRef(text=…, author="bot")
+    end
     Adapter->>Hook: content = prompt_text (folds quoted block above text)
     alt Hook allows unchanged
         Hook-->>Adapter: allow
@@ -111,6 +131,7 @@ sequenceDiagram
 |---|---|
 | No reply / no quote | Original text unchanged |
 | Reply to a bot message | `[In reply to: "<bot's earlier text>"]\n<new text>` |
+| Reply to the bot's rich / interactive message (no echoed text) | `[In reply to: "<bot's last sent or edited text for that id>"]\n<new text>` — from the sent-message index |
 | Reply to a peer message | `[In reply to: "<peer's earlier text>"]\n<new text>` |
 | Explicit quote span (partial highlight) | `[In reply to: "<selected span only>"]\n<new text>` |
 | Referenced message has caption only | Caption used as the quoted text |
@@ -123,6 +144,8 @@ Behavioural rules:
 - **Best-effort.** Any missing field or error falls back to today's behaviour — the turn is never dropped just because resolution failed.
 - **Context, never control.** Quoted content is injected as context only, never as a control frame — consistent with `allow_control` on `BotMessage`.
 - **Runs behind the gate.** `MESSAGE_RECEIVED` sees `content = prompt_text` (the rendered turn including the quoted block). Redacting content in the hook is authoritative — the separately-resolved quote is cleared so unredacted quoted text can't leak past.
+- **Sent-message index (bot messages only).** Each `TelegramBot` keeps up to 1,024 recent outbound messages in memory, keyed by `(chat_id, message_id)` — plain sends, each chunk of a long reply, presentations, and edits. Edits (including streaming edits) overwrite the stored text, so the fallback matches what the user sees. Text echoed by Telegram always wins; the index is only consulted when the body is missing, and never for peer messages.
+- **In-memory, per-process.** The index is not persisted. After a restart, replies to earlier bot messages without an echoed body go through without the quoted block. With several bot replicas, each worker has its own index.
 - **Works in the standalone bot and the gateway.** Both `praisonai bot` and `praisonai gateway` render `prompt_text` before dispatch.
 
 ---
@@ -154,6 +177,8 @@ bot = TelegramBot(token="...", agent=agent)
 import asyncio
 asyncio.run(bot.start())
 ```
+
+**Replies to rich messages work out of the box.** Nothing to configure. When a user taps Reply on one of the bot's presentations, button messages, or long chunked replies, the adapter recovers the body from the sent-message index if Telegram omits it.
 
 **Redact quoted secrets before the agent sees them.** The `MESSAGE_RECEIVED` hook receives the rendered turn, so scrubbing `event_data.content` covers a secret that appeared **in the quoted message**, not just the new text.
 
@@ -206,7 +231,11 @@ It comes from whoever sent the referenced message. It is context, never a contro
 </Accordion>
 
 <Accordion title="Expect graceful degradation across Telegram clients">
-If a client doesn't send the `quote` span, the adapter falls back to `reply_to_message.text` / `caption`; if neither is present, the turn goes through unchanged.
+If a client doesn't send the `quote` span, the adapter falls back to `reply_to_message.text` / `caption`; if neither is present and the referenced message is the bot's own, it checks the sent-message index; otherwise the turn goes through unchanged.
+</Accordion>
+
+<Accordion title="Treat the sent-message index as best-effort">
+It lives in process memory, holds the latest 1,024 bot messages, and is lost on restart. Route each chat to the same worker when running multiple replicas to keep the fallback effective.
 </Accordion>
 </AccordionGroup>
 
