@@ -181,6 +181,8 @@ praisonai agents.yaml --allow "bash:git *" --approval console
 | `--attach` | | Event-stream label used only to fan out live events to `praisonai attach <id>` clients. It does **not** by itself select or persist a conversation. Paired with `--no-save`, the run streams events under `<id>` but stays on the anonymous, non-persisted path. Observers can also **steer** or **interrupt** the live turn via `praisonai attach -m "..." <id>` and `praisonai attach --interrupt <id>`. See [Attach](/cli/attach). | |
 | `--worktree` | | Run on an isolated git worktree/branch (branch-per-task); no-op outside a git repo | `false` |
 | `--keep` | | With `--worktree`, keep the worktree/branch after the run for review instead of tearing it down | `false` |
+| `--durable` | | Journal each tool step so an interrupted run can be resumed with `--resume`. Direct-prompt runs only. See [Durable runs and resume](#durable-runs-and-resume). | `false` |
+| `--resume <ref>` | | Resume an interrupted `--durable` run from this working directory (`last` or a run id) from its last completed step. Re-pass the same `--tools` / `--mcp` flags. | — |
 | `--append-system-prompt` | | Append text (or `@file`) to the system prompt for this invocation only. Env fallback: `PRAISONAI_APPEND_SYSTEM_PROMPT`. Runs in-process (bypasses the warm runtime). See [Append System Prompt](/features/append-system-prompt). | |
 
 <Note>
@@ -422,6 +424,81 @@ Give each kanban task its own worktree with `workspace_kind="worktree"`.
 </Card>
 </CardGroup>
 
+### Durable runs and resume
+
+Journal each tool step so a crash or Ctrl-C can resume from where it stopped.
+
+```mermaid
+graph LR
+    P[📝 Prompt] --> S1[🔧 Step 1 journaled]
+    S1 --> S2[🔧 Step 2 journaled]
+    S2 --> X[💥 Crash]
+    X --> R[🔁 praisonai run --resume last]
+    R --> RP[📼 Replay steps 1-2]
+    RP --> S3[🔧 Step 3 live]
+    S3 --> OK[✅ Done]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class P input
+    class S1,S2,S3 tool
+    class X warn
+    class R,RP agent
+    class OK ok
+```
+
+<Steps>
+<Step title="Start a journaled run">
+```bash
+praisonai run --durable "Migrate the module"
+```
+</Step>
+<Step title="Resume after an interruption">
+From the same directory:
+
+```bash
+praisonai run --resume last
+# or by id:
+praisonai run --resume <RUN_ID>
+```
+</Step>
+</Steps>
+
+Completed tool steps replay from the journal; the run continues live from the first unfinished step. Output under `--output json` / `--output stream-json` is unchanged — no resume banner is printed.
+
+| Combination | Result (exit `1`) |
+|-------------|-------------------|
+| `--agent`, `--command`, `--profile` / `--profile-deep`, `--image`, `--attach`, `--worktree`, or a `.yaml` / `.yml` file | `--durable/--resume are only supported for direct prompt runs (not with --agent, --command, --profile, --image, --attach, --worktree or a YAML file)` |
+| `--continue`, `--session`, `--pick`, or `--fork` | `--durable/--resume cannot be combined with session continuation.` |
+| `--resume <ref>` plus a prompt argument | `--resume uses the recorded prompt. Remove the prompt argument.` |
+| `--resume` with no interrupted run matching `<ref>` | `No interrupted durable run found for '<ref>' from this working directory. Only runs started with --durable can be resumed.` |
+| Another durable run is already using this journal | `Another durable run is active or its journal is unavailable.` |
+
+<Note>
+`--resume` replays the **recorded prompt** — don't pass a prompt argument. Re-pass the same `--tools` / `--mcp` flags you used on the original run.
+</Note>
+
+<Note>
+The journal is scoped to the **current project and working directory** (`~/.praisonai/runs/projects/<project_id>/<cwd-hash>/journal.db`). `--resume last` run from another directory never sees it, and only one durable run per journal can be active at a time (file lock).
+</Note>
+
+<Warning>
+Durable runs always execute **in-process** — they bypass the warm runtime, which is a separate process that does not open the journal.
+</Warning>
+
+<CardGroup cols={2}>
+<Card title="Durable Tool Runs" icon="rotate" href="/features/durable-tool-runs">
+Engine semantics: idempotency keys, `restart_safe`, `NotSafelyResumable`, run outcomes.
+</Card>
+<Card title="Session Resume" icon="play" href="/cli/session-resume">
+Session resume restores conversation *history*; durable resume continues an *interrupted turn*.
+</Card>
+</CardGroup>
+
 ## Piped Input
 
 `praisonai run` composes in Unix pipelines. Piped stdin is merged with your prompt argument (prompt first, then piped body).
@@ -588,12 +665,18 @@ graph LR
 | `1` | No API key configured in CI mode | Direct prompt |
 | `1` | Worktree flag combined with `--attach`, `--agent`, `--command`, or `--profile` | Direct prompt |
 | `1` | `--image` combined with `--agent` / `--profile` / a YAML file / `--output actions`, or a comma inside a single `--image` value | Direct-prompt run |
+| `1` | `--durable`/`--resume` combined with an unsupported surface (`--agent`, `--command`, `--profile`, `--image`, `--attach`, `--worktree`, YAML file, or any of `--continue` / `--session` / `--pick` / `--fork`) | Direct prompt |
+| `1` | `--resume` requested but no interrupted durable run exists for this working directory, or another durable run holds the journal lock | Direct prompt |
 | `1` | Warm-runtime major-version mismatch on `--attach` | `--attach <id>` |
 | `2` | Run hit its `max_iter` / `max_steps` budget and returned a wrap-up summary (`agent.last_stop_reason == "max_steps"`) | Actions path (`_run_prompt`), `--agent` (custom-agent) path, `--profile` / `--profile-deep` (profiling report is still printed first) |
 | `2` | Provider content filter blocked the response (`agent.last_stop_reason == "content_filtered"`) | All three run paths (`_run_prompt`, `--agent`, `--profile` / `--profile-deep`) |
 | `2` | Model refused to answer / safety refusal (`agent.last_stop_reason == "refused"`) | All three run paths |
 | `2` | Response hit the model's output length limit (`agent.last_stop_reason == "length_truncated"`) | All three run paths |
 | `2` | Single-word direct prompt collides with a reserved command / typo guard | Direct prompt |
+
+<Info>
+An empty or dash-prefixed `--resume` value fails argument parsing with exit `2`: `Specify 'last' or a run ID.`
+</Info>
 
 <Note>
 Exit `2` covers several independent cases: **step-limit truncation** (`status: "truncated"`, PR [#4100](https://github.com/MervinPraison/PraisonAI/pull/4100)), the three **provider blocks** (`status: "content_filtered" \| "refused" \| "length_truncated"`, PR [#4472](https://github.com/MervinPraison/PraisonAI/pull/4472)), and the pre-existing **reserved-command guard**. They share the exit code but are unrelated — each incomplete-run case emits its specific `status` under `--output json`, while the guard fails fast before any run.
@@ -921,6 +1004,10 @@ praisonai run --agent researcher --allow-local-tools "use the greet tool to gree
 If tool files exist but neither is set, `run` prints a one-line hint naming the location(s) and enable step — no more silent skip. See [Project-Local Tools](/features/project-local-tools).
 
 ### Resume a previous session
+
+<Note>
+Session resume restores conversation *history*. To continue an *interrupted turn* from its last completed tool step, see [Durable runs and resume](#durable-runs-and-resume).
+</Note>
 
 Continue where you left off in your current project:
 
