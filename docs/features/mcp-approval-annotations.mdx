@@ -1,0 +1,247 @@
+---
+title: "MCP Approval Annotations"
+sidebarTitle: "MCP Approval Annotations"
+description: "Auto-gate destructive MCP tools using server-reported annotations, with per-server overrides"
+icon: "shield-check"
+---
+
+MCP tools that declare themselves destructive pause for human approval automatically; read-only tools don't.
+
+```mermaid
+graph LR
+    A[🔌 tools/list] --> B[🏷️ annotations]
+    B --> C[⚖️ risk level]
+    C --> D[🤖 Agent]
+    D --> E[✅ approve / run]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef step fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A input
+    class B,C step
+    class D agent
+    class E output
+```
+
+## Quick Start
+
+<Steps>
+
+<Step title="Attach an MCP server — no flags needed">
+Tools the server marks `destructiveHint: true` ask before running. Everything else runs as normal.
+
+```python
+from praisonaiagents import Agent, MCP
+
+github = MCP("npx -y @modelcontextprotocol/server-github")
+
+agent = Agent(
+    name="Repo Assistant",
+    instructions="Help manage GitHub repositories.",
+    tools=github,
+)
+agent.start("List open issues and close the stale ones")
+```
+</Step>
+
+<Step title="Gate every tool on a server">
+Use `approval="always"` while onboarding a new server.
+
+```python
+from praisonaiagents import Agent, MCP
+
+cautious = MCP("npx -y @modelcontextprotocol/server-filesystem /tmp", approval="always")
+
+agent = Agent(name="Files", instructions="Edit files on disk.", tools=cautious)
+agent.start("Clean up old logs")
+```
+</Step>
+
+<Step title="Skip annotation prompts for a trusted server">
+Use `approval="never"` for servers you control. Explicit deny rules still block.
+
+```python
+from praisonaiagents import Agent, MCP
+
+internal = MCP("http://localhost:7001/mcp", approval="never")
+
+agent = Agent(name="Internal", instructions="Use internal tools.", tools=internal)
+```
+</Step>
+
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant MCP as MCP Server
+    participant Approval as Approval Backend
+
+    MCP-->>Agent: tools/list (with annotations)
+    User->>Agent: "Delete the old repo"
+    Agent->>Agent: Look up tool risk
+    alt destructive or approval="always"
+        Agent->>Approval: Ask (risk = high / medium)
+        Approval-->>Agent: Approve / deny
+    end
+    Agent->>MCP: Call tool (if allowed)
+    MCP-->>Agent: Result
+    Agent-->>User: Response
+```
+
+When the server connects, each tool's `annotations` and the server's `approval` setting are turned into a risk level. When the agent calls that tool, a non-empty risk level sends the call to your approval backend.
+
+### Resolution table
+
+| `approval` | `destructiveHint` | Risk | Prompts? |
+|---|---|---|---|
+| `None` (default) | `True` | `"high"` | Yes |
+| `None` (default) | anything else | `None` | No (other rules still apply) |
+| `"always"` | `True` | `"high"` | Yes |
+| `"always"` | anything else | `"medium"` | Yes |
+| `"never"` | any | `None` | No (other rules still apply) |
+
+<Note>
+Only a real `True` counts as destructive. `readOnlyHint: true` and tools with no annotations both resolve to no annotation-driven prompt.
+</Note>
+
+---
+
+## Which `approval` value should I pick?
+
+```mermaid
+graph TB
+    Q1{Do you fully control<br/>this server?}
+    Q2{Want a prompt on<br/>every tool call?}
+    Q3{Do you trust the<br/>server's annotations?}
+    N["approval='never'"]
+    A["approval='always'"]
+    D["approval=None (default)"]
+
+    Q1 -->|Yes| N
+    Q1 -->|No| Q2
+    Q2 -->|Yes| A
+    Q2 -->|No| Q3
+    Q3 -->|Yes| D
+    Q3 -->|No| A
+
+    classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ans fill:#10B981,stroke:#7C90A0,color:#fff
+    class Q1,Q2,Q3 q
+    class N,A,D ans
+```
+
+---
+
+## Tool prefixes keep their risk
+
+Risk is attached to the tool itself, so `with_tool_prefix` does not drop it.
+
+```python
+github = MCP("npx -y @modelcontextprotocol/server-github").with_tool_prefix("github")
+# github_delete_repo still prompts at "high" risk, like delete_repo did
+```
+
+## Transport coverage
+
+Annotations from `tools/list` are read for stdio and HTTP streamable servers (`HTTPStreamMCPTool` accepts an `annotations=` argument). `approval="always"` works on every transport, so use it for servers whose tools don't report annotations.
+
+---
+
+## How it combines with other approval rules
+
+An annotation-driven prompt is one more reason to ask. It never relaxes another rule.
+
+- A `PermissionManager` **deny** rule always blocks, even with `approval="never"`.
+- An explicit **ask** rule always prompts.
+- Tools in `DEFAULT_DANGEROUS_TOOLS` always prompt.
+- `destructiveHint: true` prompts at `"high"` risk.
+- `approval="always"` prompts at `"medium"`, or `"high"` for destructive tools.
+- `approval="never"` only skips the annotation prompt; the rules above still apply.
+
+---
+
+## Use the configuration file
+
+`MCP.from_config` accepts the same field.
+
+```python
+from praisonaiagents import MCP
+
+github = MCP.from_config({
+    "url": "https://api.githubcopilot.com/mcp",
+    "approval": "always",
+}, name="github")
+```
+
+See [MCP From Config](/features/mcp-from-config).
+
+## Helper function
+
+Use `resolve_mcp_approval_risk` to check what risk a tool will get.
+
+```python
+from praisonaiagents.mcp.mcp import resolve_mcp_approval_risk
+
+resolve_mcp_approval_risk({"destructiveHint": True})                    # "high"
+resolve_mcp_approval_risk({"readOnlyHint": True})                       # None
+resolve_mcp_approval_risk({"readOnlyHint": True}, approval="always")    # "medium"
+resolve_mcp_approval_risk({"destructiveHint": True}, approval="never")  # None
+```
+
+It raises `ValueError` for any `approval` value other than `"never"`, `"always"`, or `None`.
+
+## Validation errors
+
+| Where | Message |
+|---|---|
+| `MCP(...)`, `resolve_mcp_approval_risk` | `MCP approval must be 'never', 'always', or None (got '<value>')` |
+| `MCP.from_config` | `MCP server '<name>': approval must be 'never' or 'always' (got '<value>')` |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Audit third-party annotations">
+Trust annotations from first-party MCP servers. Review third-party servers before relying on their hints, because a server can mark a destructive tool as read-only.
+</Accordion>
+
+<Accordion title="Start with approval='always'">
+Use `approval="always"` when you add a new server. Switch back to the default once you know what each tool does.
+</Accordion>
+
+<Accordion title="Keep approval='never' for servers you control">
+Never use `approval="never"` on a public MCP endpoint.
+</Accordion>
+
+<Accordion title="Layer with deny rules">
+Combine annotations with `@require_approval` and `PermissionManager` deny rules for defence in depth.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Approval" icon="hand" href="/features/approval">
+    Human approval for dangerous tools
+  </Card>
+  <Card title="MCP" icon="plug" href="/features/mcp">
+    Connect agents to MCP servers
+  </Card>
+  <Card title="MCP From Config" icon="file-code" href="/features/mcp-from-config">
+    Build MCP servers from config entries
+  </Card>
+  <Card title="Tool Requires Approval" icon="lock" href="/features/tool-requires-approval">
+    Declare approval on your own tools
+  </Card>
+</CardGroup>

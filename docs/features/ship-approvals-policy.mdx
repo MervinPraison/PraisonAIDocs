@@ -1,0 +1,292 @@
+---
+title: "Ship Approvals Policy"
+sidebarTitle: "Approvals Policy"
+description: "Declare PR approval rules in .praisonai/approvals.yml — path-based reviewer seats, required checks, and protected files"
+icon: "shield-check"
+---
+
+An approvals policy lets an agent check whether a pull request meets your team's review rules — reviewer seats, required checks, and protected files — all declared in one YAML file. It only reports; it never merges or approves.
+
+```mermaid
+graph LR
+    A[🤖 Agent] --> B[📥 PR files, reviews, checks]
+    B --> C[📋 approvals.yml from base branch]
+    C --> D{⚖️ Evaluate rules}
+    D -->|all rules pass| E[✅ Passed]
+    D -->|a rule fails| F[⛔ Failed]
+    E --> G[👤 Human merges]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,G agent
+    class B,C,D tool
+    class F warn
+    class E ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Write the policy">
+
+Commit `.praisonai/approvals.yml` to your default branch:
+
+```yaml
+# .praisonai/approvals.yml
+mode: observe          # observe | enforce
+rules:
+  - name: python-core
+    paths: ["src/**/*.py"]
+    seats: 2
+    reviewers: ["alice", "bob", "carol"]
+    checks: ["CI/test", "lint"]
+  - name: docs
+    paths: ["docs/**"]
+    seats: 1
+```
+
+</Step>
+<Step title="Let an agent check a PR">
+
+```bash
+pip install praisonai-code
+```
+
+```python
+from praisonaiagents import Agent
+from praisonai_code.ship.approvals import check_pr_policy
+
+def pr_policy(pr: str) -> str:
+    """Check a pull request against .praisonai/approvals.yml."""
+    report = check_pr_policy(pr)
+    lines = [report.summary] + [f"{v.rule}: {'; '.join(v.reasons) or 'ok'}" for v in report.verdicts]
+    return "\n".join(lines)
+
+agent = Agent(
+    name="reviewer",
+    instructions="Tell me what PR #42 still needs before it can merge.",
+    tools=[pr_policy],
+)
+agent.start("Is PR 42 ready to merge?")
+```
+
+</Step>
+<Step title="Or check from the terminal">
+
+```bash
+praisonai approvals 42
+```
+
+```
+approvals: failed (observe): python-core
+  [FAIL] python-core (needs 2 approval(s), has 1; missing passing check(s): lint)
+  [PASS] docs
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant A as Agent / CLI
+    participant G as gh pr view
+    participant B as git show origin/base
+    participant E as evaluate_policy
+
+    A->>G: files, reviews, checks, base branch
+    A->>B: .praisonai/approvals.yml (fallback: local base)
+    B-->>A: policy text
+    A->>E: changed files + approvers + passing checks
+    E-->>A: PolicyReport (passed, blocking, verdicts)
+```
+
+1. PR files, reviews, and status checks are read with `gh pr view`.
+2. The policy is read from `origin/<base>`, then `<base>` — never from the PR branch.
+3. Each rule whose `paths` match a changed file is evaluated; others are skipped.
+4. You get a `PolicyReport` with an overall verdict and one entry per rule.
+
+---
+
+## Observe vs Enforce
+
+```mermaid
+graph TB
+    Q{What do you need?}
+    Q -->|Just a signal on the PR| O[mode: observe]
+    Q -->|Block the merge in CI| N[mode: enforce]
+    O --> O1[passed=False, blocking=False]
+    N --> N1[passed=False, blocking=True]
+
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q tool
+    class O,O1 ok
+    class N,N1 warn
+```
+
+| Mode | Failing PR | CLI exit code |
+|------|-----------|---------------|
+| `observe` (default) | Reported, not blocking | `0` (`1` with `--enforce`) |
+| `enforce` | Reported and blocking | `1` |
+
+Any other `mode` value is rejected when the policy is loaded.
+
+---
+
+## Policy Options
+
+Top-level keys:
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `mode` | `str` | `"observe"` | `observe` or `enforce`. |
+| `protected_paths` | `list[str]` | `[".praisonai/approvals.yml", ".github/workflows/**"]` | Files that always need a human approver. |
+| `rules` | `list` | `[]` | Rules, each evaluated independently. |
+
+Each rule:
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `name` | `str` | required | Non-empty rule name. |
+| `paths` | `list[str]` | `[]` | Globs (`**`, `*`, `?`). Empty means the rule applies to every PR. |
+| `seats` | `int` | `1` | Distinct approvers needed. Must be `>= 0`; `true`/`false` are rejected. |
+| `reviewers` | `list[str]` | `[]` | GitHub logins allowed to fill seats (case-insensitive). Empty means anyone. |
+| `checks` | `list[str]` | `[]` | Status checks that must be `SUCCESS`, as `name` or `workflow/name`. |
+
+<Note>
+`reviewers` are individual GitHub logins. Team handles such as `@org/team` are not expanded.
+</Note>
+
+---
+
+## Protected Paths
+
+Any change to a file matching `protected_paths` needs at least one **human** approval — even when every rule has `seats: 0`. Approvals from accounts ending in `[bot]` (for example `dependabot[bot]`) do not count. A failed check here appears as a `protected_paths` verdict:
+
+```
+[FAIL] protected_paths (touches .github/workflows/ci.yml; requires human approval)
+```
+
+Keep the policy file itself and your CI workflows protected so a PR cannot quietly change the rules or the checks.
+
+---
+
+## Security Properties
+
+- **Base-branch policy only** — the YAML is loaded from `origin/<base>` (fallback `<base>`), never the PR head, so a PR cannot relax its own rules. If neither has the file, the check refuses with `no .praisonai/approvals.yml found on base branch '<base>'`.
+- **Latest review wins** — for each reviewer only their latest `APPROVED`, `CHANGES_REQUESTED`, or `DISMISSED` review counts. A later `COMMENTED` review does not revoke an approval.
+- **Case-insensitive, deduplicated approvers** — `Alice`, `alice`, and `ALICE` fill one seat.
+- **Safe YAML** — parsed with `yaml.safe_load` and strictly validated; no LLM calls.
+
+---
+
+## Reading the Report
+
+```python
+from praisonai_code.ship.approvals import check_pr_policy
+
+report = check_pr_policy("42")
+print(report.summary)                     # "failed (enforce): python-core"
+print(report.passed, report.blocking, report.mode)
+for v in report.verdicts:
+    print(v.rule, v.passed, v.reasons)
+print(report.protected_touched)           # protected files changed by the PR
+```
+
+| Field | Description |
+|-------|-------------|
+| `passed` | `True` when every verdict passed. |
+| `blocking` | `True` only when the PR failed **and** `mode` is `enforce`. Use this in CI. |
+| `mode` | `observe` or `enforce`, from the policy. |
+| `verdicts` | One `RuleVerdict` (`rule`, `passed`, `reasons`) per matched rule. |
+| `protected_touched` | Changed files matching `protected_paths`. |
+| `summary` | One-line result, e.g. `passed (enforce)`. |
+
+Missing approvals and checks are listed in each verdict's `reasons`.
+
+---
+
+## Common Patterns
+
+<AccordionGroup>
+<Accordion title="Test a policy without GitHub">
+
+`load_policy` and `evaluate_policy` need no network or `gh`:
+
+```python
+from praisonai_code.ship.approvals import load_policy, evaluate_policy
+
+policy = load_policy(open(".praisonai/approvals.yml").read())
+report = evaluate_policy(
+    policy,
+    changed_files=["src/app/main.py"],
+    approvers=["alice"],
+    passing_checks=["CI/test", "lint"],
+)
+print(report.summary)
+```
+
+</Accordion>
+<Accordion title="Protected-paths-only policy">
+
+```yaml
+mode: enforce
+protected_paths:
+  - .praisonai/approvals.yml
+  - .github/workflows/**
+  - infra/**
+rules: []
+```
+
+</Accordion>
+<Accordion title="Gate a CI job">
+
+```bash
+praisonai approvals "$PR_NUMBER" --json --comment
+```
+
+`--comment` keeps one live status table on the PR; the command exits `1` when the report is blocking. Use `--policy path.yml` to test a local file instead of the base-branch policy.
+
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Start in observe, then enforce">
+Run in `observe` for a few PRs to confirm rules match what you expect, then switch to `enforce`.
+</Accordion>
+<Accordion title="Keep the defaults protected">
+If you set `protected_paths`, it replaces the defaults — keep `.praisonai/approvals.yml` and `.github/workflows/**` in the list.
+</Accordion>
+<Accordion title="Match check names exactly">
+Use the check's exact name (`lint`) or its `workflow/name` form (`CI/test`). Names are case-sensitive.
+</Accordion>
+<Accordion title="Keep reviewer lists short">
+List individual logins per rule; an empty `reviewers` list lets any approver fill a seat.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Ship & Steward" icon="rocket" href="/cli/ship">
+    Ship PRs, review locally, and set up GitHub Actions
+  </Card>
+  <Card title="Never-Merge Guard" icon="shield-halved" href="/features/ship-never-merge-guard">
+    Stop an agent from merging or approving PRs
+  </Card>
+</CardGroup>
