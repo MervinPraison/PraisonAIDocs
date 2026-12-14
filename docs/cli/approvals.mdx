@@ -1,0 +1,264 @@
+---
+title: "Checking PR approvals"
+sidebarTitle: "Approvals"
+description: "Evaluate a pull request against .praisonai/approvals.yml — never merges"
+icon: "shield-check"
+---
+
+`approvals` checks a pull request against the rules in `.praisonai/approvals.yml` and prints a **PASS** or **FAIL** for each rule. It only reports, so it never merges and never approves.
+
+```mermaid
+graph LR
+    A[📥 Pull request] --> B[🔍 check_pr_policy]
+    B --> C[📋 PolicyReport]
+    C --> D[✅ PASS verdicts]
+    C --> E[❌ FAIL verdicts]
+    D --> F[Exit 0]
+    E --> G{Blocking or --enforce?}
+    G -->|yes| H[Exit 1]
+    G -->|no| F
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class B tool
+    class C config
+    class D,F success
+    class E,G,H warn
+```
+
+<Note>
+Requires `pip install praisonai-code` (or `pip install praisonai`) and an authenticated `gh` (`gh auth login`). The policy file format is described in [Declarative PR Approvals](/cli/ship#declarative-pr-approvals-praisonai-approvals-yml).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Check the current branch's PR">
+
+```bash
+praisonai approvals
+```
+
+</Step>
+<Step title="Check a specific PR with JSON output">
+
+```bash
+praisonai approvals 42 --json
+```
+
+</Step>
+<Step title="Enforce in CI (make observe-mode failures fatal)">
+
+```bash
+praisonai approvals 42 --enforce
+```
+
+Any failing rule now exits with code `1`, so the CI job fails.
+
+</Step>
+</Steps>
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant CI as Agent / CI
+    participant CLI as praisonai approvals
+    participant Engine as check_pr_policy
+    participant GH as gh / git
+
+    CI->>CLI: praisonai approvals 42
+    CLI->>Engine: check_pr_policy("42", policy_path)
+    Engine->>GH: gh pr view (files, reviews, checks, base)
+    Engine->>GH: git show origin/<base>:.praisonai/approvals.yml
+    GH-->>Engine: PR data + policy
+    Engine-->>CLI: PolicyReport
+    CLI-->>CI: [PASS]/[FAIL] lines + exit code
+```
+
+The policy is read from the PR's **base** branch (`origin/<base>`, then `<base>`). The PR branch cannot change its own rules. Pass `--policy` to use a local file instead.
+
+## Options
+
+```bash
+praisonai approvals [PR] [--policy|-p PATH] [--enforce] [--json] [--comment]
+```
+
+| Arg / flag | Type | Default | Meaning |
+|------------|------|---------|---------|
+| `PR` | string (positional) | current branch's PR | PR number (`42` or `#42`) or URL to evaluate. |
+| `--policy`, `-p` | path | none | Use this local policy file instead of `.praisonai/approvals.yml` from the base branch. |
+| `--enforce` | flag | off | Exit `1` on any failure, even when the policy's `mode` is `observe`. |
+| `--json` | flag | off | Print the report as JSON instead of text. |
+| `--comment` | flag | off | Add one live approval-status comment on the PR, and update that same comment on later runs. If posting fails, a warning goes to stderr and the exit code is unchanged. |
+
+## When Do I Get Exit 1?
+
+A report is **blocking** when it failed and the policy's `mode` is `enforce`. In `observe` mode a failure is only reported unless you add `--enforce`.
+
+```mermaid
+graph TB
+    A{Report passed?} -->|yes| Z[Exit 0]
+    A -->|no| B{Policy mode?}
+    B -->|enforce| Y[Exit 1]
+    B -->|observe| C{--enforce flag?}
+    C -->|yes| Y
+    C -->|no| Z
+    E[Error: no policy, gh failed, bad YAML] --> Y
+
+    classDef decide fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fail fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class A,B,C decide
+    class Z ok
+    class Y,E fail
+```
+
+| Situation | Exit |
+|-----------|------|
+| All rules pass (any mode) | `0` |
+| A rule fails, `mode: enforce` | `1` |
+| A rule fails, `mode: observe`, no `--enforce` | `0` |
+| A rule fails, `mode: observe`, with `--enforce` | `1` |
+| `gh pr view` fails, no policy on base branch, `--policy` file missing, or invalid policy | `1`, message on stderr starting with `approvals:` |
+
+<Tip>
+**How do I make my CI fail when an approval rule fails?** Run `praisonai approvals <PR> --enforce`. Any failing rule exits with code `1`.
+</Tip>
+
+## Output
+
+### Human output (default)
+
+```text
+approvals: passed (enforce)
+  [PASS] core-sdk
+```
+
+```text
+approvals: failed (observe): core-sdk, protected_paths
+  [FAIL] core-sdk (needs 1 approval(s), has 0; missing passing check(s): lint)
+  [FAIL] protected_paths (touches .github/workflows/ci.yml; requires human approval)
+```
+
+Only rules whose `paths` match a changed file appear. If the PR touches a protected path and has no human (non-`[bot]`) approval, the engine adds a `protected_paths` verdict.
+
+### JSON output (`--json`)
+
+```json
+{
+  "passed": false,
+  "mode": "enforce",
+  "protected_touched": [],
+  "verdicts": [
+    {
+      "rule": "core-sdk",
+      "passed": false,
+      "reasons": [
+        "needs 2 approval(s), has 1"
+      ]
+    }
+  ],
+  "summary": "failed (enforce): core-sdk",
+  "blocking": true
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `passed` | `true` when every listed verdict passed |
+| `mode` | `observe` or `enforce`, taken from the policy |
+| `protected_touched` | Changed files that match `protected_paths` |
+| `verdicts[]` | One entry per matched rule: `rule`, `passed`, `reasons` |
+| `summary` | Same line as the human output header |
+| `blocking` | `true` when `passed` is `false` and `mode` is `enforce` |
+
+## Common Patterns
+
+### CI gate (GitHub Actions)
+
+```yaml
+# .github/workflows/approvals.yml
+name: approvals
+on:
+  pull_request_review:
+  pull_request:
+    types: [opened, synchronize, reopened]
+jobs:
+  approvals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install praisonai-code
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: praisonai approvals ${{ github.event.pull_request.number }} --enforce
+```
+
+`fetch-depth: 0` makes sure the base branch is available, so `git show origin/<base>:.praisonai/approvals.yml` can read the policy.
+
+### Dry-run a draft policy locally
+
+```bash
+praisonai approvals 42 --policy ./custom-approvals.yml
+```
+
+### List failing rules with `jq`
+
+```bash
+praisonai approvals 42 --json | jq -r '.verdicts[] | select(.passed | not) | "\(.rule): \(.reasons | join("; "))"'
+```
+
+## Python API
+
+```python
+from praisonai_code.ship.approvals import check_pr_policy
+
+report = check_pr_policy("42")
+print(report.passed, report.blocking, report.summary)
+for v in report.verdicts:
+    print(v.rule, v.passed, v.reasons)
+```
+
+<Card title="Policy file reference" icon="file-code" href="/cli/ship#declarative-pr-approvals-praisonai-approvals-yml">
+  Rules, seats, reviewers, checks, and protected paths in `.praisonai/approvals.yml`.
+</Card>
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Start in observe, then switch to enforce">
+    New policies default to `mode: observe`. Failures are reported but never block. When the verdicts look right, set `mode: enforce`.
+  </Accordion>
+  <Accordion title="Keep the policy on the base branch">
+    `check_pr_policy` reads `.praisonai/approvals.yml` from the PR's base branch. Edits to the policy inside a PR do not take effect until they are merged. By default the policy file itself is also a protected path.
+  </Accordion>
+  <Accordion title="Use --enforce only in CI">
+    For local runs, leave the flag off so people can see the verdicts without a failing exit code. In CI, add `--enforce` so a failing rule fails the job.
+  </Accordion>
+  <Accordion title="Rely on the exit code, not the text">
+    Scripts should check the exit code. If you need structured details, use `--json` instead of parsing the human output.
+  </Accordion>
+</AccordionGroup>
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Ship" icon="rocket" href="/cli/ship">
+    Draft PRs, self-review, and the approvals policy format
+  </Card>
+  <Card title="Steward" icon="code-branch" href="/cli/steward">
+    Watch a PR and fix checks, conflicts, and threads
+  </Card>
+</CardGroup>

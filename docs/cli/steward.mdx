@@ -104,6 +104,8 @@ praisonai steward 6786 --allow-author MervinPraison --allow-author teammate
 
 The loop also stops on its own when the PR is merged or closed, when you switch branches (if no `pr` was given), or on Ctrl+C.
 
+Exit code is `0` on any clean stop. It is `1` when ship is disabled (`PRAISONAI_DISABLE_SHIP=1` raises `ShipRefused` before the first poll), when a bound is invalid (e.g. `--interval 0`), or when `gh pr view` fails (e.g. no PR for the current branch).
+
 ## Use it from an interactive session
 
 Inside `praisonai code` or `praisonai chat`, type `/steward` with a PR number or any flag you would pass on the command line. The slash command runs **one** steward cycle so the session stays responsive.
@@ -157,6 +159,7 @@ praisonai steward 6786 --allow-author Alice,Bob --allow-author @Cara
 
 - **Normalised logins** — surrounding spaces, a leading `@`, and case are stripped (`" @ALICE "` → `alice`).
 - **Covers both inputs** — `@praisonai` comments (including `@praisonai stop` / `resume`) and open review threads (judged by the thread's last commenter).
+- **`@praisonai review` is not a directive** — it re-runs OpenShip's inline review (Pillar 1), so Steward ignores it.
 - **Labels still work** — the `openship-stop` / `steward-stop` labels stop the loop no matter who added them.
 - **Default unchanged** — without the flag, everyone except steward's own account is considered.
 
@@ -226,8 +229,8 @@ sequenceDiagram
 ```
 
 1. `read_pr_state` runs `gh pr view [pr] --json number,url,state,mergeable,headRefName,baseRefName,statusCheckRollup`.
-2. Failing checks are those whose CheckRun `conclusion` or StatusContext `state` is in `{"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}`. Each becomes a stable key: `workflowName/name` for a CheckRun inside a GitHub Actions workflow (e.g. `CI Python/test`), otherwise just `name` / `context`. Duplicates are collapsed, order is kept; `null` entries and checks with no name are skipped.
-3. One GraphQL query fetches the viewer and the PR's review threads.
+2. Failing checks are those whose CheckRun `conclusion` or StatusContext `state` is in `{"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}`. Each becomes a stable key: `workflowName/name` for a CheckRun inside a GitHub Actions workflow (e.g. `CI Python/test`), otherwise just `name` / `context`. Duplicates are collapsed, order is kept; `null` entries and checks with no name are skipped. OpenShip's own self-checks — `openship/approvals`, `openship/review`, and any check named `OpenShip (...)` — are left out, so Steward never tries to code-fix an approval gate.
+3. One GraphQL query fetches the viewer and the PR's review threads. If the token cannot read `viewer` (the GitHub Actions `GITHUB_TOKEN`), the query is retried without it and the bot logins `github-actions`, `github-actions[bot]`, and `openship[bot]` are treated as Steward's own replies.
 4. `next_action` picks the first item to work on.
 
 <Warning>
@@ -466,6 +469,25 @@ CI health check — "what would the bot do next?":
 
 </Accordion>
 
+<Accordion title="watch_pr and StewardSummary">
+
+```python
+from praisonai_code.ship.steward_loop import watch_pr
+
+summary = watch_pr("42", interval=60.0, max_days=7.0, max_attempts=3, once=False, llm=None, on_event=print)
+```
+
+`watch_pr` returns a `StewardSummary`:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `reason` | `str` | Why the loop stopped, e.g. `pull request is merged`, `branch switched`, `interrupted`, `once`, `max_days reached` |
+| `cycles` | `int` | Poll cycles run |
+| `turns` | `int` | Fix turns run |
+| `attempts` | `dict[str, int]` | Tries per item key (`conflict`, `check:<name>`, `thread:<id>`) |
+
+</Accordion>
+
 <Accordion title="PR in another repo">
 `read_pr_state` takes `owner` / `name` from the PR's own `url`, not from `gh`'s `{owner}/{repo}` placeholders (which resolve to the current directory's repo). So you can pass a PR URL from a different repo than your working directory.
 </Accordion>
@@ -505,8 +527,61 @@ query($owner:String!,$name:String!,$number:Int!){
           comments(last:1){ nodes{ author{login} body } } } } } } }
 ```
 
+On a GitHub Actions `GITHUB_TOKEN`, the same query is re-sent without `viewer{login}`.
+
 </Accordion>
 </AccordionGroup>
+
+---
+
+## Act on a PR with `run_steward_turn`
+
+`run_steward_turn` runs **one** agent turn for an `Action`, with the never-merge guard attached. `praisonai steward` calls it on every cycle that is not in observe mode. Run it from a checkout of the PR's head branch.
+
+```python
+from praisonai_code.ship.steward import read_pr_state, next_action
+from praisonai_code.ship.steward_turn import run_steward_turn
+
+state = read_pr_state("6845")
+action = next_action(state, attempts={})
+if action.kind in ("merge_base", "fix_check", "answer_thread"):
+    result = run_steward_turn(state, action, llm="gpt-4o-mini")
+    print(result.summary, result.acted, result.pushed_sha, result.commented)
+```
+
+```mermaid
+graph LR
+    A[🧭 Action] --> B{kind}
+    B -->|merge_base| C[🤖 agent turn]
+    B -->|fix_check| L[📜 failing log tail] --> C
+    B -->|answer_thread| C
+    C --> D{HEAD on origin?}
+    D -->|Yes| E[💬 Steward pushed … comment]
+    D -->|No| F[⏸ no pushed comment]
+
+    classDef read fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef decide fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef act fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,L read
+    class B,D decide
+    class C act
+    class E,F done
+```
+
+- **No false "Steward pushed…" comments** — after the turn, steward runs `git rev-parse --verify origin/<head>` and only posts the revert comment when it equals the new local `HEAD`. If the push failed, the remote is ahead, or the remote branch is missing, `pushed_sha` is `None`.
+- **Failing log in `fix_check`** — steward calls `gh pr checks <pr> --json name,workflow,link,bucket`, matches the failing check by `<workflow>/<name>` (then `<name>`), reads the run ID from `link`, and adds the last **15,000 characters** of `gh run view <id> --log-failed` to the prompt. If any step fails, the prompt falls back to the check name; nothing is raised.
+- **Thread ID in `answer_thread`** — the prompt reads *"Address the review comment (thread ID `<id>`) at `<path:line>`"* so the agent knows exactly which thread to answer.
+- **Untrusted text is fenced** — check logs and comment bodies go through the same 20,000-character cap and backtick fence as `write_pr_text`, and the never-merge guard blocks `gh pr merge` (incl. `--auto`), `gh pr review --approve`, and force-pushes. See the [never-merge guard](/cli/ship).
+
+| `TurnResult` field | Type | Meaning |
+|---|---|---|
+| `action` | `str` | The action kind that ran. |
+| `acted` | `bool` | `True` when a turn ran (`False` for `wait` / `stop`). |
+| `summary` | `str` | The agent's reply, stripped (empty if it returned nothing). |
+| `pushed_sha` | `str \| None` | New `HEAD` SHA when it also appears on `origin/<head>`; otherwise `None`. |
+| `commented` | `bool` | Whether steward posted a comment or thread reply about the turn. |
 
 ---
 
