@@ -117,6 +117,126 @@ With the no-op default, `extract_carrier` returns `None` and `stage` ignores `pa
 </Step>
 </Steps>
 
+## Zero-dependency diagnostics with EventBusGatewayTraceHook
+
+`EventBusGatewayTraceHook` is a drop-in `GatewayTraceHook` that publishes `gateway.stage.started` / `gateway.stage.ended` events on an [EventBus](/features/event-bus), so you can observe gateway turns without adding an OpenTelemetry dependency.
+
+```mermaid
+graph LR
+    User[👤 Turn arrives] --> GW[🚪 WebSocketGateway]
+    GW --> Hook[📡 EventBusGatewayTraceHook]
+    Hook --> Start[gateway.stage.started]
+    Hook --> End[gateway.stage.ended]
+    Start --> Sub[👂 Subscriber]
+    End --> Sub
+    classDef in fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef out fill:#10B981,stroke:#7C90A0,color:#fff
+    class User,GW in
+    class Hook,Start,End proc
+    class Sub out
+```
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.bus import EventBus
+from praisonaiagents.gateway import EventBusGatewayTraceHook
+from praisonaiagents.gateway.trace_events import GATEWAY_STAGE_ENDED
+from praisonai_bot.gateway.server import WebSocketGateway
+
+bus = EventBus()
+bus.subscribe(
+    lambda e: print(f"{e.data['stage']} {e.data['outcome']} in {e.data['duration_ms']:.1f} ms"),
+    event_types=GATEWAY_STAGE_ENDED,
+)
+
+gateway = WebSocketGateway(trace_hook=EventBusGatewayTraceHook(bus))
+gateway.register_agent(
+    Agent(name="Support", instructions="Help the customer."),
+    agent_id="support",
+)
+```
+
+A user sends a turn, the gateway runs it, and your subscriber receives one `agent.run` started/ended pair with timing — e.g. `agent.run ok in 812.4 ms`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `bus` | `EventBus`-like (any object with `publish(event_type, data, source=...)`) | `None` → `get_default_bus()` | Bus the stage events are published on |
+| `source` | `str` (keyword-only) | `"gateway"` | `source` recorded on every published event |
+
+<Note>
+`EventBusGatewayTraceHook` is exported from `praisonaiagents.gateway`. The `GATEWAY_STAGE_STARTED` / `GATEWAY_STAGE_ENDED` constants live in `praisonaiagents.gateway.trace_events` — or subscribe with the plain strings `"gateway.stage.started"` / `"gateway.stage.ended"`.
+</Note>
+
+### Event payload
+
+**`gateway.stage.started`**
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `stage` | `str` | Stage name (e.g. `"agent.run"`) |
+| `trace_id` | `str` | 32-hex-char W3C trace id |
+| `span_id` | `str` | 16-hex-char W3C span id |
+| `parent_span_id` | `Optional[str]` | Parent span id if nested, else `None` |
+| `correlation_id` | `Optional[str]` | Caller-supplied correlation id (typically the turn id) |
+| `attrs` | `Dict[str, Any]` | Sanitised attributes (primitives only) |
+| `start_time` | `float` | Wall-clock `time.time()` when the stage opened |
+
+**`gateway.stage.ended`** — the same fields, plus:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `duration_ms` | `float` | Elapsed `time.perf_counter()` time in milliseconds |
+| `outcome` | `"ok"` \| `"cancelled"` \| `"error"` | How the stage finished |
+| `error_type` | `Optional[str]` | Class name of the raised exception, else `None` |
+
+### Outcome
+
+| `outcome` | Fires when | `error_type` |
+|-----------|-----------|--------------|
+| `ok` | The stage body completes normally | `None` |
+| `cancelled` | `asyncio.CancelledError` propagates out of the stage | `"CancelledError"` |
+| `error` | Any other exception propagates out of the stage | Exception class name, e.g. `"TimeoutError"` |
+
+The exception is always re-raised — the hook records it, never swallows it.
+
+### Nesting and W3C trace continuity
+
+Stages opened inside another stage share its `trace_id` and record its `span_id` as `parent_span_id`, so `agent.run → llm.call → tool.call` form one trace. With no stage open, a valid `parent_carrier` continues the caller's trace and keeps the caller's trace flags.
+
+```python
+from praisonaiagents.bus import EventBus
+from praisonaiagents.gateway import EventBusGatewayTraceHook
+
+hook = EventBusGatewayTraceHook(EventBus())
+
+inbound = {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+           "tracestate": "vendor=abc"}
+parent = hook.extract_carrier(inbound)   # {"traceparent": "00-4bf9...-01"} — tracestate dropped
+
+with hook.stage("agent.run", correlation_id="turn-42", parent_carrier=parent, session="s1"):
+    egress = {"traceparent": "00-stale...", "tracestate": "old=1"}
+    hook.inject_context(egress)          # {"traceparent": "00-4bf9...-<agent.run span>-01"}
+```
+
+- `extract_carrier` accepts only version-00 `traceparent` values (lowercased on return) and drops vendor `tracestate`; anything else returns `None`.
+- `inject_context` removes any stale `traceparent` / `tracestate` before writing the active one, so upstream vendor state never leaks downstream. Outside a stage it leaves the carrier untouched.
+
+<AccordionGroup>
+<Accordion title="Subscribers run inline — enqueue, don't do I/O">
+`publish` calls subscribers on the gateway's turn path. Push the event onto a queue and do network or disk work elsewhere.
+</Accordion>
+<Accordion title="Keep sensitive strings out of attributes">
+`str`, `int`, `float`, `bool` and `None` attribute values are published verbatim — including session ids. Other values become their type name (e.g. `"dict"`).
+</Accordion>
+<Accordion title="Always pass correlation_id">
+Span events and your logs then join on one key.
+</Accordion>
+<Accordion title="A failed publish never breaks a turn">
+Bus errors are logged at DEBUG and swallowed. If events must not drop, attach your subscriber before the gateway accepts traffic.
+</Accordion>
+</AccordionGroup>
+
 ---
 
 ## How It Works
@@ -206,6 +326,9 @@ The tracing API lives in `praisonaiagents.gateway`. The hook provides the carrie
 </Card>
 <Card title="NULL_GATEWAY_TRACE_HOOK" icon="box">
   Shared stateless singleton of the no-op default.
+</Card>
+<Card title="EventBusGatewayTraceHook" icon="tower-broadcast">
+  Concrete hook that publishes `gateway.stage.started` / `ended` events on an `EventBus`.
 </Card>
 <Card title="resolve_trace_hook" icon="wand-magic-sparkles">
   Returns the supplied hook, or the no-op default when passed `None`.
@@ -442,23 +565,19 @@ With the no-op default, `stage` ignores `parent_carrier` and behaves exactly as 
 
 ```mermaid
 graph TB
-    Q{Have a tracer?}
-    Q -->|No| Null[Use NULL_GATEWAY_TRACE_HOOK<br/>zero-cost default]
-    Q -->|OTel-SDK exporter| Plugin[Use the praisonai-plugins<br/>OTel hook]
-    Q -->|Need cross-service<br/>trace continuity?| Prop[Use the praisonai-plugins OTel hook<br/>it implements inject_context / extract_carrier]
-    Q -->|Building your own| Custom[Implement stage name,<br/>correlation_id, parent_carrier, **attrs<br/>context-manager factory]
+    Q{What do you need?}
+    Q -->|Nothing — just run<br/>the gateway| Null[NULL_GATEWAY_TRACE_HOOK<br/>zero cost, default]
+    Q -->|Turn timing + outcomes<br/>without OTel| Bus[EventBusGatewayTraceHook<br/>publishes on EventBus]
+    Q -->|Export to Jaeger / Tempo /<br/>Datadog / etc.| Plugin[praisonai-plugins OTel hook]
+    Q -->|Something bespoke| Custom[Implement the stage<br/>protocol yourself]
 
     classDef q fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef null fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef plugin fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef prop fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef custom fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef opt fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
 
     class Q q
-    class Null null
-    class Plugin plugin
-    class Prop prop
-    class Custom custom
+    class Null,Plugin,Custom opt
+    class Bus ok
 ```
 
 <Info>

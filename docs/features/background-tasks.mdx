@@ -212,7 +212,7 @@ Type `/tasks` — the research shows as `running` at 60%. Type `/tasks <id>` for
 Type `/tasks` there. Because bot `/tasks` is per-user scoped, you see only the tasks you submitted from Telegram — the REPL ones stay hidden.
 </Step>
 <Step title="Cancel when no longer needed">
-`/tasks cancel <id>` — the task actually stops (its underlying future is cancelled, not just the record marked).
+`/tasks cancel <id>` — the task actually stops. For `background=True` agents, cancellation sets a stop signal the agent observes at its next step boundary (PR [#7271](https://github.com/MervinPraison/PraisonAI/pull/7271)); before #7271 only the future was cancelled while the worker thread kept running.
 </Step>
 </Steps>
 
@@ -233,6 +233,32 @@ runner = get_background_runner()
 <Note>
 Since PR [#5238](https://github.com/MervinPraison/PraisonAI/pull/5238) the shared runner's task registry is guarded by an internal `threading.Lock` — inspecting or mutating it from any thread (REPL, TUI, CLI, `submit_sync`, `clear_completed`, `list_tasks`) is safe against a concurrent submit on the background event-loop thread. No code change is needed by users; the previously-latent race (`RuntimeError: dictionary changed size during iteration`) is closed.
 </Note>
+
+### Cooperative cancellation for SDK agents
+
+A task launched with `submit_agent()` (or `submit_agent_sync()`) **actually stops** the underlying agent when it is cancelled or times out (PR [#7271](https://github.com/MervinPraison/PraisonAI/pull/7271)). Before #7271 the record was flipped to `cancelled` / `failed` but the worker thread kept calling the model and running tools.
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant Runner as BackgroundRunner
+    participant Agent as Agent (worker thread)
+
+    Caller->>Runner: cancel_task(id) or timeout fires
+    Runner->>Runner: mark task cancelled / failed
+    Runner->>Agent: set stop signal
+    Agent->>Agent: next step-boundary check → exit
+    Agent-->>Runner: thread returns, slot released
+
+    Note over Agent: Cooperative — takes effect at the next<br/>tool loop or autonomy iteration.
+```
+
+| Submission method | Cancellation behaviour |
+|-------------------|------------------------|
+| `submit_agent()` / `submit_agent_sync()` with an SDK `Agent` | Cooperative stop at the next step boundary |
+| `submit()` with a plain sync `func` | Record flipped only. Threads can't be killed — give `func` its own timeout. |
+
+`cancel_all()` (and therefore `stop()`) cancels **pending (queued) tasks too**, not just running ones — so queued tasks no longer start up as running tasks free their slots.
 
 ## CLI Usage
 
@@ -362,6 +388,8 @@ manager.cancel_job(job_id)
 ```
 
 <Note>`cancel_job` on a **running** job marks it `CANCELLED` immediately and discards the late result (no `on_complete` fires). Any `get_result` waiter is woken with `CancelledError`. Python threads cannot be killed, so the worker thread is only released once `func` returns on its own — give `func` its own timeout if that matters to you.</Note>
+
+<Note>`BackgroundRunner.submit_agent` / `submit_agent_sync` are different: the SDK agent sees the cancel signal and returns at its next step boundary. Plain `submit` / `cancel_job` cannot interrupt arbitrary Python code.</Note>
 
 `get_result` raises:
 
@@ -547,7 +575,7 @@ task = runner.submit_agent_sync(
 
 ### cancel_task_sync()
 
-Cancel a task from sync code or an unrelated event loop. It hops threads via `run_coroutine_threadsafe`, so it's safe to call from within a running event loop and actually stops the underlying future.
+Cancel a task from sync code or an unrelated event loop. It hops threads via `run_coroutine_threadsafe`, so it's safe to call from within a running event loop. For tasks launched with `submit_agent()`, the agent stops cooperatively at its next step boundary; other sync workers may keep running until they return.
 
 ```python
 from praisonaiagents.background import get_background_runner
