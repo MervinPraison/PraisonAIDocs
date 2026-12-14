@@ -27,6 +27,7 @@ from pathlib import Path
 from ..errors import ToolExecutionError
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
+from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
 
@@ -357,6 +358,32 @@ def _native_batch_parallel_ok(parallel: bool, specs) -> bool:
     ])
 
 
+def _completion_to_stream_chunk(response: Any) -> Any:
+    """Wrap a non-streaming completion response as a single streaming chunk."""
+    from types import SimpleNamespace
+    g = lambda o, k, d=None: o.get(k, d) if isinstance(o, dict) else getattr(o, k, d)
+    choices = [
+        SimpleNamespace(
+            index=g(ch, "index", i), finish_reason=g(ch, "finish_reason"),
+            delta=SimpleNamespace(
+                content=g(msg, "content"), refusal=g(msg, "refusal"), reasoning_content=g(msg, "reasoning_content"),
+                tool_calls=[
+                    SimpleNamespace(index=j, id=g(tc, "id"), type=g(tc, "type", "function"),
+                                    function=SimpleNamespace(name=g(g(tc, "function"), "name", ""), arguments=g(g(tc, "function"), "arguments", "")))
+                    for j, tc in enumerate(g(msg, "tool_calls") or [])
+                ] or None,
+            ),
+        )
+        for i, ch in enumerate(g(response, "choices") or []) if (msg := g(ch, "message")) is not None
+    ]
+    return SimpleNamespace(id=g(response, "id"), created=g(response, "created"), model=g(response, "model"),
+                           system_fingerprint=g(response, "system_fingerprint"), choices=choices, usage=g(response, "usage"))
+
+
+async def _async_single_chunk(response: Any):
+    yield _completion_to_stream_chunk(response)
+
+
 def process_stream_chunks(chunks):
     """Process streaming chunks into combined response"""
     if not chunks:
@@ -379,6 +406,7 @@ def process_stream_chunks(chunks):
         
         content_list = []
         reasoning_list = []
+        refusal_list = []
         stream_tool_calls = _StreamToolCalls()
         finish_reason = None
 
@@ -409,9 +437,14 @@ def process_stream_chunks(chunks):
             if not delta:
                 continue
 
-            # Handle content and reasoning
+            # Handle content, refusal and reasoning. A safety refusal arrives
+            # on delta.refusal with content left null (including the synthetic
+            # chunk from a non-streaming completion).
             if hasattr(delta, "content") and delta.content:
                 content_list.append(delta.content)
+            refusal_delta = getattr(delta, "refusal", None)
+            if refusal_delta:
+                refusal_list.append(refusal_delta)
             if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                 reasoning_list.append(delta.reasoning_content)
             
@@ -422,6 +455,7 @@ def process_stream_chunks(chunks):
 
         combined_content = "".join(content_list) if content_list else ""
         combined_reasoning = "".join(reasoning_list) if reasoning_list else None
+        combined_refusal = "".join(refusal_list) if refusal_list else None
 
         # Create ToolCall objects
         processed_tool_calls = []
@@ -443,6 +477,7 @@ def process_stream_chunks(chunks):
         message = ChatCompletionMessage(
             content=combined_content,
             role="assistant",
+            refusal=combined_refusal,
             reasoning_content=combined_reasoning,
             tool_calls=processed_tool_calls if processed_tool_calls else None
         )
@@ -1370,6 +1405,39 @@ class OpenAIClient:
             )
             return None
     
+    def _stream_or_fallback(self, fn: Callable, params: Dict[str, Any], model: str, wrap: bool = True):
+        try:
+            return fn(**params)
+        except Exception as e:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = _unverified_stream_fallback_params(e, self.logger, model, self, params)
+            if fb is None:
+                raise
+            resp = fn(**fb)
+            return [_completion_to_stream_chunk(resp)] if wrap else resp
+
+    async def _astream_or_fallback(
+        self,
+        fn: Callable,
+        params: Dict[str, Any],
+        model: str,
+        wrap: bool = True,
+        before_request: Optional[Callable] = None,
+    ):
+        if before_request is not None:
+            await before_request()
+        try:
+            return await fn(**params)
+        except Exception as e:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = _unverified_stream_fallback_params(e, self.logger, model, self, params)
+            if fb is None:
+                raise
+            if before_request is not None:
+                await before_request()
+            resp = await fn(**fb)
+            return _async_single_chunk(resp) if wrap else resp
+
     def process_stream_response(
         self,
         messages: List[Dict],
@@ -1431,7 +1499,7 @@ class OpenAIClient:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
-                    raw = self.sync_client.responses.create(**resp_params)
+                    raw = self._stream_or_fallback(self.sync_client.responses.create, resp_params, model, wrap=False)
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -1476,7 +1544,7 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
-            response_stream = self.sync_client.chat.completions.create(**_normalize_chat_params(dict(
+            response_stream = self._stream_or_fallback(self.sync_client.chat.completions.create, _normalize_chat_params(dict(
                 model=model,
                 messages=messages,
                 temperature=temperature,
@@ -1484,7 +1552,7 @@ class OpenAIClient:
                 stream=True,
                 stream_options=stream_options,
                 **kwargs
-            )))
+            )), model)
             
             # Emit HEADERS_RECEIVED event (stream object created means headers received)
             if _emit:
@@ -1687,6 +1755,7 @@ class OpenAIClient:
             ChatCompletion object or None if error
         """
         before_request = kwargs.pop("_before_request", None)
+        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         raw = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
@@ -1719,9 +1788,13 @@ class OpenAIClient:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
-                    if before_request is not None:
-                        await before_request()
-                    raw = await self.async_client.responses.create(**resp_params)
+                    raw = await self._astream_or_fallback(
+                        wrap_create(self.async_client.responses.create),
+                        resp_params,
+                        model,
+                        wrap=False,
+                        before_request=before_request,
+                    )
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -1771,17 +1844,20 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
-            if before_request is not None:
-                await before_request()
-            response_stream = await self.async_client.chat.completions.create(**_normalize_chat_params(dict(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                tools=tools if tools else None,
-                stream=True,
-                stream_options=stream_options,
-                **kwargs
-            )))
+            response_stream = await self._astream_or_fallback(
+                wrap_create(self.async_client.chat.completions.create),
+                _normalize_chat_params(dict(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    tools=tools if tools else None,
+                    stream=True,
+                    stream_options=stream_options,
+                    **kwargs
+                )),
+                model,
+                before_request=before_request,
+            )
             
             # Emit HEADERS_RECEIVED event
             if _emit:
@@ -2003,7 +2079,7 @@ class OpenAIClient:
     def create_completion(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         stream: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -2071,7 +2147,7 @@ class OpenAIClient:
     async def acreate_completion(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         stream: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -2094,6 +2170,7 @@ class OpenAIClient:
             ChatCompletion object or async stream iterator
         """
         before_request = kwargs.pop("_before_request", None)
+        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
             raw = None
@@ -2104,7 +2181,7 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await self.async_client.responses.create(**resp_params)
+                raw = await wrap_create(self.async_client.responses.create)(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
@@ -2136,7 +2213,7 @@ class OpenAIClient:
         try:
             if before_request is not None:
                 await before_request()
-            return await self.async_client.chat.completions.create(**_normalize_chat_params(params))
+            return await wrap_create(self.async_client.chat.completions.create)(**_normalize_chat_params(params))
         except InterruptedError:
             raise
         except Exception as e:
@@ -2146,7 +2223,7 @@ class OpenAIClient:
     def chat_completion_with_tools(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2185,7 +2262,7 @@ class OpenAIClient:
     async def achat_completion_with_tools(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2239,6 +2316,22 @@ class OpenAIClient:
         usage_callback = kwargs.pop("usage_callback", None)
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
+        followup_backoff = kwargs.pop("_followup_backoff", None)
+
+        def _wrap_followup(create):
+            # Only retry opening the request. Never replay tools or a partial stream.
+            async def send(**params):
+                attempt = 0
+                while True:
+                    try:
+                        return await create(**params)
+                    except Exception as exc:
+                        if not await followup_backoff(exc, attempt, cancel_token):
+                            raise
+                        if rate_limiter is not None:
+                            await _before_request()
+                        attempt += 1
+            return send
 
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
@@ -2352,7 +2445,9 @@ class OpenAIClient:
                 )
             else:
                 # Process as regular non-streaming response
-                if display_fn and console:
+                # An explicit non-streaming request has its own request budget.
+                # A display fallback must not open a second retry loop.
+                if display_fn and console and not followup_backoff:
                     # When verbose (display_fn provided), use streaming for better UX
                     try:
                         Live = _get_rich_live()
@@ -2615,6 +2710,8 @@ class OpenAIClient:
                 if kwargs.get("tool_choice") not in (None, "auto", "none"):
                     kwargs["tool_choice"] = "auto"
 
+                if followup_backoff:
+                    kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     self._last_stop_reason = "max_steps"
@@ -2645,7 +2742,7 @@ class OpenAIClient:
     def chat_completion_with_tools_stream(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2700,14 +2797,14 @@ class OpenAIClient:
         while iteration_count < max_iterations:
             try:
                 # Create streaming response
-                response_stream = self.sync_client.chat.completions.create(**_normalize_chat_params(dict(
+                response_stream = self._stream_or_fallback(self.sync_client.chat.completions.create, _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
                     temperature=temperature,
                     tools=formatted_tools if formatted_tools else None,
                     stream=True,
                     **kwargs
-                )))
+                )), model)
                 
                 full_response_text = ""
                 reasoning_content = ""
@@ -2873,7 +2970,7 @@ class OpenAIClient:
         self,
         messages: List[Dict[str, Any]],
         response_format: BaseModel,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
     ) -> Any:
@@ -2908,7 +3005,7 @@ class OpenAIClient:
         self,
         messages: List[Dict[str, Any]],
         response_format: BaseModel,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
     ) -> Any:
