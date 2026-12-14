@@ -190,6 +190,21 @@ Coverage across streaming and tool-iteration paths was made consistent in [Prais
 **Behavioural change (fix for [#3135](https://github.com/MervinPraison/PraisonAI/issues/3135)):** on versions after this fix, an `Agent()` created without a `retry=` argument uses `RetryBackoffConfig()` defaults on the native OpenAI-client path as well as the LiteLLM path. Prior to this fix, the native path silently skipped retries when `retry=` was not set. To restore the old "no retry" default, pass `retry=False`.
 </Note>
 
+<Note>
+**Behavioural change (PR [#7565](https://github.com/MervinPraison/PraisonAI/pull/7565)):** `retry=False` now also sets `max_retries=0` on the OpenAI SDK clients on the default and `OPENAI_BASE_URL` routes (the explicit `base_url=` route already did). Before #7565 a 500 stub received 3 requests on these routes; now it receives 1. `retry=False` means one attempt, everywhere — streaming and non-streaming. Agents without `retry=` or with a retry budget keep the SDK's own default — see [OpenAI Client Retries](/features/openai-client-retries).
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    instructions="Classify intent",
+    model="gpt-4o-mini",  # default OpenAI route — previously the SDK still retried twice
+    retry=False,
+)
+agent.start("hi")  # exactly one request on the wire
+```
+</Note>
+
 <Warning>
 **Behavioural change:** `RetryBackoffConfig.max_retries` now also bounds the internal recursive retry loop. If you set `max_retries=5`, the compression / transient-backoff paths will now retry up to 5 times instead of the previous fixed 2.
 </Warning>
@@ -254,7 +269,7 @@ new RetryBackoffConfig({ baseDelay: 0 }); // RangeError: base_delay must be > 0
 | You pass | What happens |
 |----------|--------------|
 | Nothing (omit `retry=`) or `retry=None` | **`RetryBackoffConfig()` with `max_retries=3`** — retries transient errors on both native and LiteLLM paths |
-| `retry=False` | **Off** — no retry loop on either path (fast fail) |
+| `retry=False` | **Off** — no retry loop on either path (fast fail). On the built-in OpenAI client the SDK-level `max_retries` is also `0` on every route, so exactly one attempt is made (since PR #7565; see [OpenAI Client Retries](/features/openai-client-retries)) |
 | `retry=True` | Same as default (`RetryBackoffConfig()`, `max_retries=3`) |
 | `retry=RetryBackoffConfig(...)` | Fully custom |
 | `retry={"max_retries": N, ...}` (dict) | Converted to `RetryBackoffConfig(**dict)` |
@@ -318,6 +333,41 @@ agent = Agent(
 | `retry=` unset on custom LLM | LLM class's own default (currently `max_retries=3`) — unchanged |
 | Dict config with explicit `max_retries` plus `retry=` | Dict config `max_retries` wins — user-set dict values are never overridden |
 | Dict config without `max_retries` plus `retry=` | `retry`-derived `max_retries` is forwarded into the dict |
+
+### Native `base_url=` route
+
+When a bare model + `base_url=` is served by the built-in OpenAI client (no `litellm` installed — see [OpenAI-Compatible Endpoints](/models/openai-compatible)), two rules apply since PraisonAI PR [#7560](https://github.com/MervinPraison/PraisonAI/pull/7560):
+
+- **No stacked retries.** With an explicit `retry=`, the OpenAI SDK client is created with `max_retries=0`, so the agent's retry loop owns the budget. `retry=False` means exactly one attempt.
+- **Tools never replay.** If the follow-up request after a tool call fails, only that request is retried (with the configured backoff) — the tool does not run twice. Covers sync, async, streaming and non-streaming.
+
+```python
+from praisonaiagents import Agent, RetryBackoffConfig
+
+agent = Agent(
+    name="demo",
+    llm="my-model",
+    base_url="http://127.0.0.1:8000/v1",
+    retry=RetryBackoffConfig(max_retries=3),
+)
+```
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Endpoint
+    participant Tool
+
+    Agent->>Endpoint: /chat/completions
+    Endpoint-->>Agent: tool_call
+    Agent->>Tool: execute (runs once)
+    Tool-->>Agent: result
+    Agent->>Endpoint: /chat/completions (follow-up)
+    Endpoint-->>Agent: 429
+    Note over Agent: Retry only the follow-up request
+    Agent->>Endpoint: /chat/completions (retry)
+    Endpoint-->>Agent: ok
+```
 
 ---
 

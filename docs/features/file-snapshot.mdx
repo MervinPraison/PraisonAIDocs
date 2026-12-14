@@ -289,18 +289,58 @@ Added in [PraisonAI PR #6172](https://github.com/MervinPraison/PraisonAI/pull/61
 
 ## Restore Guarantees
 
-`restore()` (and `agent.undo()`) rebuilds the project to exactly the target snapshot's tree:
+`restore()` (and `agent.undo()`) rebuilds the project to the target snapshot's tree while leaving alone any local file that a `.gitignore` rule excludes:
+
+```mermaid
+graph TB
+    Start[📄 File on disk<br/>during restore] --> InSnap{In target<br/>snapshot?}
+    InSnap -->|No| IgnoredA{Ignored by current<br/>OR snapshot .gitignore?}
+    InSnap -->|Yes| IgnoredB{Ignored by current<br/>OR snapshot .gitignore?}
+    IgnoredA -->|Yes| Keep1[✅ Kept]
+    IgnoredA -->|No| Remove[🗑️ Removed]
+    IgnoredB -->|No| Restore[📥 Restored from snapshot]
+    IgnoredB -->|Yes| Tracked{Tracked by<br/>project git?}
+    Tracked -->|Yes| Restore
+    Tracked -->|No| Keep2[✅ Kept local copy]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Start input
+    class InSnap,IgnoredA,IgnoredB,Tracked check
+    class Restore,Keep1,Keep2 good
+    class Remove bad
+```
 
 | Case | Behaviour |
 |------|-----------|
 | File exists in snapshot, missing in project | **Restored** from shadow git |
-| File exists in project, not in snapshot | **Removed** — no leak from a later snapshot |
+| File exists in project, not in snapshot, **not** ignored by either rule set | **Removed** — no leak from a later snapshot |
 | File was deleted before the snapshot | **Stays deleted** — deletion is recorded, not resurrected |
-| File is ignored (`.env`, `venv`, `node_modules`, `.gitignore` matches) | **Preserved untouched** — the snapshot never tracked it, so restore never prunes it |
-| `files=[...]` selective restore | Only the listed files are touched; project prune step is skipped |
+| File ignored by the **current** `.gitignore` (`.env`, `venv`, `node_modules`, or a rule added *after* the snapshot) | **Preserved untouched** |
+| File ignored by the **restored snapshot's** `.gitignore` | **Preserved untouched** — even if the current project no longer ignores it |
+| File in the snapshot **and** tracked by the project's own git, but matching a `.gitignore` rule | **Restored** — ignore rules only apply to untracked files, so a committed baseline still comes back |
+| File with a non-ASCII name (`café.md`) or a literal `$VAR` in its name | **Round-trips exactly** — paths are never quoted or expanded |
+| `files=[...]` selective restore | Only the listed files are touched; the ignore-aware prune step is skipped |
+
+```python
+from praisonaiagents import Agent, AutonomyConfig
+
+agent = Agent(
+    name="Editor",
+    autonomy=AutonomyConfig(track_changes=True, snapshot=True),
+)
+agent.start("Rebuild the project")   # snapshot taken; build/ not yet ignored
+
+# Later: echo "/build/" >> .gitignore
+
+agent.undo()   # edits rolled back, build/ left untouched
+```
 
 <Note>
-The ignored-file guarantee is what makes `agent.undo()` safe to call in projects that keep secrets in `.env`. Both `_sync_files()` and `restore()` build their exclusion set from `_build_ignore_patterns()`, so a file the snapshot never tracked can never be pruned by a restore.
+`restore()` asks git itself (`git check-ignore`) whether each file is ignored, against both the current project's `.gitignore` and the snapshot's stored `.gitignore`. That keeps `agent.undo()` safe for `.env` secrets and for files you started ignoring after the snapshot was taken. Added in [PraisonAI PR #7340](https://github.com/MervinPraison/PraisonAI/pull/7340).
 </Note>
 
 ---
@@ -340,8 +380,8 @@ With `AutonomyConfig(level="full_auto", snapshot=True)`, call `agent.undo()` rat
 Call `track(message=...)` (or run the agent once) before bulk refactors so you have a named rollback point.
 </Accordion>
 
-<Accordion title="Respects .gitignore">
-The shadow repo honours `.gitignore` patterns plus built-in defaults (`.git`, `__pycache__`, `node_modules`, `venv`, `.venv`, `.pytest_cache`, `.mypy_cache`). Ignored files are neither snapshotted nor pruned by `restore()`. A `.env` file that lives outside version control **survives** every `undo()` / `restore()`.
+<Accordion title="Respects .gitignore — in both directions">
+Snapshots skip `.gitignore` matches plus built-in defaults (`.git`, `__pycache__`, `node_modules`, `venv`, `.venv`, `.pytest_cache`, `.mypy_cache`). `restore()` honours the current project's `.gitignore` **and** the snapshot's stored `.gitignore` — a file ignored by either is left alone, so `.env` and anything you ignored *after* the snapshot survive every `undo()` / `restore()`. The one exception: a file your project's own git already tracks is still restored.
 </Accordion>
 
 <Accordion title="Clean up when finished">
