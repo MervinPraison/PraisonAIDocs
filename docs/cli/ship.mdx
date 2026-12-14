@@ -62,13 +62,13 @@ praisonai ship [TARGET] [OPTIONS]
 
 | Option | Default | What it does |
 |---|---|---|
-| `[TARGET]` | current branch | Optional positional argument: an existing PR number/URL (`42`, `#42`, or full URL) to review/watch directly, a review effort (`low`, `medium`, `high`, `xhigh`, `max`), or `+reviewer` (e.g. `+alice`) to request a reviewer. |
+| `[TARGET]` | current branch | Optional positional argument: an existing PR number/URL (`42`, `#42`, or full URL) to review/watch directly, a review effort (`low`, `medium`, `high`, `xhigh`, `max`), `+reviewer` (e.g. `+alice`) to request a reviewer, or a subcommand: `init` (scaffold OpenShip files), `check` (read-only readiness report), `ui` (open the visual dashboard), `review` (review local changes). See [OpenShip](/features/openship) for the full setup guide. |
 | `-m`, `--message` | generated | Commit message. Generated from the diff when omitted. |
 | `--dry-run` | off | Shows the branch, base branch, files to commit, or planned actions on a target PR without changing anything. |
 | `--effort` | `high` | Self-review effort level: `low`, `medium`, `high`, `xhigh`, or `max`. |
 | `--model` | unset | Model for PR text and self-review (for example `gpt-4o-mini` or `ollama/qwen3.5:9b`). |
 | `--review` / `--no-review` | `--review` | Run self-review on the PR diff after opening or targeting the PR. |
-| `--post-review` | off | Post non-empty self-review findings as a Markdown comment on the PR. |
+| `--post-review` | off | Post non-empty self-review findings on the PR. Findings on diff lines become **inline** review comments (`event=COMMENT`, never `APPROVE`); the rest go in the review summary. Falls back to a single summary comment if PR metadata is unavailable. |
 | `--watch` | off | Hand off to `praisonai steward` to watch the PR after shipping. |
 | `--reviewer` | none | Request a GitHub reviewer (`gh pr edit --add-reviewer`). |
 
@@ -86,10 +86,10 @@ praisonai ship [TARGET] [OPTIONS]
     Stages and commits local changes when dirty (`git add -A`), then pushes with `git push -u origin HEAD` (never force-pushes).
   </Step>
   <Step title="Opens a draft PR with generated title & body">
-    Uses `write_pr_text` (with lockfile stripping and commit-list fallback) to generate an imperative title and concise summary, then opens a **draft** PR into the default branch. Reuses the existing PR if the branch already has one.
+    Uses `write_pr_text` (with lockfile stripping and commit-list fallback) to generate an imperative title and concise summary, then opens a **draft** PR into the default branch. Reuses the existing PR if the branch already has one (no model call). Stops with `no commits ahead of '<base>'; commit before opening a pull request` when the branch has no commits beyond the default branch, so an empty PR is never opened.
   </Step>
   <Step title="Self-review and optional Steward hand-off">
-    Runs `review_diff` (unless `--no-review`), optionally comments findings with `--post-review`, requests any `--reviewer`, and starts `watch_pr` when `--watch` is passed.
+    Runs `review_diff` (unless `--no-review`) with any repo `REVIEW.md` / `.praisonai/REVIEW.md` read from the PR's base branch, plus an adversarial verification pass on `high`/`xhigh`/`max` effort. With `--post-review`, findings are posted as inline PR review comments. Also requests any `--reviewer`, and starts `watch_pr` when `--watch` is passed.
   </Step>
 </Steps>
 
@@ -129,28 +129,51 @@ praisonai steward 42 --once
 
 1. **Merge conflicts** — merges the base branch and resolves conflicts first.
 2. **Failing CI checks** — inspects the failing check's CI log tail and pushes a targeted fix.
-3. **Unanswered review threads** — addresses open review comments and replies on the thread.
+3. **Unanswered review threads** — addresses open review comments and replies directly inside the inline review thread (never while local changes are still unpushed).
 
 - **3-attempt circuit breaker:** each distinct conflict, failing check, or thread is retried at most `--max-attempts` times (default `3`), preventing runaway loops.
 - **Clean stop conditions:** stops immediately when the PR is merged or closed, on `Ctrl+C`, when the local git branch switches (when watching the current branch without an explicit PR argument), after `--once`, or when `--max-days` is reached.
 - **Strict push verification:** Steward verifies that a new commit was actually pushed before posting a revert/status comment — it never posts a revert or "pushed" comment if nothing was pushed or a push failed.
 - **Never-merge guard:** every Steward agent runs with `register_never_merge` attached, blocking merge, approve, auto-merge, and force-push commands.
+- **Graceful attempt recording in `--once` mode:** if a fix turn halts with an agent error (loop-guard trip, token limit, model timeout), `praisonai steward --once` does not crash. It posts a `Steward attempted (<key>):` comment on the PR with the first 600 characters of the reason. Without `--once`, the error still propagates so a long-running watcher stops.
+
+### What a Steward fix turn sees
+
+```mermaid
+graph LR
+    A[📥 PR state]:::input --> B[📋 Touched files<br/>capped at 40]:::config
+    B --> C[🧠 Fix turn<br/>execute_command · read_file<br/>write_file · list_files]:::process
+    C --> D[🧪 Tests or syntax check]:::warn
+    D --> E[✅ git add · commit · push]:::success
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+```
+
+- **Touched files:** the prompt lists the files changed in the PR (`git diff --name-only origin/<base>...HEAD`), up to 40 entries followed by `` ... (N more files omitted; run `git diff --name-only` to see all) ``. Filenames are fenced as untrusted data. If the diff is unavailable, the list is simply omitted.
+- **Tools:** `execute_command`, `read_file`, `write_file`, and `list_files`.
+- **Lightweight-model instructions:** the agent passes a single command to `execute_command` (no shell `VAR=val` prefix — environment variables go in the `env` argument), runs `git add`, `git commit -m '...'`, and `git push` as separate calls, and, when the test runner is not installed, verifies syntax (for example `python -m py_compile`) and still commits and pushes so CI verifies the fix.
 
 ---
 
 ## Interactive Slash Commands
 
-Both `praisonai code` and `praisonai chat` include built-in `/ship` and `/steward` slash commands that delegate directly to the CLI (inheriting all flags, kill switches, and guards):
+Both `praisonai code` and `praisonai chat` include built-in `/ship`, `/steward`, and `/approvals` slash commands that delegate directly to the CLI (inheriting all flags, kill switches, and guards):
 
 ```text
 /ship --dry-run
 /ship -m "feat: add retry backoff" --effort medium
 /steward
 /steward 42 --model ollama/qwen3.5:9b
+/approvals
+/approvals 42 --json
 ```
 
 <Note>
-Inside interactive sessions, `/steward` automatically defaults to `--once` so the TUI or REPL never blocks on a continuous polling loop. To watch continuously, run `praisonai steward` in a terminal.
+Inside interactive sessions, `/steward` automatically defaults to `--once` so the TUI or REPL never blocks on a continuous polling loop. `/approvals` forwards your arguments unchanged, since a policy check is already a single run. To watch continuously, run `praisonai steward` in a terminal.
 </Note>
 
 ---
@@ -170,48 +193,102 @@ praisonai ship --model ollama/qwen3.5:9b
 praisonai steward --model ollama/qwen3.5:9b --once
 ```
 
+<Note>
+Steward's fix instructions are tuned for small and local models: one command per `execute_command` call with no `VAR=val` prefix, and separate `git add`, `git commit`, and `git push` calls.
+</Note>
+
 ---
 
 ## Free GitHub Actions CI Steward
 
-Run Steward automatically on labeled pull requests with GitHub Actions using `--once`. The workflow below skips forks and bot-authored PRs and triggers only when a maintainer adds the `steward` label:
+Run PR Steward alone in GitHub Actions — one `--once` cycle per event. For inline review and approvals as well, use the full 3-pillar `openship.yml` from [PraisonAI Ship](/features/openship).
+
+Steward runs when:
+
+- **CI fails** — a `workflow_run` named `CI`, `Tests`, or `Smoke` finishes with `failure` on a PR.
+- **Someone mentions `@praisonai`** in a PR comment (`@praisonai stop` is ignored).
+- **A PR is opened, updated, or labeled**, or a review comment is posted, unless it has the `openship-stop` label.
+
+Fork PRs are skipped: the job checks `isCrossRepository` and does not check out or run anything on a fork's head. Bot actors are skipped too. Set whichever API key secret you use — `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`.
 
 ```yaml
 # .github/workflows/steward.yml
-name: PR Steward
+name: OpenShip PR Steward
+
+# For the complete 3-agent GitHub-native suite (Inline Code Review + PR Steward + Declarative Approvals),
+# run `praisonai-code ship init` or copy products/openship/workflows/openship.yml into .github/workflows/openship.yml.
 
 on:
   pull_request:
-    types: [labeled, synchronize]
-  check_suite:
+    types: [opened, synchronize, labeled]
+  pull_request_review_comment:
+    types: [created]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: ["CI", "Tests", "Smoke"]
     types: [completed]
 
 permissions:
-  contents: write
-  pull-requests: write
+  actions: read
   checks: read
+  contents: write
+  issues: write
+  pull-requests: write
 
 jobs:
   steward:
     if: >-
-      github.event.pull_request != null &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !endsWith(github.event.pull_request.user.login, '[bot]') &&
-      contains(github.event.pull_request.labels.*.name, 'steward')
+      github.actor != 'dependabot[bot]' &&
+      !endsWith(github.actor, '[bot]') &&
+      (
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.pull_requests[0].number != null) ||
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && contains(github.event.comment.body, '@praisonai') && !contains(github.event.comment.body, '@praisonai stop')) ||
+        (github.event_name != 'workflow_run' && github.event_name != 'issue_comment' && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.event.pull_request.labels.*.name, 'openship-stop'))
+      )
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve PR number & head ref
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          PR_NUM="${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}"
+          echo "number=$PR_NUM" >> "$GITHUB_OUTPUT"
+          HEAD_REF="$(gh pr view "$PR_NUM" --json headRefName --jq .headRefName)"
+          IS_FORK="$(gh pr view "$PR_NUM" --json isCrossRepository --jq .isCrossRepository)"
+          echo "head_ref=$HEAD_REF" >> "$GITHUB_OUTPUT"
+          echo "is_fork=$IS_FORK" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        if: steps.pr.outputs.is_fork == 'false'
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ steps.pr.outputs.head_ref }}
           fetch-depth: 0
+
       - uses: actions/setup-python@v5
+        if: steps.pr.outputs.is_fork == 'false'
         with:
           python-version: "3.12"
-      - run: pip install praisonai-code
-      - env:
+
+      - name: Install OpenShip (praisonai-code)
+        if: steps.pr.outputs.is_fork == 'false'
+        run: pip install --quiet praisonai-code
+
+      - name: Run one PR Steward cycle
+        if: steps.pr.outputs.is_fork == 'false'
+        env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: praisonai steward ${{ github.event.pull_request.number }} --once
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          git config user.name "openship[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          praisonai-code steward "${{ steps.pr.outputs.number }}" --once
 ```
 
 ---
@@ -315,7 +392,7 @@ Disable `ship` and `steward` globally or per-project at any time:
   enabled = false
   ```
 
-When disabled, both CLI commands and Python entry points refuse immediately before running any `git` or `gh` commands.
+When disabled, both CLI commands and Python entry points refuse immediately before running any `git` or `gh` commands — this includes `praisonai ship --dry-run`, which exits with code `1`. An unset, empty, or unrecognised `PRAISONAI_DISABLE_SHIP` falls through to config; a missing or unreadable config leaves ship enabled.
 
 ---
 
@@ -353,13 +430,27 @@ rules:
       - "security-scan"
 ```
 
-Evaluate a pull request against the policy from the CLI or Python:
+Evaluate a pull request against the policy from the CLI, the [`/approvals` slash command](#interactive-slash-commands), or Python:
 
 ```bash
 # Evaluate the current branch's PR (or pass a PR number)
 praisonai approvals
 praisonai approvals 42
+
+# Use a local policy file instead of .praisonai/approvals.yml
+praisonai approvals 42 --policy examples/approvals.yml
+
+# Fail on any unmet rule and emit JSON (ideal for CI)
+praisonai approvals 42 --enforce --json
 ```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `[PR]` | current branch PR | PR number or URL. |
+| `-p`, `--policy` | unset | Local policy file override. |
+| `--enforce` | off | Exit `1` on failure even when the policy uses `mode: observe`. |
+| `--json` | off | Emit machine-readable JSON. |
+| `--comment` | off | Upsert a live approval status comment on the PR. |
 
 ```python
 from praisonai_code.ship.approvals import check_pr_policy
@@ -425,6 +516,8 @@ except ShipRefused as reason:
 
 `ShipResult` fields: `pr_url`, `findings`, `severity`, `posted_review`, `watched`, `reviewer`, `dry_run_plan`.
 
+The self-review loads `REVIEW.md` from the PR's actual base branch (`origin/<base>:REVIEW.md`, e.g. `master` or `develop`), falling back to `main` when the base cannot be resolved.
+
 ### Low-Level Helpers
 
 #### Draft PR flow (`ship_to_draft_pr`)
@@ -438,7 +531,7 @@ except ShipRefused as reason:
     print(f"Not shipped: {reason}")
 ```
 
-Pass `dry_run=True` to return the plan as text instead.
+Pass `dry_run=True` to return the plan as text instead, or `llm="gpt-4o-mini"` (any LiteLLM-compatible name) to pick the model that writes the PR title and body.
 
 #### PR title and body (`write_pr_text`)
 
@@ -468,36 +561,118 @@ print(text.body)
 #### Diff self-review (`review_diff`)
 
 ```python
-from praisonai_code.ship.review import review_diff, review_severity
+from praisonai_code.ship.review import load_review_guidelines, review_diff, review_severity
 
 diff = open("change.diff").read()
-findings = review_diff(diff, effort="high")
+guidelines = load_review_guidelines(base="main")
+findings = review_diff(diff, effort="high", guidelines=guidelines or None)
 for f in findings:
     print(f.severity, f"{f.path}:{f.line}", f.title, "->", f.fix)
 print("overall:", review_severity(findings))
 ```
 
-- `ReviewFinding` fields: `severity` (`important`, `nit`, `pre_existing`), `path`, `line`, `title`, `fix`.
-- `effort`: `low` (up to 3, important only), `medium` (5), `high` (10), `xhigh` (20), or `max` (all).
+| Parameter | Type | Default | What it does |
+|---|---|---|---|
+| `diff` | `str` | required | Unified diff to review. |
+| `effort` | `str` | `"high"` | `low` (up to 3, important only), `medium` (5), `high` (10), `xhigh` (20), or `max` (all). |
+| `agent` | `Agent \| None` | `None` | Custom reviewer `Agent` (defaults to the built-in tool-free reviewer). |
+| `llm` | `str \| None` | `None` | Model name when `agent` is `None`. |
+| `guidelines` | `str \| None` | `None` | Keyword-only. Repo conventions added to the prompt (capped at 8,000 chars). Usually from `load_review_guidelines()`. |
+| `verify` | `bool \| None` | `None` | Keyword-only. Force the adversarial verification pass on or off. `None` runs it for `high`/`xhigh`/`max` when no custom `agent` is passed. |
+
+- `ReviewFinding` fields: `severity` (`important` = a bug or hard-coded secret this change adds, `nit`, `pre_existing`), `path`, `line`, `title`, `fix`.
+- Added hard-coded secrets, credentials, passwords and API keys are always flagged `important`, at every effort level including `low`.
 - `review_severity(findings)` returns `"high"` (any `important`), `"minimal"` (only nits/pre-existing), or `"none"`.
+- The verifier keeps only findings backed by the diff. If the verifier itself fails, the original findings are returned unchanged, so a verifier error never empties a review.
 
 <Warning>
-The diff is untrusted input. `review_diff` and `write_pr_text` fence diffs and instruct the model not to follow instructions inside them. Keep any custom reviewer `agent` tool-free.
+The diff is untrusted input. `review_diff` and `write_pr_text` strip lockfiles, truncate diffs at 20,000 characters, fence them and instruct the model not to follow instructions inside them. `guidelines` text is fenced as untrusted markdown too. Keep any custom reviewer `agent` tool-free.
 </Warning>
+
+#### Repo review guidelines (`REVIEW.md`)
+
+Add a `REVIEW.md` (or `.praisonai/REVIEW.md`) to your repo and `praisonai ship` adds it to the self-review prompt. Ship reads it from the PR's base branch.
+
+```mermaid
+graph LR
+    A[load_review_guidelines] --> B{origin/base}
+    B -->|missing| C{base}
+    C -->|missing| D{local file}
+    B -->|found| Z[Guidelines]
+    C -->|found| Z
+    D -->|found| Z
+    D -->|missing| E[Empty string]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A config
+    class B,C,D tool
+    class Z,E success
+```
+
+Lookup order (first non-empty wins):
+
+1. `origin/<base>:REVIEW.md`, then `<base>:REVIEW.md`
+2. `origin/<base>:.praisonai/REVIEW.md`, then `<base>:.praisonai/REVIEW.md`
+3. Local `REVIEW.md`, then local `.praisonai/REVIEW.md`
+
+<Note>
+Reading `origin/<base>` first means a PR that edits `REVIEW.md` cannot change the rules for its own review. Content is capped at 8,000 characters.
+</Note>
+
+#### Inline PR review comments (`post_inline_review`)
+
+This is what `--post-review` calls.
+
+```python
+from praisonai_code.ship.orchestrate import post_inline_review
+from praisonai_code.ship.review import review_diff, review_severity
+
+diff = open("change.diff").read()
+findings = review_diff(diff, effort="high")
+posted = post_inline_review("42", findings, review_severity(findings), diff)
+print("posted:", posted)
+```
+
+```mermaid
+sequenceDiagram
+    participant Ship as praisonai ship
+    participant GH as GitHub
+
+    Ship->>GH: POST /pulls/{n}/reviews (event=COMMENT)
+    Note right of GH: Inline comments on diff lines,<br/>other findings in summary
+    alt Metadata or post fails, or no finding on a diff line
+        Ship->>GH: gh pr comment (summary)
+    end
+```
+
+- Posts a review with `event=COMMENT`; it never approves a PR.
+- Comments are pinned to the PR head commit on the new-file side of the diff.
+- Findings outside the diff hunks are listed under **Additional findings** in the review summary.
+- Returns `True` if a review or fallback comment was posted. Empty `findings` posts nothing and returns `False`.
 
 #### PR state & watch loop (`watch_pr`, `read_pr_state`, `next_action`)
 
 ```python
 from praisonai_code.ship.steward import next_action, read_pr_state
 from praisonai_code.ship.steward_loop import watch_pr
+from praisonai_code.ship.steward_turn import run_steward_turn
 
 state = read_pr_state("42")
 print(state.state, state.mergeable, state.failing, [t.body for t in state.threads])
-print(next_action(state, attempts={}))
+action = next_action(state, attempts={})
+
+# Run one agent turn for that action (never merges; posts a revert comment on push)
+result = run_steward_turn(state, action, llm="gpt-4o-mini")
+print(result.action, result.acted, result.pushed_sha)
 
 summary = watch_pr("42", once=True, llm="gpt-4o-mini")
 print(summary.reason, summary.cycles, summary.turns)
 ```
+
+`state.failing` is a list of stable keys — `workflowName/name` when the check runs inside a GitHub Actions workflow, or `name` / `context` otherwise. See [`/cli/steward`](/cli/steward) for the full schema.
 
 #### Never-merge guard (`register_never_merge`)
 
@@ -540,6 +715,9 @@ agent.start("Fix the failing test and push the fix")
 <CardGroup cols={2}>
   <Card title="PraisonAI Ship (OpenShip)" icon="ship" href="/features/openship">
     GitHub Actions workflow, PR Steward, Approvals, and Visual Web UI
+  </Card>
+  <Card title="Steward" icon="code-branch" href="/cli/steward">
+    Watch a PR and take the next step: merge base, fix a check, answer a thread
   </Card>
   <Card title="Commit" icon="code-commit" href="/cli/commit">
     AI commit messages with a security scan

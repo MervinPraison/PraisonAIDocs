@@ -30,14 +30,19 @@ graph LR
     class G,H done
 ```
 
-There are three ways to use steward:
+There are four ways to use steward:
 
 1. **CLI loop** — `praisonai steward <pr>` watches the PR until it is merged or closed. Add `--observe` to dry-run first.
 2. **Single cycle** — `praisonai steward <pr> --once` for CI, git hooks, or scripts.
-3. **Python API** — `read_pr_state` + `next_action` to build your own loop around the decision logic.
+3. **Interactive** — `/steward <pr>` inside `praisonai code` or `praisonai chat` runs one cycle.
+4. **Python API** — `read_pr_state` + `next_action` to build your own loop around the decision logic.
 
 <Note>
 Requires `pip install praisonai-code` (or `pip install praisonai`) and an authenticated `gh` (`gh auth login`). Steward **never merges** a PR.
+</Note>
+
+<Note>
+`PRAISONAI_DISABLE_SHIP=1` or `ship.enabled: false` in config turns steward off along with `ship` — it refuses before touching git or GitHub. See [Kill Switch](/cli/ship).
 </Note>
 
 ## Quick Start
@@ -99,6 +104,30 @@ praisonai steward 6786 --allow-author MervinPraison --allow-author teammate
 
 The loop also stops on its own when the PR is merged or closed, when you switch branches (if no `pr` was given), or on Ctrl+C.
 
+## Use it from an interactive session
+
+Inside `praisonai code` or `praisonai chat`, type `/steward` with a PR number or any flag you would pass on the command line. The slash command runs **one** steward cycle so the session stays responsive.
+
+```text
+# One read-and-decide cycle for PR 42
+> /steward 42
+
+# Preview only
+> /steward 42 --observe
+
+# Show steward's usage
+> /steward --help
+```
+
+- `/steward 42` runs the same thing as `praisonai steward 42 --once`.
+- `--once` is added for you. If you already pass `--once`, `--help`, or `-h`, nothing is added.
+- Arguments are split like a shell, so quotes work: `/steward 42 --allow-author "alice,bob"`.
+- On success, the output ends with `(ran one steward cycle; run 'praisonai steward' in a terminal for continuous watching)`.
+
+<Tip>
+For continuous watching, run `praisonai steward <pr>` in a regular terminal.
+</Tip>
+
 ## Trusted Sender Allowlist with `--allow-author`
 
 `--allow-author` limits which GitHub logins steward listens to. The filter runs **before any model call**, so comments from untrusted people on public repos cost nothing to ignore.
@@ -147,25 +176,31 @@ state = read_pr_state("6786")           # or read_pr_state() for the current bra
 action = next_action(state, attempts={})
 
 print(action.kind, action.key, action.detail)
-# e.g. "fix_check check:unit unit"
+# e.g. "fix_check check:CI Python/unit CI Python/unit"
+# (a StatusContext with no workflow gives "fix_check check:ci/legacy ci/legacy")
 ```
 
 </Step>
-<Step title="Loop with an attempt cap">
+<Step title="Act on it with run_steward_turn">
 
 ```python
 from praisonai_code.ship.steward import read_pr_state, next_action
+from praisonai_code.ship.steward_turn import run_steward_turn
 
 attempts = {}
 while True:
     state = read_pr_state("6786")
     action = next_action(state, attempts, max_attempts=3)
-    if action.kind in ("stop", "wait"):
-        print(action.kind, "-", action.detail)
+    result = run_steward_turn(state, action, llm="gpt-4o-mini")
+    if not result.acted:                      # "wait" or "stop" — no model call
+        print(result.action, "-", result.summary)
         break
-    # Hand `action` to your agent to actually fix it, then:
     attempts[action.key] = attempts.get(action.key, 0) + 1
+    if result.pushed_sha:
+        print(f"pushed {result.pushed_sha}; commented: {result.commented}")
 ```
+
+`run_steward_turn` builds a steward agent with the [never-merge guard](/features/ship-never-merge-guard) installed, fences untrusted text in the prompt, and posts a `git revert <sha>` comment when the turn pushes a commit. See [Act on the Action](#act-on-the-action).
 
 </Step>
 </Steps>
@@ -191,12 +226,12 @@ sequenceDiagram
 ```
 
 1. `read_pr_state` runs `gh pr view [pr] --json number,url,state,mergeable,headRefName,baseRefName,statusCheckRollup`.
-2. Failing checks are those whose CheckRun `conclusion` or StatusContext `state` is in `{"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}`. Duplicates are collapsed, order is kept.
+2. Failing checks are those whose CheckRun `conclusion` or StatusContext `state` is in `{"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}`. Each becomes a stable key: `workflowName/name` for a CheckRun inside a GitHub Actions workflow (e.g. `CI Python/test`), otherwise just `name` / `context`. Duplicates are collapsed, order is kept; `null` entries and checks with no name are skipped.
 3. One GraphQL query fetches the viewer and the PR's review threads.
 4. `next_action` picks the first item to work on.
 
 <Warning>
-**`read_pr_state` and `next_action` never mutate.** They only call `gh pr view` and `gh api graphql` (a query, not a mutation). Acting on an `Action` — merging the base in, pushing a fix, replying to a thread — is up to your agent, not this module. The CLI `--observe` flag gives the same read-only guarantee for the whole poll loop.
+**`read_pr_state` and `next_action` never mutate.** They only call `gh pr view` and `gh api graphql` (a query, not a mutation). Acting on an `Action` — merging the base in, pushing a fix, replying to a thread — is done by [`run_steward_turn`](#act-on-the-action). The CLI `--observe` flag gives the same read-only guarantee for the whole poll loop.
 </Warning>
 
 ---
@@ -286,7 +321,7 @@ praisonai steward 7 --observe
 |-------|-----------|-----------------|
 | 0 | `state.state != "OPEN"` (MERGED or CLOSED) | `Action("stop", detail="pull request is merged")` / `"... closed"` |
 | 1 | `state.mergeable == "CONFLICTING"` | `Action("merge_base", key="conflict", detail=f"merge {state.base} in")` |
-| 2 | Each name in `state.failing` (in order) | `Action("fix_check", key=f"check:{name}", detail=name)` |
+| 2 | Each entry in `state.failing` (in order) | `Action("fix_check", key=f"check:{entry}", detail=entry)` — `entry` is `workflowName/name`, or `name` / `context` |
 | 3 | Each thread in `state.threads` | `Action("answer_thread", key=f"thread:{t.id}", detail=t.body)` |
 | 4 | Nothing to do, or every item skipped by the cap | `Action("wait", detail="nothing to do")` or `detail="gave up on: ..."` |
 
@@ -325,7 +360,82 @@ graph TB
 | Outdated (comment on a line no longer in the diff) | ❌ skipped |
 | Last comment is by the viewer (you already replied) | ❌ skipped |
 | Empty (no comments) | ❌ skipped |
+| Last comment starts with `Steward ` (Steward's own earlier reply) | ❌ skipped |
 | Unresolved, non-outdated, last comment by someone else | ✅ returned |
+
+When `answer_thread` runs, Steward replies **inside the inline review thread** (GraphQL `addPullRequestReviewThreadReply`), so the thread is not surfaced again on the next cycle:
+
+| Outcome of the turn | Inline thread reply | PR-level comment |
+|---------------------|---------------------|------------------|
+| Fix commit pushed | ✅ `Steward pushed <sha> …` with a `git revert <sha>` hint | ✅ same text |
+| Answered without a code change, clean and pushed tree | ✅ `Steward replied (thread:<id>): …` | ❌ none |
+| Uncommitted edits or failed push | ❌ none — the thread stays eligible for a retry | Only the attempt note when attempts are recorded |
+
+---
+
+## Act on the Action
+
+`run_steward_turn(state, action)` runs one agent turn for the action `next_action` returned. The CLI loop (`watch_pr`) calls it for you; use it directly when you build your own loop.
+
+```python
+from praisonai_code.ship.steward_turn import run_steward_turn
+
+result = run_steward_turn(state, action, llm="gpt-4o-mini")
+print(result.action, result.acted, result.pushed_sha, result.commented)
+```
+
+```mermaid
+sequenceDiagram
+    participant You
+    participant Turn as run_steward_turn
+    participant Agent as steward Agent
+    participant GH as gh CLI
+
+    You->>Turn: state, action
+    alt wait / stop
+        Turn-->>You: TurnResult(acted=False) — no model call
+    else merge_base / fix_check / answer_thread / answer_directive
+        Turn->>Turn: git rev-parse HEAD (before)
+        Turn->>Agent: chat(fenced prompt)
+        Agent-->>Turn: summary
+        Turn->>Turn: git rev-parse HEAD (after)
+        alt new commit pushed to origin/head
+            Turn->>GH: gh pr comment "... git revert <sha>"
+        end
+        Turn-->>You: TurnResult(acted=True, pushed_sha?, commented?)
+    end
+```
+
+| `action.kind` | What the agent is asked to do |
+|---|---|
+| `merge_base` | Merge `origin/<base>` into the head branch (no force-push), resolve conflicts, commit and push |
+| `fix_check` | Fix the failing check **only if caused by code touched in this PR**; the failed-log tail from `gh run view --log-failed` is included |
+| `answer_thread` | Answer the review thread and push a code fix if needed; the reply is posted on the thread |
+| `answer_directive` | Handle an `@praisonai` PR comment with safe, minimal changes |
+| `wait` / `stop` | Nothing — returns immediately without calling the model |
+
+Any other `action.kind` raises `ValueError`.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `agent` | `None` | Your own `Agent`. If omitted, a built-in steward agent is created with the never-merge guard installed. |
+| `llm` | `None` | Model for the built-in agent (ignored when `agent=` is given). |
+| `record_attempt` | `False` | If `True`, agent errors are caught and a "Steward attempted" comment is posted when nothing was pushed. |
+
+| `TurnResult` field | Type | Meaning |
+|---|---|---|
+| `action` | `str` | The `action.kind` that was handled |
+| `acted` | `bool` | `False` for `wait` / `stop`, otherwise `True` |
+| `summary` | `str` | The agent's reply (or `action.detail` for `wait` / `stop`) |
+| `pushed_sha` | `str \| None` | New commit SHA if `HEAD` advanced and matches `origin/<head>` |
+| `commented` | `bool` | `True` if a PR comment or thread reply was posted |
+
+<Warning>
+**Bring your own agent? Install the guard yourself.** `run_steward_turn` does not add the never-merge guard to an agent you pass in. Call `register_never_merge(hooks)` on its `HookRegistry` first — see [Never-Merge Guard](/features/ship-never-merge-guard).
+</Warning>
+
+- **Untrusted text is fenced.** Check logs and comment bodies are capped at 20,000 characters and wrapped in a backtick fence longer than any backtick run inside them, and the prompt tells the model not to follow instructions in them.
+- **No revert comment without proof.** If `HEAD` could not be read before the turn, did not move, or the new commit is not on `origin/<head>`, no revert comment is posted.
 
 ---
 
@@ -333,7 +443,11 @@ graph TB
 
 <AccordionGroup>
 <Accordion title="Attempt cap (max_attempts)">
-`attempts` is a `dict[str, int]` mapping `action.key` to tries. Each item (`conflict`, `check:<name>`, `thread:<id>`) gets at most `max_attempts=3` tries. When every remaining item has been tried that many times, `next_action` returns `wait` with a detail like `gave up on: check:unit, thread:T1`. The cap stops endless retry loops on a failure the agent can't fix.
+`attempts` is a `dict[str, int]` mapping `action.key` to tries. Each item (`conflict`, `check:<workflowName/name>` or `check:<name>` / `check:<context>`, `thread:<id>`) gets at most `max_attempts=3` tries. When every remaining item has been tried that many times, `next_action` returns `wait` with a detail like `gave up on: check:CI Python/unit, thread:T1`. The cap stops endless retry loops on a failure the agent can't fix.
+
+<Note>
+If you persist `attempts` across runs with bare check names (e.g. `check:unit`), they won't match a GitHub Actions check, which is now keyed as `check:CI Python/unit`. Reset the dict, or key it from the live `action.key` returned by `next_action`.
+</Note>
 </Accordion>
 
 <Accordion title="Observe mode (--observe / observe=True)">
@@ -366,7 +480,7 @@ CI health check — "what would the bot do next?":
 | `mergeable` | `str` | `MERGEABLE`, `CONFLICTING`, or `UNKNOWN` |
 | `head` | `str` | Head branch |
 | `base` | `str` | Base branch |
-| `failing` | `list[str]` | Names of failing checks |
+| `failing` | `list[str]` | Keys of failing checks: `workflowName/name` for CheckRuns inside a workflow, otherwise `name` / `context`. `null` or nameless entries are skipped. |
 | `threads` | `list[Thread]` | Open review threads waiting on you |
 
 </Accordion>
@@ -375,7 +489,7 @@ CI health check — "what would the bot do next?":
 
 **`Thread`**: `id` (GraphQL thread id), `path`, `line` (`int | None`), `author` (last commenter), `body` (last comment).
 
-**`Action`**: `kind` (`stop`, `merge_base`, `fix_check`, `answer_thread`, `wait`), `key` (attempt-counter key, default `""`), `detail` (human-readable detail, default `""`).
+**`Action`**: `kind` (`stop`, `merge_base`, `fix_check`, `answer_thread`, `wait`), `key` (attempt-counter key, default `""`), `detail` (human-readable detail, default `""`). `run_steward_turn` acts on `merge_base`, `fix_check`, `answer_thread` and `answer_directive`; `wait` and `stop` are model-free no-ops.
 
 </Accordion>
 
@@ -399,6 +513,12 @@ query($owner:String!,$name:String!,$number:Int!){
 ## Related
 
 <CardGroup cols={2}>
+  <Card title="Never-Merge Guard" icon="shield-halved" href="/features/ship-never-merge-guard">
+    The hook `run_steward_turn` installs on its default agent
+  </Card>
+  <Card title="Ship" icon="rocket" href="/cli/ship">
+    Open the draft PR that steward then watches
+  </Card>
   <Card title="AI Commit" icon="code-commit" href="/cli/commit">
     Generate commit messages with security scanning
   </Card>
