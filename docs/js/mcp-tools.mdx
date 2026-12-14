@@ -32,6 +32,10 @@ graph LR
 
 ```
 
+<Note>
+`import 'praisonai'` does not load the MCP SDK. It is loaded on the first `mcp.initialize()`, so apps that never use MCP start faster and use less memory. If `@modelcontextprotocol/sdk` is missing, the error is thrown by `initialize()`, not at import.
+</Note>
+
 ## Quick Start
 
 <Steps>
@@ -264,8 +268,8 @@ const mcp = new MCP(
 
 | Method / Property | Returns | Description |
 |-------------------|---------|-------------|
-| `initialize()` | `Promise<void>` | Connect and load tools from the server |
-| `close()` | `Promise<void>` | Disconnect and release resources |
+| `initialize()` | `Promise<void>` | Load the MCP SDK, connect, and load tools. Concurrent calls share one attempt; a failed attempt can be retried |
+| `close()` | `Promise<void>` | Disconnect and release resources. Aborts a pending `initialize()`, which rejects with an error containing `MCP client closed` |
 | `toOpenAITools()` | `OpenAITool[]` | Convert tools to OpenAI function-call format |
 | `[...mcp]` | `MCPTool[]` | Iterate over available tools |
 | `mcp.tools` | `MCPTool[]` | Array of loaded tools (after `initialize()`) |
@@ -388,19 +392,54 @@ await client.close();
 
 ---
 
+## Lifecycle
+
+Open and close transitions on one `MCP` instance are serialised, so overlapping calls stay consistent and `close()` always wins over a pending open.
+
+```mermaid
+sequenceDiagram
+    participant A as Caller A
+    participant B as Caller B
+    participant L as MCP
+    participant S as MCP Server
+
+    A->>L: initialize()
+    L->>S: connect + listTools
+    B->>L: initialize()
+    Note over L: Shares the in-flight attempt
+    S-->>L: tools
+    L-->>A: resolved
+    L-->>B: resolved
+    A->>L: close()
+    L->>S: disconnect
+```
+
+| Situation | Behaviour |
+|---|---|
+| Two overlapping `initialize()` calls | Share one connection attempt and resolve together |
+| `close()` during `initialize()` | The pending `initialize()` rejects (message contains `MCP client closed`); state is reset |
+| `initialize()` fails (bad URL, server down) | State is reset — the next `initialize()` is a fresh attempt |
+| Rapid `initialize() → close() → initialize()` | Transitions are queued; the final state matches the final call |
+
+This applies to `MCP`, the SSE client, and `MCPHttpStreaming`.
+
+---
+
 ## Best Practices
 
 <AccordionGroup>
 <Accordion title="Always call close() when done">
-MCP connections stay open until explicitly closed. Always call `await mcp.close()` to release resources, especially in long-running applications or when switching servers.
+MCP connections stay open until explicitly closed. Always call `await mcp.close()` to release resources, especially in long-running applications or when switching servers. `close()` also interrupts a pending `initialize()`, so you can tear down a client mid-connect.
 
 ```typescript
 const mcp = new MCP('http://localhost:8080/sse');
+const opening = mcp.initialize();
 try {
-  await mcp.initialize();
+  await opening;
   // ... use the agent
 } finally {
-  await mcp.close();
+  await mcp.close();              // safe even if `opening` is still in flight
+  await opening.catch(() => {});  // rejects ("...MCP client closed") if aborted
 }
 ```
 </Accordion>
