@@ -23,13 +23,14 @@ import sys
 import hashlib
 import logging
 from praisonaiagents._logging import get_logger
+from praisonaiagents.utils._cjk import CJK_RUN_RE, cjk_terms
 from praisonaiagents.utils.safe_path import safe_child
 import threading
 import weakref
 from collections import Counter
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 from dataclasses import dataclass, asdict, field
 
 # fcntl is Unix-only; on Windows, skip file locking (acceptable for single-process usage)
@@ -54,6 +55,22 @@ def _shared_store_lock(path):
             lock = threading.RLock()
             _store_locks[key] = lock
         return lock
+
+
+def _match_terms(text: str) -> Set[str]:
+    """Whitespace words, plus character bigrams of Han, kana and Hangul runs.
+
+    Korean attaches particles to words ("서울에") and Chinese and Japanese use
+    no spaces, so a query word is usually only part of a written word. The
+    bigrams let "서울" match "서울에" and "東京" match "東京に住んでいる".
+    Text without those scripts yields exactly ``set(text.split())``.
+    """
+    terms: Set[str] = set()
+    for word in text.split():
+        terms.add(word)
+        for run in CJK_RUN_RE.findall(word):
+            terms.update(cjk_terms(run))
+    return terms
 
 
 @dataclass
@@ -652,9 +669,11 @@ class FileMemory:
             return item.id
     
     def get_long_term(self, limit: Optional[int] = None) -> List[MemoryItem]:
-        """Get long-term memories, sorted by importance."""
+        """Get long-term memories, sorted by importance, newest first on ties."""
         with self._lock:
-            items = sorted(self._long_term, key=lambda x: x.importance, reverse=True)
+            items = sorted(
+                self._long_term, key=lambda x: (x.importance, x.created_at), reverse=True
+            )
             if limit:
                 items = items[:limit]
             return items
@@ -869,7 +888,11 @@ class FileMemory:
         
         results = []
         query_lower = query.lower()
-        query_words = set(query_lower.split())
+        query_words = _match_terms(query_lower)
+        single_cjk = {
+            word for word in query_words
+            if len(word) == 1 and CJK_RUN_RE.fullmatch(word)
+        }
         
         def score_match(text: str) -> float:
             """Simple relevance scoring."""
@@ -880,8 +903,11 @@ class FileMemory:
                 return 1.0
             
             # Word overlap
-            text_words = set(text_lower.split())
+            text_words = _match_terms(text_lower)
             overlap = len(query_words & text_words)
+            if single_cjk:
+                # Stored runs have bigrams, so check singleton query terms directly.
+                overlap += sum(word in text_lower for word in single_cjk - text_words)
             if overlap > 0:
                 return overlap / len(query_words) * 0.8
             
@@ -1362,7 +1388,10 @@ class FileMemory:
         **kwargs
     ) -> str:
         """Protocol-compliant alias for add_short_term."""
-        return self.add_short_term(text, metadata)
+        importance = kwargs.get("importance")
+        return self.add_short_term(
+            text, metadata, importance=0.5 if importance is None else float(importance)
+        )
     
     def store_long_term(
         self,
@@ -1371,7 +1400,10 @@ class FileMemory:
         **kwargs
     ) -> str:
         """Protocol-compliant alias for add_long_term."""
-        return self.add_long_term(text, metadata)
+        importance = kwargs.get("importance")
+        return self.add_long_term(
+            text, metadata, importance=0.8 if importance is None else float(importance)
+        )
     
     def search_short_term(
         self,
