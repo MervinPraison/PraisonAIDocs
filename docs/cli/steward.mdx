@@ -151,21 +151,26 @@ print(action.kind, action.key, action.detail)
 ```
 
 </Step>
-<Step title="Loop with an attempt cap">
+<Step title="Act on it with run_steward_turn">
 
 ```python
 from praisonai_code.ship.steward import read_pr_state, next_action
+from praisonai_code.ship.steward_turn import run_steward_turn
 
 attempts = {}
 while True:
     state = read_pr_state("6786")
     action = next_action(state, attempts, max_attempts=3)
-    if action.kind in ("stop", "wait"):
-        print(action.kind, "-", action.detail)
+    result = run_steward_turn(state, action, llm="gpt-4o-mini")
+    if not result.acted:                      # "wait" or "stop" — no model call
+        print(result.action, "-", result.summary)
         break
-    # Hand `action` to your agent to actually fix it, then:
     attempts[action.key] = attempts.get(action.key, 0) + 1
+    if result.pushed_sha:
+        print(f"pushed {result.pushed_sha}; commented: {result.commented}")
 ```
+
+`run_steward_turn` builds a steward agent with the [never-merge guard](/features/ship-never-merge-guard) installed, fences untrusted text in the prompt, and posts a `git revert <sha>` comment when the turn pushes a commit. See [Act on the Action](#act-on-the-action).
 
 </Step>
 </Steps>
@@ -196,7 +201,7 @@ sequenceDiagram
 4. `next_action` picks the first item to work on.
 
 <Warning>
-**`read_pr_state` and `next_action` never mutate.** They only call `gh pr view` and `gh api graphql` (a query, not a mutation). Acting on an `Action` — merging the base in, pushing a fix, replying to a thread — is up to your agent, not this module. The CLI `--observe` flag gives the same read-only guarantee for the whole poll loop.
+**`read_pr_state` and `next_action` never mutate.** They only call `gh pr view` and `gh api graphql` (a query, not a mutation). Acting on an `Action` — merging the base in, pushing a fix, replying to a thread — is done by [`run_steward_turn`](#act-on-the-action). The CLI `--observe` flag gives the same read-only guarantee for the whole poll loop.
 </Warning>
 
 ---
@@ -329,6 +334,72 @@ graph TB
 
 ---
 
+## Act on the Action
+
+`run_steward_turn(state, action)` runs one agent turn for the action `next_action` returned. The CLI loop (`watch_pr`) calls it for you; use it directly when you build your own loop.
+
+```python
+from praisonai_code.ship.steward_turn import run_steward_turn
+
+result = run_steward_turn(state, action, llm="gpt-4o-mini")
+print(result.action, result.acted, result.pushed_sha, result.commented)
+```
+
+```mermaid
+sequenceDiagram
+    participant You
+    participant Turn as run_steward_turn
+    participant Agent as steward Agent
+    participant GH as gh CLI
+
+    You->>Turn: state, action
+    alt wait / stop
+        Turn-->>You: TurnResult(acted=False) — no model call
+    else merge_base / fix_check / answer_thread / answer_directive
+        Turn->>Turn: git rev-parse HEAD (before)
+        Turn->>Agent: chat(fenced prompt)
+        Agent-->>Turn: summary
+        Turn->>Turn: git rev-parse HEAD (after)
+        alt new commit pushed to origin/head
+            Turn->>GH: gh pr comment "... git revert <sha>"
+        end
+        Turn-->>You: TurnResult(acted=True, pushed_sha?, commented?)
+    end
+```
+
+| `action.kind` | What the agent is asked to do |
+|---|---|
+| `merge_base` | Merge `origin/<base>` into the head branch (no force-push), resolve conflicts, commit and push |
+| `fix_check` | Fix the failing check **only if caused by code touched in this PR**; the failed-log tail from `gh run view --log-failed` is included |
+| `answer_thread` | Answer the review thread and push a code fix if needed; the reply is posted on the thread |
+| `answer_directive` | Handle an `@praisonai` PR comment with safe, minimal changes |
+| `wait` / `stop` | Nothing — returns immediately without calling the model |
+
+Any other `action.kind` raises `ValueError`.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `agent` | `None` | Your own `Agent`. If omitted, a built-in steward agent is created with the never-merge guard installed. |
+| `llm` | `None` | Model for the built-in agent (ignored when `agent=` is given). |
+| `record_attempt` | `False` | If `True`, agent errors are caught and a "Steward attempted" comment is posted when nothing was pushed. |
+
+| `TurnResult` field | Type | Meaning |
+|---|---|---|
+| `action` | `str` | The `action.kind` that was handled |
+| `acted` | `bool` | `False` for `wait` / `stop`, otherwise `True` |
+| `summary` | `str` | The agent's reply (or `action.detail` for `wait` / `stop`) |
+| `pushed_sha` | `str \| None` | New commit SHA if `HEAD` advanced and matches `origin/<head>` |
+| `commented` | `bool` | `True` if a PR comment or thread reply was posted |
+
+<Warning>
+**Bring your own agent? Install the guard yourself.** `run_steward_turn` does not add the never-merge guard to an agent you pass in. Call `register_never_merge(hooks)` on its `HookRegistry` first — see [Never-Merge Guard](/features/ship-never-merge-guard).
+</Warning>
+
+- **Untrusted text is fenced.** Check logs and comment bodies are capped at 20,000 characters and wrapped in a backtick fence longer than any backtick run inside them, and the prompt tells the model not to follow instructions in them.
+- **No revert comment without proof.** If `HEAD` could not be read before the turn, did not move, or the new commit is not on `origin/<head>`, no revert comment is posted.
+
+---
+
 ## Reference
 
 <AccordionGroup>
@@ -375,7 +446,7 @@ CI health check — "what would the bot do next?":
 
 **`Thread`**: `id` (GraphQL thread id), `path`, `line` (`int | None`), `author` (last commenter), `body` (last comment).
 
-**`Action`**: `kind` (`stop`, `merge_base`, `fix_check`, `answer_thread`, `wait`), `key` (attempt-counter key, default `""`), `detail` (human-readable detail, default `""`).
+**`Action`**: `kind` (`stop`, `merge_base`, `fix_check`, `answer_thread`, `wait`), `key` (attempt-counter key, default `""`), `detail` (human-readable detail, default `""`). `run_steward_turn` acts on `merge_base`, `fix_check`, `answer_thread` and `answer_directive`; `wait` and `stop` are model-free no-ops.
 
 </Accordion>
 
@@ -399,6 +470,12 @@ query($owner:String!,$name:String!,$number:Int!){
 ## Related
 
 <CardGroup cols={2}>
+  <Card title="Never-Merge Guard" icon="shield-halved" href="/features/ship-never-merge-guard">
+    The hook `run_steward_turn` installs on its default agent
+  </Card>
+  <Card title="Ship" icon="rocket" href="/cli/ship">
+    Open the draft PR that steward then watches
+  </Card>
   <Card title="AI Commit" icon="code-commit" href="/cli/commit">
     Generate commit messages with security scanning
   </Card>
