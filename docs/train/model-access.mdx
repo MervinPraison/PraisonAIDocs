@@ -135,8 +135,14 @@ revision: "main"             # a branch, tag, or commit SHA
 | `revision` | `str` | — | Pin a HF branch, tag, or SHA for a reproducible multi-day run. Only sent when set. |
 
 <Note>
-Config `hf_token` authenticates the model download. Publishing to the Hub is checked separately: it needs the `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) env var or a cached `huggingface-cli login`. See [Hub Privacy & Upload Options](/train/hub).
+Config `hf_token` authenticates the model download. Publishing to the Hub is checked separately: it needs the `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) env var or a cached `hf auth login`. See [Hub Privacy & Upload Options](/train/hub).
 </Note>
+
+The same `hf_token` and Hub approval apply to [`task: text-diffusion`](/train/tasks/text-diffusion#gated-models-diffusiongemma) models such as DiffusionGemma. If access is missing, builds from `main` stop with a message pointing at the model page:
+
+```text
+Access to the model at https://huggingface.co/<model_name> requires approval. Request access on the model page, then run `hf auth login` or set HF_TOKEN for that account.
+```
 
 ---
 
@@ -206,8 +212,9 @@ init_lora_weights: "gaussian"         # "gaussian", "pissa", "olora", ...
 | `layers_pattern` | `str` | — | Regex / pattern selecting which layers to adapt. |
 | `target_parameters` | `list[str]` | — | Parameter selectors — required to LoRA MoE experts. |
 | `init_lora_weights` | `str \| bool` | — | LoRA init scheme, e.g. `"gaussian"`, `"pissa"`, `"olora"`. |
+| `offload_layers` | `"auto" \| int` | — | Spill layers to CPU RAM. `auto` lets unsloth pick the count. |
 
-Each is forwarded to unsloth's `get_peft_model` only when set, so they compose with the existing `lora_r`, `lora_alpha`, `use_dora`, and `rank_pattern` keys.
+Each is forwarded to unsloth's `get_peft_model` only when set, so they compose with the existing `lora_r`, `lora_alpha`, `use_dora`, and `rank_pattern` keys. `offload_layers` also reaches `from_pretrained`, so it works on its own without any other selector.
 
 ---
 
@@ -250,7 +257,17 @@ dataset:
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `merged_save_dir` | `str` | — | Merge the adapter into this local directory via `save_pretrained_merged`. No-op when unset. |
-| `save_method` | `str` | `"merged_16bit"` | Merge precision — `"merged_16bit"`, `"merged_4bit_forced"`, or `"lora"`. |
+| `save_method` | `str` | `"merged_16bit"` | Merge precision: `"merged_16bit"`, `"merged_4bit_forced"`, `"lora"`, or a compressed format (`"fp8"`, `"mxfp4"`, `"nvfp4"`, `"mxfp8"`). Passed to unsloth's `save_pretrained_merged` as written. |
+
+<Warning>
+Use `merged_4bit_forced`, not `merged_4bit`. Unsloth 2026.12.5 refuses plain `merged_4bit` with `Merging into 4bit will cause your model to lose accuracy if you plan to merge to GGUF or others later on. ... change save_method to merged_4bit_forced`. Merge to 4-bit only as the last save.
+</Warning>
+
+The compressed formats (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) are Unsloth's FP8 / FP4 exports for vLLM. They are not limited to gpt-oss. Unsloth writes the 16-bit merge to `merged_save_dir` and the compressed copy next to it in `<merged_save_dir>-<format>`, for example `./merged-model-mxfp4`. It installs llm-compressor on first use, after training. llm-compressor pins its versions tightly: 0.12.0 needs `transformers>=5.9,<=5.10.1` and `torch>=2.10,<=2.12`. On a newer stack (for example torch 2.13 + transformers 5.17 on DGX Spark), the install picks an old build that fails on import (`cannot import name 'TORCH_INIT_FUNCTIONS'`). From 0.2.17, praisonai-train checks that `llmcompressor` imports before training starts and stops with the install line, so the run is not lost. Until your stack fits those pins, use `save_method: merged_16bit`. Use them with `merged_save_dir` for a local folder. A Hub push with a compressed `save_method`: from 0.2.16 it uploads the compressed copy and no longer leaves it behind in `output_dir` (0.2.15 and earlier upload the 16-bit merge only) — see [Compressed formats](/train/hub#compressed-formats-fp8-fp4).
+
+<Note>
+With `save_method: merged_16bit` (the default), praisonai-train 0.2.14+ checks free space on `merged_save_dir` and the RAM the merge needs. If either is short, it stops before writing merged weights. See [Merged exports](/train/export#merged-exports-no-gguf).
+</Note>
 
 Every run calls the merge step; it does nothing unless `merged_save_dir` is set. Contrast this with the Hub-push flow in [Export a trained model](/train/export), which needs a repo id, a write token, and a network.
 
@@ -259,6 +276,8 @@ Every run calls the merge step; it does nothing unless `merged_save_dir` is set.
 ## vLLM fast rollouts (GRPO)
 
 `fast_inference` swaps GRPO's HF-generate loop for vLLM rollouts — one line.
+
+From 0.2.16, add `vllm_standby: true` to set `UNSLOTH_VLLM_STANDBY=1` before unsloth loads; see [Unsloth environment flags](/train/tasks/llm#unsloth-environment-flags). Unsloth's own loader option `unsloth_vllm_standby: true` is forwarded to `from_pretrained` too, and Unsloth refuses it when that variable is not `1`.
 
 ```mermaid
 sequenceDiagram
@@ -299,8 +318,67 @@ dataset:
 | `max_lora_rank` | `int` | — | Max LoRA rank vLLM allocates for. Only forwarded when `fast_inference` is truthy. |
 
 <Note>
-`gpu_memory_utilization` and `max_lora_rank` are ignored unless `fast_inference` is on. See [Reward Functions & GRPO](/train/methods/rewards).
+`gpu_memory_utilization` and `max_lora_rank` are ignored unless `fast_inference` is on. See [GRPO](/train/methods/grpo).
 </Note>
+
+---
+
+## Fine-tune on a GGUF base
+
+Fine-tune on top of a GGUF base without first converting it to safetensors.
+
+```yaml
+model_name: unsloth/Qwen3-0.6B-GGUF
+gguf_file: Qwen3-0.6B-Q8_0.gguf   # the GGUF inside the repo
+gguf_packed: true                 # keep it quantized; omit to dequantize to 16-bit
+max_seq_length: 2048
+```
+
+<Note>
+The `[llm]` extra already includes `gguf>=0.10.0`, so `pip install "praisonai-train[llm]"` is all you need — no separate `pip install gguf`.
+</Note>
+
+```mermaid
+graph LR
+    C[config.yaml] --> L["from_pretrained(gguf_file, gguf_packed)"]
+    L --> U[unsloth loader]
+    U --> T[LoRA fine-tune]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class C config
+    class L,U tool
+    class T ok
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `gguf_file` | `str` | *unset* | File name of the `.gguf` inside `model_name`. Passed to unsloth's loader for the base model only. |
+| `gguf_packed` | `bool` | `false` | Keep the GGUF in packed (quantized) form. Requires `gguf_file`. Without it, the base is dequantized to 16-bit at load time. |
+
+<Warning>
+These combinations stop before any download:
+
+| Config | Error |
+|---|---|
+| `gguf_packed: true` without `gguf_file` | `gguf_packed: true needs gguf_file: <file>.gguf (the GGUF inside model_name).` |
+| `gguf_file` + `fast_inference: true` | `gguf_file does not support fast_inference. Drop fast_inference.` |
+| `gguf_packed: true` + `full_finetuning` or `load_in_fp8` | `gguf_file with gguf_packed does not support full_finetuning. Drop full_finetuning, or drop gguf_packed to dequantize to 16-bit.` |
+| `gguf_file` on Apple Silicon (MLX) | `gguf_file does not load on Apple Silicon (MLX reads safetensors only); use the safetensors model_name, or train the GGUF on an NVIDIA GPU.` |
+</Warning>
+
+If `gguf_file` is set but the `gguf` package is missing or older than 0.10.0 (a stale environment), the trainer stops before asking Unsloth to load the model:
+
+```text
+Loading gguf_file requires gguf.
+Missing: gguf
+Install with: pip install -U "gguf>=0.10.0"
+```
+
+An old version prints `gguf 0.9.0 is older than the required 0.10.0` instead of `Missing: gguf`. Training without `gguf_file` never needs `gguf`.
+
+To ship the trained adapter as a GGUF LoRA, see [Export the adapter as a GGUF LoRA](/train/export#export-the-adapter-as-a-gguf-lora).
 
 ---
 
@@ -369,7 +447,7 @@ Full quant reference lives in [Export a trained model](/train/export).
 
 <AccordionGroup>
 <Accordion title="Use HF_TOKEN for publishing">
-Config `hf_token` only authenticates the download. To publish, export `HF_TOKEN=hf_...` or run `huggingface-cli login`; the publish preflight checks those, not the config key.
+Config `hf_token` only authenticates the download. To publish, export `HF_TOKEN=hf_...` or run `hf auth login`; the publish preflight checks those, not the config key.
 </Accordion>
 <Accordion title="Pin revision for any run longer than a day">
 A branch moves. Set `revision` to a tag or SHA so a run you resume tomorrow loads the same weights.
@@ -402,7 +480,7 @@ Publish to HF, GGUF, or Ollama — full 35-quant reference.
 <Card title="Hub Privacy & Upload Options" icon="lock" href="/train/hub">
 Private-by-default pushes and the `hf_token` precedence ladder.
 </Card>
-<Card title="Reward Functions & GRPO" icon="scale-balanced" href="/train/methods/rewards">
+<Card title="GRPO & Reward Functions" icon="bullseye" href="/train/methods/grpo">
 Score completions with Python and turn on vLLM fast rollouts.
 </Card>
 </CardGroup>

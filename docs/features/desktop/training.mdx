@@ -47,7 +47,7 @@ Click **Train** in the sidebar. The app remembers your last-picked view, so it r
 </Step>
 
 <Step title="Pick a model and dataset">
-Defaults are `unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit` on `yahma/alpaca-cleaned`. Leave them as-is for your first run.
+In desktop builds with PraisonAI #7222, defaults are `unsloth/Qwen3.5-4B` on `yahma/alpaca-cleaned`. Leave them as-is for your first run.
 </Step>
 
 <Step title="Click Start training">
@@ -73,7 +73,15 @@ sequenceDiagram
     participant Trainer as 🤖 praisonai-train
 
     You->>App: fill form + Start
-    App->>Engine: POST /train/start {config}
+    App->>Engine: POST /train/preflight {config}
+    Engine-->>App: {problems, warnings}
+    alt no problems
+        App->>Engine: POST /train/start {config}
+    else problems shown
+        App-->>You: problems + warnings, Start stays enabled
+        You->>App: Start again (same config)
+        App->>Engine: POST /train/start {config}
+    end
     Engine->>Trainer: spawn (own process group)
     Trainer-->>Engine: stdout (tqdm + loss dicts)
     Engine-->>App: SSE start / state / log / progress / metric
@@ -143,6 +151,60 @@ The fingerprint is recorded at spawn while the child is certainly still ours; re
 
 ---
 
+## Preflight — before the run starts
+
+Before each **Start**, the Train tab asks the engine to check your dataset path, trainer environment, and output-volume free disk space, so a typo, missing package, or full disk shows up in seconds instead of after a model download.
+
+```mermaid
+graph LR
+    F[📝 Form] --> P[🔍 POST /train/preflight]
+    P --> R{Problems?}
+    R -->|No| S[🚀 POST /train/start]
+    R -->|Yes| B[⛔ Show problems<br/>Start stays enabled]
+    B -->|Start again, same config| S
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class F input
+    class P process
+    class R q
+    class B bad
+    class S ok
+```
+
+| Check | Problem (blocks the first Start) | Warning only |
+|---|---|---|
+| Local dataset path | An absolute path with no file; a relative path that looks local (`./`, `../`, `.\`, `..\`, or an existing file name) | — |
+| Trainer package | `praisonai-train` is not installed in the engine's Python (all platforms) | — |
+| CUDA driver (Linux / Windows) | A confirmed torch / driver mismatch reported by `praisonai-train` | — |
+| Output disk | — | `Low disk: X.X GiB free for <output_dir>. Free up space or choose an output folder with at least 10 GiB free.` (checks nearest existing folder under `<PRAISONAI_DESKTOP_HOME>/runs/` against the 10 GiB minimum) |
+| Remote trainer | — | `Dataset and GPU checks run on the remote training machine.` (nothing local, including disk, is checked) |
+| `PRAISONAI_TRAIN_CMD` set | — | `GPU checks skipped: the trainer runs in another environment.` |
+
+Hugging Face ids like `org/dataset` are never probed on disk. On macOS only the package and disk space are checked — there is no NVIDIA probe, so MLX users never see a CUDA line.
+
+| Message | Reason | What to do |
+|---|---|---|
+| `dataset file not found: <path>` | Absolute path, no file there | Fix the path or create the file |
+| `Use the full path to the local dataset: <path>` | A relative path or bare local file name | Replace it with the absolute path |
+| `Install praisonai-train in the Desktop engine's Python environment.` | The engine's Python cannot import `praisonai_train` | Install `praisonai-train` there, or set `PRAISONAI_TRAIN_CMD` |
+| `Low disk: X.X GiB free for <output_dir>.` | Output volume has less than 10 GiB free | Free space or choose an `output_dir` on a larger volume (non-blocking warning; the trainer re-checks 10 GiB at launch) |
+| *(a CUDA driver line from `praisonai-train`)* | The trainer's own torch / driver check found a mismatch | Follow the line — update the driver or install matching torch wheels |
+
+<Tip>
+The error line ends with **Fix the above, or press Start again to run anyway.** A second Start with the exact same config skips the check and keeps only the warnings; changing any field runs the check again.
+</Tip>
+
+<Note>
+Preflight only reports — it never changes your environment, and the low-disk warning is non-blocking (Start stays enabled because the trainer re-checks 10 GiB at launch). An engine without the route (older build) is skipped silently and Start behaves as before.
+</Note>
+
+---
+
 ## Choosing a method
 
 `method` picks the trainer. `sft` works with the default dataset; the rest need differently-shaped data, named in the per-method hint under the dropdown.
@@ -152,15 +214,16 @@ graph TB
     Q{What are you training?} -->|Instruction / chat| SFT[sft — default dataset]
     Q -->|Raw-text corpus| CPT[cpt — text column]
     Q -->|Preference pairs| PREF[dpo / orpo / kto / cpo]
-    Q -->|Reward model| RW[reward — chosen / rejected]
-    Q -->|RL with reward funcs| GRPO[grpo — CLI only]
+    Q -->|A scorer from pairs| RW[reward — scores answers]
+    Q -->|RL with reward funcs| GRPO[grpo / rloo — CLI only]
+    Q -->|Learn from a bigger model| DISTILL[distill — Teacher model field]
 
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef opt fill:#10B981,stroke:#7C90A0,color:#fff
     classDef warn fill:#8B0000,stroke:#7C90A0,color:#fff
 
     class Q question
-    class SFT,CPT,PREF,RW opt
+    class SFT,CPT,PREF,RW,DISTILL opt
     class GRPO warn
 ```
 
@@ -168,17 +231,21 @@ graph TB
 |---|---|---|
 | `sft` | Trains on completions. Works with the default dataset. | [Train → method](/train/tasks/llm#training-method) |
 | `cpt` | Raw-text corpus; needs a `text` column. Embeddings get their own rate. | [Continued Pretraining](/train/methods/cpt) |
-| `dpo` | Needs `prompt`, `chosen`, `rejected` columns. | [Preference Tuning](/train/methods/preference) |
-| `orpo` | Needs `prompt`, `chosen`, `rejected`; no reference model. | [Preference Tuning](/train/methods/preference) |
-| `kto` | Needs `prompt`, `completion`, `label` columns. | [Preference Tuning](/train/methods/preference) |
-| `cpo` | Needs `prompt`, `chosen`, `rejected`; no reference model. | [Preference Tuning](/train/methods/preference) |
-| `reward` | Needs `chosen`, `rejected`. Trains a reward model, not a chat model. | [Train (CLI)](/train/overview) |
-| `grpo` | Needs reward functions the form cannot supply — use the CLI. | [Train (CLI)](/train/overview) |
+| `dpo` | Needs `prompt`, `chosen`, `rejected` columns. | [DPO](/train/methods/dpo) |
+| `orpo` | Needs `prompt`, `chosen`, `rejected`; no reference model. | [ORPO](/train/methods/orpo) |
+| `kto` | Needs `prompt`, `completion`, `label` columns. | [KTO](/train/methods/kto) |
+| `cpo` | Needs `prompt`, `chosen`, `rejected`; no reference model. | [CPO](/train/methods/cpo) |
+| `reward` | Needs `chosen` and `rejected` columns. Trains a scorer: no chat, no GGUF or Ollama export. | [Reward Model](/train/methods/reward) |
+| `grpo` | Needs reward functions the form cannot supply — use the CLI. | [GRPO](/train/methods/grpo) |
+| `rloo` | Needs reward functions, which this form cannot supply — use the CLI. | [RLOO](/train/methods/rloo) |
+| `distill` | Needs a prompt column and a teacher model; the student learns from the teacher. | [Distill](/train/methods/distill) |
 
 <Warning>
-`grpo` is rejected before any download with a `400` — it needs `reward_funcs` this form does not collect. Run it from the command line instead.
+`grpo` and `rloo` are rejected before any download with a `400` — both need `reward_funcs` this form does not collect. Run them from the command line instead.
 
-`reward` is still listed in the dropdown, but the trainer refuses it at start: a reward model needs a sequence-classification model, which is not supported yet. Use `dpo` or `orpo` on the same `chosen` / `rejected` pairs.
+`distill` **is** supported by the form: pick it and fill the **Teacher model** field. Leaving the field empty also returns a `400`, but the error points at the field rather than the CLI.
+
+`reward` trains a scorer that gives each answer one number. It cannot chat, and GGUF / Ollama export are refused — see [Reward Model](/train/methods/reward).
 </Warning>
 
 ---
@@ -190,11 +257,12 @@ The form posts a `config` object to `/train/start`. Basic fields are always visi
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `model_name` | `str` | `unsloth/Qwen3.5-4B` | Required. Any Hugging Face id — `praisonai-train models` lists what unsloth can load. |
-| `method` | `enum` | `sft` | `sft`, `cpt`, `dpo`, `orpo`, `kto`, `grpo`, `reward`, `cpo`. |
+| `method` | `enum` | `sft` | `sft`, `cpt`, `dpo`, `orpo`, `kto`, `grpo`, `rloo`, `cpo`, `distill`, `reward`. |
+| `teacher_model` | `str` | — | **Only for `distill`.** Shown only when `distill` is selected; sent only when the method is `distill` and the field is filled. A teacher id or path that shares the student's tokenizer (e.g. `unsloth/Qwen3-1.7B` for a Qwen3-0.6B student). |
 | `dataset` | `list` | `[{name: "yahma/alpaca-cleaned", split_type: "train"}]` | Required. Sent as a list even when you pick one name. |
 | `split_type` | `str` | `train` | Folded into `dataset[0].split_type` before posting. |
 | `num_train_epochs` | `float` | `1` | |
-| `max_steps` | `int` | `0` | **Omitted from the payload when `0`** — 0 means "no cap". |
+| `max_steps` | `int` | `60` | **Omitted from the payload when `0`** — 0 means "no cap". |
 | `learning_rate` | `float` | `2e-4` | |
 
 <AccordionGroup>
@@ -206,14 +274,25 @@ The form posts a `config` object to `/train/start`. Basic fields are always visi
 | `max_seq_length` | `int` | `2048` | |
 | `per_device_train_batch_size` | `int` | `2` | |
 | `gradient_accumulation_steps` | `int` | `2` | |
-| `load_in_4bit` | `bool` | `true` | |
+| `load_in_4bit` | `bool \| enum` | `true` | `true` (NF4), `nvfp4` (4-bit, Blackwell GPUs), `mxfp4` (4-bit, replaces NF4), or `false` (full precision). `nvfp4` / `mxfp4` are posted as strings so unsloth picks the 4-bit format by name. |
+| `load_in_fp8` | `bool \| enum` | omitted | `true` (FP8 weights) or `block` (block-FP8 weights). Either value forces `load_in_4bit: false`; **No** omits the key. |
+| `float8_training` | `bool \| enum` | omitted | **Low-precision LoRA base.** `true` loads an FP8 base (GPU compute 8.9+); `int8_lora` loads an INT8 base. Either value forces `load_in_4bit: false`; **Off** omits the key. |
+| `offload_layers` | `enum` | omitted | **Offload layers to RAM.** `auto` spills layers to CPU RAM when the model does not fit on the GPU. Independent of the precision selects; **Off** omits the key. |
 | `dtype` | `enum` | Auto | `bfloat16` or `float16`. **Auto omits the key** so unsloth chooses. |
-| `optim` | `enum` | `adamw_8bit` | `adamw_8bit`, `adamw_torch`, `paged_adamw_8bit`, `adafactor`. |
-| `output_dir` | `str` | `outputs` | Where the trainer writes the model. |
+| `optim` | `enum` | `adamw_8bit` | `adamw_8bit`, `adamw_torch`, `paged_adamw_8bit`, `adafactor`, `muon`, `muon_8bit` (8-bit momentum), `adamw_4bit_unsloth`. The last three are unsloth placeholders the trainer swaps for its own implementations at run time. |
+| `output_dir` | `str` | `outputs` | Where the trainer writes the model. Relative paths resolve under `<PRAISONAI_DESKTOP_HOME>/runs/<run_id>/`. Preflight warns when that volume has less than 10 GiB free. |
+
+<Note>
+The trainer accepts one precision only, and the form enforces it: picking any `load_in_fp8` or `float8_training` value posts `load_in_4bit: false`. When writing YAML by hand, set just one of `load_in_4bit` / `load_in_8bit` / `load_in_16bit` / `load_in_fp8` / `float8_training` — combining them fails with `ValueError`.
+</Note>
+
+<Note>
+The NVFP4 / MXFP4 / Block FP8 / Low-precision LoRA base / Offload layers selects and the `muon` / `muon_8bit` / `adamw_4bit_unsloth` optimisers arrived in PraisonAI [#7262](https://github.com/MervinPraison/PraisonAI/pull/7262). They take effect once the trainer includes [#7258](https://github.com/MervinPraison/PraisonAI/pull/7258) / [#7259](https://github.com/MervinPraison/PraisonAI/pull/7259) / [#7261](https://github.com/MervinPraison/PraisonAI/pull/7261); older trainers only warn about the unknown keys.
+</Note>
 </Accordion>
 
-<Accordion title="Fixed by the engine">
-Before writing `config.yaml`, the engine pins these so a desktop run stays local:
+<Accordion title="Fixed by the form">
+Before posting the run, the form pins these so a desktop run stays local:
 
 ```yaml
 train: true
@@ -229,11 +308,33 @@ From PraisonAI [#4879](https://github.com/MervinPraison/PraisonAI/pull/4879) the
 </Accordion>
 </AccordionGroup>
 
+### Choosing a precision
+
+Pick one precision; the form turns 4-bit off for you when another option replaces it.
+
+```mermaid
+graph TB
+    Q{Fits the GPU at<br/>full precision?} -->|Yes| FP[load_in_4bit: false]
+    Q -->|No| G{Which GPU?}
+    G -->|Blackwell| NV[load_in_4bit: nvfp4]
+    G -->|Compute 8.9+| F8{FP8 what?}
+    G -->|Older / consumer| NF[load_in_4bit: true<br/>NF4 default]
+    F8 -->|Weights| W[load_in_fp8: true or block]
+    F8 -->|LoRA base| T[float8_training: true or int8_lora]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef opt fill:#10B981,stroke:#7C90A0,color:#fff
+    class Q,G,F8 q
+    class FP,NV,NF,W,T opt
+```
+
+Still out of memory? Set **Offload layers to RAM** to **Auto** alongside any of these — it is independent of the precision choice.
+
 ### Environment variables
 
 | Variable | Purpose |
 |---|---|
-| `PRAISONAI_TRAIN_CMD` | Overrides the trainer launcher. Default when unset: `<python> -m praisonai_train llm`. `--config <path>` is always appended, so the override picks the interpreter, not the contract. Use it to point at a separate CUDA-matched environment. |
+| `PRAISONAI_TRAIN_CMD` | Overrides the trainer launcher. Default when unset: `<python> -m praisonai_train llm`. `--config <path>` is always appended, so the override picks the interpreter, not the contract. Use it to point at a separate CUDA-matched environment. Also skips the preflight's GPU check — the engine does not judge another interpreter's torch — and shows a one-line warning instead. |
 | `PRAISONAI_DESKTOP_HOME` | Runs live under `<home>/runs/<run_id>/{config.yaml, train.log}`. See [Data & Privacy](/features/desktop/data). |
 
 <Tip>
@@ -255,12 +356,24 @@ Launch the app after exporting it, and the engine spawns the trainer from that v
 Open **Train**, keep the defaults, click **Start training**. Watch the loss drop on the live chart; the model is saved to `outputs/` when the run finishes.
 </Tab>
 
+<Tab title="Local dataset">
+Enter the **full path** to the `.jsonl` file (e.g. `/Users/you/data/train.jsonl`). A relative `./train.jsonl` is flagged before Start so the trainer never has to guess.
+</Tab>
+
 <Tab title="Interrupted run">
 Close the lid mid-training. Hours later, reopen the app — the Train tab reattaches, the loss chart repopulates from history, and the run finishes.
 </Tab>
 
 <Tab title="Stop a run">
 Click **Stop**. The run and all its dataloader workers die together; the status pill turns `cancelled` and the log tail is preserved.
+</Tab>
+
+<Tab title="Tight on VRAM">
+Pick **NVFP4** (Blackwell) or **MXFP4** in **Load in 4-bit**, or keep 4-bit at **Yes** and set **Offload layers to RAM** to **Auto**.
+</Tab>
+
+<Tab title="Low on disk">
+Pick an `output_dir` on a volume with at least 10 GiB free, or free space on the current one. The preflight warning shows how much is free, so a run does not stall mid-save.
 </Tab>
 
 <Tab title="Separate CUDA env">
@@ -282,6 +395,7 @@ Every route lives on the local engine (`127.0.0.1`, no auth — the app's existi
 
 | Method | Path | Purpose | Status codes |
 |---|---|---|---|
+| `POST` | `/train/preflight` | Check dataset paths, the trainer environment, and output-volume disk space. Body `{config}`. Starts nothing. | `200` `{ok, problems, warnings}`; `400` `config` is not an object |
 | `POST` | `/train/start` | Start a run. Body `{config, run_id?}`. | `200` summary; `400` missing `model_name`/`dataset` or bad `run_id`; `409` a run is live |
 | `POST` | `/train/stop` | Stop the live run. | `200` stopped; `404` nothing running |
 | `POST` | `/train/stop/<run_id>` | Stop a specific run. | `409` if `run_id` is not the live run |
@@ -297,6 +411,7 @@ Every route lives on the local engine (`127.0.0.1`, no auth — the app's existi
 
 | State | Meaning |
 |-------|---------|
+| `pending` | Recorded, trainer not started yet |
 | `running` | The trainer is live |
 | `stopping` | `SIGTERM` sent; teardown in progress |
 | `done` | Exited cleanly (exit 0) |
@@ -312,12 +427,16 @@ Every route lives on the local engine (`127.0.0.1`, no auth — the app's existi
 `max_steps` is omitted when `0` ("no cap"). Set a small value like `10` for a fast smoke test, then raise or remove it once the pipeline is green.
 </Accordion>
 
+<Accordion title="Fix the preflight, or press Start again">
+Problems appear inline and leave Start enabled. Fix them and submit again, or press Start a second time with the same config to run anyway — editing any field re-runs the check.
+</Accordion>
+
 <Accordion title="One GPU runs one job">
 The engine refuses a second run rather than queueing. Stop the live run (or let it finish) before starting another — a `409` names the blocking run id.
 </Accordion>
 
 <Accordion title="Read the method hint before switching">
-Preference methods (`dpo`, `orpo`, `kto`, `cpo`) and `reward` need differently-shaped datasets. The hint under the dropdown names the required columns; the [CLI pages](/train/methods/preference) have the full shape.
+Preference methods (`dpo`, `orpo`, `kto`, `cpo`), reward-function methods (`grpo`, `rloo`), `reward`, and `distill` each need differently-shaped datasets or extra inputs. The hint under the dropdown names them; the [method pages](/train/methods/overview) have the full shape.
 </Accordion>
 
 <Accordion title="Use a separate CUDA env for the trainer">
@@ -339,7 +458,7 @@ Where runs live and what `PRAISONAI_DESKTOP_HOME` controls
 <Card title="Train (CLI)" icon="terminal" href="/train/overview">
 The `praisonai-train llm` command this tab wraps
 </Card>
-<Card title="Preference Tuning" icon="scale-balanced" href="/train/methods/preference">
-DPO, ORPO, and KTO dataset shapes and options
+<Card title="Training Methods" icon="signpost" href="/train/methods/overview">
+One page per method, with data shapes and options
 </Card>
 </CardGroup>
