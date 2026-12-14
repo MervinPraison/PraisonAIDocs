@@ -1,0 +1,221 @@
+---
+title: "Idle-Only Scheduled Turns"
+sidebarTitle: "Idle-Only Gate"
+description: "Skip a scheduled tick when the target gateway session is still busy"
+icon: "pause"
+---
+
+Scheduled jobs that target a live gateway session wait for the user to be idle before firing, so a chatty digest never interrupts a conversation in progress.
+
+```mermaid
+graph LR
+    Tick[⏰ Scheduled tick] --> Check{💬 Session active?}
+    Check -->|yes| Skip[⏭️ Skipped<br/>session_active]
+    Check -->|no| Agent[🤖 Agent run]
+    Agent --> Deliver[✅ Channel delivery]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef skip fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class Tick input
+    class Check check
+    class Skip skip
+    class Agent agent
+    class Deliver ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="YAML (simplest)">
+Add `idle_only: true` and the session to watch under `deliver.session_id` in `gateway.yaml`:
+
+```yaml
+schedules:
+  morning-brief:
+    agent: personal
+    every: 15m
+    idle_only: true
+    session_target: main
+    deliver:
+      channel: telegram
+      channel_id: ${OWNER_CHAT_ID}
+      session_id: live
+    prompt: "Anything new on my calendar?"
+```
+
+```bash
+praisonai gateway start --config gateway.yaml
+```
+</Step>
+
+<Step title="CLI">
+```bash
+praisonai gateway schedule add morning-brief \
+  --agent personal --every 15m \
+  --channel telegram --channel-id 12345 \
+  --session-id live --session-target main \
+  --idle-only --idle-threshold 120 \
+  --prompt "Anything new on my calendar?"
+```
+
+The CLI validates the entry before writing `gateway.yaml` — `--idle-only` without `--session-id` prints an error and nothing is saved.
+</Step>
+
+<Step title="Python">
+```python
+from praisonaiagents import Agent
+from praisonaiagents.scheduler import ScheduleJob, Schedule, DeliveryTarget
+
+agent = Agent(name="PersonalAssistant", instructions="Brief me kindly.")
+
+job = ScheduleJob(
+    name="morning-brief",
+    schedule=Schedule(kind="every", every_seconds=900),
+    message="Anything new on my calendar?",
+    session_target="main",
+    delivery=DeliveryTarget(
+        channel="telegram",
+        channel_id="12345",
+        session_id="live",
+    ),
+    idle_only=True,
+    idle_threshold_seconds=120,
+)
+```
+
+The gateway supplies the live session activity. Outside the gateway, a job with no activity source runs as usual.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Gateway
+    participant Scheduler
+    participant Agent
+
+    User->>Gateway: Chatting in session "live"
+    Scheduler->>Gateway: Is "live" busy? Seconds since last message?
+    alt Turn in flight or recent message
+        Gateway-->>Scheduler: Active
+        Scheduler->>Scheduler: Record skipped (session_active)
+    else Idle for threshold
+        Gateway-->>Scheduler: Idle
+        Scheduler->>Agent: Run scheduled prompt
+        Agent-->>Gateway: Reply
+        Gateway-->>User: Delivered to channel
+    end
+```
+
+| Check | What counts |
+|-------|-------------|
+| Turn in flight | A running, admitted or queued turn for the session |
+| Activity gap | Seconds since the session's last conversation message (or session creation if none) |
+| Default threshold | `60` seconds when `idle_threshold_seconds` is not set |
+| Heartbeats | `ping` / `pong` and metadata updates do **not** count as activity |
+| On skip | Slot recorded as `skipped` with reason `session_active` |
+
+---
+
+## Configuration Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `idle_only` | `bool` | `False` | Run the tick only when the target session is idle. Otherwise record it as skipped. |
+| `idle_threshold_seconds` | `float` (≥ 0, finite) | `None` → 60s | Minimum seconds since the last session activity. Requires `idle_only`. |
+| `deliver.session_id` / `DeliveryTarget.session_id` | `str` | `None` | Gateway session whose activity controls the gate. Required when `idle_only` is set. |
+| `session_target` | `"main"` \| `"isolated"` | `"isolated"` | `"main"` joins the user's running session; `"isolated"` runs a fresh context. |
+
+| CLI flag | Writes | Notes |
+|----------|--------|-------|
+| `--session-id <id>` | `deliver.session_id` | Requires `--channel`. |
+| `--session-target <main\|isolated>` | `session_target` | |
+| `--idle-only` | `idle_only: true` | Requires `--session-id`. |
+| `--idle-threshold <seconds>` | `idle_threshold_seconds` | Requires `--idle-only`. |
+
+Invalid values (a negative or non-finite threshold, or a boolean) raise a `ValueError`.
+
+---
+
+## When the Gate Fires vs Runs
+
+| State | Action |
+|-------|--------|
+| Turn in flight | Skip |
+| Last message < threshold ago | Skip |
+| Last message ≥ threshold ago | Run |
+| No `session_id` or `idle_only=False` | Run (unchanged) |
+| No activity source (e.g. outside the gateway) | Run (unchanged) |
+| Activity probe raises, or `praisonaiagents` too old | Run (fail-open, warning logged) |
+
+---
+
+## What Gets Recorded on a Skip
+
+- `status="skipped"`, `error="session_active"`.
+- The slot counts toward `max_runs` — a one-shot job retires after one skipped slot.
+- No agent is resolved, no model is called, no tokens are spent, nothing is delivered.
+- The skip appears in job history like any other skipped run.
+
+---
+
+## Interaction with Pre-Run Gate & Backend Action
+
+The idle check runs **before** the [pre-run gate](/features/scheduler-pre-run-gate) and before the [backend action](/features/scheduler-backend-action). It is **re-checked after** any pre-run condition finishes, so a user turn that starts while the condition is evaluating still causes a skip.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Idle-only vs shared-session wakes">
+[Shared-session wakes](/features/scheduler-shared-session-wakes) drop silent `NO_REPLY` wakes **after** the model runs. Idle-only skips the wake **before** the model runs when the session is busy. They compose: use both for a monitor that never clutters the transcript and never interrupts a live turn.
+</Accordion>
+
+<Accordion title="Choosing a threshold">
+The 60s default suits chat channels like Telegram. Raise it for slower back-and-forth such as voice or long-form sessions.
+</Accordion>
+
+<Accordion title="Pair with session_target: main">
+Use `session_target: main` so the scheduled turn lands in the user's current conversation instead of opening a new one.
+</Accordion>
+
+<Accordion title="Leave monitoring probes ungated">
+Keep `idle_only` off for health checks and alerts that must fire regardless of what the user is doing.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Limitations
+
+- Activity is observed **near dispatch**, not atomically — a user message arriving in the same instant can still overlap.
+- Only known WebSocket gateway sessions are observed. Native channel activity and cross-gateway coordination are out of scope.
+- If the session cannot be identified, the job runs as before (fail-open).
+- Model-free [command action](/features/scheduler-command-action) jobs are not gated.
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Gateway Schedules" icon="calendar-clock" href="/features/gateway-schedules">
+  Declarative schedules in `gateway.yaml` and the `schedule` CLI.
+</Card>
+<Card title="Scheduler Pre-Run Gate" icon="filter" href="/features/scheduler-pre-run-gate">
+  Skip model turns when a cheap check says there's nothing to do.
+</Card>
+<Card title="Shared-Session Wakes" icon="shield-check" href="/features/scheduler-shared-session-wakes">
+  Keep silent wakes out of the chat transcript.
+</Card>
+<Card title="Scheduler Delivery" icon="paper-plane" href="/features/scheduler-delivery">
+  Where scheduled results are delivered.
+</Card>
+</CardGroup>
