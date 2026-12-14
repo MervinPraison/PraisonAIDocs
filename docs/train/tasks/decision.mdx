@@ -1,0 +1,176 @@
+---
+title: "Decision Model Training"
+sidebarTitle: "Task: Decision"
+description: "Train an Unsloth decision model that reads a text and answers named choice, yes/no and score questions with calibrated confidence"
+icon: "scale-balanced"
+---
+
+<Note>
+From praisonai-train 0.2.17.
+</Note>
+
+`task: decision` trains a model that does not write text. It reads an input (the *state*), scores the options you give it, and returns the best option with a probability for each. Use it for routing, triage and yes/no checks where you want a confidence you can threshold. It uses Unsloth's `FastDecisionModel` and `DecisionTrainer`, which run on CUDA GPUs and on Apple Silicon (MLX).
+
+```mermaid
+graph LR
+    subgraph "task: decision"
+        D[📋 state + questions + gold] --> K[✅ Check every gold answer]
+        K --> B[📏 Score base model]
+        B --> T[⚙️ Train]
+        T --> C[🎯 Calibrate on held-out rows]
+        C --> O[✅ lora_decision_model + eval.json]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class D input
+    class K,B,T,C process
+    class O output
+```
+
+## Quick Start
+
+<Tabs>
+<Tab title="CLI">
+
+```yaml
+task: decision
+model_name: unsloth/Qwen3.5-0.8B
+dataset:
+  - name: tickets.jsonl
+num_train_epochs: 2
+```
+
+</Tab>
+<Tab title="Python">
+
+```python
+from praisonai_train.train.decision.trainer import DecisionTaskTrainer
+
+trainer = DecisionTaskTrainer("config.yaml")
+report = trainer.train()
+print(report["tuned"]["accuracy"], report["tuned"]["ece"])
+```
+
+</Tab>
+</Tabs>
+
+One row of `tickets.jsonl` (`questions` and `gold` may also be JSON strings):
+
+```json
+{"state": "Charged twice for invoice 4411. Please refund today.",
+ "questions": {
+   "team": {"type": "choice", "instructions": "Which team?",
+            "criteria": {"billing": "payments, refunds", "technical": "bugs, errors"}},
+   "refund": {"type": "noul", "instructions": "Asks for a refund?"},
+   "urgency": {"type": "score", "instructions": "How urgent?",
+               "criteria": ["not urgent", "soon", "today"]}},
+ "gold": {"team": "billing", "refund": true, "urgency": 2}}
+```
+
+| Question type | `criteria` | Gold answer |
+|---|---|---|
+| `choice` | a dict (option to meaning) or list | the option name |
+| `noul` | none | `true` or `false` |
+| `score` | an ordered list of levels | the level number, from 0 |
+
+If every row asks the same questions, put them once under `questions:` in the config and leave the column out; rows then hold only `state` and `gold`.
+
+Run it:
+
+```bash
+praisonai-train llm -c config.yaml
+```
+
+Gold answers are checked before the model loads. A wrong one stops the run and names the row and question, for example `row 3: gold for 'team' is 'sales', not one of its criteria (billing, technical).`
+
+## Evaluation and calibration
+
+`eval_size` (default `0.1`) holds rows out. They score the base model, then the tuned model, then fit the confidence calibration (`calibrate: false` skips it). `eval.json` has `base`, `tuned` and `calibration` (accuracy, calibration error, loss). With `eval_size: 0` confidences are not calibrated.
+
+### Separate eval set
+
+Point `eval_dataset` at a held-out file instead of splitting the training rows:
+
+```yaml
+eval_dataset:
+  - name: tickets.eval.jsonl
+max_eval_samples: 200
+```
+
+When `eval_dataset` is set, `eval_size` is ignored. Its rows score the base and tuned models, and fit the calibration unless `calibrate: false`.
+
+### Save merged weights
+
+`save_method: merged` saves a full 16-bit model folder instead of the LoRA adapter:
+
+```yaml
+save_method: merged
+final_model_dir: my-decision-model
+```
+
+## Real run
+
+Checked on one NVIDIA GPU with `unsloth/Qwen3.5-0.8B` and Unsloth 2026.12.4: 60 synthetic support tickets (a team choice and an urgent yes/no), 20 steps, 12 rows held out. Accuracy went from 0.54 (base) to 1.00 (tuned), calibration error from 0.12 to 0.001. The data was easy and synthetic, so this proves the task runs end to end, not how it does on real tickets.
+
+## Options
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `model_name` | `str` | — (required) | Unsloth base model, e.g. `unsloth/Qwen3.5-0.8B` |
+| `dataset` | `str` or list | — (required) | Rows of `state`, `questions` (optional) and `gold`; JSONL or HF dataset id |
+| `questions` | dict | none | Shared questions for rows without a `questions` column |
+| `max_samples` | int | none | Cap the training rows read from `dataset` |
+| `max_seq_length` | int | `2048` | Longer states are cut at the end |
+| `load_in_4bit` | bool | `true` | `load_in_8bit` is refused by Unsloth |
+| `lora_r`, `lora_alpha` | int | `16`, `16` | LoRA size |
+| `lora_dropout` | float | `0.0` | LoRA dropout |
+| `per_device_train_batch_size` | int | `2` | Batch size per device |
+| `gradient_accumulation_steps` | int | `4` | Effective batch = batch × accumulation |
+| `num_train_epochs` | float | `2` | Ignored when `max_steps` is set |
+| `max_steps` | int | none | Wins over `num_train_epochs` |
+| `learning_rate` | float | `2e-4` | LoRA learning rate |
+| `head_learning_rate` | float | Unsloth's (1e-4) | The decision head's rate |
+| `label_smoothing`, `brier_weight`, `ordinal_weight`, `kl_weight` | float | Unsloth's | Passed to `DecisionTrainer` |
+| `permute_fields` | bool | Unsloth's | Passed to `DecisionTrainer` |
+| `warmup_steps` | int | `10` | LR warmup |
+| `weight_decay` | float | `0.01` | AdamW weight decay |
+| `lr_scheduler_type` | str | `cosine` | Any Transformers scheduler name |
+| `logging_steps` | int | `1` | Steps between log lines |
+| `eval_size` | float | `0.1` | Held-out fraction; `0` turns it off |
+| `eval_dataset` | `str` or list | none | Separate held-out rows; wins over `eval_size` |
+| `max_eval_samples` | int | none | Cap the rows read from `eval_dataset` |
+| `calibrate` | bool | `true` | Fit confidence calibration on held-out rows |
+| `seed` | int | `3407` | Reproducibility |
+| `output_dir` | str | `outputs` | Checkpoint folder |
+| `final_model_dir` | str | `lora_decision_model` | Final save folder |
+| `save_method` | str | `lora` | `lora` or `merged` (full 16-bit model) |
+| `training_kwargs` | dict | none | Extra `TrainingArguments`; overrides the keys above |
+| `model_kwargs` | dict | none | Extra `FastDecisionModel.from_pretrained` arguments |
+| `hf_model_name` / `push_to_hub` | str, bool | none | Push to the Hugging Face Hub, as for the LLM trainer |
+
+`task: decisions` and `task: decision-model` work too.
+
+## Use the trained model
+
+```python
+from unsloth import FastDecisionModel
+model, tok = FastDecisionModel.from_pretrained("lora_decision_model")
+FastDecisionModel.for_inference(model)
+answers = FastDecisionModel.predict(model, tok, "Where is my invoice?", {"team": {...}})
+```
+
+`answer` is the option, `True`/`False`, or the level; `probabilities` covers every option.
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Classification" icon="tags" href="/train/tasks/classification">
+  A fixed label set with a new class head.
+</Card>
+<Card title="Tasks overview" icon="list" href="/train/tasks/overview">
+  Every task and how it is picked.
+</Card>
+</CardGroup>

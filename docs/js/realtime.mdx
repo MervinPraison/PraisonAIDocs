@@ -41,12 +41,12 @@ import { RealtimeAgent } from 'praisonai';
 
 const agent = new RealtimeAgent({
   name: 'VoiceAssistant',
-  llm: 'gpt-4o-realtime-preview',
+  // llm defaults to 'gpt-realtime-2.1' (OpenAI Realtime GA)
   apiKey: process.env.OPENAI_API_KEY,
 });
 
-agent.onAudio((chunk) => playAudio(chunk));   // Uint8Array of decoded audio
-agent.onMessage((text) => console.log(text)); // text deltas
+agent.onAudio((chunk) => playAudio(chunk));   // GA response.output_audio.delta
+agent.onMessage((text) => console.log(text)); // GA response.output_text.delta
 
 await agent.connect();          // Real WebSocket — throws on auth/network failure
 await agent.sendText('Hello!'); // Real API frames — throws if not connected
@@ -73,6 +73,10 @@ agent.commitAudio();                // ask the server to process the buffer
 
 </Steps>
 
+<Note>
+The default model is `gpt-realtime-2.1` on OpenAI's GA Realtime protocol. Passing any `llm` id containing `preview` (e.g. `gpt-4o-realtime-preview`) falls back to the legacy beta protocol.
+</Note>
+
 <Warning>
 **What happens on connect failure.** `connect()` resolves only after the WebSocket handshake actually completes. A bad API key, an unreachable host, a close during the handshake, or a timeout all **reject** — the agent never reports a fake "connected" state. Wrap `connect()` in `try/catch` and expect an honest error.
 </Warning>
@@ -91,16 +95,35 @@ sequenceDiagram
     participant API as OpenAI Realtime
 
     User->>Agent: connect()
-    Agent->>WS: open handshake (Authorization, OpenAI-Beta)
-    WS->>API: wss://api.openai.com/v1/realtime?model=...
+    Agent->>WS: open handshake (Authorization; OpenAI-Beta only for preview models)
+    WS->>API: wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1
     API-->>WS: open
     WS-->>Agent: resolve connect()
-    Agent->>API: session.update (voice, formats, VAD)
+    Agent->>API: session.update (GA: audio.input/output + voice; beta: flat fields)
 
     User->>Agent: sendText("Hello") / sendAudio(buffer)
     Agent->>API: conversation.item.create + response.create
-    API-->>Agent: response.text.delta / response.audio.delta
+    API-->>Agent: response.output_text.delta / response.output_audio.delta<br/>(beta models: response.text.delta / response.audio.delta)
     Agent-->>User: onMessage(text) / onAudio(chunk)
+```
+
+The protocol is picked from the model id:
+
+```mermaid
+graph LR
+    subgraph "GA vs Beta (chosen by model id)"
+        Pick{llm contains<br/>'preview'?}
+        Pick -->|No, default<br/>gpt-realtime-2.1| GA[GA protocol<br/>nested audio payload<br/>response.output_*.delta]
+        Pick -->|Yes<br/>gpt-4o-realtime-preview| Beta[Beta protocol<br/>OpenAI-Beta header<br/>response.*.delta]
+    end
+
+    classDef pick fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ga fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef beta fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Pick pick
+    class GA ga
+    class Beta beta
 ```
 
 | Behaviour | What actually happens |
@@ -122,8 +145,8 @@ import { RealtimeAgent } from 'praisonai';
 const agent = new RealtimeAgent({ apiKey: process.env.OPENAI_API_KEY });
 
 // Typed event handlers
-agent.on('response.audio.delta', (event) => playAudio(event.data));
-agent.on('response.text.delta', (event) => process.stdout.write(event.data.delta));
+agent.on('response.output_audio.delta', (event) => playAudio(event.data));
+agent.on('response.output_text.delta', (event) => process.stdout.write(event.data.delta));
 
 // Receive everything, including unknown server types (passed through verbatim)
 agent.on('*', (event) => console.log(event.type));
@@ -136,7 +159,9 @@ agent.onError((err) => console.error(err));
 await agent.connect();
 ```
 
-Known event types include `session.created`, `session.updated`, `response.text.delta`, `response.audio.delta`, `response.done`, and `error`. Any other type the server sends is emitted untouched.
+`onMessage` / `onAudio` recognise both the GA names (`response.output_text.delta`, `response.output_audio.delta`) and the legacy beta names (`response.text.delta`, `response.audio.delta`).
+
+Known event types include `session.created`, `session.updated`, `response.output_text.delta`, `response.output_text.done`, `response.output_audio.delta`, `response.output_audio.done`, the beta `response.text.delta` / `response.text.done` / `response.audio.delta` / `response.audio.done`, `response.done`, and `error`. Any other type the server sends is emitted untouched.
 
 ---
 
@@ -154,14 +179,14 @@ Pass `realtime` as a config object to tune voice and audio.
 | `vadThreshold` | `number` | `0.5` | VAD sensitivity |
 | `timeout` | `number` | `300` | Session timeout (seconds) |
 
-Agent-level options: `llm` (default `gpt-4o-realtime-preview`), `apiKey` (falls back to `OPENAI_API_KEY`), `url` (endpoint override), `headers`, `webSocket` (inject a constructor), and `connectTimeoutMs` (default `30000`).
+Agent-level options: `llm` (default `gpt-realtime-2.1`, or `OPENAI_REALTIME_MODEL` when set), `apiKey` (falls back to `OPENAI_API_KEY`), `url` (endpoint override), `headers`, `webSocket` (inject a constructor), and `connectTimeoutMs` (default `30000`).
 
 ```typescript
 import { RealtimeAgent } from 'praisonai';
 
 const agent = new RealtimeAgent({
   name: 'VoiceAssistant',
-  llm: 'gpt-4o-realtime-preview',
+  llm: 'gpt-realtime-2.1',
   apiKey: process.env.OPENAI_API_KEY,
   connectTimeoutMs: 10000,
   realtime: {
@@ -171,6 +196,10 @@ const agent = new RealtimeAgent({
   },
 });
 ```
+
+<Note>
+When `llm` contains `preview` (case-insensitive) — e.g. `gpt-4o-realtime-preview` — `RealtimeAgent` keeps sending the legacy `OpenAI-Beta: realtime=v1` header (and `openai-beta.realtime-v1` browser subprotocol) and the flat `session.update` payload. Any other model id uses the GA wire protocol, where formats map to `pcm16` → `{ type: 'audio/pcm', rate: 24000 }`, `g711_ulaw` → `{ type: 'audio/pcmu' }`, `g711_alaw` → `{ type: 'audio/pcma' }`.
+</Note>
 
 <Card title="RealtimeAgent API Reference" icon="code" href="/sdk/reference/typescript/classes/RealtimeAgent">
   Full class documentation
@@ -184,15 +213,33 @@ The WebSocket implementation is resolved at call time: an injected `{ webSocket 
 
 | Runtime | How it connects |
 |---------|-----------------|
-| Node ≥ 22 | Global `WebSocket` with `{ headers }` for `Authorization` and `OpenAI-Beta` |
+| Node ≥ 22 | Global `WebSocket` with `{ headers }` for `Authorization` (plus `OpenAI-Beta: realtime=v1` only when `llm` contains `preview`) |
 | Older Node | Install `ws` (`npm install ws`) — the fallback path picks it up |
-| Browser | No handshake headers; falls back to OpenAI's documented subprotocol credentials |
+| Browser | No handshake headers; subprotocol credentials — the `openai-beta.realtime-v1` subprotocol is only added for `preview` models |
 
 <Warning>
 The browser subprotocol path puts the API key in the page. Use an ephemeral key there. It is verified at wire level only.
 </Warning>
 
 If no implementation is available, `connect()` throws with the three ways to fix it (upgrade Node, install `ws`, or inject a constructor) — it never pretends to connect.
+
+---
+
+## Migration from beta Realtime
+
+Existing code keeps working; check these three cases.
+
+<AccordionGroup>
+  <Accordion title="I relied on the default model">
+    No action needed. The default moved from `gpt-4o-realtime-preview` to `gpt-realtime-2.1` and now uses the GA protocol.
+  </Accordion>
+  <Accordion title="I pinned llm: 'gpt-4o-realtime-preview'">
+    Still works — the beta path is preserved for any `preview` model. Switch to `'gpt-realtime-2.1'` or drop `llm` to use GA.
+  </Accordion>
+  <Accordion title="I listen for response.text.delta / response.audio.delta">
+    Keeps working on beta models. On GA models the server emits `response.output_text.delta` / `response.output_audio.delta`, which `onMessage` / `onAudio` already recognise. If you subscribe with `agent.on(...)` directly, register handlers for the GA names too.
+  </Accordion>
+</AccordionGroup>
 
 ---
 
