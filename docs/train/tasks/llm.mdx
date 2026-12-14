@@ -108,7 +108,8 @@ Flags override the same keys in `config.yaml` (`-c`).
 | `--lora-r` / `--lora-alpha` | `int` | LoRA rank and alpha. |
 | `--output-dir` | `str` | Output folder. |
 | `--chat-template` | `str` | Override the model's chat template. |
-| `--dry-run` | `bool` | Print the resolved config and exit. |
+| `--dry-run` | `bool` | Print the resolved config and exit. Unknown local `task:` values exit `1` with the same `Unknown task` message as a live run; remote runs defer task validation to the remote host. |
+| `--preview-tokens` | `bool` | Print one decoded training sample with its masked spans marked (`preview_tokens: true`). SFT only. From 0.2.16. See [Check what the loss sees](#check-what-the-loss-sees). |
 | `--verbose` / `-v` | `bool` | Verbose output. |
 | `--remote-host`, `--remote-python`, `--remote-workdir`, `--remote-gpus` | | Train on a remote GPU host over SSH — see [Remote in one step](/train/inline-remote). |
 
@@ -149,6 +150,7 @@ Before any model download or GPU load the trainer fails fast with one `ERROR:` l
 | Check | When | Message |
 |---|---|---|
 | Dependency versions | always, before heavy imports | `Training dependencies are missing or too old.` + `Missing: <names>` / `<name> <ver> is older than the required <floor>` + one `pip install -U ...` line |
+| `gguf` package | `gguf_file` is set, and `gguf` is missing or older than 0.10.0; checked just before the model loads | `Loading gguf_file requires gguf.` + `Missing: gguf` / `gguf <ver> is older than the required 0.10.0` + one `pip install -U "gguf>=0.10.0"` line |
 | Required keys | `model_name`, `max_seq_length` or `dataset` missing | `Config is missing required keys: [...]` + a minimal example |
 | Publish target | `huggingface_save` / `huggingface_save_gguf` without `hf_model_name`; `ollama_save` without `ollama_model` | `hf_model_name is required when ...` / `ollama_model is required when ollama_save is enabled.` |
 | GPU (only when `train: true`) | no CUDA GPU and no MLX backend | `No GPU detected: fine-tuning needs an NVIDIA GPU or an Apple Silicon Mac (MLX).` plus a hint (on a Mac: install the `[mlx]` extra; elsewhere: check the driver) |
@@ -159,7 +161,7 @@ Before any model download or GPU load the trainer fails fast with one `ERROR:` l
 | Disk | under 10 GB free on `output_dir` (or `.`) | `Low disk: only X.X GB free on the training disk (need ~10 GB minimum). ...` |
 | Quantization | `huggingface_save_gguf` or `ollama_save` with an unknown `quantization_method` | `quantization_method 'q4km' is not valid. Choose one of: ...` |
 
-Either an env token (`HF_TOKEN`) **or** a cached `hf auth login` satisfies the credentials check. `train: false` skips the GPU check and the training, so publish-only runs work on a CPU laptop.
+Either an env token (`HF_TOKEN`) **or** a cached `hf auth login` satisfies the credentials check. `train: false` skips the GPU check and the training, so publish-only runs work on a CPU laptop. Non-GGUF training is unaffected — `gguf` is checked only when `gguf_file` is set.
 
 The kernel check ships in praisonai-train 0.2.14. It runs for CUDA training when PyTorch reports the device capability and build architectures. From praisonai-train 0.2.15, it skips ROCm PyTorch builds (arch list of `gfx*` entries only, no `sm_*` / `compute_*`), so a ROCm torch on an AMD GPU is not refused.
 
@@ -285,7 +287,7 @@ training_arguments:
 
 Other errors (a missing config, bad credentials) print a plain `ERROR:` line without this guidance.
 
-A `no kernel image is available for execution on the device` error is a PyTorch build / GPU mismatch, not a memory problem — see [PyTorch has no kernels for this GPU](#pytorch-has-no-kernels-for-this-gpu).
+A `no kernel image is available for execution on the device` error is a PyTorch build / GPU mismatch, not a memory problem — see [PyTorch has no kernels for this GPU](#pytorch-has-no-kernels-for-this-gpu). If `nvidia-smi` shows the GPU but PyTorch cannot use it, see [PyTorch built for a newer CUDA than your driver](#pytorch-built-for-a-newer-cuda-than-your-driver).
 
 ## PyTorch has no kernels for this GPU
 
@@ -307,6 +309,84 @@ If the CLI launches training inside `praison_env`, install the matching build in
 | B200 | 10.0 | `cu128` |
 | B300 | 10.3 | `cu128` or `cu130` |
 | GB10 / DGX Spark | 12.1 | A compatible Arm64 build with GB10 support |
+
+## PyTorch built for a newer CUDA than your driver
+
+New in 0.2.16; wheel-index recommendations added in 0.2.17.
+
+```bash
+# One-command fix — picks the right wheel for your GPU + driver automatically
+setup-conda-env
+```
+
+```bash
+# Or, if the error message named a wheel index (e.g. cu126):
+pip install torch torchvision \
+    --index-url https://download.pytorch.org/whl/cu126 --force-reinstall
+```
+
+**Don't trip this at upgrade time.** `pip install -U "praisonai-train[llm]"` is the usual way to hit this: pip can replace a working `+cu124` build with a `+cu130` build. Pin the installed torch versions as pip constraints before upgrading — see [Upgrading on a CUDA 12.x driver](/train/install#upgrading-on-a-cuda-12x-driver).
+
+`pip install "praisonai-train[llm]"` takes the newest PyTorch on PyPI, which can be built for a newer CUDA major version than your NVIDIA driver runs (for example `torch 2.14.1+cu130` on a driver reporting `CUDA Version: 12.6`). `nvidia-smi` shows the GPU, but `torch.cuda.is_available()` is `False`, so unsloth refuses to import and `llm`, `infer` and `export` stop with `Unsloth cannot find any torch accelerator?`.
+
+From 0.2.16, `praisonai-train` names the cause instead (0.2.15 and earlier stop with the message above). From 0.2.17, it also reads your GPU's compute capability and names a wheel index that fits both the GPU and the driver:
+
+```mermaid
+flowchart LR
+    A[unsloth import fails] --> B{CUDA torch<br/>sees no GPU?}
+    B -->|yes| C[Read CUDA Version<br/>from nvidia-smi]
+    C --> D{torch CUDA major<br/>newer than driver?}
+    D -->|yes| G[Read compute_cap<br/>from nvidia-smi]
+    G --> H{Driver + GPU match<br/>a wheel index?}
+    H -->|yes| E[Error names cu&lt;NNN&gt; index<br/>+ setup-conda-env]
+    H -->|no| I[Generic driver-update error]
+    B -->|no| F[Original unsloth error]
+    D -->|no| F
+
+    classDef start fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+    class A start
+    class B,D,H decision
+    class C,G process
+    class E,F,I output
+```
+
+When the GPU and driver match a known wheel index:
+
+```text
+This PyTorch (2.14.1+cu130) is built for CUDA 13.0, but the NVIDIA driver reports CUDA 12.6, so torch.cuda.is_available() is False. Use compatible PyTorch wheels from https://download.pytorch.org/whl/cu126 in this training environment, or run setup-conda-env to resolve the training stack. Updating the driver for CUDA 13 can also resolve the mismatch.
+```
+
+When they don't (unknown GPU, a host mixing Blackwell and older GPUs, or a Blackwell GPU on a driver older than CUDA 12.8):
+
+```text
+This PyTorch (2.14.1+cu130) is built for CUDA 13.0, but the NVIDIA driver reports CUDA 12.6, so torch.cuda.is_available() is False. Update the driver for CUDA 13, or select a PyTorch wheel that supports both the GPU architecture and installed driver. See https://pytorch.org/get-started/previous-versions/.
+```
+
+The wheel index comes from the first row your GPU and driver both meet. Blackwell GPUs (compute capability 10.0 or higher) only match the Blackwell rows; older GPUs only match the others. `setup-conda-env` uses the same table.
+
+| GPU | Minimum driver CUDA | Wheel index |
+|---|---|---|
+| Blackwell (compute cap ≥ 10.0) | 13.0 | `cu130` |
+| Blackwell (compute cap ≥ 10.0) | 12.8 | `cu128` |
+| Older GPUs | 12.6 | `cu126` |
+| Older GPUs | 12.4 | `cu124` |
+
+No match (for example a driver reporting CUDA 12.2, or a Blackwell GPU on CUDA 12.6) means no listed wheel fits — update the driver. On a Blackwell GPU with a driver older than CUDA 12.8, `setup-conda-env` warns and installs CPU wheels instead of `cu126` / `cu124`, which can't run on Blackwell.
+
+Fix it, easiest first:
+
+- **Run `setup-conda-env`.** It reads your GPU and driver and installs the matching PyTorch wheel (it ships with `praisonai-train`).
+- **Install the wheel the error names.** Copy the URL into `pip install torch torchvision --index-url <url> --force-reinstall`, as in the second command above. On 0.2.16, pick the index from the table yourself — Blackwell GPUs need `cu128` or later (see [PyTorch has no kernels for this GPU](#pytorch-has-no-kernels-for-this-gpu)).
+- **Update the NVIDIA driver** to one whose `nvidia-smi` reports the same CUDA major as your PyTorch build (`CUDA Version: 13.x` for a `cu130` wheel).
+
+Only the major version matters: a `cu128` wheel on a driver reporting CUDA 12.6 is fine ([NVIDIA minor-version compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)).
+
+<Note>
+The check runs only after unsloth fails to import, and only for a CUDA build of PyTorch that sees no GPU. A CPU or ROCm build, a working GPU, a missing `nvidia-smi`, or a failing `nvidia-smi` all keep the original unsloth error.
+</Note>
 
 ## Config reference
 
@@ -478,11 +558,15 @@ Config `hf_token` is sent to unsloth as `token` when loading the model. The publ
 
 ### Chat template
 
-Leave `chat_template` unset and the trainer uses the model's own template. The values `own`, `model`, `native`, `default` and `auto` (any case) also mean "keep the model's own". A model with no built-in template and no `chat_template` fails at model prep:
+Leave `chat_template` unset and the trainer uses the model's own template. The values `own`, `model`, `native`, `default` and `auto` (any case) also mean "keep the model's own". A model with no built-in template and no `chat_template` fails at model prep, unless `method: cpt`:
 
 ```text
 Tokenizer for model '<name>' has no chat template and none was provided via config 'chat_template'. Set 'chat_template' (e.g. 'gemma', 'qwen-2.5', 'llama-3.1') so conversations format correctly.
 ```
+
+<Note>
+`method: cpt` reads raw text and never renders a chat, so it skips this check: leave `chat_template` unset on a pure base model such as `Qwen/Qwen3-0.6B-Base`. Every other method still needs a usable template. **Unreleased (on main)**; 0.2.15 checks every method. See [CPT](/train/methods/cpt#works-on-pure-base-models).
+</Note>
 
 Templates that write an empty `<think></think>` block before a finished answer (Qwen3, SDAR / JetLM) are handled automatically: the trainer probes the template and appends the missing prefix at generation time. This is wired into `task: text-diffusion`.
 
@@ -527,6 +611,24 @@ NOTE: the dataset is plain text (no assistant turns), so the loss covers the who
 
 An explicit `true` is not overridden by this check.
 
+#### Check what the loss sees
+
+From 0.2.16: add `--preview-tokens` (or `preview_tokens: true` in the config) to an `sft` run. Once the trainer has prepared the data, and before training starts, the main process prints the first sample's first 256 tokens. Masked tokens (label `-100`, left out of the loss) are wrapped in `[[-100: ...]]`:
+
+```bash
+praisonai-train llm -c config.yaml --preview-tokens
+```
+
+```text
+Token preview (first sample; [[-100: ...]] is masked):
+[[-100: <|im_start|>user
+What is 2 + 2?<|im_end|>
+<|im_start|>assistant
+]]4<|im_end|>
+```
+
+If every label in the sample is `-100`, it prints `WARNING: every label in the first sample is -100. Check assistant_only_loss and the chat template or response markers.` If the trainer has no prepared labels, it prints `Token preview unavailable: ...` and training continues. It is off by default and only for `method: sft`; `--dry-run` does not print it.
+
 `train_on_responses_only` is accepted as an alias. SFT only — ignored for preference methods. Two routes, picked automatically:
 
 1. **TRL `assistant_only_loss`** — when the chat template has `{% generation %}` markers.
@@ -549,7 +651,10 @@ The loader comes from the model's own `config.json`, not a name list, so new arc
 | Causal LM, incl. causal MoE | Qwen3, Qwen3-30B-A3B, Llama 3.x, gpt-oss, phi-4, Mistral | `FastLanguageModel` |
 
 <Warning>
-**MoE models and 4-bit.** 4-bit is the default (`load_in_4bit: true`). Unsloth 2026.12.5's own capability check (`unsloth.model_capabilities.four_bit_load`) treats 4-bit as safe for a Mixture-of-Experts model only when the checkpoint is already bitsandbytes-quantized or the model is one Unsloth loads in 4-bit itself (the Inkling 2 types). For any other MoE model it reports: "its experts would reach transformers' grouped kernels packed to uint8". For an MoE model such as Qwen3-30B-A3B, set `load_in_16bit: true` or start from a pre-quantized `-bnb-4bit` checkpoint.
+**MoE models and 4-bit.** Unsloth 2026.12.5's own capability check (`unsloth.model_capabilities.four_bit_load`) treats 4-bit as safe for a Mixture-of-Experts model only when the checkpoint is already bitsandbytes-quantized or the model is one Unsloth loads in 4-bit itself (the Inkling 2 types). For other MoE models it reports: "its experts would reach transformers' grouped kernels packed to uint8".
+
+- **0.2.15 and earlier:** 4-bit is the default for every model. For an MoE model such as Qwen3-30B-A3B, set `load_in_16bit: true` or start from a pre-quantized `-bnb-4bit` checkpoint.
+- **From 0.2.16:** an MoE model trains as 16-bit LoRA when 4-bit was only the default, and prints `NOTE: mixture-of-experts model: training 16-bit LoRA instead of the 4-bit default. Set load_in_4bit: true to force 4-bit.` An explicit `load_in_4bit: true` (top level or in `model_kwargs`) is kept, with a WARNING. A model counts as MoE when its `config.json` (or its `text_config`) sets `num_experts`, `num_local_experts` or `n_routed_experts`, or its `model_type` contains `moe`.
 </Warning>
 
 ```bash
@@ -568,14 +673,24 @@ praisonai-train models qwen -n 0  # every Qwen variant (-n 0 = no limit)
 | `model_kwargs` | — | Forwarded to `from_pretrained`. Wins over top-level keys. |
 | `peft_kwargs` | — | Forwarded to `get_peft_model`. |
 
-**Qwen4 reasoning effort** (unreleased: on `main`, not in 0.2.15; 0.2.15 passes the value through unchecked). For Qwen4 models, `reasoning_effort` (top-level or inside `chat_template_kwargs`) is checked when the config loads, before training starts:
+**Qwen4 reasoning effort** (from 0.2.16; 0.2.15 and earlier pass the value through unchecked). For Qwen4 models, `reasoning_effort` (top-level or inside `chat_template_kwargs`) is checked when the config loads, before training starts:
 
 - Allowed values: `xhigh`, `high`, `low`, `off` (case sensitive). `medium` is **not** a Qwen4 effort.
 - Unset means `high`, with past thinking kept.
 - `enable_thinking: false` needs `reasoning_effort: off` (or no effort at all).
 - `enable_thinking: true` with `reasoning_effort: off` is refused.
 
-Anything else raises `ValueError`. Other families, including gpt-oss, keep their own template-level checks.
+Anything else raises `ValueError`.
+
+**Inkling 2 reasoning effort** (from 0.2.16). For Inkling 2 Mini and Small (a `model_name` containing `inkling2` or `inkling-2`), `reasoning_effort` is checked against what the model's chat template accepts:
+
+- Allowed values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from `0.0` to `0.99`.
+- Unset means the template's default, `0.9` (high).
+- `off` is a Qwen4 value and is refused for Inkling 2.
+
+Anything else stops before training with `Unsupported reasoning_effort ... for Inkling 2. Allowed: none, minimal, low, medium, high, xhigh, max, or a number from 0.0 to 0.99. Unset means 0.9 (high).` For [assistant-only loss](#assistant-only-loss), the Inkling 2 turn markers `<|message_user|>` and `<|message_model|>` are known, so `auto` masks the prompt.
+
+Other families, including gpt-oss, keep their own template-level checks.
 
 Any top-level key that the live `from_pretrained` / `get_peft_model` signature accepts also reaches unsloth. `model_name` inside `model_kwargs`, or a `finetune_*` selector inside `peft_kwargs`, raises `ValueError: Set <key> at the top level of the config`.
 
@@ -604,7 +719,7 @@ load_in_4bit: nvfp4
 Format names are case-insensitive (`NVFP4` and `nvfp4` are the same) and reach unsloth's `from_pretrained` as written, whether set at the top level or inside `model_kwargs`. Several precision keys at once is refused: `ValueError: Set only one of load_in_4bit / load_in_8bit, not several.` `dtype` (`float16` / `bfloat16`) sets the torch dtype; unset leaves it to unsloth. `infer` and `export` reload with the precision the model was trained under.
 
 <Warning>
-In praisonai-train 0.2.15 and earlier, a format name like `load_in_4bit: nvfp4` was silently read as `false` and the 4-bit default stayed on, so the run trained on NF4. Format names need a release after 0.2.15 (they are in the unreleased changelog).
+In praisonai-train 0.2.15 and earlier, a format name like `load_in_4bit: nvfp4` was silently read as `false` and the 4-bit default stayed on, so the run trained on NF4. Format names need praisonai-train 0.2.16 or later.
 </Warning>
 
 #### Choosing a LoRA base format
@@ -632,7 +747,16 @@ graph TB
     class NV,MX,I8,FB format
 ```
 
-`float8_training` reaches unsloth's `from_pretrained` as written (not coerced to `true`/`false`), so a recipe name selects that recipe. It also works inside `model_kwargs`. unsloth refuses it together with 4-bit, so the 4-bit default turns off automatically; an explicit `load_in_4bit: true` still wins and unsloth then raises.
+`float8_training` reaches unsloth's `from_pretrained` as written (not coerced to `true`/`false`), so a recipe name selects that recipe.
+
+Which recipe fits a LoRA run (tested on DGX Spark, GB10, unsloth 2026.12.5, praisonai-train 0.2.16, Qwen3-0.6B, 5 steps):
+
+| `float8_training` | With LoRA | Notes |
+|---|---|---|
+| `fp8_lora` | ✅ trains | FP8 frozen base. Use this for LoRA. |
+| `int8_lora` | ✅ trains | INT8 frozen base. |
+| `true` / `tensorwise` | Depends on the GPU | Unsloth turns it on only where it measured it faster than bf16 LoRA. On GB10 / sm120 it stops with `not enabled by name there. Pass float8_training = 'fp8_lora'`. |
+| `int8` | ❌ refused | A full fine-tuning recipe. Set `full_finetuning: true` and `load_in_4bit: false` (trained on GB10), or use `int8_lora` for LoRA. | It also works inside `model_kwargs`. unsloth refuses it together with 4-bit, so the 4-bit default turns off automatically; an explicit `load_in_4bit: true` still wins and unsloth then raises.
 
 #### Low-precision bases and offload
 
@@ -665,6 +789,22 @@ bf16: false
 ```
 
 Models Unsloth forces to float32 (Gemma 3, gpt-oss) switch to float32 training by themselves, and print `Unsloth: Switching to float32 training since model cannot work with float16`.
+
+### Unsloth environment flags
+
+From 0.2.16, Unsloth reads some settings from `UNSLOTH_*` environment variables when it is imported. Set them in the config with `env:`:
+
+```yaml
+env:
+  UNSLOTH_COMPILE_DISABLE: 1
+```
+
+- Names must match `UNSLOTH_[A-Z0-9_]+`: only upper-case ASCII letters, digits and underscores after `UNSLOTH_`. Any other name, including non-ASCII ones such as `UNSLOTH_É`, stops the run: `env: 'HF_TOKEN' refused; only UNSLOTH_* names (upper case) are allowed, e.g. UNSLOTH_COMPILE_DISABLE.`
+- Values can be strings, numbers or `true` / `false` (`true` becomes `1`, `false` becomes `0`).
+- Values must not contain NUL (`\0`). A NUL byte stops the run: `env: UNSLOTH_FLAG must not contain NUL.`
+- They are set before unsloth is imported: in the local run, in every `num_gpus` / `fsdp2` rank, and on the remote host with `--remote-host`. For a remote run, `env:` is checked on your machine before the host is contacted, so a bad name or value fails with `Invalid training config <path>: ...` without any SSH.
+
+`vllm_standby: true` is a shortcut for `UNSLOTH_VLLM_STANDBY=1`, Unsloth's vLLM standby mode for `fast_inference` rollouts. It conflicts with `env: {UNSLOTH_VLLM_STANDBY: 0}`, and that combination stops the run. See [vLLM fast rollouts](/train/model-access#vllm-fast-rollouts-grpo).
 
 ### Advanced LoRA
 
@@ -705,6 +845,36 @@ The final folder (`final_model_dir`) also holds `README.md`, the model card for 
 
 List what a run saved with `praisonai-train checkpoints -d outputs`. Full reference: [Checkpointing](/train/checkpoints). Score the result against its base model: [Eval](/train/eval).
 
+## Continue from your own fine-tuned model
+
+To train an adapter you saved before for another round (more data, a new method, or more steps), set `model_name` to its folder. This is not crash recovery: `resume_from_checkpoint` restores a run that stopped part-way (same data, same optimizer state), while this starts a **new run** whose starting weights are your adapter.
+
+```yaml
+model_name: out/sft/final        # the final_model_dir of the earlier run
+lora_r: 8                        # the same LoRA settings as that run
+lora_alpha: 8
+dataset:
+  - name: data/more.jsonl
+output_dir: out/sft2
+final_model_dir: out/sft2/final  # a new folder, so the first adapter is kept
+```
+
+| | Crash resume | Continue from your model |
+|---|---|---|
+| Key | `resume_from_checkpoint` | `model_name: <adapter folder>` |
+| Starts from | A `checkpoint-N` of the same run | The final adapter of an earlier run |
+| Optimizer, scheduler, step count | Restored | Fresh |
+| Data, method | The same run | Anything: new data, or another method such as DPO after SFT |
+
+What happens, checked on a GPU with Qwen3-0.6B:
+
+- Unsloth loads the base model the adapter names, plus the adapter, and logs `Already have LoRA adapters! We shall skip this step`. The same adapter keeps training; it is not reset, and no second adapter is added.
+- The saved `adapter_config.json` still names the real base model (for example `unsloth/Qwen3-0.6B`), not a local path.
+- **Same LoRA settings** (`lora_r`, `lora_alpha`, `use_rslora`, target modules, `modules_to_save`): works as it is.
+- **Different LoRA settings:** from 0.2.16 the run uses the adapter's own settings and prints `NOTE: model_name is an earlier run's LoRA adapter: training continues that adapter with its own settings (... from the config are ignored).` On 0.2.15 and earlier the run stops after loading with `TypeError: Unsloth: Your model already has LoRA adapters. Your new parameters are different.`
+
+For chains of several runs (SFT → DPO → GRPO, CPT → SFT), see [Training pipelines](/train/methods/pipeline).
+
 ## Multi-GPU
 
 Add `num_gpus: 2` to the config (or `fsdp2: true` to shard a model too big for one GPU) and run `praisonai-train llm -c config.yaml` — the CLI launches one process per GPU under torchrun. With `num_gpus`, each rank loads the model on its own GPU and only rank 0 writes the adapter and publishes.
@@ -713,7 +883,7 @@ Add `num_gpus: 2` to the config (or `fsdp2: true` to shard a model too big for o
 num_gpus: 2
 ```
 
-Set `ddp_find_unused_parameters: false` for a small speedup on dense-text models (the default `true` is for multimodal / MoE). Details: [Multi-GPU](/train/multigpu). To train on another box over SSH: [Remote GPU training](/train/remote) or [Remote in one step](/train/inline-remote).
+`ddp_find_unused_parameters` is picked from the model: `false` on dense text models, `true` on multimodal / MoE. Details: [Multi-GPU](/train/multigpu). To train on another box over SSH: [Remote GPU training](/train/remote) or [Remote in one step](/train/inline-remote).
 
 ## Publish and serve
 
@@ -726,8 +896,8 @@ Publishing is opt-in — set the flag **and** the target.
 | Hugging Face (GGUF) | `huggingface_save_gguf: true` + `hf_model_name` + `quantization_method` |
 | Hugging Face (LoRA adapter as GGUF) | `gguf_lora: true` + `huggingface_save_gguf: true` + `hf_model_name` — see [Export the adapter as a GGUF LoRA](/train/export#export-the-adapter-as-a-gguf-lora) |
 | Ollama | `ollama_save: true` + `ollama_model` (`ollama_push: false` keeps it local; `ollama_push` defaults to `true` in code) |
-| Local merged copy, no Hub | `merged_save_dir: "./merged-model"` (`save_method` default `merged_16bit`). From 0.2.14, disk and RAM are checked first — see [Merged exports](/train/export#merged-exports-no-gguf) |
-| Push despite personal info | `allow_personal_info: true` (or `--allow-personal-info`). Overrides the [privacy guard](/train/hub#privacy-guard); logged. Next release (on main) |
+| Local merged copy, no Hub | `merged_save_dir: "./merged-model"` (`save_method` default `merged_16bit`). From 0.2.14, disk and RAM are checked first — see [Merged exports](/train/export#merged-exports-no-gguf). Compressed `save_method` values (`fp8`, `mxfp4`, `nvfp4`, `mxfp8`) also need `llmcompressor` to import before training — see [Compressed save methods](/train/model-access#compressed-save-methods-need-llmcompressor) |
+| Push despite personal info | `allow_personal_info: true` (or `--allow-personal-info`). Overrides the [privacy guard](/train/hub#privacy-guard); logged. From 0.2.16 |
 
 Hub keys (`hf_private`, `save_method`, `commit_message`, `tags`, `push_to_hub`, `hub_model_id`, `hub_strategy`, `allow_personal_info`) are on [Save to Hugging Face](/train/hub). `push_to_hub: true` needs `allow_personal_info: true` (or `--allow-personal-info`): see [Checkpoint pushes](/train/hub#checkpoint-pushes-with-push_to_hub). Step-by-step guides: [Save to Ollama](/train/ollama) and [Save to Hugging Face](/train/hub).
 
