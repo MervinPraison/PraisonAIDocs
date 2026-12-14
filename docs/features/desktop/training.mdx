@@ -73,7 +73,15 @@ sequenceDiagram
     participant Trainer as 🤖 praisonai-train
 
     You->>App: fill form + Start
-    App->>Engine: POST /train/start {config}
+    App->>Engine: POST /train/preflight {config}
+    Engine-->>App: {problems, warnings}
+    alt no problems
+        App->>Engine: POST /train/start {config}
+    else problems shown
+        App-->>You: problems + warnings, Start stays enabled
+        You->>App: Start again (same config)
+        App->>Engine: POST /train/start {config}
+    end
     Engine->>Trainer: spawn (own process group)
     Trainer-->>Engine: stdout (tqdm + loss dicts)
     Engine-->>App: SSE start / state / log / progress / metric
@@ -143,40 +151,56 @@ The fingerprint is recorded at spawn while the child is certainly still ours; re
 
 ---
 
-## Preflight checks
+## Preflight — before the run starts
 
-Before Start, the app posts the config to `/train/preflight`. The engine returns `problems` the UI blocks on and `warnings` it only shows.
+Before each **Start**, the Train tab asks the engine to check your dataset path, trainer environment, and output-volume free disk space, so a typo, missing package, or full disk shows up in seconds instead of after a model download.
 
 ```mermaid
 graph LR
-    Config[📋 config] --> PF[🧪 /train/preflight]
-    PF --> DS[📄 Dataset paths]
-    PF --> GPU[🎛️ Trainer environment]
-    PF --> DISK[💾 Output disk ≥ 10 GiB]
-    DS --> R[🧾 problems / warnings]
-    GPU --> R
-    DISK --> R
+    F[📝 Form] --> P[🔍 POST /train/preflight]
+    P --> R{Problems?}
+    R -->|No| S[🚀 POST /train/start]
+    R -->|Yes| B[⛔ Show problems<br/>Start stays enabled]
+    B -->|Start again, same config| S
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
-    class Config input
-    class PF,DS,GPU,DISK process
-    class R result
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class F input
+    class P process
+    class R q
+    class B bad
+    class S ok
 ```
 
-| Check | What it looks at | Shows up as |
+| Check | Problem (blocks the first Start) | Warning only |
 |---|---|---|
-| Dataset paths | Every local source in `dataset` must be an absolute path to an existing file. Hugging Face ids pass through. | `problems[]` when a local file is missing or a relative path was given |
-| Trainer environment | Skipped when `PRAISONAI_TRAIN_CMD` is set. Otherwise a child process imports `praisonai_train` and, on non-macOS hosts, confirms the torch build matches the CUDA driver. | `problems[]` on a missing install or confirmed CUDA mismatch; `warnings[]` when skipped |
-| Output disk | Resolves `output_dir` (default `outputs`) under `<PRAISONAI_DESKTOP_HOME>/runs/`, walks up to the nearest existing folder, and compares its free space to **10 GiB** — the LLM trainer's own minimum. | `warnings[]`: `Low disk: X.X GiB free for <output_dir>. Free up space or choose an output folder with at least 10 GiB free.` |
+| Local dataset path | An absolute path with no file; a relative path that looks local (`./`, `../`, `.\`, `..\`, or an existing file name) | — |
+| Trainer package | `praisonai-train` is not installed in the engine's Python (all platforms) | — |
+| CUDA driver (Linux / Windows) | A confirmed torch / driver mismatch reported by `praisonai-train` | — |
+| Output disk | — | `Low disk: X.X GiB free for <output_dir>. Free up space or choose an output folder with at least 10 GiB free.` (checks nearest existing folder under `<PRAISONAI_DESKTOP_HOME>/runs/` against the 10 GiB minimum) |
+| Remote trainer | — | `Dataset and GPU checks run on the remote training machine.` (nothing local, including disk, is checked) |
+| `PRAISONAI_TRAIN_CMD` set | — | `GPU checks skipped: the trainer runs in another environment.` |
+
+Hugging Face ids like `org/dataset` are never probed on disk. On macOS only the package and disk space are checked — there is no NVIDIA probe, so MLX users never see a CUDA line.
+
+| Message | Reason | What to do |
+|---|---|---|
+| `dataset file not found: <path>` | Absolute path, no file there | Fix the path or create the file |
+| `Use the full path to the local dataset: <path>` | A relative path or bare local file name | Replace it with the absolute path |
+| `Install praisonai-train in the Desktop engine's Python environment.` | The engine's Python cannot import `praisonai_train` | Install `praisonai-train` there, or set `PRAISONAI_TRAIN_CMD` |
+| `Low disk: X.X GiB free for <output_dir>.` | Output volume has less than 10 GiB free | Free space or choose an `output_dir` on a larger volume (non-blocking warning; the trainer re-checks 10 GiB at launch) |
+| *(a CUDA driver line from `praisonai-train`)* | The trainer's own torch / driver check found a mismatch | Follow the line — update the driver or install matching torch wheels |
+
+<Tip>
+The error line ends with **Fix the above, or press Start again to run anyway.** A second Start with the exact same config skips the check and keeps only the warnings; changing any field runs the check again.
+</Tip>
 
 <Note>
-The low-disk warning is non-blocking — Start stays enabled, because the trainer re-checks 10 GiB when it launches. Free space or point `output_dir` at a bigger volume before a long run.
-</Note>
-
-<Note>
-With `remote` set, preflight returns a single warning — `Dataset and GPU checks run on the remote training machine.` — and the disk check does not run on your machine.
+Preflight only reports — it never changes your environment, and the low-disk warning is non-blocking (Start stays enabled because the trainer re-checks 10 GiB at launch). An engine without the route (older build) is skipped silently and Start behaves as before.
 </Note>
 
 ---
@@ -310,7 +334,7 @@ Still out of memory? Set **Offload layers to RAM** to **Auto** alongside any of 
 
 | Variable | Purpose |
 |---|---|
-| `PRAISONAI_TRAIN_CMD` | Overrides the trainer launcher. Default when unset: `<python> -m praisonai_train llm`. `--config <path>` is always appended, so the override picks the interpreter, not the contract. Use it to point at a separate CUDA-matched environment. |
+| `PRAISONAI_TRAIN_CMD` | Overrides the trainer launcher. Default when unset: `<python> -m praisonai_train llm`. `--config <path>` is always appended, so the override picks the interpreter, not the contract. Use it to point at a separate CUDA-matched environment. Also skips the preflight's GPU check — the engine does not judge another interpreter's torch — and shows a one-line warning instead. |
 | `PRAISONAI_DESKTOP_HOME` | Runs live under `<home>/runs/<run_id>/{config.yaml, train.log}`. See [Data & Privacy](/features/desktop/data). |
 
 <Tip>
@@ -330,6 +354,10 @@ Launch the app after exporting it, and the engine spawns the trainer from that v
 <Tabs>
 <Tab title="First fine-tune">
 Open **Train**, keep the defaults, click **Start training**. Watch the loss drop on the live chart; the model is saved to `outputs/` when the run finishes.
+</Tab>
+
+<Tab title="Local dataset">
+Enter the **full path** to the `.jsonl` file (e.g. `/Users/you/data/train.jsonl`). A relative `./train.jsonl` is flagged before Start so the trainer never has to guess.
 </Tab>
 
 <Tab title="Interrupted run">
@@ -367,7 +395,7 @@ Every route lives on the local engine (`127.0.0.1`, no auth — the app's existi
 
 | Method | Path | Purpose | Status codes |
 |---|---|---|---|
-| `POST` | `/train/preflight` | Check the config before Start: dataset paths, trainer environment, and output-volume disk. Body `{config}`. | `200` `{problems, warnings}`; `400` `config` not an object |
+| `POST` | `/train/preflight` | Check dataset paths, the trainer environment, and output-volume disk space. Body `{config}`. Starts nothing. | `200` `{ok, problems, warnings}`; `400` `config` is not an object |
 | `POST` | `/train/start` | Start a run. Body `{config, run_id?}`. | `200` summary; `400` missing `model_name`/`dataset` or bad `run_id`; `409` a run is live |
 | `POST` | `/train/stop` | Stop the live run. | `200` stopped; `404` nothing running |
 | `POST` | `/train/stop/<run_id>` | Stop a specific run. | `409` if `run_id` is not the live run |
@@ -397,6 +425,10 @@ Every route lives on the local engine (`127.0.0.1`, no auth — the app's existi
 <AccordionGroup>
 <Accordion title="Keep max_steps small for a first run">
 `max_steps` is omitted when `0` ("no cap"). Set a small value like `10` for a fast smoke test, then raise or remove it once the pipeline is green.
+</Accordion>
+
+<Accordion title="Fix the preflight, or press Start again">
+Problems appear inline and leave Start enabled. Fix them and submit again, or press Start a second time with the same config to run anyway — editing any field re-runs the check.
 </Accordion>
 
 <Accordion title="One GPU runs one job">
