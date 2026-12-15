@@ -1,0 +1,341 @@
+---
+title: "Release Brief Cookbook"
+sidebarTitle: "Release Brief"
+description: "One folder, one agent, one checked deliverable — offline first, real model later."
+icon: "clipboard-check"
+---
+
+A single agent writes a release brief from this folder's records, and a deterministic checker confirms the brief before the example reports success.
+
+```mermaid
+graph LR
+    A[📂 Project folder<br/>sources + skill] --> B[🤖 Release Writer<br/>scoped reader]
+    B --> C[📝 JSON brief]
+    C --> D{🔍 Checker}
+    D -->|matches sources| E[✅ CHECK PASSED<br/>exit 0]
+    D -->|disagrees| F[❌ CHECK FAILED<br/>exit 1]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class A input
+    class B,C agent
+    class D tool
+    class E ok
+    class F warn
+```
+
+The cookbook lives in the PraisonAI repository at [`examples/cookbooks/release_brief/`](https://github.com/MervinPraison/PraisonAI/tree/main/examples/cookbooks/release_brief).
+
+```python
+from pathlib import Path
+from praisonaiagents import Agent
+from praisonaiagents.config import RulesConfig, SkillsConfig
+from tools import _make_source_reader  # the cookbook's tools.py
+
+project = Path(".").resolve()  # run from examples/cookbooks/release_brief/
+
+agent = Agent(
+    name="Release Writer",
+    instructions="You write short, factual release briefs from project records only.",
+    model="openai/gpt-4o-mini",
+    tools=[_make_source_reader(project)],
+    rules=RulesConfig(workspace_path=str(project)),
+    skills=SkillsConfig(dirs=[str(project / "skills")], auto_discover=False),
+)
+agent.start("Write a release brief. Use the release-brief skill and read the current project sources.")
+```
+
+| File | Purpose |
+|------|---------|
+| `sources/inventory.json` | Two synthetic products |
+| `sources/strategy.json` | Owner, focus product, playbook, release date, revision |
+| `skills/release-brief/SKILL.md` | The brief template the agent follows |
+| `agents.yaml` | The same agent, defined in YAML |
+| `tools.py` | Read-only `read_project_source` tool |
+| `release_brief.py` | Offline/live runner and deterministic checker |
+
+---
+
+## Quick Start
+
+<Steps>
+<Step title="Run it offline (no API key)">
+From a PraisonAI checkout:
+
+```bash
+pip install praisonai
+python examples/cookbooks/release_brief/release_brief.py
+```
+
+The command prints the JSON brief followed by `CHECK PASSED`, and exits `0`. A scripted model stands in for the LLM, so nothing reaches the network.
+</Step>
+
+<Step title="Change a source and rerun">
+Edit `owner` and `revision` in `sources/strategy.json`, then run the same command. The brief shows the new owner and `source_revision`.
+
+Now delete `release_date` and run again. The brief lists it in `missing_facts`, the command prints `CHECK FAILED`, and exits `1`.
+</Step>
+
+<Step title="Run with a real model">
+```bash
+export OPENAI_API_KEY=...
+python examples/cookbooks/release_brief/release_brief.py --via yaml --live
+```
+
+The checker still gates the live model's reply — any disagreement with the sources returns exit `1`.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Runner as release_brief.py
+    participant Agent
+    participant Reader as read_project_source
+    participant Checker as check_brief
+
+    User->>Runner: python release_brief.py
+    Runner->>Agent: agent.start(request)
+    Agent->>Reader: "release-brief" (skill)
+    Reader-->>Agent: SKILL.md template
+    Agent->>Reader: "strategy.json"
+    Reader-->>Agent: owner, focus_sku, playbook, ...
+    Agent->>Reader: "inventory.json"
+    Reader-->>Agent: products
+    Agent-->>Runner: JSON brief
+    Runner->>Checker: check_brief(reply, project)
+    Checker-->>User: CHECK PASSED (0) / CHECK FAILED (1)
+```
+
+The brief has exactly these fields: `product_sku`, `product_name`, `playbook`, `owner`, `release_date`, `source_revision`, `missing_facts`.
+
+---
+
+## The Three Building Blocks
+
+### 1. Scoped reader
+
+```mermaid
+graph LR
+    A[name] --> B{In allow-list?}
+    B -->|no| C[error JSON]
+    B -->|yes| D[resolve_inside project root]
+    D --> E[source + data JSON]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    class A agent
+    class B,D tool
+    class C warn
+    class E ok
+```
+
+The model picks a **name**, never a path. Only three names are allowed, and every read is resolved with `resolve_inside`, which raises if a path escapes the project root.
+
+```python
+import json
+from pathlib import Path
+from praisonaiagents.tools.path_safety import resolve_inside
+
+def _make_source_reader(project):
+    root = Path(project).resolve()
+    files = {
+        "inventory.json": Path("sources/inventory.json"),
+        "strategy.json": Path("sources/strategy.json"),
+        "release-brief": Path("skills/release-brief/SKILL.md"),
+    }
+
+    def read_project_source(name: str) -> str:
+        """Read the project's inventory, strategy or release-brief playbook."""
+        if name not in files:
+            return json.dumps({"source": name, "error": "Unknown release-brief source"})
+        try:
+            relative = files[name]
+            directory = resolve_inside(root, str(relative.parent))
+            text = Path(resolve_inside(directory, relative.name)).read_text(encoding="utf-8")
+        except (ValueError, OSError):
+            return json.dumps({"source": name, "error": "Release-brief source is unavailable"})
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = text
+        return json.dumps({"source": name, "data": data})
+
+    return read_project_source
+```
+
+### 2. Project-anchored agent
+
+```mermaid
+graph LR
+    A[📂 Project folder] --> B[RulesConfig<br/>workspace_path]
+    A --> C[SkillsConfig<br/>dirs + auto_discover=False]
+    B --> D[🤖 Agent]
+    C --> D
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    class A,B,C input
+    class D agent
+```
+
+Your shell may be anywhere — the agent should only see this folder.
+
+| Setting | Why |
+|---------|-----|
+| `RulesConfig(workspace_path=str(project))` | Rules load from the project folder, not the host's current directory |
+| `SkillsConfig(dirs=[str(project / "skills")], auto_discover=False)` | Only the project's own skills load; default skill locations are skipped |
+
+### 3. Deterministic checker
+
+```mermaid
+graph LR
+    A[📝 Reply] --> B[parse_brief]
+    B --> C[Re-read sources]
+    C --> D{Every field matches?<br/>missing_facts correct?}
+    D -->|yes| E[✅ exit 0]
+    D -->|no| F[❌ exit 1]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    class A agent
+    class B,C,D tool
+    class E ok
+    class F warn
+```
+
+The model writes, the checker gates:
+
+- `parse_brief` pulls the JSON object out of the reply (code fences allowed).
+- The checker reads `strategy.json` and `inventory.json` **again on every run**, so a stale brief also fails.
+- Every field must equal the sources. A fact absent from the sources must be left empty **and** named in `missing_facts` — inventing a value fails the check.
+
+---
+
+## Running via the Stock CLI
+
+```bash
+cd examples/cookbooks/release_brief
+PRAISONAI_ALLOW_LOCAL_TOOLS=true PRAISONAI_DISABLE_SKILL_TOOLS=1 praisonai run agents.yaml
+```
+
+<Note>
+**Why both?** `PRAISONAI_ALLOW_LOCAL_TOOLS=true` opts in to loading the cookbook's own `tools.py`. `PRAISONAI_DISABLE_SKILL_TOOLS=1` stops the generic skill tools (`read_file`, `run_skill_script`) from being added, so the agent reads only through its scoped `read_project_source`.
+</Note>
+
+This path runs the agent but does not run the checker — use `release_brief.py --via yaml --live` when you want a checked result.
+
+---
+
+## Offline Testing with Scripted Turns
+
+The offline run scripts the whole job: three tool calls, then a reply built from the tool results. `no_model_requests()` makes any accidental real request raise.
+
+```python
+from praisonaiagents.model_harness import ScriptedModel, no_model_requests
+
+model = ScriptedModel([
+    ScriptedModel.tool_call("read_project_source", {"name": "release-brief"}),
+    ScriptedModel.tool_call("read_project_source", {"name": "strategy.json"}),
+    ScriptedModel.tool_call("read_project_source", {"name": "inventory.json"}),
+    write_brief,  # callable: reads req.tool_results and returns the JSON brief
+])
+
+agent = build_python_agent(project, model)  # same Agent(...) as above, model swapped
+with no_model_requests():
+    reply = agent.start("Write a release brief. Use the release-brief skill and read the current project sources.")
+```
+
+<Tip>
+For single-reply scripts and the suite-wide `allow_model_requests(False)` gate, see [Offline Testing](/features/offline-testing).
+</Tip>
+
+---
+
+## Which Mode Should I Use?
+
+```mermaid
+graph TD
+    A{Have an API key<br/>and want real output?} -->|no| B[Offline<br/>default]
+    A -->|yes| C[--live]
+    B --> D{Agent defined in?}
+    C --> D
+    D -->|Python| E[--via python<br/>default]
+    D -->|agents.yaml| F[--via yaml]
+
+    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class A,D cfg
+    class B,C,E,F ok
+```
+
+| Command | Model | Agent built from |
+|---------|-------|------------------|
+| `release_brief.py` | Scripted (offline) | Python |
+| `release_brief.py --via yaml` | Scripted (offline) | `agents.yaml` |
+| `release_brief.py --via yaml --live` | `openai/gpt-4o-mini` | `agents.yaml` |
+
+---
+
+## Live Ease-of-Use Test (manual, not in CI)
+
+CI only proves the pieces work together. To judge ease of use, give a new user the folder and its README with no other help, a real key and `--live`, and ask them to:
+
+1. Produce a brief and say which files it came from.
+2. Change the owner and produce a second brief.
+3. Remove a fact and explain why the check failed.
+
+Record the time per step, where they got stuck, and whether the live brief passed the checker on the first try.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Pin the project folder with both RulesConfig and SkillsConfig">
+One without the other lets the host's current directory or default skill locations leak into the agent.
+</Accordion>
+
+<Accordion title="Pair factual output with a deterministic checker">
+The model writes, the checker gates. Exit nonzero on any disagreement so scripts and CI can trust the result.
+</Accordion>
+
+<Accordion title="Expose sources through a scoped factory">
+Let the model choose from a fixed list of names, never arbitrary paths, and resolve every read with `resolve_inside`.
+</Accordion>
+
+<Accordion title="Script runs in CI, keep --live for manual passes">
+The offline run needs no key and makes no network calls, so API keys stay out of pull requests.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Project-Local Tools" icon="toolbox" href="/features/project-local-tools">
+  Load your own tools.py with PRAISONAI_ALLOW_LOCAL_TOOLS
+</Card>
+<Card title="Offline Testing" icon="flask" href="/features/offline-testing">
+  ScriptedModel and the model-request gate
+</Card>
+<Card title="Rules" icon="scroll" href="/features/rules">
+  RulesConfig(workspace_path=...)
+</Card>
+<Card title="Skills Invocation" icon="wand-magic-sparkles" href="/features/skills-invocation">
+  PRAISONAI_DISABLE_SKILL_TOOLS and skill tools
+</Card>
+</CardGroup>
