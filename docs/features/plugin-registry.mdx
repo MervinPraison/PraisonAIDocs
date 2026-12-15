@@ -1,0 +1,269 @@
+---
+title: "Plugin Registry"
+sidebarTitle: "Plugin Registry"
+description: "Build a named-plugin registry with builtins, entry-point discovery, and runtime register()"
+icon: "list"
+---
+
+`PluginRegistry` is the shared base PraisonAI uses for channels, backends, providers and plugins. Build on it when you need your own named-plugin dispatch.
+
+```mermaid
+graph LR
+    B[📦 Builtins] --> R[🗂️ PluginRegistry]
+    E[🔌 Entry Points] --> R
+    U[✍️ register&#40;&#41;] --> R
+    R --> N[🔎 resolve&#40;&quot;name&quot;&#41;]
+    N --> C[✅ Plugin Class]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef core fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef step fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class B,E,U input
+    class R core
+    class N step
+    class C result
+```
+
+<Info>
+The registry lives in **core** (`praisonaiagents`), so any package can use it without installing `praisonai-code`.
+
+```python
+from praisonaiagents.plugins.registry import PluginRegistry, create_lazy_getattr
+```
+</Info>
+
+<Tip>
+**Which API do I need?** Use [`Plugin`](/features/plugins) for drop-in agent plugins (hooks, tools, guardrails). Use `PluginRegistry` to build your own named-plugin dispatch: channels, backends, providers, and so on.
+</Tip>
+
+## Quick Start
+
+<Steps>
+<Step title="Builtins only">
+```python
+from praisonaiagents.plugins.registry import PluginRegistry
+
+
+class Hello:
+    def greet(self):
+        return "Hello!"
+
+
+class Hola:
+    def greet(self):
+        return "¡Hola!"
+
+
+class GreetersRegistry(PluginRegistry):
+    pass
+
+
+registry = GreetersRegistry(
+    entry_point_group="mypkg.greeters",
+    builtins={"hello": lambda: Hello, "hola": lambda: Hola},
+    discover_entry_points=False,  # local-only for the example
+)
+
+print(registry.create("hola").greet())  # ¡Hola!
+print(registry.list_names())            # ['hello', 'hola']
+```
+</Step>
+
+<Step title="Entry points + module-level dispatch">
+```python
+# mypkg/greeters/__init__.py
+from praisonaiagents.plugins.registry import PluginRegistry, create_lazy_getattr
+
+
+def _hello():
+    from mypkg.greeters.hello import Hello  # imported only on first use
+    return Hello
+
+
+class GreetersRegistry(PluginRegistry):
+    def __init__(self):
+        super().__init__(
+            entry_point_group="mypkg.greeters",
+            builtins={"hello": _hello},
+        )
+
+
+_registry = GreetersRegistry()
+
+__getattr__ = create_lazy_getattr(_registry)  # mypkg.greeters.Hello just works
+```
+
+A third-party package advertises a plugin in its `pyproject.toml`:
+
+```toml
+[project.entry-points."mypkg.greeters"]
+bonjour = "thirdparty.greeters:Bonjour"
+```
+
+```python
+import mypkg.greeters
+
+Hello = mypkg.greeters.Hello      # builtin, lazily imported
+Bonjour = mypkg.greeters.bonjour  # discovered via entry point
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant Module as __getattr__
+    participant Registry as PluginRegistry
+    participant Loader
+
+    Caller->>Module: mypkg.greeters.Hello
+    Module->>Registry: resolve("Hello")
+    Registry->>Registry: lower() + alias → canonical name
+    alt cached
+        Registry-->>Module: class
+    else not cached
+        Registry->>Loader: loader() (outside the lock)
+        Loader-->>Registry: class
+        Registry->>Registry: cache only if loader unchanged
+        Registry-->>Module: class
+    end
+    Module-->>Caller: Hello
+```
+
+| Step | Behaviour |
+|------|-----------|
+| Name lookup | Names and aliases are normalised with `str.lower()`; an alias resolves to its canonical name |
+| Lazy loading | Builtin and entry-point loaders run on the first `resolve()`, not at construction |
+| Locking | Loaders run **outside** the lock, so a loader may safely call back into the registry |
+| Caching | The result is cached only if the loader was not replaced or unregistered meanwhile |
+| Missing deps | An `ImportError` from a loader is raised as `ValueError` ("registered but its dependencies are not installed") |
+
+---
+
+## Constructor
+
+All arguments are keyword-only.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `entry_point_group` | `str` | *required* | Canonical entry-point group scanned for third-party plugins |
+| `builtins` | `dict[str, Callable[[], type[T]]] \| None` | `None` | Name → zero-arg loader returning the plugin class. Called lazily on first `resolve()` |
+| `discover_entry_points` | `bool` | `True` | When `False`, no entry-point scan runs — an isolated registry for tests or opt-out |
+| `legacy_entry_point_groups` | `Iterable[str]` | `()` | Deprecated spellings of `entry_point_group` that are still honoured |
+
+## Methods
+
+| Method | Returns | Purpose |
+|--------|---------|---------|
+| `register(name, cls, *, aliases=None)` | `None` | Register a class at runtime, optionally with aliases. Overrides any builtin |
+| `unregister(name)` | `bool` | Remove a plugin (and its aliases) or a single alias. `False` if not found |
+| `resolve(name)` | `type[T]` | Return the plugin class. Raises `ValueError` if unknown or its deps are missing |
+| `create(name, *args, **kwargs)` | `T` | `resolve(name)` then instantiate with the given arguments |
+| `list_names()` | `list[str]` | Sorted canonical names (no aliases) |
+| `list_all_names()` | `list[str]` | Sorted canonical names plus aliases |
+| `list_aliases()` | `dict[str, str]` | Alias → canonical name |
+| `has(name)` | `bool` | Is the name or alias registered? Never loads the plugin |
+| `is_available(name)` | `bool` | Can the plugin be resolved? Loads it to check |
+| `get_by_attr(module_name, attr_name)` | `type[T]` | `resolve()` that raises `AttributeError` instead, for `__getattr__` dispatch |
+| `default()` *(classmethod)* | `PluginRegistry[T]` | Process-wide instance for this subclass |
+
+### `create_lazy_getattr(registry)`
+
+Returns a `__getattr__` function backed by `registry.resolve()`. Assign it at the top level of a package `__init__.py` to replace hand-written `if/elif` import ladders. Unknown names raise `AttributeError` naming your module.
+
+---
+
+## Important Rules
+
+<Note>
+**Built-in shadowing.** An entry point whose name (case-insensitive) matches a builtin is ignored and the builtin is kept; a `DEBUG` log line notes it. This applies to legacy groups too. Runtime `register(...)` is the deliberate override path. Same rule as [A shipped plugin cannot replace a built-in name](/features/plugins).
+</Note>
+
+<Note>
+**Legacy entry-point groups.** Renaming your group? Pass the old name in `legacy_entry_point_groups`. Plugins found under it still load, but emit a `DeprecationWarning` pointing at the canonical group. The canonical group wins on a name clash.
+</Note>
+
+<Note>
+**Per-subclass `default()`.** `MyRegistry.default()` returns a singleton for `MyRegistry`, isolated from parent and sibling classes. It calls `MyRegistry()` with no arguments, so your subclass must define a no-argument `__init__` (as in Quick Start step 2). Prefer passing a registry instance; use `default()` only at the edges.
+</Note>
+
+<Note>
+**`create_lazy_getattr` captures the calling module's name** once, when called. Call it at module top level — not inside a helper function — or error messages will name the wrong module.
+</Note>
+
+---
+
+## Common Patterns
+
+**Builtins only**
+
+```python
+registry = GreetersRegistry(
+    entry_point_group="mypkg.greeters",
+    builtins={"hello": lambda: Hello},
+    discover_entry_points=False,
+)
+```
+
+**Builtins + entry points + runtime override**
+
+```python
+registry = GreetersRegistry(
+    entry_point_group="mypkg.greeters",
+    builtins={"hello": lambda: Hello},
+)
+registry.register("hello", MyCustomHello)  # replaces the builtin for this registry
+```
+
+**Aliases**
+
+```python
+registry.register("openai-chat", OpenAIChat, aliases=["openai"])
+
+registry.resolve("openai")   # OpenAIChat
+registry.list_aliases()      # {'openai': 'openai-chat'}
+registry.unregister("openai")  # removes only the alias
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep loaders tiny">
+A loader should do one import and return the class. Constructing the registry then stays cheap, and heavy dependencies load only when a plugin is actually used.
+</Accordion>
+
+<Accordion title="Subclass per domain">
+Create one subclass per plugin kind (e.g. `ChannelRegistry`, `BackendRegistry`). Each gets its own `default()` singleton and its own entry-point group.
+</Accordion>
+
+<Accordion title="Prefer dependency injection">
+In library code, accept a `registry=` argument instead of calling `MyRegistry.default()`. Tests can then pass an isolated registry built with `discover_entry_points=False`.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Plugins" icon="puzzle-piece" href="/features/plugins">
+End-user plugin API: hooks, tools, and drop-in plugins
+</Card>
+<Card title="Endpoint Provider Registry" icon="server" href="/features/endpoint-provider-registry">
+A registry of endpoint providers
+</Card>
+<Card title="Compute Provider Plugins" icon="microchip" href="/features/compute-provider-plugins">
+Pluggable compute backends
+</Card>
+<Card title="Gateway Channel Directory" icon="tower-broadcast" href="/features/gateway-channel-directory">
+Channel platforms discovered via `praisonai.channels`
+</Card>
+</CardGroup>
