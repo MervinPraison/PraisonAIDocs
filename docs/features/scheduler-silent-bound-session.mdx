@@ -1,0 +1,210 @@
+---
+title: "Silent Bound Scheduled Jobs"
+sidebarTitle: "Silent Bound Jobs"
+description: "Run a scheduled job inside a named conversation with no notification"
+icon: "bell-slash"
+---
+
+A scheduled job can keep a conversation open without sending anything — set `session_target: main` and `session_id: <conv>` in `gateway.yaml` and omit `deliver:`.
+
+```mermaid
+graph LR
+    Tick[⏰ Tick] --> Bound[🎯 Bound session]
+    Bound --> Agent[🤖 Agent in session]
+    Agent --> Quiet[🙊 No delivery]
+    Quiet --> History[💾 History updated]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef quiet fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class Tick config
+    class Bound process
+    class Agent agent
+    class Quiet quiet
+    class History ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="YAML (recommended)">
+Bind the job to a conversation in `gateway.yaml`. There is no `deliver:` block, so nothing is sent:
+
+```yaml
+schedules:
+  recheck:
+    agent: personal
+    every: 30m
+    prompt: Check the open decisions.
+    session_target: main
+    session_id: decisions
+```
+
+```bash
+praisonai gateway start --config gateway.yaml
+```
+
+The `personal` agent must be configured for that session, e.g. `memory=MemoryConfig(session_id="decisions")`, or accept `session_id=` in its `chat` method.
+</Step>
+
+<Step title="Python">
+`session_id` is a top-level field on `ScheduleJob` — **not** on `DeliveryTarget`:
+
+```python
+from praisonaiagents.scheduler import ScheduleJob, Schedule, FileScheduleStore
+
+job = ScheduleJob(
+    name="recheck",
+    schedule=Schedule(kind="every", every_seconds=1800),
+    message="Check the open decisions.",
+    agent_id="personal",
+    session_target="main",
+    session_id="decisions",
+    # no delivery — silent
+)
+FileScheduleStore(store_dir=".praison/schedules").add(job)
+```
+</Step>
+
+<Step title="CLI">
+`praisonai gateway schedule add --session-id` still requires `--channel`, so the CLI cannot create a *silent* bound job yet. Use YAML for silent jobs. With `--channel` and `--session-target main`, the CLI writes the id to both the top-level `session_id` and `deliver.session_id`.
+</Step>
+</Steps>
+
+---
+
+## Why not `schedule_add`?
+
+The LLM-callable `schedule_add` tool deliberately does not bind the execution session, because a model should not be able to pick someone else's conversation. Its `session_id` parameter is a **delivery** hint only, and jobs it creates always run isolated — see [Schedule Tools](/tools/schedule-tools#schedule_add).
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Scheduler
+    participant Agent
+    participant History
+
+    Scheduler->>Agent: run "Check the open decisions." in session "decisions"
+    alt Agent is bound to "decisions"
+        Agent->>History: Turn appended
+        Agent-->>Scheduler: Success (nothing delivered)
+    else Agent is bound to another session
+        Agent-->>Scheduler: Run fails — nothing sent, history untouched
+    end
+```
+
+When the agent cannot switch sessions and is bound to a different one, the run fails with:
+
+```
+Session 'decisions' is unavailable: agent 'personal' cannot switch sessions. Use an agent configured with memory=MemoryConfig(session_id=...) for that session, or set session_target='isolated'.
+```
+
+### Which session runs
+
+For each job, the executor picks the conversation like this:
+
+| Fields set | Executor uses |
+|------------|---------------|
+| `session_target: main` + `session_id: X` | `X` |
+| `session_target: main` + `deliver.session_id: Y` only (legacy) | `Y` |
+| `session_target: main`, neither set | `cron_<job.id>` (per-job session) |
+| `session_target: isolated` | always `cron_<job.id>` — `session_id` and `deliver.session_id` are ignored for execution |
+
+### Validation rules
+
+- `session_id` must be a non-empty string. Whitespace is trimmed; a blank value raises `ValueError: session_id must be a non-empty string`.
+- In YAML, `session_id` requires `session_target: main`; otherwise loading raises `session_id requires a non-empty value and session_target: main`.
+- `idle_only: true` accepts **either** a top-level `session_id` **or** `deliver.session_id`; with neither, loading raises `idle_only requires session_id or deliver.session_id`.
+- A saved `main` job whose `session_id` is blank loads **disabled**; other saved jobs still load normally.
+
+---
+
+## Interaction with `idle_only`
+
+For an explicitly bound session, `idle_only: true` is **fail-safe**. A tick is skipped whenever the gateway cannot verify inactivity — no activity probe, the probe raises, or there is no activity signal. This is the opposite of the fail-open behaviour for legacy `deliver.session_id` idle checks — see [Idle-Only Gate](/features/scheduler-idle-only).
+
+---
+
+## Real User-Interaction Flow
+
+> A personal assistant checks every 30 minutes whether any open decisions have been resolved, inside the `decisions` conversation. The user sees nothing until they return to that chat and ask — the agent's memory is already up to date.
+
+---
+
+## Common Patterns
+
+### Silent monitor that updates a journal conversation
+
+```yaml
+schedules:
+  journal-sync:
+    agent: personal
+    cron: "0 21 * * *"
+    prompt: Summarise today's notes into the journal.
+    session_target: main
+    session_id: journal
+```
+
+### Bound job that also nudges Slack
+
+The top-level `session_id` and `deliver` are independent — the job runs in `decisions` and posts its result to Slack:
+
+```yaml
+schedules:
+  recheck-and-nudge:
+    agent: personal
+    every: 2h
+    prompt: Check the open decisions and list any that changed.
+    session_target: main
+    session_id: decisions
+    deliver:
+      channel: slack
+      channel_id: "#decisions"
+      continuable: false
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Use a dedicated conversation for silent runs">
+Don't mix scheduled turns into the user's live chat unless you also set `idle_only: true`.
+</Accordion>
+
+<Accordion title="Configure the agent for the bound session">
+Build the agent with `memory=MemoryConfig(session_id=...)` for that session, or give it a `chat` method that accepts `session_id=`. A mismatch fails the run by design.
+</Accordion>
+
+<Accordion title="Pair with idle_only for shared chat sessions">
+`idle_only: true` stops a scheduled turn from colliding with a live user turn in the same conversation.
+</Accordion>
+
+<Accordion title="schedule_add is delivery-only">
+A trusted YAML or Python configuration is the only way to bind a job's execution session.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Gateway Schedules" icon="calendar-clock" href="/features/gateway-schedules">
+  YAML schedule reference.
+</Card>
+<Card title="Idle-Only Gate" icon="pause" href="/features/scheduler-idle-only">
+  Fail-safe idle checks for bound sessions.
+</Card>
+<Card title="Scheduler Delivery" icon="paper-plane" href="/features/scheduler-delivery">
+  Where scheduled results are delivered.
+</Card>
+<Card title="Shared-Session Wakes" icon="shield-check" href="/features/scheduler-shared-session-wakes">
+  Silent wakes in a shared transcript.
+</Card>
+</CardGroup>
