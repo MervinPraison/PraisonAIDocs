@@ -200,12 +200,12 @@ The agent converts your Python type annotations into JSON Schema before the LLM 
 | `Tuple[int, ...]` (variadic) | `{"type": "array", "items": {"type": "integer"}}` |
 | `Tuple[()]` | `{"type": "array", "maxItems": 0}` |
 | `Mapping[str, int]` | `{"type": "object", "additionalProperties": {"type": "integer"}}` |
-| Pydantic `BaseModel` subclass | `{"type": "object", "properties": {...}}` (from `model_json_schema()`) |
+| Pydantic `BaseModel` subclass | `{"type": "object", "properties": {...}}` — nested models and Enums inlined, no `$ref` |
 | `@dataclass` | `{"type": "object", "properties": {...}, "required": [...]}` |
 | `TypedDict` | `{"type": "object", "properties": {...}, "required": [...]}` |
 
 <Note>
-This changes the schema the LLM sees, not how arguments are converted. Your tool receives whatever value the model returns: a Pydantic, dataclass or TypedDict parameter arrives as a plain `dict` (not an instance), and a tuple or set arrives as a `list`. Build the object yourself if you need one, e.g. `Point(**position)`.
+Arguments are converted to your annotations before the tool runs: a Pydantic model or dataclass arrives as an instance, a tuple or set arrives as a `tuple` or `set`, and a `TypedDict` arrives as a plain `dict`.
 </Note>
 
 ---
@@ -297,6 +297,85 @@ agent.start("Add Ada Lovelace, ada@example.com")
 ```
 
 For dataclasses, the schema only includes fields you pass to the constructor. `ClassVar` and `field(init=False)` fields are left out. For a `TypedDict`, the `required` list follows its `Required[...]` and `NotRequired[...]` markers.
+
+---
+
+## Nested Models & Validation Errors
+
+Nested Pydantic models and `Enum` fields reach the LLM with their full schema, and invalid arguments come back to the agent as an error before your tool runs.
+
+```mermaid
+graph LR
+    A[📋 BaseModel tool] --> B[🔧 Schema inlines nested models + Enums]
+    B --> C[🧠 LLM returns JSON]
+    C --> D{Valid?}
+    D -->|Yes| E[✅ Tool gets typed model]
+    D -->|No| F[⚠️ Error returned to agent]
+    F --> C
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class A,C agent
+    class B tool
+    class D cfg
+    class E ok
+    class F warn
+```
+
+```python
+import enum
+from pydantic import BaseModel
+from praisonaiagents import Agent
+
+class Priority(enum.Enum):
+    LOW = "low"
+    HIGH = "high"
+
+class Address(BaseModel):
+    street: str
+    city: str
+
+class Order(BaseModel):
+    item: str
+    priority: Priority
+    ship_to: Address
+
+def create_order(order: Order) -> str:
+    """Create an order."""
+    return f"{order.item} to {order.ship_to.city} ({order.priority.value})"
+
+agent = Agent(
+    name="Orders",
+    instructions="Create customer orders.",
+    tools=[create_order],
+)
+
+agent.start("Order a ThinkPad to 221B Baker Street, London, high priority.")
+```
+
+| Case | What happens |
+|------|--------------|
+| Nested model (`ship_to: Address`) | Its `properties`, types and `required` list are inlined into the parent schema |
+| `Enum` field (`priority: Priority`) | Becomes `{"type": "string", "enum": ["low", "high"]}`, so the LLM picks a valid value |
+| Recursive model (e.g. `children: list["Tree"]`) | The recursive position is advertised as `{"type": "object"}` to keep the schema finite |
+| Invalid arguments | Your tool body is **not** called; the agent receives `{"error": "..."}` with the field names and Pydantic messages, and can retry |
+| `List[Model]` argument | Each element is validated; one invalid element returns the error for the whole call |
+
+When the LLM sends an unknown Enum value and omits a required nested field, the agent receives:
+
+```python
+{"error": "Invalid Order argument: 2 validation errors for Order\n"
+          "priority\n  Input should be 'low' or 'high' [type=enum, ...]\n"
+          "ship_to.city\n  Field required [type=missing, ...]"}
+```
+
+<Note>
+Since PraisonAI [PR #7656](https://github.com/MervinPraison/PraisonAI/pull/7656): nested models and Enums were previously collapsed to a bare `{"type": "object"}`, and invalid model arguments could reach the tool as a raw `dict`.
+</Note>
 
 ---
 
