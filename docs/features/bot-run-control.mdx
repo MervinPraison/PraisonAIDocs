@@ -94,6 +94,10 @@ Extended in [PR #6124](https://github.com/MervinPraison/PraisonAI/pull/6124) (re
 Extended in [PR #6161](https://github.com/MervinPraison/PraisonAI/pull/6161) (release after 2026-10-31): `/stop` and `busy_mode="interrupt"`-driven supersede now also drop any **outbound effect** the turn tries to perform (`send`, `react`, `create_thread`, `edit`, `delete`) — including a retained `BotOutboundMessenger` handle from the cancelled turn. The effect returns a typed failure with `detail="turn no longer live (stopped or superseded)"` instead of reaching the user. See [Outbound Turn Liveness](/features/gateway-outbound-turn-liveness).
 </Note>
 
+<Note>
+Fixed in [PR #7405](https://github.com/MervinPraison/PraisonAI/pull/7405) (merged 2026-12-15): when a bot's drain loop resubmitted a pending follow-up, another message could claim the slot first. The older run now atomically checks the slot via `SessionRunControl._resume_pending()` and leaves the follow-up with the owning handler if another run has taken over. `metadata["pending_processed"]` now reflects only the follow-ups this run actually processed.
+</Note>
+
 ```mermaid
 sequenceDiagram
     participant User
@@ -141,6 +145,41 @@ sequenceDiagram
     Bot-->>User: "🧭 Steering the current task with your new guidance"
     Note over Agent: current turn folds in the<br/>new guidance — partial progress preserved
 ```
+
+### Race: newer message claims the slot mid-drain
+
+If a new message starts a run before the finished turn can resume its queued follow-up, the follow-up stays with the newer run.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Bot
+    participant RunControl
+    participant AgentA
+    participant AgentB
+
+    User->>Bot: "first"
+    Bot->>RunControl: submit()
+    RunControl-->>Bot: RUN_NOW
+    Bot->>AgentA: start turn A
+    User->>Bot: "follow-up"
+    Bot->>RunControl: submit() (busy)
+    RunControl-->>Bot: QUEUED
+    AgentA-->>Bot: turn A complete
+    Bot->>RunControl: finish_run()
+    User->>Bot: "other"
+    Bot->>RunControl: submit()
+    RunControl-->>Bot: RUN_NOW
+    Bot->>AgentB: start turn B
+    Bot->>RunControl: _resume_pending() (turn A drain)
+    RunControl-->>Bot: None (slot owned by turn B)
+    Note over Bot: "follow-up" stays pending —<br/>turn A's pending_processed is empty
+    AgentB-->>Bot: turn B complete
+    Bot->>RunControl: _resume_pending() (turn B drain)
+    RunControl-->>Bot: "follow-up"
+```
+
+This holds in all three busy modes: the older turn's drain never cancels, steers, or queues onto the newer run.
 
 When `run_timeout` is exceeded (default 300 seconds), `BotSessionManager` raises `BotRunTimeout` and cancels the in-flight run. Timeout failures are **not** pushed to the DLQ, so slow agents do not retry in a loop.
 
@@ -203,6 +242,8 @@ graph TB
 
 Custom integrators embedding `chat_with_run_control()` must call `register_agent(...)` on **every** fresh and pending run inside the drain loop — not only the first run — so STEER always has a live agent handle.
 
+Custom run controllers injected into `BotSessionManager` that do not expose `_resume_pending` continue to work through the legacy `next_pending()` + `submit()` path. The drain loop stops if that resubmit returns `QUEUED`, `MERGED`, or `STEERED`, so a follow-up re-queued by the fallback path is not recorded as processed by the current run. Implement `_resume_pending` on a custom controller to get atomic slot-claim semantics.
+
 ---
 
 ## Configuration Options
@@ -256,7 +297,7 @@ Under `busy_mode="interrupt"`, `QUEUED` and `MERGED` can also be returned when t
 | `decision` | `str` | Initial decision: `"RUN_NOW"`, `"QUEUED"`, `"INTERRUPTED"`, or `"STEERED"`. |
 | `completed` | `bool` | `True` after the run and drain loop finish cleanly. |
 | `run_generation` | `int` | Generation counter for race protection. |
-| `pending_processed` | `list[str]` | Queued follow-ups drained after the initial run (each truncated to 100 chars). Present only when at least one was processed. |
+| `pending_processed` | `list[str]` | Queued follow-ups that **this run** drained and processed after the initial turn (each truncated to 100 chars). A follow-up claimed by a newer competing run is not listed; it stays in the pending slot for the run that owns it. Present only when at least one was processed. |
 | `interrupted` | `bool` | `True` if the run was cancelled mid-way. |
 | `steered` | `bool` | `True` if the mid-run message was injected into the live agent's steering queue (only set when `decision == "STEERED"`). |
 | `reason` | `str` | Cancellation reason (when `interrupted` is `True`). |
