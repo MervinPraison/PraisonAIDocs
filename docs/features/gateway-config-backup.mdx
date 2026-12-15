@@ -1,0 +1,192 @@
+---
+title: "Gateway Config Backup & Restore"
+sidebarTitle: "Config Backup & Restore"
+description: "Every rewrite of gateway.yaml keeps the prior bytes in a .bak — undo a bad edit with one doctor command"
+icon: "clock-rotate-left"
+---
+
+Every rewrite of `gateway.yaml` preserves the previous bytes in a private `.bak`, and `praisonai gateway doctor --restore-config` rolls the file back one step.
+
+```mermaid
+graph LR
+    A[✏️ Edit / repair / onboard] --> B[💾 Save previous bytes<br/>gateway.yaml.bak]
+    B --> C[📝 Publish new<br/>gateway.yaml]
+    C --> D[↩️ doctor --restore-config]
+    D --> E[✅ Previous bytes back]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef stage fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef live fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class A input
+    class B,D stage
+    class C live
+    class E ok
+```
+
+## Quick Start
+
+Give an agent a restore tool so it can undo a bad config edit for you:
+
+```python
+from praisonaiagents import Agent
+from praisonai_bot.gateway.admin import restore_config
+
+
+def restore_gateway_config(path: str) -> str:
+    """Restore gateway.yaml from the backup saved before its last rewrite."""
+    return f"Restored {path} from {restore_config(path)}"
+
+
+agent = Agent(
+    name="gateway-operator",
+    instructions="Restore the gateway config if it was just rewritten by a bad edit.",
+    tools=[restore_gateway_config],
+)
+agent.start("Restore ~/.praisonai/bot.yaml from its backup.")
+```
+
+<Steps>
+<Step title="Undo your last edit from the CLI">
+```bash
+praisonai gateway doctor --restore-config
+```
+```
+Restored /home/you/.praisonai/bot.yaml from /home/you/.praisonai/bot.yaml.bak
+```
+</Step>
+<Step title="Or restore from Python">
+```python
+import os
+from praisonai_bot.gateway.admin import restore_config
+
+backup = restore_config(os.path.expanduser("~/.praisonai/bot.yaml"))
+print(backup)  # path of the .bak that was restored
+```
+</Step>
+</Steps>
+
+<Note>
+You don't need to enable anything — the `.bak` is written automatically on every gateway config rewrite.
+</Note>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Op as Operator
+    participant CLI as praisonai gateway
+    participant W as Atomic writer
+    participant FS as Disk
+
+    Op->>CLI: channels add telegram ...
+    CLI->>W: rewrite gateway.yaml (edit lock held)
+    W->>FS: stage new payload + current bytes (fsync)
+    W->>FS: publish gateway.yaml.bak (previous bytes)
+    W->>FS: replace gateway.yaml (new bytes)
+    Op->>CLI: doctor --restore-config
+    CLI->>FS: validate .bak, swap it back in
+    FS-->>Op: previous config restored, replaced file is the new .bak
+```
+
+The backup is published **before** the live file is replaced. If the replace fails, the writer rolls back both the live file and the previous `.bak`; if that rollback itself fails, the `OSError` names the surviving recovery copy so you can recover by hand.
+
+### Which entry point do I use?
+
+```mermaid
+graph TB
+    Q{What do you need?} -->|Undo the last edit| CLI[praisonai gateway doctor --restore-config]
+    Q -->|Undo from a script or agent| PY[restore_config path]
+    Q -->|Just edit safely| AUTO[Nothing — every rewrite<br/>keeps a .bak automatically]
+
+    classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef a fill:#10B981,stroke:#7C90A0,color:#fff
+    class Q q
+    class CLI,PY,AUTO a
+```
+
+---
+
+## What gets backed up automatically
+
+| Trigger | Produces `.bak`? |
+|---|---|
+| `praisonai gateway channels add/update/disable/remove` (`edit_gateway_channel()`) | Yes |
+| `praisonai gateway hooks add/remove` | Yes |
+| `praisonai gateway schedules add/remove` | Yes |
+| `praisonai gateway doctor --fix` (auth-token mint and/or `config_version` migration) | Yes — one per run, holding the bytes from **before** the run's first write |
+| `praisonai onboard` / `praisonai code onboard` | Yes, if a file already existed at the target |
+| `provision_gateway_config()` | Yes, if a file already existed at the target |
+| `praisonai gateway doctor --restore-config` | Yes — the replaced file becomes the new `.bak` |
+
+---
+
+## Restore semantics
+
+- **Atomic, comments preserved** — the backup's exact bytes are written back, not a re-serialised copy.
+- **Reversible** — the file being replaced becomes the new `.bak`, so running `--restore-config` again redoes the edit.
+- **Validated first** — the backup must be a YAML mapping that passes the gateway config schema, or nothing is written.
+- **Exclusive** — `--restore-config` cannot be combined with `--fix` or `--dry-run`.
+
+```bash
+praisonai gateway doctor --restore-config --json
+```
+```json
+{"restored": "/home/you/.praisonai/bot.yaml", "backup": "/home/you/.praisonai/bot.yaml.bak"}
+```
+
+<Warning>
+The `.bak` can contain **older credentials**. It is always written with mode `0600` (operator-only), regardless of the live file's mode. The live file keeps its own mode (e.g. `0640` stays `0640`).
+</Warning>
+
+Writes and restores follow symlinks: editing `alias.yaml -> gateway.yaml` keeps `alias.yaml` a symlink and writes `gateway.yaml.bak` next to the real file. Restoring through `alias.yaml` finds the same backup.
+
+---
+
+## Failure modes
+
+| Situation | Python | CLI |
+|---|---|---|
+| No `.bak` exists | `FileNotFoundError` | exit `1`, live file untouched |
+| `.bak` is not valid YAML or not a mapping | `ValueError` | exit `1`, live file untouched |
+| `.bak` fails the gateway config schema | `ValueError` | exit `1`, live file untouched |
+| `--restore-config` with `--fix` / `--dry-run` | — | usage error, nothing written |
+| Write fails and rollback also fails | `OSError` naming the recovery copy | exit `1` |
+
+---
+
+## Limits
+
+<Warning>
+Only **one** backup is kept — the next rewrite replaces it. There is no backup rotation, no startup "last-known-good" snapshot, no guard refusing writes that drop `agents:` or `channels:`, and no YAML option to turn backups off. These are tracked in [PraisonAI#7626](https://github.com/MervinPraison/PraisonAI/issues/7626).
+</Warning>
+
+<AccordionGroup>
+<Accordion title="Copy the .bak before experimenting">
+Because only one backup is kept, two bad edits in a row overwrite the last good version. Copy `gateway.yaml.bak` somewhere safe before a series of risky edits.
+</Accordion>
+<Accordion title="Run doctor after restoring">
+`praisonai gateway doctor` re-checks channel credentials against the restored file before you restart the gateway.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Gateway CLI" icon="terminal" href="/features/gateway-cli">
+    All `praisonai gateway` subcommands, including `doctor`
+  </Card>
+  <Card title="Gateway Admin API" icon="code" href="/features/gateway-admin-api">
+    `restore_config`, `edit_gateway_channel`, `provision_gateway_config`
+  </Card>
+  <Card title="Config Migration" icon="arrows-rotate" href="/features/gateway-config-migration">
+    What `doctor --fix` migrates
+  </Card>
+  <Card title="Credential Rotation" icon="key" href="/features/gateway-credential-rotation">
+    Rotating gateway and channel secrets
+  </Card>
+</CardGroup>
