@@ -150,7 +150,7 @@ print(f"Poll URL: {job['poll_url']}")
 ```json
 {
   "job_id": "job-abc123",
-  "status": "pending",
+  "status": "queued",
   "created_at": "2024-01-15T10:30:00Z",
   "poll_url": "http://127.0.0.1:8765/api/v1/runs/job-abc123",
   "stream_url": "http://127.0.0.1:8765/api/v1/runs/job-abc123/stream"
@@ -166,7 +166,7 @@ print(f"Poll URL: {job['poll_url']}")
 List jobs with optional filters.
 
 <ParamField query="status" type="string">
-  Filter by status: `pending`, `running`, `succeeded`, `failed`, `cancelled`
+  Filter by status: `queued`, `running`, `succeeded`, `failed`, `cancelled`
 </ParamField>
 
 <ParamField query="session_id" type="string">
@@ -192,8 +192,12 @@ curl "http://127.0.0.1:8765/api/v1/runs?status=running&page=1"
     {
       "job_id": "job-abc123",
       "status": "running",
-      "progress_percentage": 45,
-      "progress_step": "Analyzing data...",
+      "progress": {
+        "percentage": 45.0,
+        "current_step": "Analyzing data...",
+        "steps_completed": 0,
+        "steps_total": null
+      },
       "created_at": "2024-01-15T10:30:00Z",
       "started_at": "2024-01-15T10:30:02Z"
     }
@@ -221,10 +225,17 @@ curl http://127.0.0.1:8765/api/v1/runs/job-abc123
 {
   "job_id": "job-abc123",
   "status": "running",
-  "progress_percentage": 75,
-  "progress_step": "Generating report...",
+  "progress": {
+    "percentage": 75.0,
+    "current_step": "Generating report...",
+    "steps_completed": 0,
+    "steps_total": null
+  },
   "created_at": "2024-01-15T10:30:00Z",
-  "started_at": "2024-01-15T10:30:02Z"
+  "started_at": "2024-01-15T10:30:02Z",
+  "completed_at": null,
+  "error": null,
+  "retry_after": 5
 }
 ```
 
@@ -355,11 +366,239 @@ data: {"result": "Research findings..."}
 
 | Status | Description |
 |--------|-------------|
-| `pending` | Job submitted, waiting to start |
+| `queued` | Job submitted, waiting to start |
 | `running` | Job is executing |
 | `succeeded` | Job completed successfully |
 | `failed` | Job failed with error |
 | `cancelled` | Job was cancelled |
+
+## Go Example
+
+A Go program can drive the Jobs API with the standard `net/http` package: submit a job, poll it until a deadline, and fetch the result.
+
+```mermaid
+sequenceDiagram
+    participant Go as Go program
+    participant Jobs as praisonai serve jobs
+    Go->>Jobs: POST /api/v1/runs
+    Jobs-->>Go: 202 job_id (queued)
+    loop every 2s until the deadline
+        Go->>Jobs: GET /api/v1/runs/{job_id}
+        Jobs-->>Go: status
+    end
+    Go->>Jobs: GET /api/v1/runs/{job_id}/result
+    Jobs-->>Go: result
+```
+
+<Steps>
+<Step title="Start the Jobs server">
+Put an `agents.yaml` in the directory you start the server from. Jobs that omit `agent_file` run this file, and the job `prompt` fills `{topic}`.
+
+```yaml agents.yaml
+framework: praisonai
+topic: "Explain async jobs"
+roles:
+  writer:
+    role: Writer
+    goal: "Answer the request: {topic}"
+    backstory: "You write short, clear answers."
+    llm: gpt-4o-mini
+    tasks:
+      answer:
+        description: "Answer this request in one sentence: {topic}"
+        expected_output: "One sentence"
+```
+
+```bash
+pip install "praisonai[api]"
+# Set OPENAI_API_KEY in this shell for the gpt-4o-mini model.
+export PRAISONAI_JOBS_API_KEY=local-jobs-key
+praisonai serve jobs --port 8005
+```
+</Step>
+
+<Step title="Point the client at the server">
+The program reads the server URL and API key from the environment.
+
+```bash
+export PRAISONAI_JOBS_URL=http://127.0.0.1:8005
+export PRAISONAI_JOBS_API_KEY=local-jobs-key
+```
+</Step>
+
+<Step title="Run the Go program">
+Save the program as `main.go` in a new directory, then run it with a prompt.
+
+```go main.go
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"time"
+)
+
+type submitResponse struct {
+	JobID   string `json:"job_id"`
+	Status  string `json:"status"`
+	PollURL string `json:"poll_url"`
+}
+
+type statusResponse struct {
+	JobID    string `json:"job_id"`
+	Status   string `json:"status"`
+	Error    string `json:"error"`
+	Progress struct {
+		Percentage  float64 `json:"percentage"`
+		CurrentStep string  `json:"current_step"`
+	} `json:"progress"`
+}
+
+type resultResponse struct {
+	JobID           string  `json:"job_id"`
+	Status          string  `json:"status"`
+	Result          any     `json:"result"`
+	DurationSeconds float64 `json:"duration_seconds"`
+}
+
+type client struct {
+	baseURL string
+	apiKey  string
+	http    *http.Client
+}
+
+// do sends a request and decodes a JSON response, returning an error for any
+// status code other than want.
+func (c *client) do(ctx context.Context, method, path string, body, out any, want int) error {
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != want {
+		msg, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("%s %s: HTTP %d: %s", method, path, resp.StatusCode, msg)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		log.Fatal(`usage: go run . "<prompt>"`)
+	}
+	baseURL := os.Getenv("PRAISONAI_JOBS_URL")
+	if baseURL == "" {
+		baseURL = "http://127.0.0.1:8005"
+	}
+	c := &client{
+		baseURL: baseURL,
+		apiKey:  os.Getenv("PRAISONAI_JOBS_API_KEY"),
+		http:    &http.Client{Timeout: 30 * time.Second},
+	}
+
+	// Stop waiting after two minutes; the job keeps its own server-side timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	request := map[string]any{"prompt": os.Args[1]}
+
+	var job submitResponse
+	if err := c.do(ctx, http.MethodPost, "/api/v1/runs", request, &job, http.StatusAccepted); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("submitted %s (%s)\n", job.JobID, job.Status)
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		var st statusResponse
+		if err := c.do(ctx, http.MethodGet, "/api/v1/runs/"+job.JobID, nil, &st, http.StatusOK); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("status=%s progress=%.0f%% %s\n", st.Status, st.Progress.Percentage, st.Progress.CurrentStep)
+
+		switch st.Status {
+		case "succeeded":
+			var res resultResponse
+			if err := c.do(ctx, http.MethodGet, "/api/v1/runs/"+job.JobID+"/result", nil, &res, http.StatusOK); err != nil {
+				log.Fatal(err)
+			}
+			fmt.Printf("result (%.1fs): %v\n", res.DurationSeconds, res.Result)
+			return
+		case "failed":
+			log.Fatalf("job %s failed: %s", st.JobID, st.Error)
+		case "cancelled":
+			log.Fatalf("job %s was cancelled", st.JobID)
+		}
+
+		select {
+		case <-ctx.Done():
+			log.Fatalf("gave up waiting for %s: %v", job.JobID, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+```
+
+```bash
+go mod init example.com/praisonai-jobs
+go run . "Explain async jobs in one sentence"
+```
+</Step>
+</Steps>
+
+**Expected output:**
+
+```text
+submitted run_0444bf445066 (queued)
+status=running progress=30% Running agent workflow
+status=succeeded progress=100% Finalizing
+result (<duration>s): ### PraisonAI Output ###
+<the agent's answer>
+```
+
+The program exits with status 1 when the run does not succeed, so scripts and CI can check the exit code:
+
+```text
+# The run failed (status "failed"); the error comes from the job's "error" field
+status=failed progress=30% Running agent workflow
+2026/12/15 01:58:04 job run_08d770e9a8e4 failed: [Errno 2] No such file or directory: 'agents.yaml'
+
+# The run was cancelled with POST /api/v1/runs/{job_id}/cancel
+status=cancelled progress=30% Running agent workflow
+2026/12/15 01:57:56 job run_fecffcd6a02f was cancelled
+
+# Wrong or missing PRAISONAI_JOBS_API_KEY
+2026/12/15 01:57:56 POST /api/v1/runs: HTTP 401: {"error":"Unauthorized"}
+```
+
+<Note>
+The two-minute deadline only stops the client from waiting. The job keeps running on the server until it finishes, hits its own `timeout`, or is cancelled.
+</Note>
 
 ## Errors
 
