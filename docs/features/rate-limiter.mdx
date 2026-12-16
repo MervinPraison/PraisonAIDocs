@@ -111,6 +111,30 @@ AgentTeam(agents=[researcher, writer]).start()
 ```
 
 </Step>
+
+<Step title="Token Quota">
+
+Add `tokens_per_minute` to cap tokens as well as requests:
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents.llm import RateLimiter
+
+# 60 requests/min AND 100,000 tokens/min, shared by both agents
+shared = RateLimiter(requests_per_minute=60, tokens_per_minute=100_000)
+
+research = Agent(name="Research", instructions="Research topics.",
+                 execution=ExecutionConfig(rate_limiter=shared))
+writer = Agent(name="Writer", instructions="Write summaries.",
+               execution=ExecutionConfig(rate_limiter=shared))
+
+research.start("Latest in solid-state batteries")
+writer.start("Write a 3-paragraph summary of solid-state battery progress")
+```
+
+After every LLM response the agent records `prompt_tokens + completion_tokens` on the limiter; once usage passes the quota, the next call waits until the bucket refills.
+
+</Step>
 </Steps>
 
 ---
@@ -148,6 +172,11 @@ Since PraisonAI PR [#3877](https://github.com/MervinPraison/PraisonAI/pull/3877)
 | Acquire | Caller reserves a token (thread-safe) |
 | Wait | Sleeps or awaits when bucket is empty |
 | Release | Automatic — rolling window, no explicit release |
+| Record | After each LLM response, actual token usage is debited when `tokens_per_minute` is set |
+
+<Note>
+One `RateLimiter` can be shared across multiple agents, threads, and repeated `asyncio.run()` calls in the same process. Since PraisonAI [PR #7656](https://github.com/MervinPraison/PraisonAI/pull/7656) the limiter is no longer bound to the first event loop (which previously raised `RuntimeError` or made `achat()` return `None` in later loops), and `tokens_per_minute` now actually throttles — before, it was accepted but never enforced on an Agent.
+</Note>
 
 ---
 
@@ -191,13 +220,25 @@ graph TB
 |--------|------|---------|-------------|
 | `max_rpm` | `int` | `None` | Positive int auto-builds `RateLimiter(requests_per_minute=max_rpm)` when no `rate_limiter` is passed; explicit `rate_limiter` takes precedence; `max_rpm <= 0` raises `ValueError` (validated before the precedence check, so `max_rpm=0` still raises even with a `rate_limiter`) |
 | `requests_per_minute` | `int` | `None` | Max requests per rolling 60s window |
-| `tokens_per_minute` | `int` | `None` | Token budget for TPM-quoted providers |
+| `tokens_per_minute` | `int` | `None` | Token budget for TPM-quoted providers; enforced from real usage the agent records after each LLM call |
 | `burst` | `int` | `1` | Back-to-back requests before rate kicks in |
 | `max_retry_delay` | `int` | `120` | Max wait seconds when rate limited |
 
 <Note>
 Setting `max_rpm=N` on `ExecutionConfig` now auto-creates a live `RateLimiter` — passing a full `rate_limiter` object is only needed for `burst` or `tokens_per_minute` control.
 </Note>
+
+### Methods
+
+| Method | What it does |
+|--------|--------------|
+| `acquire()` / `acquire_async()` | Wait for a request slot (and for token debt to clear) |
+| `acquire_tokens(n)` / `acquire_tokens_async(n)` | Reserve `n` tokens up front, waiting if needed |
+| `record_tokens(n)` | Debit `n` tokens actually used; the agent calls this automatically after each LLM response |
+| `try_acquire()` | Take a request slot without waiting; returns `False` if none is free |
+| `reset()` | Refill both buckets |
+
+Call `record_tokens(n)` yourself only for custom instrumentation, e.g. LLM calls made outside an Agent that share the same quota.
 
 ---
 
