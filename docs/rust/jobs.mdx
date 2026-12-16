@@ -1,0 +1,233 @@
+---
+title: "Jobs"
+sidebarTitle: "Jobs"
+description: "Submit agent runs to a PraisonAI Jobs server from Rust"
+icon: "server"
+---
+
+Hand long agent runs to a PraisonAI Jobs server and check back later — `JobsClient` submits, lists, polls, fetches results and cancels.
+
+```mermaid
+graph LR
+    App([Your App]) --> Client[JobsClient]
+    Client --> Server[Jobs Server]
+    Server --> Agent[Agent Run]
+    Agent --> Result([Result])
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class App,Client,Server,Result tool
+```
+
+## Quick Start
+
+<Steps>
+
+<Step title="Start a Jobs server">
+```bash
+pip install praisonai
+praisonai serve jobs --port 8005
+```
+See [Async Jobs (server)](/features/async-jobs) for server options.
+</Step>
+
+<Step title="Submit an agent run">
+```rust
+use praisonai::jobs::{JobSubmitRequest, JobsClient};
+
+#[tokio::main]
+async fn main() -> Result<(), praisonai::jobs::JobsError> {
+    let client = JobsClient::new("http://127.0.0.1:8005", None)?;
+
+    let request = JobSubmitRequest::builder("Summarize the quarterly report").build();
+    let job = client.submit(&request, None).await?;
+
+    let status = client.status(&job.job_id).await?;
+    println!("{:?}", status.status);
+    Ok(())
+}
+```
+</Step>
+
+<Step title="With configuration">
+```rust
+use praisonai::jobs::{JobSubmitRequest, JobsClient};
+
+#[tokio::main]
+async fn main() -> Result<(), praisonai::jobs::JobsError> {
+    let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
+    let client = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
+
+    let request = JobSubmitRequest::builder("Summarize the quarterly report")
+        .recipe_name("news-analyzer")
+        .timeout(120)
+        .build();
+
+    let job = client.submit(&request, Some("report-q4-2026")).await?;
+    println!("{}", job.job_id);
+    Ok(())
+}
+```
+</Step>
+
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant JobsClient
+    participant Server as Jobs Server
+
+    App->>JobsClient: submit(&request, key)
+    JobsClient->>Server: POST /api/v1/runs
+    Server-->>App: JobSubmitResponse { job_id, status: Queued }
+    App->>JobsClient: status(&job_id)
+    JobsClient->>Server: GET /api/v1/runs/{job_id}
+    Server-->>App: JobStatusResponse { status, progress }
+    App->>JobsClient: result(&job_id)
+    JobsClient->>Server: GET /api/v1/runs/{job_id}/result
+    Server-->>App: JobResultResponse { result, metrics }
+```
+
+| Method | Returns | Notes |
+|--------|---------|-------|
+| `JobsClient::new(base_url, api_key)` | `Result<JobsClient, JobsError>` | 30-second request timeout |
+| `JobsClient::with_request_timeout(base_url, api_key, Duration)` | `Result<JobsClient, JobsError>` | Custom HTTP deadline (not the job's run time) |
+| `.submit(&JobSubmitRequest, Option<&str>)` | `JobSubmitResponse` | Second argument is the `Idempotency-Key` header; it wins over the body key |
+| `.list(&JobListOptions)` | `JobListResponse` | Filters: `status`, `session_id`, `page`, `page_size` |
+| `.status(&str)` | `JobStatusResponse` | Status plus `progress` |
+| `.result(&str)` | `JobResultResponse` | `JobsError::Http` with status `409` while queued or running |
+| `.cancel(&str)` | `JobStatusResponse` | Requests cancellation |
+
+`JobStatus` variants: `Queued`, `Running`, `Succeeded`, `Failed`, `Cancelled` (snake_case on the wire).
+
+---
+
+## Configuration Options
+
+### `JobSubmitRequest` builder
+
+Start with `JobSubmitRequest::builder(prompt)`, chain setters, then call `.build()`.
+
+| Setter | Type | Description |
+|--------|------|-------------|
+| `.agent_file` | `impl Into<String>` | Agents YAML path on the server |
+| `.agent_yaml` | `impl Into<String>` | Inline agents YAML |
+| `.recipe_name` | `impl Into<String>` | Recipe to run |
+| `.recipe_config` | `serde_json::Map<String, Value>` | Recipe configuration |
+| `.framework` | `impl Into<String>` | Framework override |
+| `.config` | `serde_json::Map<String, Value>` | Extra run configuration |
+| `.webhook_url` | `impl Into<String>` | Called when the run finishes |
+| `.timeout` | `i64` | Server-side run deadline in seconds |
+| `.session_id` | `impl Into<String>` | Group runs by session |
+| `.idempotency_key` | `impl Into<String>` | Deduplicate submissions |
+
+### `JobsError`
+
+| Variant | When |
+|---------|------|
+| `InvalidBaseUrl` | URL is not absolute HTTP(S), or has credentials, a query or a fragment |
+| `InvalidJobId` | Job ID is empty, `.` or `..` |
+| `Transport(reqwest::Error)` | Network or client build failure |
+| `Http { status, body, retry_after }` | Non-success HTTP response |
+| `Decode(serde_json::Error)` | Successful response with unexpected JSON |
+
+---
+
+## Common Patterns
+
+### Wait for a result
+
+```rust
+use praisonai::jobs::{JobsClient, JobsError};
+
+async fn wait_for(client: &JobsClient, job_id: &str) -> Result<(), JobsError> {
+    loop {
+        match client.result(job_id).await {
+            Ok(done) => {
+                println!("{:?}", done.result);
+                return Ok(());
+            }
+            Err(JobsError::Http { status, .. }) if status.as_u16() == 409 => {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+```
+
+### List running jobs
+
+```rust
+use praisonai::jobs::{JobListOptions, JobStatus};
+
+let page = client
+    .list(&JobListOptions {
+        status: Some(JobStatus::Running),
+        page_size: Some(10),
+        ..Default::default()
+    })
+    .await?;
+println!("{} running", page.total);
+```
+
+---
+
+## CLI
+
+The `praisonai-rust` binary (`cargo install praisonai-cli`) wraps the same client:
+
+```bash
+praisonai-rust jobs submit ./request.json --idempotency-key order-42
+praisonai-rust jobs list --status running --page-size 20
+praisonai-rust jobs status <job_id>
+praisonai-rust jobs result <job_id>
+praisonai-rust jobs cancel <job_id>
+```
+
+See [CLI → Jobs](/rust/cli#jobs) for all flags.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Keep the API key in the environment">
+    Read `PRAISONAI_JOBS_API_KEY` with `std::env::var` and pass it to `JobsClient::new`. The library does not read it for you.
+  </Accordion>
+  <Accordion title="Request timeout vs. job timeout">
+    `with_request_timeout` limits each HTTP call. `.timeout(seconds)` on the request limits how long the server runs the job.
+  </Accordion>
+  <Accordion title="Use idempotency keys for retries">
+    Retrying `submit` with the same key returns the existing run instead of starting a duplicate.
+  </Accordion>
+  <Accordion title="Reuse one client">
+    `JobsClient` is `Clone` and holds a pooled HTTP client — create it once and share it.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Async Jobs Server" icon="server" href="/features/async-jobs">
+    Run and configure the Jobs server
+  </Card>
+  <Card title="CLI" icon="terminal" href="/rust/cli">
+    Rust command-line interface
+  </Card>
+  <Card title="TypeScript Jobs" icon="js" href="/js/async-jobs">
+    The same client in TypeScript
+  </Card>
+  <Card title="Installation" icon="download" href="/rust/installation">
+    Add PraisonAI to your project
+  </Card>
+</CardGroup>
