@@ -34,7 +34,7 @@ graph LR
         Queue --> Agent[🤖 Agent]
         Agent --> Buffer{📤 Byte / Frame ceiling exceeded?}
         Buffer -->|No| Send[✅ Send to Client]
-        Buffer -->|Yes, droppable| Drop[💧 Drop Event]
+        Buffer -->|Yes, sequenced live delta| Drop[💧 Shed Frame]
         Buffer -->|Yes, critical| Close[🔌 Close 1013]
     end
 
@@ -108,8 +108,8 @@ sequenceDiagram
         Agent->>Gateway: Response
         alt Buffer not full (bytes and frames)
             Gateway-->>Client: Deliver response
-        else Droppable event (presence/typing/status)
-            Gateway->>Gateway: Silently drop
+        else Sequenced live delta (token_stream / reasoning_stream / tool_progress_stream)
+            Gateway->>Gateway: Shed frame (client's gap detection resyncs)
         else Critical event — byte or frame ceiling exceeded
             Gateway-->>Client: Close 1013 "slow_consumer"
         end
@@ -122,10 +122,15 @@ A frame is rejected when *either* ceiling would be exceeded, or a single frame a
 
 | Event type | When buffer is full |
 |------------|---------------------|
-| `presence` | Silently dropped |
-| `typing` | Silently dropped |
-| `status` | Silently dropped |
-| All other types | Connection closed with code `1013` |
+| `token_stream` (with `seq`) | Silently shed — client's gap detection resyncs |
+| `reasoning_stream` (with `seq`) | Silently shed — client's gap detection resyncs |
+| `tool_progress_stream` (with `seq`) | Silently shed — client's gap detection resyncs |
+| `tool_call_stream` | Reliable — connection closed with code `1013` (clients assemble its fragments) |
+| Unsequenced live deltas | Reliable — connection closed with code `1013` |
+| Oversized frame (> `max_buffered_bytes` on its own) | Rejected even when droppable — connection closed with code `1013` |
+| All other event types | Connection closed with code `1013` |
+
+Shed frames never reach the wire; the missing `seq` / `sequence` value is what the client uses to detect the gap and resync. Each shed frame increments a per-connection `shed_frames` counter and emits a debug log line (`Shed droppable frame for slow client ...`).
 
 ---
 
@@ -259,6 +264,10 @@ config = GatewayConfig(
 
   <Accordion title="React to a 1013 slow-consumer close">
     On receiving WebSocket close code `1013` with reason `"slow_consumer"`, reconnect after a short delay and replay any messages that were in-flight. The gateway preserves session state during the `resume_window` (default 24 h), so conversation context is not lost.
+  </Accordion>
+
+  <Accordion title="Expect live deltas to be shed under buffer pressure">
+    `token_stream`, `reasoning_stream`, and `tool_progress_stream` frames that carry a `seq` or `sequence` field are **shed** under buffer pressure instead of causing a disconnect. The client sees a gap in sequence numbers and resyncs through the existing cursor-based replay. Session-path frames are written to the session's event log before delivery, so reconnecting with the last cursor retrieves them. `tool_call_stream` is **not** droppable — clients assemble its fragments — so a slow consumer is still evicted on `tool_call_stream` overflow.
   </Accordion>
 
   <Accordion title="Disable one ceiling without the other">
