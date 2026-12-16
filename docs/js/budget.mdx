@@ -1,11 +1,11 @@
 ---
 title: "Budget"
 sidebarTitle: "Budget"
-description: "Control agent costs with spending limits and usage tracking"
+description: "Cap agent spend with maxBudget and handle overflow with onBudgetExceeded"
 icon: "wallet"
 ---
 
-Agents can enforce spending limits to prevent runaway costs — set a max budget and the agent stops automatically.
+Give an agent a USD cap with `maxBudget` — once spend reaches it, the agent stops (or warns, or calls you back).
 
 ```mermaid
 graph LR
@@ -17,62 +17,60 @@ graph LR
     end
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef usage fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef stop fill:#EF4444,stroke:#7C90A0,color:#fff
+    classDef stop fill:#6366F1,stroke:#7C90A0,color:#fff
 
     class A agent
     class U,B usage
     class C ok
     class S stop
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
 ```
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Simple Usage">
+<Step title="Set a USD cap">
 ```typescript
 import { Agent } from 'praisonai';
 
 const agent = new Agent({
-  instructions: 'You are a helpful assistant',
-  maxCostUsd: 0.50  // Stop after $0.50
+  instructions: 'You research topics thoroughly',
+  maxBudget: 0.50, // USD cap for this agent's lifetime
 });
 
-await agent.chat('Summarize this document');
+await agent.chat("Summarise today's AI news");
 ```
 </Step>
 
-<Step title="With Configuration">
+<Step title="Warn instead of stopping">
 ```typescript
 import { Agent } from 'praisonai';
 
 const agent = new Agent({
-  instructions: 'You are a helpful assistant',
-  maxCostUsd: 1.00
+  instructions: 'Analyse data carefully',
+  maxBudget: 1.00,
+  onBudgetExceeded: 'warn',
 });
 
-const response = await agent.chat('Write a report');
-const usage = agent.getUsage();
-
-console.log(`Cost: $${usage.estimatedCostUsd.toFixed(4)}`);
-console.log(`Tokens: ${usage.totalTokens}`);
+await agent.chat('Summarise this quarterly report');
 ```
 </Step>
 
-<Step title="With Token Limits">
+<Step title="Callback on overflow">
 ```typescript
 import { Agent } from 'praisonai';
 
 const agent = new Agent({
-  instructions: 'Be concise',
-  maxTokens: 500,    // Limit output tokens
-  maxCostUsd: 0.10   // Also limit cost
+  instructions: 'Summarise long documents',
+  maxBudget: 0.25,
+  onBudgetExceeded: (totalCost, maxBudget) => {
+    console.warn(`[budget] spent $${totalCost.toFixed(4)} of $${maxBudget.toFixed(4)}`);
+  },
 });
+
+await agent.chat('Summarise this PDF');
 ```
 </Step>
 
@@ -82,35 +80,142 @@ const agent = new Agent({
 
 ## How It Works
 
+Every model call is priced from the provider's reported token usage and added to the agent's running total.
+
 ```mermaid
 sequenceDiagram
     participant User
     participant Agent
-    participant Budget as Budget Monitor
+    participant Budget as AgentBudget
+    participant LLM
 
     User->>Agent: chat("task")
-    Agent->>Budget: Check remaining budget
-    Budget-->>Agent: OK ($0.30 remaining)
-    Agent->>Agent: Generate response
-    Agent->>Budget: Record usage
-    Budget-->>Agent: Updated ($0.18 remaining)
-    Agent-->>User: Response
+    Agent->>Budget: ensureAvailable()
+    alt 'stop' and cap already spent
+        Budget-->>Agent: BudgetExceededError
+        Agent-->>User: throw (no request sent)
+    else Under cap
+        Agent->>LLM: Model call
+        LLM-->>Agent: Response + usage
+        Agent->>Budget: add(model, usage)
+        Agent->>Budget: settle()
+        alt Cap reached and 'stop'
+            Budget-->>Agent: BudgetExceededError
+            Agent-->>User: throw (result discarded)
+        else 'warn' / callback / under cap
+            Agent-->>User: Response
+        end
+    end
 ```
+
+| Behaviour | Detail |
+|-----------|--------|
+| Lifetime | One budget per `Agent` instance; spend accumulates across every `chat`/`start` call and is never reset |
+| Unset or `0` | No budget |
+| Cost source | Provider-reported token usage priced with `CostTracker` (`MODEL_PRICING`) |
+| Unknown model | Priced at the `default` row, so it still counts |
+| No usage reported | The call costs `$0` |
+| `'stop'` (default) | The call that reaches the cap is discarded and `BudgetExceededError` is thrown; every later model call is refused before a request is sent |
+| `'warn'` / callback | Runs on every call at or over the cap; never blocks the call |
+| Invalid options | A non-number, non-finite or negative `maxBudget`, or an unknown `onBudgetExceeded`, throws `TypeError` when the `Agent` is created |
+
+<Note>
+Unlike Python, the TypeScript SDK does not refuse a call up front based on its *estimated* cost — it checks only what has already been spent.
+</Note>
 
 ---
 
-## Configuration
+## Configuration Options
 
-| Option | Type | Description |
-|--------|------|-------------|
-| `maxCostUsd` | `number` | Maximum cost in USD |
-| `maxTokens` | `number` | Maximum output tokens |
+Pass both options directly on the `Agent` options object, next to `maxIterations` and `maxToolCallsPerTurn`.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `maxBudget` | `number` | `undefined` | USD ceiling for this Agent instance. `0` or unset disables the budget. |
+| `onBudgetExceeded` | `'stop' \| 'warn' \| (totalCost: number, maxBudget: number) => void` | `'stop'` | What to do once the cap is reached. |
+
+<Card title="Agent options reference" icon="robot" href="/js/agent">
+  `maxBudget` and `onBudgetExceeded` mirror Python's `ExecutionConfig(max_budget=..., on_budget_exceeded=...)`. A nested `execution: { maxBudget }` key is not supported in TypeScript.
+</Card>
+
+---
+
+## Catching `BudgetExceededError`
+
+With the default `'stop'`, catch `BudgetExceededError` to see who spent what.
+
+```typescript
+import { Agent, BudgetExceededError } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'Look up prices for tickers',
+  maxBudget: 0.10,
+});
+
+try {
+  await agent.start('Price AAPL, MSFT, and GOOG');
+} catch (e) {
+  if (e instanceof BudgetExceededError) {
+    console.log(`${e.agentName} exceeded cap: $${e.totalCost} / $${e.maxBudget}`);
+  } else {
+    throw e;
+  }
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `agentName` | Name of the agent that hit the cap |
+| `totalCost` | USD spent so far |
+| `maxBudget` | The configured cap |
+| `budgetType` | Always `'cost'` for this feature |
+
+---
+
+## What Is Counted
+
+Every model call the agent makes is metered, whichever backend it uses.
+
+| How the agent talks to the LLM | Metered | Refused once spent (`'stop'`) |
+|---|---|---|
+| Built-in OpenAI service (`openAIService`) | ✅ | ✅ |
+| AI SDK provider (`meteredProvider`) | ✅ | ✅ |
+| Streaming call (OpenAI or AI SDK) | ✅ (final usage chunk) | ✅ |
+| `completeOnce` with a different model (e.g. reflection) | ✅ | ✅ |
+| Planner / LLM guardrail model | ❌ not counted | Planner refused when cap spent |
+
+<Note>
+When a budget is set, OpenAI streaming requests ask for `stream_options.include_usage` so usage is reported. If a server rejects that option, the request is retried once without it and a warning notes those calls are unmetered. Reflection rethrows `BudgetExceededError` instead of treating it as a failed critique.
+</Note>
+
+---
+
+## Which Mode Should I Use?
+
+```mermaid
+graph TD
+    Q{Must spend never pass the cap?}
+    Q -->|Yes| S["'stop' (default)"]
+    Q -->|No| L{Need custom handling?}
+    L -->|Just a log line| W["'warn'"]
+    L -->|Alert, metrics, abort| F["Callback (totalCost, maxBudget)"]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef warn fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef cb fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q,L q
+    class S stop
+    class W warn
+    class F cb
+```
 
 ---
 
 ## Estimated Cost per Model
 
-Use these built-in prices to choose a sensible `maxCostUsd`. Prices are in USD per 1M tokens.
+Use these built-in prices to choose a sensible `maxBudget`. Prices are in USD per 1M tokens.
 
 | Model | Input ($/1M) | Output ($/1M) |
 |-------|-------------|--------------|
@@ -158,49 +263,52 @@ These prices come from `MODEL_PRICING` in `src/praisonai-ts/src/cli/features/cos
 ```typescript
 import { Agent } from 'praisonai';
 
-// Each session gets $0.25 max
+// One agent per session, each capped at $0.25
 const agent = new Agent({
   instructions: 'You are a research assistant',
-  maxCostUsd: 0.25
+  maxBudget: 0.25,
 });
 
-// Agent stops if budget is exceeded mid-task
 await agent.chat('Research quantum computing and write a detailed summary');
 ```
 
-### Monitor and Alert
+### Report Spend When the Cap Is Hit
 
 ```typescript
-import { Agent } from 'praisonai';
+import { Agent, BudgetExceededError } from 'praisonai';
 
 const agent = new Agent({
   instructions: 'You are a helpful assistant',
-  maxCostUsd: 1.00
+  maxBudget: 1.00,
 });
 
-await agent.chat('Write a comprehensive analysis');
-
-const usage = agent.getUsage();
-if (usage.estimatedCostUsd > 0.80) {
-  console.warn('Budget nearly exhausted:', usage);
+try {
+  await agent.chat('Write a comprehensive analysis');
+} catch (e) {
+  if (!(e instanceof BudgetExceededError)) throw e;
+  console.warn(`Budget exhausted: $${e.totalCost?.toFixed(4)} of $${e.maxBudget?.toFixed(4)}`);
 }
 ```
 
 ### Batch with Shared Budget
 
 ```typescript
-import { Agent } from 'praisonai';
+import { Agent, BudgetExceededError } from 'praisonai';
 
+// One cap covers every document this agent processes
 const agent = new Agent({
   instructions: 'Summarize the given text concisely',
-  maxTokens: 200,   // Keep each response short
-  maxCostUsd: 2.00
+  maxBudget: 2.00,
 });
 
 const documents = ['doc1...', 'doc2...', 'doc3...'];
 for (const doc of documents) {
-  const summary = await agent.chat(`Summarize: ${doc}`);
-  console.log(summary);
+  try {
+    console.log(await agent.chat(`Summarize: ${doc}`));
+  } catch (e) {
+    if (e instanceof BudgetExceededError) break;
+    throw e;
+  }
 }
 ```
 
@@ -209,20 +317,20 @@ for (const doc of documents) {
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Set limits before production">
-    Always configure `maxCostUsd` before deploying agents to production. Without limits, a runaway loop or unexpectedly large input can result in significant API costs.
+  <Accordion title="Start with a conservative cap in production">
+    Set `maxBudget` before deploying. Start low (e.g. `0.10`–`0.50`) and raise it once you know your typical spend — a runaway loop or oversized input then costs cents, not dollars.
   </Accordion>
 
-  <Accordion title="Use token limits for predictability">
-    `maxTokens` limits output length, making costs more predictable. Combine with `maxCostUsd` for both per-response and cumulative control.
+  <Accordion title="Use 'warn' during development, 'stop' in production">
+    `'warn'` lets you see where the cap would trip without breaking runs. Switch to the default `'stop'` when the cap must be a hard limit.
   </Accordion>
 
-  <Accordion title="Monitor usage after each run">
-    Call `agent.getUsage()` after completion to track cumulative spending. Log this data to build cost forecasts over time.
+  <Accordion title="Retrying after the cap sends no request">
+    Once `'stop'` fires, every later `chat`/`start` on that agent throws `BudgetExceededError` before contacting the provider. Create a new agent to continue.
   </Accordion>
 
-  <Accordion title="Match budget to task scope">
-    Simple Q&A tasks need less than $0.01. Detailed research tasks may need $0.10–$0.50. Set limits to match the expected scope, not just a large safety number.
+  <Accordion title="The call that trips the cap has been paid for">
+    The result of the call that reaches the cap is discarded, but you were billed for it. Results from earlier calls are intact.
   </Accordion>
 </AccordionGroup>
 
@@ -231,10 +339,10 @@ for (const doc of documents) {
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Token Management" icon="coins" href="/js/token-management">
-    Control token usage per request
+  <Card title="Agent" icon="robot" href="/js/agent">
+    TypeScript Agent configuration
   </Card>
-  <Card title="Execution" icon="play" href="/js/execution">
-    Execution settings and timeouts
+  <Card title="Python: Agent Max Budget" icon="python" href="/features/agent-max-budget">
+    The same feature in the Python SDK
   </Card>
 </CardGroup>
