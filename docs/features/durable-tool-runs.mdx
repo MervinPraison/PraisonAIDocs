@@ -163,14 +163,61 @@ Three fields on `ExecutionConfig` control durability. `Agent.last_durable_run_id
 
 ## Idempotency Contract for Tools
 
-Any tool whose signature accepts `idempotency_key` (or `**kwargs`) automatically receives a stable per-call key on every invocation. Non-declaring tools work unchanged.
+Tools that declare an `idempotency_key` parameter automatically receive a per-call key to dedupe side effects on. Non-declaring tools work unchanged.
 
 ```python
-def charge_card(amount: float, customer_id: str, idempotency_key: str = "") -> dict:
-    return payment_gateway.charge(amount, customer_id, idem_key=idempotency_key)
+from typing import Optional
+from uuid import UUID
+from praisonaiagents import Agent, tool
+
+@tool
+def charge_card(amount: float, customer_id: str, idempotency_key: Optional[UUID] = None) -> dict:
+    """Charge a customer's card once."""
+    return payment_gateway.charge(amount, customer_id, idem_key=str(idempotency_key))
+
+agent = Agent(name="Billing", instructions="Charge the card once.", tools=[charge_card])
+agent.start("Charge $99 to customer C-99")
 ```
 
-The key shape is `"{run_id}:{seq}:{function_name}"` — the same on resume, so a tool that dedups on it stays safe even before journal replay records its result.
+The key is bound through the typed argument conversion path, so a `UUID`-annotated parameter receives a `UUID`.
+
+```mermaid
+graph TB
+    Call[🔧 Native tool call] --> Mode{Durable run?}
+    Mode -->|Yes| DKey[🔑 run_id:seq:function_name]
+    Mode -->|No| Param{Explicit idempotency_key param?}
+    Param -->|Yes| RKey[🔑 Per-dispatch key]
+    Param -->|"No (**kwargs only)"| NoKey[➖ No key injected]
+
+    classDef start fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Call start
+    class Mode,Param config
+    class DKey,RKey process
+    class NoKey warn
+```
+
+| Mode | Key value | Who receives it |
+|------|-----------|-----------------|
+| Durable (`durable=True`) | `"{run_id}:{seq}:{function_name}"` — the same on resume | Tools with an `idempotency_key` parameter **or** `**kwargs` |
+| Default (non-durable) | A fresh per-dispatch key (`uuid4().hex`) | Only tools with an **explicit** `idempotency_key` parameter — `**kwargs` alone receives nothing |
+
+- **Retries reuse the key** — middleware that retries its downstream handler within one dispatch sees the same key on every attempt.
+- **Separate calls get distinct keys** — each new tool execution gets a new key.
+- **Caller-supplied keys are kept** — outside a durable run, an `idempotency_key=` argument you pass is not overwritten. Inside a durable run the journal key is always used so replays stay stable.
+
+<Note>
+`AgentState.metadata["idempotency_key"]` is now populated for every native tool call, durable or not. Do not use its presence to detect durable mode — check `get_durable_run() is not None` instead.
+
+```python
+from praisonaiagents.agent.durable import get_durable_run
+
+is_durable = get_durable_run() is not None
+```
+</Note>
 
 `restart_safe` and `idempotency_key` are complementary: `restart_safe=True` says the tool may be replayed at all; the auto-injected `idempotency_key` gives it a stable per-call key to dedupe on when it is. See [Restart-Safety Contract for Tools](#restart-safety-contract-for-tools) below.
 
