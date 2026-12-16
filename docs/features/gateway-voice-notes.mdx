@@ -28,13 +28,13 @@ import asyncio
 asyncio.run(bot.start())
 ```
 
-The user taps the microphone and sends a voice note; the bot transcribes it with whisper-1 and the agent replies to the recognised text.
+The user taps the microphone and sends a voice note; the bot transcribes it and the agent replies to the recognised text. The bot picks `openai/whisper-1` or `groq/whisper-large-v3` depending on which API key is set, unless you set a model in `stt.model`.
 
 ```mermaid
 graph LR
     subgraph "Voice Notes Flow"
         U[🎤 User voice note] --> P[📱 Telegram / Slack / WhatsApp / Discord / Signal]
-        P --> STT[🎙️ STT whisper-1]
+        P --> STT[🎙️ STT auto-detected provider]
         STT --> A[🧠 Agent]
         A --> R[💬 Reply]
         STT -->|fail / off| PH[⚠️ Voice message received]
@@ -141,7 +141,7 @@ sequenceDiagram
 | Step | What happens |
 |------|-------------|
 | **Download** | Adapter caches the audio through the SSRF-safe media cache (`kind="audio"`) |
-| **Transcribe** | `transcribe_media_path` calls `stt_tool` → `AudioAgent.transcribe` (whisper-1 by default) |
+| **Transcribe** | `transcribe_media_path` calls `stt_tool` with a provider chosen from (1) `stt.model`, (2) `OPENAI_API_KEY` → `openai/whisper-1`, (3) `GROQ_API_KEY` → `groq/whisper-large-v3`, (4) the tool's default, `openai/whisper-1` |
 | **Success** | Transcript passed to `agent.chat(transcript)`; echoed back first when `echo_transcripts: true` |
 | **Failure / off** | The `[Voice message received]` placeholder reaches the agent — the turn is never silently dropped |
 
@@ -156,9 +156,79 @@ Fields from `SttConfigSchema` / `SttConfig`.
 | `enabled` | `bool` | `true` | Transcribe inbound audio. On by default. |
 | `echo_transcripts` | `bool` | `false` | Echo the recognised text back to the user. |
 | `language` | `str \| None` | `null` | Optional forced language code (`"en"`, `"es"`, …). |
-| `model` | `str \| None` | `null` | Optional STT model override (default: `openai/whisper-1`). |
+| `model` | `str \| None` | `null` | STT model override. If unset, the provider is auto-detected from your API keys (see [Provider Auto-Detection](#provider-auto-detection)). |
 
 The bare shorthand `stt: true` / `stt: false` is accepted as `{"enabled": <bool>}`.
+
+### Provider Auto-Detection
+
+Leave `model` unset and the bot picks a provider from the API keys it finds:
+
+```mermaid
+graph TB
+    Start[🎤 Inbound voice note] --> Explicit{stt.model set?}
+    Explicit -->|yes| Use[Use configured model]
+    Explicit -->|no| OpenAI{OPENAI_API_KEY?}
+    OpenAI -->|yes| W1[openai/whisper-1]
+    OpenAI -->|no| Groq{GROQ_API_KEY?}
+    Groq -->|yes| W3[groq/whisper-large-v3]
+    Groq -->|no| Tool[stt_tool resolves its own default]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start input
+    class Explicit,OpenAI,Groq question
+    class Use,W1,W3,Tool result
+```
+
+| Priority | Source | Model used |
+|----------|--------|------------|
+| 1 | `stt.model` | Whatever you configure |
+| 2 | `OPENAI_API_KEY` | `openai/whisper-1` |
+| 3 | `GROQ_API_KEY` | `groq/whisper-large-v3` |
+| 4 | None of the above | `stt_tool` tries its default, `openai/whisper-1`. The bot uses the voice-note placeholder if transcription fails. |
+
+If only a Groq key is set, voice notes are transcribed with no `stt` settings at all:
+
+```python
+import os, asyncio
+from praisonaiagents import Agent
+from praisonai.bots import TelegramBot
+
+os.environ["GROQ_API_KEY"] = "your-groq-key"  # only Groq — still works
+
+agent = Agent(name="assistant", instructions="Be helpful.")
+bot = TelegramBot(token=os.environ["TELEGRAM_BOT_TOKEN"], agent=agent)
+asyncio.run(bot.start())  # voice note → groq/whisper-large-v3 → agent
+```
+
+To always use one model, set it. The provider prefix (`openai/`, `groq/`, …) selects the provider:
+
+```yaml
+stt:
+  enabled: true
+  model: groq/whisper-large-v3-turbo   # pinned; failures leave stt/default status alone
+```
+
+### Transcription Status in Gateway Health
+
+If an auto-detected transcription fails (no `stt.model` set), the gateway records it under `degraded_owners` in `praisonai gateway status --json`:
+
+```json
+{
+  "owner_kind": "capability",
+  "owner_id": "stt/default",
+  "state": "cold",
+  "reason": "last automatic speech-to-text transcription failed",
+  "retry_hint": "Check OPENAI_API_KEY, GROQ_API_KEY or stt.model. Then run: praisonai gateway status --json"
+}
+```
+
+- If a key was detected, the hint names the model instead: `Check credentials and availability for <model>, and verify the audio. Then run: praisonai gateway status --json`.
+- The entry clears automatically after the next successful auto-detected transcription.
+- Channels with their own `stt.model` never write to `stt/default`. A failing pinned channel can't hide problems on the shared default, and the shared default can't hide problems on a pinned channel.
 
 ### Choosing a configuration
 
@@ -168,8 +238,8 @@ graph TB
     Q -->|yes| Lang{Fixed language?}
     Lang -->|yes| Dict["stt:<br/>enabled: true<br/>language: en"]
     Lang -->|no| Bool["stt: true<br/>(defaults are fine)"]
-    Acc{Accuracy-sensitive?} -->|yes| Model["set model: openai/whisper-1"]
-    Acc -->|no| Default["leave model unset"]
+    Acc{Need a specific model?} -->|yes| Model["set model: groq/whisper-large-v3-turbo"]
+    Acc -->|no| Default["leave model unset<br/>(auto-detect)"]
 
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef opt fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -315,6 +385,10 @@ When transcription is unavailable, the agent receives `[Voice message received]`
 | Transcription fails or deps missing | `[Voice message received]` |
 
 The invariant: a voice note always reaches the agent with at least the placeholder.
+
+<Note>
+Operators can find failed auto-detected transcriptions in the shared `stt/default` entry of gateway health — see [Transcription Status in Gateway Health](#transcription-status-in-gateway-health).
+</Note>
 
 ---
 
