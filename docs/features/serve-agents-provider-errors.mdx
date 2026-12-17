@@ -1,0 +1,289 @@
+---
+title: "Serve Agents Provider Errors"
+sidebarTitle: "Provider Errors"
+description: "How praisonai serve agents and serve unified map LLM provider failures to HTTP status codes"
+icon: "circle-alert"
+---
+
+`praisonai serve agents` and `praisonai serve unified` turn upstream LLM failures into stable HTTP codes, so your client knows whether to fix config, rotate a key, or retry.
+
+```mermaid
+graph LR
+    subgraph "POST /agents failure"
+        Req[📨 Request] --> Run[🤖 Agent Run]
+        Run --> Classify{🔍 Classify}
+        Classify -->|model gated| M[502 model_not_entitled]
+        Classify -->|bad key| A[502 auth]
+        Classify -->|throttled| R[503 rate_limit]
+        Classify -->|anything else| I[500 internal]
+    end
+    M --> Id[🧾 error_id]
+    A --> Id
+    R --> Id
+    I --> Id
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Req,Run agent
+    class Classify process
+    class M,A,R,I warn
+    class Id ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Start the server">
+A plain `agents.yaml` is all you need:
+
+```yaml agents.yaml
+framework: praisonai
+topic: research
+roles:
+  researcher:
+    role: Researcher
+    goal: Answer questions about {topic}
+    backstory: You are a concise researcher.
+    tasks:
+      answer:
+        description: Answer the user's question
+        expected_output: A short answer
+```
+
+```bash
+export OPENAI_API_KEY=sk-...
+praisonai serve agents --file agents.yaml --port 8000
+```
+</Step>
+
+<Step title="Call it and read the error shape">
+```bash
+curl -s -w "\n%{http_code}\n" -X POST http://localhost:8000/agents \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What is PraisonAI?"}'
+```
+
+If the provider throttles the call, the response is:
+
+```json
+{
+  "error": "LLM provider rate limit exceeded",
+  "code": "rate_limit",
+  "error_id": "c3f1e0b7a2d84e01b7e2d5c8f0a1b234"
+}
+```
+</Step>
+
+<Step title="Branch on code in the client">
+<Tabs>
+<Tab title="Python">
+```python
+import time
+import requests
+
+for attempt in range(3):
+    r = requests.post("http://localhost:8000/agents", json={"query": "What is PraisonAI?"})
+    if r.ok:
+        print(r.json()["response"])
+        break
+    body = r.json()
+    code = body.get("code")
+    if code == "rate_limit":
+        time.sleep(2 ** attempt)
+        continue
+    if code == "model_not_entitled":
+        raise SystemExit("Change llm: in agents.yaml or PRAISONAI_MODEL")
+    if code == "auth":
+        raise SystemExit("Rotate the upstream LLM provider API key")
+    raise SystemExit(f"Server error, report error_id={body.get('error_id')}")
+else:
+    raise SystemExit("Still rate limited after 3 attempts")
+```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+for (let attempt = 0; attempt < 3; attempt++) {
+  const r = await fetch("http://localhost:8000/agents", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query: "What is PraisonAI?" }),
+  });
+  const body = await r.json();
+  if (r.ok) { console.log(body.response); break; }
+  if (body.code === "rate_limit") {
+    await new Promise((res) => setTimeout(res, 1000 * 2 ** attempt));
+    continue;
+  }
+  if (body.code === "model_not_entitled") throw new Error("Change llm: in agents.yaml or PRAISONAI_MODEL");
+  if (body.code === "auth") throw new Error("Rotate the upstream LLM provider API key");
+  throw new Error(`Server error, report error_id=${body.error_id}`);
+}
+```
+</Tab>
+<Tab title="curl">
+```bash
+curl -s -X POST http://localhost:8000/agents \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What is PraisonAI?"}' | jq -r '.code // "ok"'
+```
+</Tab>
+</Tabs>
+</Step>
+</Steps>
+
+## How It Works
+
+The route catches the failure, classifies it, logs the full traceback under a fresh `error_id`, and returns a scrubbed body.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server as FastAPI route
+    participant Agents
+    participant LLM as LLM Provider
+    participant Log as Server log
+
+    Client->>Server: POST /agents {"query": "..."}
+    Server->>Agents: run workflow
+    Agents->>LLM: completion
+    LLM-->>Agents: 429 / 401 / 404 error
+    Agents-->>Server: RuntimeError (from provider error)
+    Server->>Server: classify explicit cause chain
+    Server->>Log: serve agents request failed [error_id] + traceback
+    Server-->>Client: 502 / 503 / 500 {error, code?, error_id}
+```
+
+When exactly one task in the run fails, the framework adapter chains that task's provider error as the `__cause__` of the raised `RuntimeError`, so the route can see it. Multi-task failures stay unchained and return `500`.
+
+## Status Codes
+
+| Status | `code` | `error` message | Trigger |
+|---|---|---|---|
+| `502` | `model_not_entitled` | `Configured LLM model is unavailable for this API key. Set llm: in agents.yaml or PRAISONAI_MODEL to a model your project can use.` | Provider reports `model_not_found`, `does not have access to model`, or ``the model `...` does not exist`` |
+| `502` | `auth` | `Authentication failed for the configured LLM provider` | Upstream auth failure, e.g. `AuthenticationError`, `PermissionDeniedError`, `401`, `403` |
+| `503` | `rate_limit` | `LLM provider rate limit exceeded` | Upstream throttling, e.g. `RateLimitError`, `429` |
+| `500` | *(none)* | `Internal server error` | Anything else: YAML read errors, framework bugs, unclassified exceptions |
+
+## Response Shape
+
+<CodeGroup>
+```json Classified (502 / 503)
+{
+  "error": "LLM provider rate limit exceeded",
+  "code": "rate_limit",
+  "error_id": "c3f1e0b7a2d84e01b7e2d5c8f0a1b234"
+}
+```
+
+```json Opaque (500)
+{
+  "error": "Internal server error",
+  "error_id": "c3f1e0b7a2d84e01b7e2d5c8f0a1b234"
+}
+```
+</CodeGroup>
+
+## Classifier Rules
+
+- **Explicit causes only** — the classifier walks `__cause__`, never `__context__`. A local error (such as a `PermissionError` reading `agents.yaml`) that merely happened after a provider error stays `500`.
+- **Provider errors only** — an exception counts if it is an `LLMError`, has both `status_code` and `response`, or has `AuthenticationError`, `PermissionDeniedError`, `RateLimitError`, or `NotFoundError` in its class hierarchy.
+- **LiteLLM 404 recovery** — when LiteLLM wraps a provider 404 and drops the model code, the underlying 404 text is checked too, so `model_not_found` still maps to `model_not_entitled`. Unrelated 404s stay `500`.
+- **No internals leak** — `error` is always a fixed message. Exception text, paths, API keys, project IDs, and model names never appear in the response.
+
+<Note>
+This HTTP mapper is separate from [LLM Error Classification](/features/llm-error-classification), which drives the agent's internal retry and failover loop. By the time a request reaches this mapper, that retry budget is already spent.
+</Note>
+
+## Choosing a Response in the Client
+
+```mermaid
+graph TB
+    E[❌ Failed call] --> S{Status / code}
+    S -->|502 model_not_entitled| Fix[⚙️ Set llm: or PRAISONAI_MODEL]
+    S -->|502 auth| Rotate[🔑 Rotate provider API key]
+    S -->|503 rate_limit| Retry[⏳ Back off and retry]
+    S -->|500| Report[🧾 Report error_id]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class E agent
+    class S process
+    class Fix,Rotate config
+    class Retry warn
+    class Report ok
+```
+
+## Correlation IDs
+
+Every failed response carries an `error_id`, and the server logs the full traceback under the same id:
+
+```text
+serve agents request failed [c3f1e0b7a2d84e01b7e2d5c8f0a1b234]
+```
+
+Find the real cause by searching your server logs:
+
+```bash
+grep c3f1e0b7a2d84e01b7e2d5c8f0a1b234 server.log
+```
+
+## Scope
+
+| Server | Routes | Behaviour |
+|---|---|---|
+| `praisonai serve agents` | `POST /agents`, `POST /agents/{agent_name}` | Classified as above |
+| `praisonai serve unified` | `POST /agents` | Classified as above |
+| `praisonai serve a2a` | A2A protocol routes | Unchanged — keeps protocol-specific error handling |
+
+`Agent.launch(protocol="mcp")` is unrelated to this contract.
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Branch on code, not status, for 502">
+Two different problems share `502`: `model_not_entitled` needs a config change, while `auth` needs a new key. Show users different messages for each.
+</Accordion>
+
+<Accordion title="Treat 503 rate_limit as retryable with backoff">
+The server does not send a `Retry-After` header, because classification happens after the provider retry budget is spent. Use your client's own exponential backoff policy.
+</Accordion>
+
+<Accordion title="Record the error_id on every failed call">
+Response bodies are intentionally scrubbed of paths, keys, and provider text. The `error_id` is the only way to find the real cause in server logs.
+</Accordion>
+
+<Accordion title="Keep 401 for caller authentication">
+`401` means the caller failed [serve authentication](/features/serve-agents-auth). Upstream LLM auth failures return `502 auth` so the two never get confused.
+</Accordion>
+</AccordionGroup>
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Serve CLI" icon="terminal" href="/cli/serve">
+    All `praisonai serve` commands
+  </Card>
+  <Card title="Serve Agents Auth" icon="shield" href="/features/serve-agents-auth">
+    Caller authentication (the 401 case)
+  </Card>
+  <Card title="LLM Error Classification" icon="tags" href="/features/llm-error-classification">
+    Internal retry and failover classification
+  </Card>
+  <Card title="Agents HTTP Server" icon="server" href="/deploy/servers/agents">
+    Run agents as a REST API
+  </Card>
+  <Card title="Unified Server" icon="layer-group" href="/deploy/servers/unified">
+    One server for agents, A2A and more
+  </Card>
+  <Card title="Agents API" icon="code" href="/deploy/api/agents-api">
+    Request and response reference
+  </Card>
+</CardGroup>
