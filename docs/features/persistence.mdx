@@ -327,6 +327,60 @@ or pass an explicit state_backend= to select a registered state backend
 
 ---
 
+## Store isolation on outage
+
+A transient outage in one store does not block writes to the others. Each store (conversation, state, knowledge) is built and cooled down on its own, so a brief Qdrant or Redis blip never drops chat messages bound for a healthy Postgres.
+
+```mermaid
+graph LR
+    Agent[🤖 Agent] --> Conv[💬 Conversation store]
+    Agent --> State[📊 State store]
+    Agent -.->|cooling down| Know[📚 Knowledge store]
+    Conv --> OK1[✅ write lands]
+    State --> OK2[✅ write lands]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef store fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef cooling fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class Conv,State store
+    class Know cooling
+    class OK1,OK2 ok
+```
+
+```python
+from praisonaiagents import Agent, MemoryConfig, db
+
+store = db(
+    database_url="postgresql://localhost/app",
+    state_url="redis://localhost:6379",
+    knowledge_url="http://localhost:6333",
+    init_retry_cooldown=10.0,  # retry a failed store after 10 s (default 30 s)
+)
+
+agent = Agent(name="Assistant", memory=MemoryConfig(db=store, session_id="s1"))
+agent.start("Still saving my messages?")
+```
+
+| Caller | Stores it needs |
+|--------|-----------------|
+| Message, tool-call and agent start/end hooks | conversation |
+| Run, trace and span hooks | state |
+| Async `aon_agent_start` / `aon_agent_end` | conversation, then state (a transient state failure is logged, not raised) |
+| `with store:` / `async with store:` | every configured store |
+
+- **Transient errors are cooled down per store**: `ConnectionError`, `TimeoutError`, `OSError`, and driver errors named `OperationalError`, `InterfaceError`, `PoolError` or `PoolTimeout`. Calls that need that store re-raise the cached error until `init_retry_cooldown` expires, then the next call retries and the store self-heals.
+- **Fatal errors are never cached**: `PermissionError` (bad credentials, wrong file mode) and other misconfigurations surface on every call.
+- `close()` / `aclose()` clear the per-store failure state.
+
+<Note>
+`init_retry_cooldown` is an adapter-level option: it is removed from the options before they reach any backend factory. Async hooks get the same guarantee — they run the same locked initializer via `asyncio.to_thread`.
+</Note>
+
+---
+
 ## Backend Aliases
 
 Configure with either name — the registry resolves aliases before instantiating the factory ([PraisonAI PR #2669](https://github.com/MervinPraison/PraisonAI/pull/2669)).
@@ -360,6 +414,7 @@ Configure with either name — the registry resolves aliases before instantiatin
 | `database_backend` | Explicit conversation backend name (keyword-only; wins over URL scheme detection) |
 | `state_backend` | Explicit state backend name (keyword-only; wins over URL scheme detection) |
 | `knowledge_backend` | Explicit knowledge/vector backend name (keyword-only; wins over URL scheme detection) |
+| `init_retry_cooldown` | Seconds a failed store waits before it is retried (default `30.0`). Applied per store — see [Store isolation on outage](#store-isolation-on-outage) |
 
 See [Selecting a backend](#selecting-a-backend) for the scheme tables and override examples.
 
