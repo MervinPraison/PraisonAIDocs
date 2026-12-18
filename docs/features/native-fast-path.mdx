@@ -1,0 +1,239 @@
+---
+title: "Native Fast Path"
+sidebarTitle: "Native Fast Path"
+description: "Opt-in fast chat-completion path that skips the openai SDK (PRAISONAI_NATIVE=1)"
+icon: "bolt"
+---
+
+`PRAISONAI_NATIVE=1` skips the `openai` SDK on eligible chat-completion calls to cut startup time and memory — one env var, no code change.
+
+```mermaid
+graph LR
+    subgraph "Native Fast Path"
+        A[🤖 Agent] --> E{🔍 Eligible?}
+        E -->|yes| F[⚡ Fast transport]
+        E -->|no| S[📦 openai SDK]
+        F --> R[✅ Response]
+        S --> R
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class E check
+    class F,S proc
+    class R ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Turn it on with one env var">
+```bash
+export PRAISONAI_NATIVE=1   # also accepts true, yes, on
+```
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Assistant",
+    instructions="You are a helpful assistant.",
+    llm="gpt-4o-mini",
+    base_url="https://api.openai.com/v1",  # Chat Completions route
+)
+agent.start("What is the capital of France?")
+```
+
+The user sets one env var; eligible chat-completion calls now skip the `openai` SDK.
+</Step>
+
+<Step title="Confirm it's active">
+```python
+import logging
+
+# Only the PraisonAI logger — INFO logs on openai/httpx disable the fast path
+logging.basicConfig()
+logging.getLogger("praisonaiagents.llm._fast_client").setLevel(logging.DEBUG)
+```
+
+No `Fast LLM path not used: ...` line means the call went through the fast transport. If a line appears, it names why the call used the SDK (for example `stream or missing args`).
+</Step>
+</Steps>
+
+<Note>
+The fast path covers **Chat Completions** only. Models that PraisonAI routes to the [Responses API](/models/openai#transparent-responses-api-routing) (default OpenAI endpoint, no `base_url`) still use the `openai` SDK. Set `base_url=` — OpenAI, a local server, or any OpenAI-compatible endpoint — to use Chat Completions.
+</Note>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Client as OpenAIClient
+    participant Fast as Fast transport
+    participant SDK as openai SDK
+    participant API as LLM API
+
+    User->>Agent: agent.start(...)
+    Agent->>Client: chat.completions.create(...)
+    Client->>Client: Eligibility check (nothing sent yet)
+    alt Eligible
+        Client->>Fast: POST /chat/completions
+        Fast->>API: HTTP request
+        API-->>Fast: JSON
+    else Not eligible
+        Client->>SDK: chat.completions.create(...)
+        SDK->>API: HTTP request
+        API-->>SDK: ChatCompletion
+    end
+    Client-->>Agent: Response
+    Agent-->>User: Answer
+```
+
+Eligibility is decided **before any byte is sent**. A request the fast transport has started is never re-sent through the SDK. The flag is re-read on every call.
+
+| Goes through the fast path | Falls back to the `openai` SDK |
+|---|---|
+| Non-streaming `chat.completions.create` | `stream=True` |
+| Standard chat fields (`model`, `messages`, `tools`, `temperature`, `response_format`, …) | `responses` API, `beta.*`, and any other client method |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `OPENAI_MAX_RETRIES`, `OPENAI_TIMEOUT`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `OPENAI_MODEL_NAME` | Any other `OPENAI_*` env var set, or unknown kwargs such as `extra_body` / `extra_headers` |
+| Plain HTTP proxies and `SSL_CERT_FILE` / `SSL_CERT_DIR`, read as httpx reads them | Proxy or CA settings httpx versions read differently (for example a `socks5://` proxy or an ambiguous `NO_PROXY` entry) |
+| | SDK or `httpx` methods patched by tests or instrumentation |
+| | INFO-level logging enabled on the `openai` / `httpx` loggers |
+
+If the fast transport cannot load (for example `aiohttp` is missing), PraisonAI logs one warning and uses the SDK.
+
+---
+
+## When to Use It
+
+```mermaid
+graph TB
+    Q{Your calls}
+    Q -->|Non-streaming chat, custom or local base_url| Y[⚡ Turn it on]
+    Q -->|Streaming or Responses API| N1[📦 No effect — SDK used]
+    Q -->|Need isinstance ChatCompletion| N2[📦 Leave it off]
+
+    classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef yes fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef no fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Q q
+    class Y yes
+    class N1,N2 no
+```
+
+---
+
+## Benchmark Results
+
+Measured in [PraisonAI PR #7800](https://github.com/MervinPraison/PraisonAI/pull/7800) against a local mock LLM:
+
+| Metric | Flag off | Flag on | Change |
+|---|---|---|---|
+| First task, process start to done | 585 ms | 249 ms | **-57%** |
+| Memory (USS) after warm-up | 70.5 MiB | 47.1 MiB | **-33%** |
+| Modules loaded | 1242 | 524 | -58% |
+| Tasks/s at 1 / 4 / 16 / 32 concurrent | 464 / 430 / 461 / 467 | 672 / 686 / 846 / 915 | **+45% to +96%** |
+
+No new dependencies: sync calls use stdlib `http.client` with a keep-alive pool; async calls use `aiohttp`.
+
+---
+
+## What Changes for Callers
+
+- Responses are `FastView` objects. Attribute access, `str`/`repr`, `model_dump`, `==`, copy and pickle match the SDK's `ChatCompletion`, but `isinstance(resp, ChatCompletion)` is `False`.
+- Requests carry `User-Agent: praisonaiagents` and no `X-Stainless-*` headers.
+- Errors, retry waits and printed responses still come from the installed `openai` SDK (imported only when an error happens).
+
+---
+
+## Common Patterns
+
+### Local model server
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Local",
+    instructions="Answer briefly.",
+    llm="llama3.2",
+    base_url="http://localhost:11434/v1",
+)
+agent.start("Name three primary colours.")
+```
+
+### Async agent
+
+```python
+import asyncio
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Assistant",
+    instructions="Answer briefly.",
+    llm="gpt-4o-mini",
+    base_url="https://api.openai.com/v1",
+)
+
+print(asyncio.run(agent.astart("What is 2 + 2?")))
+```
+
+### With retries
+
+```bash
+export PRAISONAI_NATIVE=1
+export OPENAI_MAX_RETRIES=5
+export OPENAI_TIMEOUT=30
+```
+
+The fast path reads the same `max_retries` and timeout as the SDK client and retries with the SDK's own rules (429 / 5xx / `Retry-After`). See [OpenAI Client Retries](/features/openai-client-retries).
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Enable for latency-sensitive services">
+Short-lived workers, CLIs and serverless functions gain the most: fewer modules load and the first task finishes sooner.
+</Accordion>
+
+<Accordion title="Leave it off if you need ChatCompletion instances">
+Code that checks `isinstance(resp, ChatCompletion)` sees `False` on fast-path responses. Use attribute access instead, or keep the flag off.
+</Accordion>
+
+<Accordion title="Set retry policy with the usual env vars">
+`OPENAI_MAX_RETRIES` and `OPENAI_TIMEOUT` apply on both routes, so retry behaviour stays the same with the flag on or off.
+</Accordion>
+
+<Accordion title="Update request audits">
+Gateways or logs that match on the OpenAI SDK `User-Agent` or `X-Stainless-*` headers will see `User-Agent: praisonaiagents` instead.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="OpenAI Client Retries" icon="rotate" href="/features/openai-client-retries">
+  Retry-After and backoff on the native client
+</Card>
+<Card title="OpenAI Client Timeout" icon="clock" href="/features/openai-client-timeout">
+  Per-request timeout for the native client
+</Card>
+<Card title="Environment Variables" icon="sliders" href="/features/environment-variables">
+  Every env var praisonaiagents reads
+</Card>
+<Card title="Benchmark Suite" icon="chart-bar" href="/features/benchmark-suite">
+  Measure startup, memory and throughput
+</Card>
+</CardGroup>
