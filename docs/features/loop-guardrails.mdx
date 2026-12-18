@@ -102,14 +102,15 @@ sequenceDiagram
     Note over LLM,Counter: Repeat until task complete or limit reached
     LLM->>Counter: Check tool call count
     Counter-->>LLM: Count: 10/10 (LIMIT)
-    LLM-->>Agent: Stop with message
-    Agent-->>User: "Tool call limit reached..."
+    Agent->>LLM: Final answer request (tool_choice="none")
+    LLM-->>Agent: Answer from collected tool results
+    Agent-->>User: Final answer
 ```
 
 The agent tracks `tool_call_count` across iterations within a single chat turn:
 
 1. **Before each batch**: Checks if `tool_call_count >= max_tool_calls_per_turn`
-2. **At limit**: Stops execution with clear message
+2. **At limit**: Sets `tool_choice="none"` and asks the model to answer from the tool results already in context; `agent.last_stop_reason` becomes `"max_steps"`
 3. **Batch trimming**: If a batch would exceed the limit, it is trimmed before the assistant turn is recorded, so every declared `tool_call_id` still gets a reply.
 4. **Reset**: Counter resets for each new chat turn
 
@@ -117,16 +118,27 @@ The agent tracks `tool_call_count` across iterations within a single chat turn:
 When a batch hits the cap, it is trimmed **before** the assistant turn is recorded, so every `tool_call_id` the model declared gets exactly one tool reply. The follow-up LLM request stays a valid conversation — no `"tool_use ids were found without tool_result blocks"` 400s from OpenAI or Anthropic. The guarantee holds across sync `start()`, async `astart()`, the streaming fallback, and the sync and async Responses-API branches — see PraisonAI [PR #6203](https://github.com/MervinPraison/PraisonAI/pull/6203) / issue [#6202](https://github.com/MervinPraison/PraisonAI/issues/6202). The Responses-API branch also now labels each tool reply with its own tool name.
 </Note>
 
+The budget is enforced on **both** the LiteLLM and native OpenAI tool loops (sync, async and streamed) as of PraisonAI [PR #7817](https://github.com/MervinPraison/PraisonAI/pull/7817). On both paths an over-budget batch is trimmed, every skipped call still gets a tool reply, and `agent.last_stop_reason == "max_steps"` signals that the budget ended the turn.
+
+<Warning>
+Behaviour change in PR #7817 (merged 2026-12-18): agents with no custom `ExecutionConfig` now use the default limit of **10 tool calls per turn** on the native OpenAI path (e.g. `llm="gpt-4o-mini"`) too. Previously, that path was effectively unbounded. If an existing native-OpenAI agent legitimately fires more than 10 tool calls in a single turn, raise the limit with `ExecutionConfig(max_tool_calls_per_turn=N)`.
+</Warning>
+
 ---
 
 ## When the limit is hit
 
+Once the budget is spent, the loop stops offering tools (`tool_choice="none"`) and the model answers from the tool results it already has. Check `agent.last_stop_reason` to see why the turn ended:
+
 ```python
-# When the limit is reached, you'll see this message:
-"Tool call limit reached (10 calls). Task may be too complex or there may be a broken tool causing repeated calls."
+result = agent.start("Search the docs and summarise the findings.")
+if agent.last_stop_reason == "max_steps":
+    print("Tool-call budget reached; answer built from collected results.")
 ```
 
 The agent stops cleanly instead of burning tokens indefinitely.
+
+If the wrap-up call returns no answer, the agent falls back to a `"Tool call limit reached (N calls)..."` notice followed by the tool results gathered so far.
 
 ---
 
