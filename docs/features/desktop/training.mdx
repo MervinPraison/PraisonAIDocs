@@ -349,6 +349,60 @@ Launch the app after exporting it, and the engine spawns the trainer from that v
 
 ---
 
+## Export to GGUF
+
+A finished local run can be turned into a quantized `.gguf` without leaving the app. The **Export GGUF** button on a `done` run posts to the engine, which runs [`praisonai-train export gguf`](/train/export) on the run's model folder. Button behaviour and error messages are on [Fine-Tuning → Export GGUF](/features/desktop/fine-tune#export-gguf).
+
+```mermaid
+graph LR
+    Done[✅ Finished Run] --> Btn[🖱️ Export GGUF]
+    Btn --> Post[🚀 POST /train/export/:id]
+    Post --> Exporter[⚙️ praisonai-train export gguf]
+    Exporter --> Gguf[💾 .gguf + Modelfile]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef action fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef step fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef out fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Done input
+    class Btn action
+    class Post proc
+    class Exporter step
+    class Gguf out
+```
+
+The button always sends `q4_k_m`. Call the route directly for another quant:
+
+```bash
+curl -X POST http://127.0.0.1:PORT/train/export/run-1 \
+  -H "Content-Type: application/json" \
+  -d '{"quant": "q8_0"}'
+# → {"ok": true, "export": {"state": "running", "quant": "q8_0", ...}}
+
+curl "http://127.0.0.1:PORT/train/export?run=run-1"
+# → {"ok": true, "export": {"state": "done", "artifacts": ["…/lora_model/gguf/….gguf", ...], ...}}
+```
+
+**Export state** (`export` in both responses; `null` if the run was never exported):
+
+| Field | Meaning |
+|-------|---------|
+| `state` | `running`, `done`, or `failed`. `done` requires at least one new `.gguf`; otherwise `failed` with `the exporter finished but wrote no .gguf file` |
+| `quant` | `q4_k_m` (default), `q5_k_m`, `q8_0`, or `f16` |
+| `started`, `ended` | Unix timestamps; `ended` is `null` while running |
+| `error` | `null`, or why it failed (the last meaningful line of `export.log` on a non-zero exit) |
+| `artifacts` | Absolute paths of `.gguf` / `Modelfile` files this export wrote — files already there before are left out |
+| `output_dir` | `<model_dir>/gguf` or `<model_dir>/gguf_gguf` (Unsloth path), whichever holds the `.gguf`; `null` on failure |
+| `log` | `<run_dir>/export.log`, set once the export ends |
+
+`<model_dir>` is the run's `final_model_dir` (default `lora_model`) and must sit inside the run folder; the `gguf` / `gguf_gguf` folders must not be symlinks. Only model-loading settings are handed to the exporter — publishing fields such as `hf_model_name` are dropped, so the export stays local.
+
+Training and export share the GPU: `POST /train/start` is refused (`409`) while an export runs, and an export is refused (`409`) while a run is live. Quitting the app stops a live export; a crash of the app shell also stops the export but leaves a detached training run alive for adoption.
+
+---
+
 ## Common Patterns
 
 <Tabs>
@@ -396,12 +450,14 @@ Every route lives on the local engine (`127.0.0.1`, no auth — the app's existi
 | Method | Path | Purpose | Status codes |
 |---|---|---|---|
 | `POST` | `/train/preflight` | Check dataset paths, the trainer environment, and output-volume disk space. Body `{config}`. Starts nothing. | `200` `{ok, problems, warnings}`; `400` `config` is not an object |
-| `POST` | `/train/start` | Start a run. Body `{config, run_id?}`. | `200` summary; `400` missing `model_name`/`dataset` or bad `run_id`; `409` a run is live |
+| `POST` | `/train/start` | Start a run. Body `{config, run_id?}`. | `200` summary; `400` missing `model_name`/`dataset` or bad `run_id`; `409` a run or GGUF export is live |
 | `POST` | `/train/stop` | Stop the live run. | `200` stopped; `404` nothing running |
 | `POST` | `/train/stop/<run_id>` | Stop a specific run. | `409` if `run_id` is not the live run |
 | `GET` | `/train/status` | Current run + last 500 metric samples. | `200` `{run, metrics}` |
 | `GET` | `/train/runs` | Last 50 run summaries. | `200` `{runs}` |
 | `GET` | `/train/progress?run=<id>&cursor=<n>` | SSE stream: replay from cursor, then follow. Keepalive comment ~every 5s. | `404` unknown run; `400` non-integer cursor |
+| `POST` | `/train/export/<run_id>` | Start a GGUF export of a finished local run. Body `{quant?}` (default `q4_k_m`). | `200` `{ok, export}`; `400` bad quant, run not `done`, remote run, no model in the run folder, output dir escapes the model folder, or `PRAISONAI_TRAIN_CMD` not ending in `llm`; `404` unknown run; `409` GPU busy |
+| `GET` | `/train/export?run=<id>` | Current export state for the run. | `200` `{ok, export}`; `404` unknown run |
 
 **SSE event kinds:** `start`, `state`, `log`, `progress`, `metric`, `end`, plus `resync` when history was evicted past your cursor.
 
