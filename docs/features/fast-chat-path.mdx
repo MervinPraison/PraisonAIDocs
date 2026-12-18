@@ -1,0 +1,230 @@
+---
+title: "Fast Chat Path"
+sidebarTitle: "Fast Chat Path"
+description: "Skip the openai SDK on cold starts and tool turns for faster, lighter agents"
+icon: "bolt"
+---
+
+Set `PRAISONAI_NATIVE=1` and your agents stop importing the openai SDK for normal chat calls. The first task finishes in less than half the time, and you change no code. The flag is **off by default**.
+
+```mermaid
+graph LR
+    Agent["🤖 Agent"] --> Path{"PRAISONAI_NATIVE=1?"}
+    Path -->|Yes, eligible call| Fast["⚡ Native transport<br/>(http.client / aiohttp)"]
+    Path -->|No / ineligible call| SDK["📦 openai SDK"]
+    Fast --> Resp["✅ Response"]
+    SDK --> Resp
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef fallback fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class Path config
+    class Fast tool
+    class SDK fallback
+    class Resp ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Turn it on">
+```python
+import os
+os.environ["PRAISONAI_NATIVE"] = "1"
+
+from praisonaiagents import Agent
+
+agent = Agent(name="Assistant", instructions="Be concise.")
+agent.start("Hello!")
+```
+</Step>
+
+<Step title="Use it with tools">
+```python
+import os
+os.environ["PRAISONAI_NATIVE"] = "1"
+
+from praisonaiagents import Agent, tool
+
+@tool
+def multiply(a: int, b: int) -> int:
+    """Multiply two integers."""
+    return a * b
+
+agent = Agent(name="Mathy", tools=[multiply])
+agent.start("What is 7 * 6?")
+```
+
+<Note>
+Since PraisonAI PR [#7849](https://github.com/MervinPraison/PraisonAI/pull/7849), tool turns don't import openai either. Before that PR, the first tool turn still loaded the SDK, which cost about 400 ms and 20 MiB.
+</Note>
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Client as Fast client
+    participant Transport as LLMTransportProtocol
+    participant API as Chat Completions API
+
+    Agent->>Client: chat.completions.create(...)
+    Client->>Client: Check eligibility (no bytes sent yet)
+    alt Eligible
+        Client->>Transport: POST /chat/completions (JSON)
+        Transport->>API: HTTP request
+        API-->>Transport: JSON response
+        Transport-->>Client: status, headers, body
+        Client-->>Agent: FastView (reads JSON directly)
+        Agent->>Agent: Tool loop: plain model_dump() on messages / tool calls
+    else Not eligible
+        Client->>Client: Build openai SDK client on first use
+        Client-->>Agent: SDK ChatCompletion
+    end
+```
+
+| Step | What happens |
+|---|---|
+| **Client build** | When the flag is on and the built-in transport loads, the agent's OpenAI client is a fast client. If not, it is the usual openai SDK client. |
+| **Per call** | The fast client checks the flag again and decides if this call can go fast. That decision happens before anything is sent. A request the transport has started is never sent again through the SDK. |
+| **Transport** | The built-in transport uses stdlib `http.client` for sync calls and `aiohttp` for async calls. You don't need any new dependency. |
+| **Response** | You get a `FastView`. It reads fields straight from the JSON. `str`/`repr` and other `model_*` methods build the real SDK object. |
+| **Tool turns** | A plain `model_dump()` on `Choice`, `Message`, `ToolCall` and `Function` is built from the JSON, so openai isn't imported. |
+
+---
+
+## What Goes Fast vs. Falls Back
+
+| Call shape | Path |
+|---|---|
+| Non-streaming `chat.completions.create` | **Fast** |
+| Tool-using agent, first tool turn (PR #7849) | **Fast** (no openai import) |
+| Streaming (`stream=True`) | SDK |
+| `responses.*`, `beta.*`, patched SDK | SDK |
+| `extra_headers`, `extra_body`, `extra_query` | SDK |
+| Proxy env forms httpx reads differently | SDK |
+| Unlisted `OPENAI_*` env vars | SDK |
+| `INFO` HTTP logs enabled | SDK |
+| Tool-call kinds other than `function` (openai 2+) | SDK object |
+| Choices with `logprobs`, messages with `annotations`/`audio` | SDK object |
+| `ChatCompletion` with `moderation` or non-declared fields | SDK object |
+| `model_dump(mode=..., exclude=..., ...)` (any kwargs) | SDK object |
+
+These `OPENAI_*` variables stay on the fast path: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `OPENAI_MAX_RETRIES`, `OPENAI_TIMEOUT`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `OPENAI_MODEL_NAME`. If any other `OPENAI_*` variable is set, the call uses the SDK. The same happens when the `openai`, `httpx` or `httpx2` loggers are at `INFO` level.
+
+<Warning>
+Streaming, `responses.*` and `beta.*` always use the openai SDK, even with the flag on.
+</Warning>
+
+---
+
+## Enabling It
+
+These values turn the flag on, in any case: `1`, `true`, `yes`, `on`. Anything else, or no value, leaves it off.
+
+<Tabs>
+<Tab title="Shell (recommended)">
+```bash
+export PRAISONAI_NATIVE=1
+python app.py
+```
+</Tab>
+<Tab title="In Python">
+```python
+import os
+os.environ["PRAISONAI_NATIVE"] = "1"  # before the first Agent() runs
+```
+</Tab>
+<Tab title=".env file">
+```bash
+PRAISONAI_NATIVE=1
+```
+</Tab>
+</Tabs>
+
+<Note>
+Set the flag before the agent's first LLM call, because the client type is picked when the client is built. The fast client also re-reads the flag on every call. If you turn it off later, calls go to the openai SDK.
+</Note>
+
+<Note>
+The built-in transport needs `aiohttp`, which is a core dependency. If the transport can't load, PraisonAI logs one warning and uses the openai SDK.
+</Note>
+
+---
+
+## Benchmarks
+
+| Metric (benchmark suite mock, medians) | Flag off | Flag on | Change |
+|---|---|---|---|
+| First task, process start → done | 585 ms | 249 ms | **-57%** |
+| USS after warm-up | 70.5 MiB | 47.1 MiB | **-33%** |
+| Modules loaded | 1242 | 524 | **-58%** |
+| Tasks/s @ 1 / 4 / 16 / 32 workers | 464 / 430 / 461 / 467 | 672 / 686 / 846 / 915 | **+45% to +96%** |
+
+<Info>
+These numbers come from the benchmark suite's mock ([PR #7800](https://github.com/MervinPraison/PraisonAI/pull/7800)). Real providers will give different numbers. The time and memory saved by not importing openai stay the same.
+</Info>
+
+---
+
+## What Stays Identical
+
+| Area | Behaviour |
+|---|---|
+| **Hooks** | `BEFORE_LLM` / `AFTER_LLM` see the same `repr`, because `str`/`repr` build the SDK object. |
+| **Errors** | Errors are the installed openai SDK's own exception classes. openai is imported only when an error happens. |
+| **Retries** | The SDK's retry rules and the client's `max_retries` apply on the fast path too. |
+| **Attributes** | Attribute access, `model_dump`, `==`, copy and pickle match `ChatCompletion`. |
+
+Here is what changes when the flag is on:
+- `isinstance(resp, ChatCompletion)` is `False`.
+- Requests send `User-Agent: praisonaiagents` and no `X-Stainless-*` headers.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Turn it on where cold starts matter">
+Use it for serverless functions, workers, CI and test suites, where the openai import is a big share of each run.
+</Accordion>
+
+<Accordion title="Leave it off if you patch or stream">
+If you mock or instrument the openai SDK, those calls use the SDK anyway. The same goes for streaming, `responses` and `beta`. Turning the flag on gives you nothing there.
+</Accordion>
+
+<Accordion title="Combine with other speed-ups">
+Add `output=OutputConfig(verbose=False)` and `caching=CachingConfig(...)` to cut overhead further.
+</Accordion>
+
+<Accordion title="Check why a call used the SDK">
+Turn on `DEBUG` logging for `praisonaiagents`. Each call that falls back logs `Fast LLM path not used: <reason>`, for example `stream or missing args` or `patched openai SDK`.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Performance Benchmarks" icon="gauge" href="/features/performance-benchmarks">
+  How PraisonAI measures speed and memory
+</Card>
+<Card title="Benchmark Suite" icon="chart-line" href="/features/benchmark-suite">
+  Run the benchmarks yourself
+</Card>
+<Card title="Lazy Imports" icon="feather" href="/features/lazy-imports">
+  Keep import time low
+</Card>
+<Card title="OpenAI Client Retries" icon="rotate" href="/features/openai-client-retries">
+  Retry behaviour on the SDK path
+</Card>
+</CardGroup>
