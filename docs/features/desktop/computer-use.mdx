@@ -201,11 +201,78 @@ sequenceDiagram
 
 ---
 
+## Voice fast-path (Tier-0 instant commands)
+
+Short, single-intent commands like *"Open my terminal"*, *"copy"*, or *"scroll down"* are parsed by a deterministic grammar in about a millisecond and go straight to the motor — no screenshot, no vision-model call. Anything the grammar does not recognise goes to the vision planner as before. It is always on; there is nothing to configure.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant STT as Speech-to-Text
+    participant G as Tier-0 Grammar
+    participant VLM as Vision Planner
+    participant Motor
+
+    User->>STT: "Hey, can you open up my terminal, please?"
+    STT->>G: transcript
+    alt recognised
+        G->>Motor: launch("Terminal")
+    else not recognised
+        G->>VLM: escalate
+        VLM->>Motor: planned action
+    end
+```
+
+| Command class | Examples | Action |
+|---------------|----------|--------|
+| Session control | `stop`, `cancel`, `pause`, `wait`, `clear overlay` | Stop / wait / clear overlay |
+| Repeat | `again`, `repeat` (within 15 s) | Replays the last action |
+| Clipboard & editing | `copy`, `paste`, `cut`, `undo`, `redo`, `select all` | Hotkey with `cmd` (macOS) or `ctrl` |
+| Navigation | `page up`, `page down` | Key press |
+| Browser (frontmost app is a browser) | `next tab`, `previous tab`, `back`, `forward`, `reload`, `refresh` | Platform-aware hotkey |
+| Scroll | `scroll up` / `down` / `left` / `right` `[amount]` | Scroll (default `300`) |
+| Press | `press enter`, `hit esc`, `tap tab` | Key press |
+| Launch | `open <app or URL>`, `launch <app or URL>` | Opens the app or URL |
+
+Polite prefixes (`hey`, `ok`, `please`, `can you`, …), articles and possessives (`the`, `my`, `up`, …), and a trailing `app` are stripped, so *"Open terminal."*, *"Open the terminal app."*, and *"Hey, can you open up my terminal, please?"* all become the same launch.
+
+```mermaid
+graph TB
+    U[🎙️ Utterance] --> Clean[✂️ Strip polite prefix & articles]
+    Clean --> Comp{📎 Compound?}
+    Comp -->|and / then / ; / click / type| VLM[🧠 Vision planner]
+    Comp -->|No| Kind{🗂️ Recognised?}
+    Kind -->|stop / copy / scroll / press / open known app or URL| Known[⚡ Tier-0 action]
+    Kind -->|open &lt;unknown&gt; / anything else| VLM
+    Known --> Motor[🖱️ Motor]
+    VLM --> Motor
+
+    classDef user fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef step fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef fast fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef slow fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class U user
+    class Clean step
+    class Comp,Kind check
+    class Known,Motor fast
+    class VLM slow
+```
+
+<Note>
+A launch only takes the fast-path when the target is a known alias (`chrome`, `vs code`, `iterm`, `system settings`, …) or a verified installed app, is short (≤ 4 words, no path separators), and is not a generic noun like `downloads`, `email`, `folder`, or `tab`. Bare hostnames such as `github.com` open as URLs.
+</Note>
+
+Issuing a new command while the previous one is still running cancels the old turn silently — the agent never speaks *"Task cancelled."* over your new command.
+
+---
+
 ## Panel Cards
 
 ### Local-Only Privacy Lock
 
-When on, the engine refuses any model endpoint that isn't loopback (`127.0.0.1`, `localhost`, `::1`). The badge reads **100% Local · 0 KB Cloud Egress**; off, it reads **Cloud + Local · BYOK Enabled**. A counter shows how many password fields were masked and secrets scrubbed — on/off flags are never counted, only real masks and redactions.
+When on, the engine refuses any model endpoint that isn't loopback (`127.0.0.1`, `localhost`, `::1`). The badge reads **100% Local · 0 KB Cloud Egress**; off, it reads **Cloud + Local · BYOK Enabled**. A counter shows how many password fields were masked and secrets scrubbed — on/off flags are never counted, only real masks and redactions. On macOS, password fields are found by a fast accessibility scan that fails closed if the scan times out.
 
 ### Local models and BYOK
 
@@ -219,6 +286,18 @@ The Ollama card detects your RAM and recommends a vision model, then pulls it wi
 | 44 GB and up | `qwen3-vl:30b` |
 
 You can also test a cloud key (OpenAI, Anthropic, Google/Gemini, OpenRouter, or a custom endpoint) before using it. Ollama must be on a loopback host unless you set `PRAISONAI_ALLOW_REMOTE_OLLAMA=1` (ignored while the Local-Only lock is on).
+
+#### Reasoning models
+
+When you pick an OpenAI reasoning model as the Computer Use planner, PraisonAI manages its budget for you so hidden reasoning tokens cannot leave the response empty:
+
+| Model | `max_completion_tokens` | `reasoning_effort` |
+|-------|-------------------------|--------------------|
+| `gpt-6`, `gpt-5.1`+ (`gpt-5.2`, `gpt-5.4`, …) | `2048` | `none` |
+| `gpt-5`, `o1`, `o3`, `o4` (incl. `-mini` / `-pro` / `-preview`) | `2048` | `low` |
+| Any other model | not sent | not sent |
+
+If the provider rejects `reasoning_effort` with HTTP 400, the request is retried without it. For the general agent-level knob, see [Reasoning Effort](/features/reasoning-effort).
 
 ### Work with Apps (Read-Only)
 
@@ -250,6 +329,8 @@ Every session is saved as a run you can open step by step. **Recording Retention
 
 Runs live in `PRAISONAI_COMPUTER_RUNS_DIR` (default `~/.local/state/praisonai/computer_runs`). See [Replay](/features/replay) for the recording format.
 
+When a voice task finishes, its summary appears in the live feed and session feedback marked **Done**; if it fails, a sanitised error message appears marked **Error**. The matching `task_end` / `task_error` entries written to the run's `journal.jsonl` are scrubbed of secrets first.
+
 ---
 
 ## Safety Controls
@@ -262,6 +343,7 @@ Runs live in `PRAISONAI_COMPUTER_RUNS_DIR` (default `~/.local/state/praisonai/co
 | **Tray status** | Tray menu | `Idle`, `Observing`, `Acting`, or `Paused` |
 | **On-screen confirm** | Overlay on the target display | Shows the action in plain words before it runs — every action in Review, risky ones in Drive. Only a click approves it. |
 | **Confirm cue** | Live Activity feed (⚠) and voice | Shows and speaks *Please confirm: …* as soon as a ConfirmPill appears |
+| **Mouse takeover** (macOS) | Your mouse | While the agent is acting, a real click pauses it immediately; cursor drift under 90 pt within 600 ms does not. Idle, listening, and planning time is exempt, with a 1.5 s grace after resume. Double-`Esc` always stops. |
 
 <Tip>
 If another app already owns a hotkey, the Desktop logs `could not register global shortcut …` and keeps running — use the tray menu instead.
