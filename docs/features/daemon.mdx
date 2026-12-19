@@ -280,6 +280,72 @@ After upgrading, `--continue` just gets faster. Nothing else changes.
 
 ---
 
+## When `--output json` Attaches Warm
+
+`praisonai run --output json` is now fast when a daemon is running — the warm runtime produces the same single-line envelope and exit code as an in-process run.
+
+```bash
+praisonai daemon start --background
+praisonai run --output json "What is the capital of France?"
+# {"result": "Paris", "status": "ok"}
+```
+
+```mermaid
+graph LR
+    A[run --output json] --> B{Warm runtime<br/>advertises run_stop_reason?}
+    B -->|Yes| C[Warm Agent]
+    C --> D[stop_reason]
+    D --> E["{result, status}<br/>+ exit code"]
+    B -->|No / legacy / none| F[In-Process Run]
+    F --> E
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef runtime fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef cold fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class A,C agent
+    class B runtime
+    class D config
+    class E ok
+    class F cold
+```
+
+| `--output` mode | Warm attach? |
+|---|---|
+| `json` | ✅ Attaches when a compatible runtime is running |
+| `actions`, `stream`, `stream-json` | ❌ Stays in-process (needs per-step event bridging) |
+
+The warm runtime reports the agent's stop reason, so the outcome contract is identical to the [in-process envelope](/cli/run#unified-envelope-output-json):
+
+| Agent outcome | Envelope | Exit code |
+|---|---|---|
+| Provider content filter | `{"result": "<partial or null>", "status": "content_filtered"}` | 2 |
+| Model refusal | `{"result": "<partial or null>", "status": "refused"}` | 2 |
+| Output length cutoff | `{"result": "<partial or null>", "status": "length_truncated"}` | 2 |
+| Empty result | `{"result": null, "status": "failed"}` | 1 |
+| Step limit (`max_steps`) | `{"result": "<summary>", "status": "truncated"}` | 2 |
+| Success | `{"result": "<text>", "status": "ok"}` | 0 |
+
+```bash
+praisonai run --output json "Summarise README.md" ; echo "exit=$?"
+# {"result": "...", "status": "ok"}
+# exit=0
+```
+
+<Note>
+**Legacy daemons fall back automatically.** Before dispatching, the CLI checks that `/healthz` advertises `run_stop_reason: true`. A daemon from an older PraisonAI release does not, so the run stays in-process — no prompt is sent twice and no action is needed from you. Restart the daemon after upgrading to get the warm path.
+</Note>
+
+<Note>
+**Autostart and attach are independent.** `--output json` attaches to a daemon that is already running, but it never auto-spawns one under `PRAISONAI_DAEMON_AUTOSTART=1`. Start one with `praisonai daemon start`, or let an earlier eligible text-mode run autostart it.
+</Note>
+
+All other eligibility rules in [When `run` Stays In-Process](#when-run-stays-in-process) still apply. Status lines such as `Continuing session`, `Resuming session` and `Forked session` are suppressed under `--output json` so stdout carries only the envelope.
+
+---
+
 ## When `run` Stays In-Process
 
 `praisonai run` skips the daemon and runs locally whenever you pass any of these flags:
@@ -295,7 +361,8 @@ After upgrading, `--continue` just gets faster. Nothing else changes.
 | `--permissions` overrides | Security policy must be enforced locally. |
 | `--fork` | The forked session id is minted in-process; subsequent turns against the forked id attach warm. |
 | `--thinking`, `--worktree` | Reasoning-effort and isolated git-worktree runs need in-process state. |
-| `--output actions`, `json`, `stream`, `stream-json` | Structured output modes need richer in-process event bridging. |
+| `--output actions`, `stream`, `stream-json` | Streaming/action event modes need in-process per-step event bridging. `--output json` attaches — see [When `--output json` Attaches Warm](#when-output-json-attaches-warm). |
+| `--no-rules` / `PRAISON_NO_RULES=1` | Disabling project rules stays in-process so the setting is honoured exactly. |
 
 In all these cases, `praisonai run` behaves exactly as it did before the daemon feature. No flags are needed to opt out — it happens automatically.
 
@@ -412,7 +479,7 @@ Explicit runs that pass `--tools` / `--toolset` / `--mcp` / `--instructions` sti
 | `--allow-local-tools` | Project-local tool overrides need in-process state |
 | `--durable` | The run journal is opened by the in-process agent |
 | `--attach` | Live session tagging for multi-terminal observation |
-| `--output json`, `--stream` | Structured output modes attach directly to the process |
+| `--output actions`, `--output stream`, `--output stream-json` | Streaming/action event modes attach directly to the process. `--output json` attaches to the warm runtime — see [When `--output json` Attaches Warm](#when-output-json-attaches-warm). |
 | `--trace`, `--profile` | Tracing and profiling require direct process access |
 
 When any of these flags is set, `run` behaves exactly as if no daemon were running — fully backward compatible.
@@ -478,6 +545,8 @@ praisonai daemon stop
 praisonai daemon start --background
 ```
 
+For clients scripting the runtime HTTP surface directly: `/healthz` includes `"run_stop_reason": true` on daemons that report outcomes, and `/run` responses include `"stop_reason"` (a string such as `"max_steps"` or `"refused"`, or `null`). `praisonai run --output json` only attaches when that field is advertised.
+
 See [Attach](/cli/attach) for streaming live session events from a second terminal.
 
 ---
@@ -508,7 +577,7 @@ Starting a daemon when one is already running prints a warning and exits cleanly
 </Accordion>
 
 <Accordion title="Autostart didn't happen">
-Autostart is skipped when the current run can't attach warm (any flag in [When `run` Stays In-Process](#when-run-stays-in-process)) or when `--output` is `actions`, `json`, `stream`, or `stream-json`. It also no-ops if a runtime is already running, if another autostart launched within the last 30 seconds, or if `PRAISONAI_DAEMON_AUTOSTART` is not `1`/`true`/`yes`/`on`. Check `praisonai daemon status --json` — `origin` is `"auto"` for autostarted runtimes and `"manual"` otherwise.
+Autostart is skipped when the current run can't attach warm (any flag in [When `run` Stays In-Process](#when-run-stays-in-process)) or when `--output` is `actions`, `json`, `stream`, or `stream-json`. It also no-ops if a runtime is already running, if another autostart launched within the last 30 seconds, or if `PRAISONAI_DAEMON_AUTOSTART` is not `1`/`true`/`yes`/`on`. Autostart and attach are independent: `--output json` still attaches to a daemon you started manually. Check `praisonai daemon status --json` — `origin` is `"auto"` for autostarted runtimes and `"manual"` otherwise.
 </Accordion>
 </AccordionGroup>
 
