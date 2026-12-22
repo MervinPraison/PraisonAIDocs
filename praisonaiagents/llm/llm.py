@@ -7417,7 +7417,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # check can raise BudgetExceededError and stop the tool loop.
             sink = _usage_sink.get()
             if sink is not None and sink[0] is self:
-                sink[1](response)
+                sink[1](response, model)
 
     def _collect_token_metrics(self, response: Any, model: str) -> Optional[TokenMetrics]:
         if not TokenMetrics or not get_token_collector:
@@ -7713,9 +7713,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         copies ``_llm_instance`` per gateway channel, issue #5052) would raise
         ``TypeError: cannot pickle ContextVar``. Every other attribute is copied
         normally, brand-new ContextVars start the clone's attribution clean, and
-        thread locks on LLM subclasses (RateLimiter/FailoverManager) get fresh
-        locks so configured LLMs clone cleanly (issues #1746 / #5052 / #3933).
+        direct thread locks on LLM subclasses get fresh locks. The configured
+        built-in rate limiter remains shared so copies use the same quota.
         """
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is not None:
+            from .rate_limiter import RateLimiter
+
+            if type(limiter) is RateLimiter:
+                memo.setdefault(id(limiter), limiter)
+
         cls = self.__class__
         clone = cls.__new__(cls)
         memo[id(self)] = clone
@@ -7979,7 +7986,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # reject the legacy max_tokens parameter plus several sampling params.
         # Normalize here (after override_params merge) so per-call overrides
         # like max_tokens/temperature cannot reintroduce rejected params.
-        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        from .model_capabilities import is_gpt6_luna_model, is_gpt6_model, is_reasoning_model
         effective_model = params.get('model') or self.model or ''
         is_luna = is_gpt6_luna_model(effective_model)
         if is_luna:
@@ -8009,7 +8016,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                           'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs'):
                 if param not in keep_sampling:
                     params.pop(param, None)
-        if 'reasoning_effort' in params and str(effective_model).split('/')[-1].lower().startswith('gpt-6'):
+        if 'reasoning_effort' in params and is_gpt6_model(effective_model):
             allowed = list(params.get('allowed_openai_params') or [])
             if 'reasoning_effort' not in allowed:
                 allowed.append('reasoning_effort')
