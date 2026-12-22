@@ -104,7 +104,7 @@ sequenceDiagram
 
     User->>Trials: run_trials(agent, package, k=8)
     loop each case × K attempts
-        Trials->>Copy: fresh session id, chat_history rebound, memory/knowledge severed
+        Trials->>Copy: forked history, read-only memory, session persistence disabled on the copy
         Copy->>Agent: agent.chat(case.input) (bounded by timeout_seconds)
         Agent-->>Trials: output
         Trials->>Trials: _score_attempt (verify → tools → Judge → default)
@@ -115,7 +115,7 @@ sequenceDiagram
 
 | Stage | What happens |
 |-------|--------------|
-| Isolate | Each attempt runs on `copy.copy(agent)` with fresh identity and severed stores. |
+| Isolate | Each attempt runs on an independent copy made with `Agent._fork_history()` (SDK agents) or `copy.copy` (custom agents), with fresh identity, read-only memory, and session persistence disabled on the copy. |
 | Run | The agent is called with `case.input`, bounded by `case.timeout_seconds`. |
 | Score | Completed attempts flow through the scorer resolution order below. |
 | Assemble | Attempts are ordered deterministically into a `TrialReport`. |
@@ -199,10 +199,50 @@ Scoring runs only on `stop_reason="completed"` attempts and resolves in this exa
 
 Every attempt runs on an independent copy of the agent so K attempts are K real samples and your live agent is never mutated.
 
-- Fresh `agent_id` and `_session_id` per attempt.
-- `chat_history` rebound to a new list (not shared with the caller).
-- Independent system-prompt cache.
-- `memory` and `knowledge` writes severed (set to `None` for the attempt).
+- **History is forked.** SDK agents are copied with `Agent._fork_history()`, so the attempt's `chat_history` lives in its own container. Custom agents fall back to `copy.copy` with `chat_history` rebound to a new list.
+- **Fresh identity.** Each attempt gets a new `agent_id` and `_session_id`.
+- **Session persistence disabled on the copy.** The copy never writes to the session store, database adapters, or `auto_save`. Your live agent keeps its session persistence.
+- **Memory is read-only.** The copy keeps its memory so recall works exactly as in production, but every memory write — automatic memory, per-turn persistence, automatic learning, and explicit `store_memory` / `astore_memory` — is skipped. `knowledge` is detached for the attempt.
+- **Independent cost / token totals and system-prompt cache**, so one attempt's spend never counts against the next.
+
+```mermaid
+graph LR
+    A[Attempt copy] --> H[History: forked]
+    A --> M[Memory: recall only]
+    A --> S[Session store / DB / auto_save: disabled]
+    A --> K[Knowledge: detached]
+
+    classDef copy fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef ro fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef off fill:#F59E0B,stroke:#7C90A0,color:#fff
+    class A copy
+    class H ok
+    class M ro
+    class S,K off
+```
+
+### Copy failures surface as a failed attempt
+
+If an independent copy cannot be made (for example, a custom agent whose `__copy__` returns `self`), the attempt is recorded with `stop_reason="error"` and `record["error"]` containing `"Evaluation requires an independent copy of the agent"`. Your live agent is never used for an eval attempt.
+
+```python
+from praisonaiagents.eval import EvalPackage, EvalCase, run_trials
+
+class MyAgent:
+    def __copy__(self):
+        return self  # cannot be copied → attempts fail cleanly
+
+    def chat(self, prompt):
+        ...
+
+package = EvalPackage(name="eval", cases=[EvalCase(name="c", input="q")])
+report = run_trials(MyAgent(), package, k=1)
+
+attempt = report.attempts["c"][0]
+assert attempt.stop_reason == "error"
+assert "independent copy" in attempt.record["error"]
+```
 
 ---
 
@@ -211,6 +251,10 @@ Every attempt runs on an independent copy of the agent so K attempts are K real 
 <Warning>
 `case.timeout_seconds` bounds when the *report* returns, not when every side effect stops. The attempt runs in a worker thread via `asyncio.to_thread`; on timeout the coroutine returns immediately with `stop_reason="timeout"`, but Python cannot force-kill the underlying thread — a wedged agent call may keep running in the background until it finishes on its own.
 </Warning>
+
+<Note>
+Judge scoring also runs off the event loop. Each attempt's score is computed via `asyncio.to_thread`, so a blocking Judge call cannot pin the loop and `concurrency=` applies to judging as well as execution.
+</Note>
 
 ---
 
