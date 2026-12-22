@@ -13,7 +13,7 @@ Bot platform adapters now ship in the `praisonai-bot` package. `praisonai bot se
 With `allow_silence: true`, an agent can return `NO_REPLY` (or a custom token) to send nothing — no message, no typing indicator, no error.
 
 <Note>
-Both `NO_REPLY` (this page) and `BotLoopGuard` live in `praisonaiagents/bots/silence.py` alongside `classify_final()`, the classifier every adapter uses to distinguish silence from an empty reply. Where `NO_REPLY` lets an *agent* opt out of a single reply, [`BotLoopGuard`](/features/bot-loop-protection) lets the *gateway* opt out of an entire runaway bot-to-bot exchange.
+Both `NO_REPLY` (this page) and `BotLoopGuard` live in `praisonaiagents/bots/silence.py` alongside `classify_final()`, the classifier every adapter uses to distinguish silence from an empty reply. Where `NO_REPLY` lets an *agent* opt out of a single reply, [`BotLoopGuard`](/features/bot-loop-protection) lets the *gateway* opt out of an entire runaway bot-to-bot exchange. The [hallucinated-silence filter](#hallucinated-silence-filter) also means `BotLoopGuard` trips less often in bot-to-bot and multi-agent rooms — one agent's narrated `*(silent)*` is no longer delivered as a normal inbound message for the next one.
 </Note>
 
 ```python
@@ -103,6 +103,82 @@ sequenceDiagram
 
 ---
 
+## Hallucinated-silence filter
+
+With `allow_silence: true`, replies that *narrate* silence instead of returning `NO_REPLY` are dropped as silence too.
+
+```mermaid
+graph LR
+    R[🤖 Agent reply] --> M{is_intentional_silence_response?}
+    M -->|yes| S[🔇 Send nothing]
+    M -->|no| H{allow_silence AND adapter opts in?<br/>is_hallucinated_silence?}
+    H -->|yes| S
+    H -->|no| D[💬 Deliver]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class R,D agent
+    class M,H,S tool
+```
+
+Matching is conservative — only these shapes count as narrated silence:
+
+- **Wrapped phrases** (case-insensitive): `(silent)`, `*(silent)*`, `_silence_`, `[no reply]`, `(no response needed)`, `(no reply required)`, `*(No comment)*`, `(staying silent).`
+- **Bare glyphs**: `🔇`, `🤐`
+- **Lone punctuation**: `.`, `…`
+
+Real answers such as `done`, `No comment` (unwrapped), `...`, `(silent auction starts at 5pm)`, or `🔇 muted the channel for you` are still delivered. With `allow_silence: false` (the default) nothing is filtered.
+
+<CodeGroup>
+```python Default adapters
+# Telegram / Slack / Discord / WhatsApp / Signal — narrated placeholders are dropped
+from praisonai.bots import Bot
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Group Helper",
+    instructions="Reply only when addressed. Otherwise return exactly NO_REPLY.",
+)
+bot = Bot("telegram", agent=agent, allow_silence=True)
+bot.run()
+# If the model replies with "*(silent)*", "🔇" or ".", nothing is sent.
+```
+
+```python Email / AgentMail
+# Public send is always literal
+import asyncio
+from praisonai.bots import Bot
+from praisonaiagents import Agent
+
+agent = Agent(name="Mailer", instructions="Send the daily digest.")
+bot = Bot("email", agent=agent, allow_silence=True)
+
+async def main():
+    # Operator / scheduler / application path: delivered as-is
+    await bot.send_message("reader@example.com", ".")           # delivered
+    await bot.send_message("reader@example.com", "*(silent)*")  # delivered
+
+asyncio.run(main())
+# Inbound-model path: a narrated-silence reply from the model is still dropped
+```
+</CodeGroup>
+
+<Note>
+**Email and AgentMail exemption.** Their public `send_message()` — used by operators, the scheduler's delivery router, and application code — always preserves literal text, including `.` and `*(silent)*`. Only the **model-generated** reply to an inbound email is filtered, because that is the only path on those adapters where a hallucinated placeholder can appear.
+</Note>
+
+| Input | Default adapters (`allow_silence: true`) | Email & AgentMail public send | Email & AgentMail model reply | Scheduled / automation delivery |
+|---|---|---|---|---|
+| `NO_REPLY`, `[SILENT]`, `SILENT` | Suppressed | Suppressed | Suppressed | Suppressed |
+| `*(silent)*`, `(no response needed)`, `_silence_` | **Suppressed** | Delivered literal | **Suppressed** | Delivered literal |
+| `🔇`, `🤐` | **Suppressed** | Delivered literal | **Suppressed** | Delivered literal |
+| `.`, `…` | **Suppressed** | Delivered literal | **Suppressed** | Delivered literal |
+| `No comment`, `done`, `...`, `🔇 muted the channel` | Delivered | Delivered | Delivered | Delivered |
+| Custom `silence_token` (exact match) | Suppressed | Suppressed | Suppressed | not applicable |
+
+---
+
 ## Scheduled agents
 
 An unattended monitor with nothing to report returns a silence marker, and the scheduled run skips delivery to chat while still recording as `succeeded`.
@@ -189,7 +265,7 @@ See [Scheduled Wakes in a Shared Session](/features/scheduler-shared-session-wak
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `allow_silence` | `bool` | `false` | Honour silence markers (opt-in) |
+| `allow_silence` | `bool` | `false` | Honour silence markers (opt-in). Also drops obviously narrated silence (e.g. `*(silent)*`, `🔇`, `.`) on adapters that opt in — Email and AgentMail preserve literal public sends and only apply the narration filter to the model's inbound reply. |
 | `silence_token` | `str` | `None` | Override marker; when set, only this exact string triggers silence |
 
 Combine with `group_policy: respond_all` so the agent *may* respond, then chooses silence via `NO_REPLY`.
@@ -259,6 +335,10 @@ graph TB
 | `NO_REPLY`, `[SILENT]`, `SILENT` | `"silence"` | Deliberate silence | Suppressed — the no-reply contract |
 | Blank, whitespace-only, `[tool_calls: …]` | `"empty"` | Empty, not silence | Fallback message substituted |
 | Any real content | `"text"` | Normal reply | Delivered as-is |
+
+<Note>
+`classify_final()` itself is unchanged — the [hallucinated-silence filter](#hallucinated-silence-filter) runs at the bot send path (`fire_message_sending` and the Email/AgentMail model-reply path), not inside `classify_final`. Calling `classify_final("*(silent)*")` directly from library code still returns `"text"`.
+</Note>
 
 ### Override the fallback message
 
