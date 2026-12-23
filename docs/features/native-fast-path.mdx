@@ -263,6 +263,72 @@ See [PraisonAI PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005). 
 
 ---
 
+## Pydantic Loads Only When Needed
+
+With the flag on, a plain-text `agent.start()`, `agent.chat()` or `agent.astart()` never imports `pydantic`.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Assistant",
+    instructions="Answer briefly.",
+    llm="gpt-4o-mini",
+    base_url="https://api.openai.com/v1",
+)
+agent.start("What is the capital of France?")
+```
+
+Run with `PRAISONAI_NATIVE=1`: this script never imports `pydantic`, saving about 110 ms on the first answer.
+
+Structured output, tool results that are `BaseModel` instances, and hooks that touch these classes still load `pydantic` on first use — no code change needed.
+
+```python
+from praisonaiagents import Agent
+from pydantic import BaseModel
+
+class Place(BaseModel):
+    city: str
+
+agent = Agent(
+    name="Assistant",
+    instructions="Answer with the city.",
+    llm="gpt-4o-mini",
+    base_url="https://api.openai.com/v1",
+)
+place = agent.start("Capital of France?", output_pydantic=Place)
+print(place.city)
+```
+
+Here `pydantic` loads on the `from pydantic import BaseModel` line.
+
+```mermaid
+graph TB
+    Q{Agent call shape}
+    Q -->|Plain text, no tools, Agent only| S[⚡ Pydantic skipped]
+    Q -->|output_pydantic= / BaseModel tool / hook| L[📦 Pydantic loaded on first use]
+    Q -->|Imports Task or AgentTeam| T[📦 Pydantic loaded at import]
+
+    classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef fast fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef slow fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Q q
+    class S fast
+    class L,T slow
+```
+
+Measured in [PraisonAI PR #8007](https://github.com/MervinPraison/PraisonAI/pull/8007) (mock server, 15 fresh processes, medians, flag on):
+
+| First answer, flag on | Before | After |
+|---|---|---|
+| Script that imports only `Agent` | 351 ms | **241 ms** |
+| Script that also imports `Task` or `AgentTeam` | 374 ms | 370 ms |
+
+Only scripts that import just `Agent` and use no tools benefit. With the flag off, nothing changes.
+
+---
+
 ## What Changes for Callers
 
 - Responses are `FastView` (Chat Completions) or `ResponseView` (Responses API) objects. Attribute access, `str`/`repr`, `model_dump`, `==`, copy and pickle match the SDK's `ChatCompletion` / `Response`, but `isinstance(resp, ChatCompletion)` and `isinstance(resp, Response)` are `False`.
@@ -273,6 +339,9 @@ See [PraisonAI PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005). 
 - A proxy that answers `CONNECT` with a malformed reply is retried like any connection error, then raises `openai.APIConnectionError`. Its socket is closed each time. This applies to direct sync calls and `agent.start()`.
 - On the sync-bridge route each warm call pays one `asyncio.to_thread` handoff: about +0.2 to +0.5 ms per later call, against a first call that is about 60 ms faster.
 - A **refused connection** (nothing listening at `base_url`) fails in about 2 seconds, matching the SDK path. Previously the fast path retried for the full budget (~50 s).
+- `dir(praisonaiagents.main)` and `dir(praisonaiagents.llm.openai_client)` no longer list the lazy-loaded names (`BaseModel`, `ConfigDict`, `TaskOutput`, `ReflectionOutput`). Normal attribute access and `from praisonaiagents import ...` work as before.
+- `from praisonaiagents.llm.openai_client import *` no longer brings in `BaseModel` and `ConfigDict`. Import them from `pydantic` directly.
+- `praisonaiagents.main.ReflectionOutput` is now the same class as `praisonaiagents.output.models.ReflectionOutput` (it used to be a copy). Old pickles still load.
 
 ---
 
@@ -377,6 +446,10 @@ Code that checks `isinstance(resp, ChatCompletion)` or `isinstance(resp, Respons
 
 <Accordion title="Set retry policy with the usual env vars">
 `OPENAI_MAX_RETRIES` and `OPENAI_TIMEOUT` apply on both routes, so retry behaviour stays the same with the flag on or off. This includes refused connections: from [PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005) a dead endpoint fails in about 2 seconds on both routes instead of retrying for the full budget.
+</Accordion>
+
+<Accordion title="Keep the import surface small for max startup gain">
+Import only `Agent` — not `Task`, `AgentTeam` or `PraisonAIAgents` — to skip `pydantic` and save about 110 ms. `Task` and multi-agent flows still load `pydantic`.
 </Accordion>
 
 <Accordion title="Update request audits">
