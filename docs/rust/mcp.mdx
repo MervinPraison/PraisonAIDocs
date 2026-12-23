@@ -7,9 +7,9 @@ icon: "plug"
 
 MCP (Model Context Protocol) connects your agent to external tools and services with zero code.
 
-<Warning>
-The Rust MCP module provides the transport, security config, and client types (`mcp/`), but behaviour has not been verified against the Python SDK. The Rust crate's `PARITY.md` tracks which Python symbol names are exported, not whether they behave the same way.
-</Warning>
+<Note>
+Since 0.5.0 the Rust MCP client is a real implementation: stdio and Streamable HTTP clients plus a stdio server. See [Upgrading to 0.5](/rust/migration-0.5).
+</Note>
 
 ```mermaid
 graph LR
@@ -32,30 +32,31 @@ graph LR
 ## Quick Start
 
 <Steps>
-<Step title="Create MCP Client">
+<Step title="Give an Agent MCP Tools">
 ```rust
-use praisonai::{MCP, MCPBuilder};
+use praisonai::{Agent, MCP};
 
-// Create MCP client for memory server
-let mcp = MCP::new()
+let mut mcp = MCP::new()
     .name("memory")
-    .server("npx", &["-y", "@anthropic/mcp-server-memory"])
+    .server("npx", &["-y", "@modelcontextprotocol/server-memory"])
     .build()?;
-
-// Connect to the server
 mcp.connect().await?;
 
-// List available tools
-let tools = mcp.list_tools().await?;
+let agent = Agent::new()
+    .instructions("You remember things for the user")
+    .tools(mcp.tools().await?)
+    .build()?;
+
+agent.chat("Remember that my favourite colour is blue").await?;
 ```
 </Step>
 
 <Step title="HTTP Transport">
 ```rust
-use praisonai::{MCP, MCPBuilder};
+use praisonai::MCP;
 
-// Connect to remote MCP server
-let mcp = MCP::new()
+// Streamable HTTP server
+let mut mcp = MCP::new()
     .name("remote")
     .http("https://api.example.com/mcp")
     .build()?;
@@ -64,18 +65,15 @@ mcp.connect().await?;
 ```
 </Step>
 
-<Step title="WebSocket Transport">
+<Step title="Serve Your Own Tools">
 ```rust
-use praisonai::{MCP, MCPBuilder};
+use praisonai::MCPServer;
 
-// Real-time MCP connection
-let mcp = MCP::new()
-    .name("realtime")
-    .websocket("wss://live.example.com/mcp")
-    .build()?;
-
-mcp.connect().await?;
+let mut server = MCPServer::new("my-tools");
+server.add_tool(MyTool);
+server.serve().await?; // stdio, until the client closes stdin
 ```
+Standard output carries the protocol, so tools must not print to it.
 </Step>
 </Steps>
 
@@ -111,22 +109,27 @@ Choose how to connect to MCP servers:
 graph TB
     subgraph "Choose Transport"
         S[🖥️ Stdio] --> |Local subprocess| L[Local Tools]
-        H[🌐 HTTP] --> |Remote API| R[Remote Services]
-        W[🔌 WebSocket] --> |Realtime| RT[Live Updates]
+        H[🌐 Streamable HTTP] --> |Remote API| R[Remote Services]
     end
     
     classDef transport fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef target fill:#10B981,stroke:#7C90A0,color:#fff
     
-    class S,H,W transport
-    class L,R,RT target
+    class S,H transport
+    class L,R target
 ```
 
 | Transport | Use Case | Example |
 |-----------|----------|---------|
 | `Stdio` | Local subprocess | `npx @anthropic/mcp-server-*` |
-| `HTTP` | Remote API | `https://api.example.com/mcp` |
-| `WebSocket` | Realtime connection | `wss://live.example.com/mcp` |
+| `HTTP` | Remote API (Streamable HTTP) | `https://api.example.com/mcp` |
+| `WebSocket` | Not supported yet — `connect()` returns an error | — |
+
+Supported protocol revisions: `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`. A server that only speaks the stateless `2026-07-28` revision is refused with an "unsupported" error.
+
+<Warning>
+Credentials sent over plain `http://` to a host other than `localhost` / loopback are not refused, but log one warning per process. Use `https://` unless you trust the network.
+</Warning>
 
 ---
 
@@ -139,7 +142,8 @@ graph TB
 | `name(n)` | `fn name(impl Into<String>) -> Self` | Set server name |
 | `server(cmd, args)` | `fn server(impl Into<String>, &[&str]) -> Self` | Stdio transport |
 | `http(url)` | `fn http(impl Into<String>) -> Self` | HTTP transport |
-| `websocket(url)` | `fn websocket(impl Into<String>) -> Self` | WebSocket transport |
+| `websocket(url)` | `fn websocket(impl Into<String>) -> Self` | WebSocket transport (not supported yet) |
+| `transport(t)` | `fn transport(TransportConfig) -> Self` | Full transport (headers, env, timeout) |
 | `config(cfg)` | `fn config(MCPConfig) -> Self` | Set full config |
 | `security(sec)` | `fn security(SecurityConfig) -> Self` | Set security |
 | `build()` | `fn build(self) -> Result<MCP>` | Build client |
@@ -152,6 +156,7 @@ graph TB
 | `disconnect()` | `async fn disconnect(&mut self) -> Result<()>` | Disconnect |
 | `is_connected()` | `fn is_connected(&self) -> bool` | Check connection |
 | `list_tools()` | `async fn list_tools(&self) -> Result<Vec<MCPTool>>` | List available tools |
+| `tools()` | `async fn tools(&self) -> Result<Vec<MCPRemoteTool>>` | Tools ready for `Agent::new().tools(..)` |
 | `list_resources()` | `async fn list_resources(&self) -> Result<Vec<MCPResource>>` | List resources |
 | `list_prompts()` | `async fn list_prompts(&self) -> Result<Vec<MCPPrompt>>` | List prompts |
 | `call_tool(call)` | `async fn call_tool(&self, MCPCall) -> Result<MCPCallResult>` | Execute tool |
@@ -159,14 +164,31 @@ graph TB
 
 ---
 
+## Tool Names
+
+`mcp.tools()` names each tool `<server name>__<tool>`, so a server cannot replace a local tool or another server's tool with the same name.
+
+| Situation | Exposed name |
+|-----------|--------------|
+| Server `memory`, tool `save` | `memory__save` |
+| Characters other than letters, digits, `_`, `-` | Replaced with `_`, plus an 8-hex-digit hash suffix |
+| Name longer than 64 characters | Truncated, plus a hash suffix |
+| Server name contains `__` or ends with `_` (e.g. `my__server`) | Every tool gets a hash suffix, and a warning is logged |
+
+<Warning>
+When a hash suffix is added, exact-name approval or deny rules written for the plain name no longer match — use the full suffixed name. Prefix patterns (e.g. `my__server*`) still match. Give each server a plain name without `__` and without a trailing `_`.
+</Warning>
+
+If two different tools would end up with the same exposed name, `mcp.tools()` returns an error instead of renaming one of them (a rename could move an approval rule from one tool to the other). A tool listed twice under the same name is kept once, with a warning.
+
+---
+
 ## Popular MCP Servers
 
 | Server | Purpose | Command |
 |--------|---------|---------|
-| Memory | Persistent memory | `@anthropic/mcp-server-memory` |
-| Filesystem | File operations | `@anthropic/mcp-server-filesystem` |
-| Fetch | HTTP requests | `@anthropic/mcp-server-fetch` |
-| GitHub | GitHub API | `@anthropic/mcp-server-github` |
+| Memory | Persistent memory | `@modelcontextprotocol/server-memory` |
+| Filesystem | File operations | `@modelcontextprotocol/server-filesystem` |
 
 ---
 
@@ -194,7 +216,7 @@ graph TB
   <Card title="Tools" icon="wrench" href="/rust/tools">
     Custom tools
   </Card>
-  <Card title="Agent" icon="robot" href="/rust/agent">
-    Agent configuration
+  <Card title="Approval" icon="shield-check" href="/rust/approval">
+    Approve or deny tool calls
   </Card>
 </CardGroup>

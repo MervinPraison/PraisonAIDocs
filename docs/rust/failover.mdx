@@ -1,18 +1,19 @@
 ---
 title: "Failover"
 sidebarTitle: "Failover"
-description: "Automatic fallback to backup LLM providers"
+description: "Automatic fallback to backup LLM providers or API keys"
 icon: "shield-halved"
 ---
 
-Failover automatically switches to backup providers when the primary fails.
+`FailoverProvider` puts several models or API keys behind one provider, so an agent keeps answering when one of them fails.
 
 ```mermaid
 graph LR
     subgraph "Failover"
-        A[🤖 Agent] --> P1[🟢 Primary]
+        A[🤖 Agent] --> F[🛡️ FailoverProvider]
+        F --> P1[🟢 Primary]
         P1 --> |Fails| P2[🟡 Backup]
-        P2 --> |Fails| P3[🔴 Fallback]
+        P2 --> |Fails| P3[🔴 Error]
     end
     
     classDef agent fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -20,7 +21,7 @@ graph LR
     classDef backup fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef fallback fill:#EF4444,stroke:#7C90A0,color:#fff
     
-    class A agent
+    class A,F agent
     class P1 primary
     class P2 backup
     class P3 fallback
@@ -29,49 +30,40 @@ graph LR
 ## Quick Start
 
 <Steps>
-<Step title="Create Failover-Ready Agent">
+<Step title="Switch between models">
 ```rust
-use praisonai::Agent;
+use std::sync::Arc;
+use praisonai::{Agent, FailoverProvider, LlmConfig, LlmProvider, OpenAiProvider};
 
-// Primary agent with fast model
-let primary = Agent::new()
-    .name("Primary Assistant")
-    .model("gpt-6-luna")
+// Turn off per-provider retries: the failover provider handles them
+let primary: Arc<dyn LlmProvider> =
+    Arc::new(OpenAiProvider::new(LlmConfig::new("gpt-4o").max_retries(0)));
+let backup: Arc<dyn LlmProvider> =
+    Arc::new(OpenAiProvider::new(LlmConfig::new("gpt-4o-mini").max_retries(0)));
+
+let agent = Agent::new()
+    .name("Assistant")
+    .llm_provider(Arc::new(FailoverProvider::new(vec![primary, backup])?))
     .build()?;
 
-// Backup agent with different provider
-let backup = Agent::new()
-    .name("Backup Assistant")
-    .model("claude-3-sonnet")
-    .build()?;
-
-// Implement failover at application level
-async fn chat_with_failover(query: &str) -> Result<String> {
-    match primary.chat(query).await {
-        Ok(response) => Ok(response),
-        Err(_) => backup.chat(query).await,
-    }
-}
+let answer = agent.chat("Hello").await?;
 ```
 </Step>
 
-<Step title="Local Fallback">
+<Step title="Switch between API keys">
 ```rust
-use praisonai::Agent;
+use std::sync::Arc;
+use praisonai::{Agent, AuthProfile, FailoverManager, FailoverProvider, LlmConfig};
 
-// Cloud-first, local fallback
-let cloud = Agent::new()
-    .name("Cloud Assistant")
-    .model("gpt-6-luna")
+let mut manager = FailoverManager::default();
+manager.add_profile(AuthProfile::new("main", "openai", "sk-main").priority(0));
+manager.add_profile(AuthProfile::new("spare", "openai", "sk-spare").priority(1));
+
+let provider = FailoverProvider::from_profiles(manager, LlmConfig::new("gpt-4o-mini"))?;
+
+let agent = Agent::new()
+    .llm_provider(Arc::new(provider))
     .build()?;
-
-let local = Agent::new()
-    .name("Local Assistant")
-    .model("ollama/llama3")
-    .base_url("http://localhost:11434")
-    .build()?;
-
-// Try cloud, fall back to local if unavailable
 ```
 </Step>
 </Steps>
@@ -80,24 +72,63 @@ let local = Agent::new()
 
 ## When Failover Triggers
 
-| Trigger | Action |
-|---------|--------|
-| API timeout | Try next provider |
-| Rate limit | Try next provider |
-| Service down | Try next provider |
-| All fail | Return error |
+| Failure | Switches? |
+|---------|-----------|
+| Rate limit, quota, server error, timeout, lost connection | ✅ Yes |
+| Rejected key, missing permission, unknown model, unusable reply | ✅ Yes |
+| Untyped errors (`Error::Llm`, `Error::Http`, `Error::Io`) | ✅ Yes |
+| Invalid request, context length, content filter, refusal | ❌ No — returned at once |
+
+A provider that failed is put in **cooldown**: for as long as its `Retry-After` asked, else `cooldown_on_rate_limit` (60 s) or `cooldown_on_error` (30 s). Providers in cooldown are asked only after all others failed.
 
 ---
 
-## Best Practices
+## Configuration
+
+```rust
+use praisonai::{FailoverConfig, FailoverProvider};
+
+let config = FailoverConfig::new()
+    .max_retries(3)            // rounds through all providers after every one failed
+    .retry_delay(1.0)          // seconds
+    .exponential_backoff(true)
+    .max_retry_delay(60.0)
+    .cooldown_on_rate_limit(60.0)
+    .cooldown_on_error(30.0)
+    .rotate_on_success(false); // equal-priority profiles take turns when true
+
+let provider = FailoverProvider::with_config(providers, config)?;
+println!("{:?}", provider.status());
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `max_retries` | `3` | Rounds through all providers after each one failed in a way that can pass |
+| `retry_delay` | `1.0` | Base delay before such a round (seconds) |
+| `exponential_backoff` | `true` | Grow the delay each round |
+| `max_retry_delay` | `60.0` | Longest delay (seconds) |
+| `cooldown_on_rate_limit` | `60.0` | Cooldown after a rate limit (seconds) |
+| `cooldown_on_error` | `30.0` | Cooldown after other errors (seconds) |
+| `rotate_on_success` | `false` | Equal-priority profiles take turns |
+
+Negative or non-number times are refused with `Error::Config`.
+
+---
+
+## Known Limits
 
 <AccordionGroup>
-  <Accordion title="Order by preference">
-    Put best provider first, cheapest backup last.
+  <Accordion title="Streams only switch before the first event">
+    A stream that breaks after text was handed out ends with the error. The next request avoids that provider.
   </Accordion>
-  
-  <Accordion title="Include local fallback">
-    Add Ollama as last resort for offline resilience.
+  <Accordion title="model() is always the first provider's model">
+    Prompts are sized by it, so a backup with a smaller context window can fail with `ContextLength`.
+  </Accordion>
+  <Accordion title="Retries multiply">
+    Build providers with `LlmConfig::max_retries(0)` (`from_profiles` does this for you). A silent server costs its full `LlmConfig::timeout` (10 min by default) before the next one is asked — set a shorter one.
+  </Accordion>
+  <Accordion title="Non-OpenAI profiles need a base URL">
+    `from_profiles` refuses a profile for another provider than `openai` without `base_url`, so its key is never sent to OpenAI.
   </Accordion>
 </AccordionGroup>
 
@@ -109,7 +140,7 @@ let local = Agent::new()
   <Card title="LLM" icon="microchip" href="/rust/llm">
     LLM providers
   </Card>
-  <Card title="Gateway" icon="network-wired" href="/rust/gateway">
-    Unified API
+  <Card title="Retry" icon="rotate" href="/rust/retry">
+    Retries inside one provider
   </Card>
 </CardGroup>
