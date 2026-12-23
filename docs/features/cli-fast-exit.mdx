@@ -1,0 +1,226 @@
+---
+title: "Fast CLI Exit"
+sidebarTitle: "Fast CLI Exit"
+description: "praisonai \"...\" exits right after the answer — no 5 s import tail"
+icon: "bolt"
+---
+
+`praisonai "say hi"` now returns control to your shell about a second after the answer, instead of five or six seconds later.
+
+```mermaid
+graph LR
+    subgraph "Before"
+        A1[💻 praisonai 'say hi'] --> B1[💬 Answer printed]
+        B1 --> C1[🐢 import litellm<br/>~4-5 s for title + price]
+        C1 --> D1[✅ Exit]
+    end
+    subgraph "After"
+        A2[💻 praisonai 'say hi'] --> B2[💬 Answer printed]
+        B2 --> C2[⚡ Data file + built-in client]
+        C2 --> D2[✅ Exit]
+    end
+
+    classDef cli fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef answer fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef slow fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef fast fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A1,A2 cli
+    class B1,B2 answer
+    class C1 slow
+    class C2 fast
+    class D1,D2 done
+```
+
+There is no flag or setting to turn this on. If your model qualifies (see [Eligibility](#eligibility)), the CLI uses the fast exit by itself.
+
+## Quick Start
+
+<Steps>
+<Step title="Upgrade both packages">
+
+```bash
+pip install -U praisonaiagents praisonai-code
+```
+
+<Warning>
+Upgrade both packages together. If you upgrade only one, the CLI still works but exits as slowly as before.
+</Warning>
+
+</Step>
+
+<Step title="Run a short CLI command">
+
+```bash
+time praisonai "say hi"
+```
+
+</Step>
+
+<Step title="Verify the fast exit">
+
+Compare the `real` time with the time it takes the answer to appear. On the fast exit, the shell prompt comes back right after the answer.
+
+```bash
+$ time praisonai "say hi"
+Hi! How can I help?
+real    0m1.500s   # before the upgrade: about 6 s
+```
+
+</Step>
+</Steps>
+
+---
+
+## From the Agent's Perspective
+
+The `Agent` API is unchanged. What changed is the work done **after** an answer: naming the session and pricing the run. The SDK's title helper takes the same fast route when you call it yourself:
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.session.title import generate_title
+
+agent = Agent(
+    name="Assistant",
+    instructions="Answer briefly.",
+    llm="gpt-4o-mini",
+)
+reply = agent.start("Say hi")
+
+# For an eligible OpenAI chat model, the title uses the built-in
+# OpenAI client, so this call does not import litellm
+title = generate_title("Say hi", reply, llm_model="gpt-4o-mini")
+```
+
+---
+
+## How It Works
+
+After the answer, the CLI does two things: it gives the session a title and prints the cost of the run. Both used to `import litellm`, which takes seconds. For an eligible model, neither does now.
+
+```mermaid
+sequenceDiagram
+    participant CLI as praisonai CLI
+    participant Answer as Model answer
+    participant TitleGen as Session title
+    participant CostTracker as Cost tracker
+    participant Litellm as litellm (not imported)
+
+    CLI->>Answer: prompt
+    Answer-->>CLI: answer printed
+    CLI->>TitleGen: name the session
+    TitleGen->>TitleGen: built-in OpenAI client<br/>(/chat/completions)
+    TitleGen-->>CLI: "Friendly Greeting"
+    CLI->>CostTracker: price the run
+    CostTracker->>CostTracker: read litellm's bundled<br/>price data file
+    CostTracker-->>CLI: cost line
+    Note over Litellm: Only used as a fallback<br/>for models not covered
+    CLI-->>CLI: exit
+```
+
+| Step | Fast route | Fallback |
+|------|-----------|----------|
+| Session title | Built-in `OpenAIClient` sends one `/chat/completions` request. Token usage is counted like any other call. | `LLM` wrapper (imports litellm) |
+| Price lookup | Reads litellm's bundled `model_prices_and_context_window_backup.json` without importing litellm. | Imports litellm and reads `litellm.model_cost` — covers prices litellm fills in as it loads, such as `claude-opus-latest` |
+
+Price, cost and context window are identical between the two price routes for 38,729 model names.
+
+---
+
+## Eligibility
+
+If your exit still takes several seconds, find your setup here.
+
+| Setup | Fast exit? | Why |
+|---|---|---|
+| OpenAI chat model, bare name (`gpt-4o-mini`, `o1-mini`, …) | ✅ Yes | Built-in client serves the title; price comes from litellm's bundled data file. |
+| Custom `base_url` with an OpenAI chat model | ✅ Yes | Title uses `/chat/completions` (the route the answer already used), not `/responses`. |
+| Provider-prefixed name (`openai/gpt-4o-mini`, `anthropic/...`, `ollama/...`) | ❌ No | Title still imports litellm — `provider/model` names are routed through `LLM`. |
+| Bare Claude/Gemini name, or any name litellm's data doesn't list under openai+chat | ❌ No | Title imports litellm. |
+| `LITELLM_MODEL_COST_MAP_URL` env var set | ❌ No | A custom price map is only loaded by litellm itself, so the price lookup keeps the import (the title route is unaffected). |
+| `litellm` is already imported in the process | ❌ No (nothing to save) | The client route is skipped; `LLM` is used. |
+| No OpenAI key or base URL in the environment | ❌ No | The built-in client cannot be created, so the title uses `LLM`. |
+| No model configured (first run each hour) | ❌ No | The model-list refresh still imports litellm **before** answering. A separate case, tracked outside this change. |
+
+---
+
+## Benchmarks
+
+Medians of 9 runs in a terminal against a local mock LLM with a custom base URL:
+
+| Config | Before | After |
+|---|---|---|
+| Default | 6.1 s | **1.5 s** |
+| `PRAISONAI_NATIVE=1` | 5.4 s | **1.0 s** |
+
+The time to the answer itself is unchanged — only the time between "answer printed" and "shell prompt returns" shrinks. See [Native Fast Path](/features/native-fast-path) for what `PRAISONAI_NATIVE=1` does.
+
+---
+
+## Choose Your Path
+
+```mermaid
+graph TB
+    Start[Did your exit still take ~5 s?]
+    Start --> Both{Both praisonaiagents and<br/>praisonai-code upgraded?}
+    Both -->|No| Upgrade[pip install -U praisonaiagents praisonai-code]
+    Both -->|Yes| Name{Model name has<br/>a provider/ prefix?}
+    Name -->|Yes| Bare[Use the bare name<br/>e.g. gpt-4o-mini]
+    Name -->|No| Kind{OpenAI chat model?}
+    Kind -->|No| Expected[Expected — title still<br/>imports litellm]
+    Kind -->|Yes| Env{LITELLM_MODEL_COST_MAP_URL set?}
+    Env -->|Yes| Unset[Unset it unless you<br/>need a custom price map]
+    Env -->|No| Fast[✅ Fast exit active]
+
+    classDef start fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef action fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Both,Name,Kind,Env check
+    class Upgrade,Bare,Unset,Expected action
+    class Fast done
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Upgrade both packages together">
+The title change lives in `praisonaiagents` and the price change lives in `praisonai-code`. Either one alone still imports litellm after the answer, so you only see the gain once both are upgraded.
+</Accordion>
+
+<Accordion title="Expect litellm callbacks to stop seeing title calls">
+On the fast route, the title request goes through the built-in OpenAI client, not litellm. If you set `litellm.success_callback` to log every call, title calls no longer appear there. The answer itself is unaffected.
+</Accordion>
+
+<Accordion title="Keep LITELLM_MODEL_COST_MAP_URL only when you need it">
+A custom price map is only read by litellm as it loads, so setting this variable keeps the import. Without it, prices come from the installed litellm's bundled file — not the newer list litellm may download on import.
+</Accordion>
+
+<Accordion title="Provider-prefixed names still import litellm">
+`openai/gpt-4o-mini` is routed through the `LLM` wrapper for the title and gains nothing. Use the bare name `gpt-4o-mini` to get the fast exit.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Session Auto-Title" icon="wand-magic-sparkles" href="/features/session-auto-title">
+    How sessions get named after the first exchange
+  </Card>
+  <Card title="Cost Tracking" icon="dollar-sign" href="/features/cost-tracking">
+    How token costs are priced
+  </Card>
+  <Card title="Native Fast Path" icon="bolt" href="/features/native-fast-path">
+    `PRAISONAI_NATIVE=1` and faster first calls
+  </Card>
+  <Card title="CLI Lazy Dispatch" icon="rocket" href="/features/cli-command-lazy-dispatch">
+    The startup-side counterpart to this exit-side speed-up
+  </Card>
+</CardGroup>
