@@ -142,7 +142,7 @@ parallel(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `steps` | `List` | — | List of steps to execute concurrently |
-| `max_workers` | `Optional[int]` | `None` | Cap on `ThreadPoolExecutor` workers. Defaults to `min(3, len(steps))` |
+| `max_workers` | `Optional[int]` | `None` | How many branches run at once. Defaults to `min(3, len(steps))` to stay within provider rate limits; pass a higher number (e.g. `max_workers=10`) to run more |
 | `on_failure` | `"partial_ok" \| "fail_fast" \| "fail_all"` | `"partial_ok"` | Failure-handling strategy |
 | `timeout` | `Optional[float]` | `None` | Wall-clock bound (seconds) for the whole parallel block. Must be positive, or `None` for no bound (`0` / negatives raise `ValueError`). Raises `WorkflowStepError` if any branch is still running when the clock elapses. The clock starts when the block begins, including context-preparation work. |
 | `context` | `"full" \| "truncate" \| "summarize"` | `"full"` | How the upstream step's output reaches each branch. `"full"` (default) passes the exact bytes to every branch — no data loss. `"truncate"` reduces to a head+tail excerpt when the output exceeds ~3,000 chars (middle dropped). `"summarize"` LLM-summarises for large fan-outs, falls back to truncate for small ones. Both reducing modes emit a `logger.warning` whenever they drop content. Invalid values raise `ValueError`. |
@@ -434,6 +434,50 @@ sequenceDiagram
 | 3. Collect | Results gather into `ctx.variables["parallel_outputs"]`, index-aligned with the branches; named `output_variable` writes merge back in declaration order |
 | 4. Continue | Next workflow step (aggregator) receives the merged outputs and named variables |
 
+### How branches are prompted
+
+When `parallel()` is your first step, every branch sees your request. When it comes after an earlier step, every branch sees your request **plus** that earlier step's answer — so a reviewer and a tester both get the bug ticket, not a template placeholder.
+
+```python
+from praisonaiagents import Agent, Workflow, parallel, route
+
+classifier  = Agent(name="Classifier", instructions="Classify the ticket.")
+bug_handler = Agent(name="BugHandler", instructions="Describe the bug.")
+reviewer    = Agent(name="Reviewer", instructions="Review the bug.")
+tester      = Agent(name="Tester", instructions="Test the bug fix.")
+
+Workflow(steps=[
+    classifier,
+    route({"default": [bug_handler]}),
+    parallel([reviewer, tester]),   # both see the ticket + the bug description
+]).start("Login fails on Safari 17")
+```
+
+```mermaid
+graph LR
+    Input[📝 User input] --> First{First step?}
+    First -->|Yes| AllFirst[Every branch: input]
+    First -->|No| Earlier[Earlier step]
+    Earlier --> Chat[Chat branches: input + previous output]
+    Earlier --> Spec[Specialized branches: only previous output]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef out fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Input,Earlier input
+    class First,Chat,Spec process
+    class AllFirst out
+```
+
+Specialized agents — `AudioAgent`, `VideoAgent`, `ImageAgent`, `OCRAgent`, `DeepResearchAgent` — are the exception: once there is an earlier output, they process only that output, so a text-to-speech branch never reads your request aloud.
+
+A previous output of `0`, `False`, `[]` or `{}` counts as a real answer and reaches every branch. Explicit `action:` strings (Python or YAML) are used as written.
+
+<Note>
+**Before PraisonAI [#7992](https://github.com/MervinPraison/PraisonAI/pull/7992):** when `parallel()` was the first step, only branch 0 got your input — later branches received the literal text `{{previous_output}}`. Mid-flow, later branches lost your request and saw only the previous output. Falsy previous outputs (`0`, `False`, `[]`, `{}`) were dropped.
+</Note>
+
 ---
 
 ## Best Practices
@@ -614,6 +658,40 @@ for s in r["steps"]:
         print(s["step"], s["error"])   # parallel_1 'missing'
 ```
 
+### Branch with no output
+
+An agent branch whose model call fails (for example an auth 401 the agent swallows) returns no output. That branch counts as **failed**, exactly like a failing plain step:
+
+```python
+from praisonaiagents import Agent, Workflow, parallel
+
+reviewer   = Agent(name="Reviewer", instructions="Review the plan.")
+tester     = Agent(name="Tester", instructions="Test the plan.")
+summarizer = Agent(name="Summarizer", instructions="Summarize both answers.")
+
+result = Workflow(steps=[parallel([reviewer, tester]), summarizer]).start("Review the launch plan")
+
+# If the tester's model call failed:
+# result["status"]   == "failed"
+# result["error"]    contains "agent produced no output (None) — the model call most likely failed"
+# result["output"]   is None
+# result["variables"]["parallel_outputs"] == ["<reviewer answer>", None]
+# result["steps"][-1]["output"] is the summarizer's answer — it still ran on the reviewer's output
+```
+
+| Situation under `partial_ok` | What happens |
+|---|---|
+| Some branches produced output | Later steps run on the surviving outputs; run ends `status="failed"` |
+| **No** branch produced output | **No-output stop** — the workflow halts; later steps do not run |
+| A `handler` branch returns `None` | Not a failure — handlers may be side-effect-only |
+| A handler returns `StepResult(stop_workflow=True)` | The workflow always stops, even if something else in that branch failed |
+
+Under `fail_fast` and `fail_all`, a branch with no output raises `WorkflowStepError` — and so does a branch that is a nested pattern (`route`, `when`, `repeat`, `loop`, `loop(parallel=True)`, inner `parallel`, `Discussion`, `include`) containing a failed step.
+
+<Note>
+**Before PraisonAI [#7992](https://github.com/MervinPraison/PraisonAI/pull/7992):** a branch whose agent returned `None` was reported as `status="completed"` with an empty output, so callers were told a failed run succeeded.
+</Note>
+
 ### Stop propagation from nested steps
 
 A branch step with `on_error="stop"` halts the **whole workflow**, not just the parallel block — even under `on_failure="partial_ok"`. As of PraisonAI [#4203](https://github.com/MervinPraison/PraisonAI/pull/4203), `parallel(...)` propagates a nested stop up to the enclosing workflow, matching `route()` / `loop()` / `repeat()` / `if_()`.
@@ -659,8 +737,8 @@ The interaction between the parallel block's `on_failure` mode and a branch step
 |---|---|---|
 | `partial_ok` | `continue` (default) | Branch error recorded, other branches keep running, workflow proceeds |
 | `partial_ok` | `stop` | Branch error recorded, workflow halts with `status="failed"` **after the parallel block** |
-| `fail_fast` | any | First failure raises `WorkflowStepError`, workflow halts |
-| `fail_all` | any | All branches run, then `WorkflowStepError` raised if any failed |
+| `fail_fast` | any | First failure (including a branch with no output, or a nested pattern holding a failed step) raises `WorkflowStepError`, workflow halts |
+| `fail_all` | any | All branches run, then `WorkflowStepError` raised if any failed (including no-output branches and nested patterns holding a failed step) |
 
 ### Exception Handling with fail_fast/fail_all
 
