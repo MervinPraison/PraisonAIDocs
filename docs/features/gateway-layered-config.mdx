@@ -1,0 +1,251 @@
+---
+title: "Gateway Layered Config"
+sidebarTitle: "Layered Config"
+description: "Compose gateway.yaml from a shared base and small per-environment overrides using $include"
+icon: "layer-group"
+---
+
+`$include` lets a gateway config pull in other YAML files and deep-merge them, so one shared base can back many environments.
+
+```mermaid
+graph LR
+    subgraph "Layered Config"
+        Base[📄 base.yaml] --> Compose[🧩 Compose + Merge]
+        Prod[📝 prod overrides] --> Compose
+        Compose --> Config[✅ Composed Config]
+        Config --> GW[🤖 Gateway]
+    end
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Base,Prod input
+    class Compose process
+    class Config output
+    class GW agent
+```
+
+Your agents and Python code stay the same — composition happens in the YAML loader before anything else reads the file:
+
+```python
+import asyncio
+from praisonai_bot import WebSocketGateway
+
+# gateway.yaml may use $include — the loader composes it for you
+asyncio.run(WebSocketGateway().start_with_config("gateway.yaml"))
+```
+
+## Quick Start
+
+<Steps>
+
+<Step title="Minimal: one shared base">
+Put the shared settings in `shared.yaml`:
+
+```yaml
+# shared.yaml  (reused as the base for multiple gateway environments)
+config_version: 1
+agents:
+  default:
+    model: gpt-4o-mini
+    instructions: Respond briefly.
+channels:
+  local:
+    platform: local
+    group_policy: mention_only
+gateway:
+  drain_timeout: 5
+```
+
+Include it from `gateway.yaml` and override just what differs:
+
+```yaml
+# gateway.yaml
+$include: shared.yaml
+gateway:
+  drain_timeout: 15
+```
+
+```bash
+praisonai gateway start --config gateway.yaml
+```
+
+The gateway runs with `drain_timeout: 15`; everything else comes from `shared.yaml`. This example ships in the PraisonAI repo at `examples/yaml/layered-gateway/`.
+</Step>
+
+<Step title="Multiple includes">
+Pass a list. Files merge in order, then the including file is applied last:
+
+```yaml
+# gateway.yaml
+$include:
+  - ./base.yaml
+  - ./channels/telegram.yaml
+gateway:
+  bind_host: 0.0.0.0
+```
+</Step>
+
+<Step title="Multi-environment layout">
+Keep one base and one small file per environment:
+
+```text
+config/
+├── base.yaml          # agents, channels, hooks, shared gateway settings
+├── gateway.dev.yaml   # $include: base.yaml + dev overrides
+└── gateway.prod.yaml  # $include: base.yaml + prod overrides
+```
+
+```yaml
+# gateway.dev.yaml
+$include: base.yaml
+gateway:
+  drain_timeout: 5
+```
+
+```yaml
+# gateway.prod.yaml
+$include: base.yaml
+gateway:
+  bind_host: 0.0.0.0
+  drain_timeout: 30
+```
+
+```bash
+praisonai gateway start --config config/gateway.prod.yaml
+```
+</Step>
+
+</Steps>
+
+## How It Works
+
+```mermaid
+graph TB
+    Root[📄 Read root file] --> Resolve[🔍 Resolve $include paths<br/>confined to root dir]
+    Resolve --> Load[📂 Load each include recursively<br/>max depth 8]
+    Load --> Merge[🧩 Deep-merge in order]
+    Merge --> Wins[✍️ Including file wins]
+    Wins --> Subst[🔐 Resolve ${VAR} + secret refs]
+    Subst --> Validate[✅ Schema validation]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Root input
+    class Resolve,Load,Merge,Wins,Subst process
+    class Validate output
+```
+
+A file without `$include` loads exactly as before.
+
+## Merge Rules
+
+| What | Behaviour |
+|------|-----------|
+| Mappings | Deep-merged key by key |
+| Lists | Replaced (not concatenated) |
+| Scalars | Replaced |
+| Order of includes | Earlier → later; later wins |
+| Including file vs includes | Including file wins over all its includes |
+| Max nesting | 8 levels (`MAX_INCLUDE_DEPTH`) |
+| Cycles | Rejected with the full chain in the error |
+| Path resolution | Relative paths resolve from the including file; absolute paths are allowed. Either way the file must stay inside the top-level config directory |
+| Empty include file | Skipped |
+| Missing / malformed / non-mapping include | Actionable `ValueError` |
+| `${VAR}` / secret refs | Resolved **after** composition |
+
+Because `${VAR}` and [secret references](/features/gateway-secret-references) resolve after composition, a base file can stay a template:
+
+```yaml
+# base.yaml
+channels:
+  telegram:
+    platform: telegram
+    token: ${TELEGRAM_BOT_TOKEN}
+```
+
+## When to Use `$include`
+
+```mermaid
+graph TB
+    Q{How many environments?} -->|One| Single[📄 Single gateway.yaml]
+    Q -->|Many, mostly shared| Inc[🧩 $include: base.yaml]
+    Q -->|Channel templates shared| List[📚 $include list of files]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q input
+    class Single,Inc,List output
+```
+
+## Errors & Recovery
+
+| Error | Fix |
+|-------|-----|
+| `$include '…' in <file> is outside the config directory <root>` | Move the file under the directory of the top-level config |
+| `$include '…' in <file> not found: <path>` | Check the path — it is relative to the including file |
+| `$include '…' in <file> must contain a mapping` | The included file must be a YAML mapping, not a list or scalar |
+| `$include file <file> contains invalid YAML` | Fix the YAML syntax in the named file |
+| `$include nesting deeper than 8 levels in <file>` | Flatten the include chain |
+| `$include cycle: a.yaml -> b.yaml -> a.yaml` | Remove one of the includes in the chain |
+| `$include in <file> must be a path or a list of paths` | Use a string or a list of strings |
+
+<Note>
+During hot reload, a rejected edit (for example, a broken include) leaves the previous runtime config active. Fix the file and save again — the next edit recovers.
+</Note>
+
+## Interaction with Other Gateway Features
+
+### `doctor --fix` migration
+
+- Migration runs on the **composed** effective config, but writes **only the root YAML**, atomically and with a backup.
+- Shared files are left intact — a migrated value becomes a root override.
+- If a migration needs to **remove** an inherited key, `doctor` tells you to edit the source YAML instead of changing it for you.
+
+See [Config Migration](/features/gateway-config-migration).
+
+### `gateway config`
+
+`praisonai gateway config` shows the **composed, redacted effective config**, so you can verify what the gateway actually sees.
+
+### Config reload
+
+The watcher tracks the **composed dependency graph**, so editing any included file triggers a reload the same way editing the root does. See [Config Reload](/features/gateway-config-reload).
+
+## Best Practices
+
+<AccordionGroup>
+
+<Accordion title="Keep shared blocks in the base">
+Put `agents`, `routing`, `hooks`, and channel templates in `base.yaml`. Keep each environment file to a few lines of deltas.
+</Accordion>
+
+<Accordion title="Keep all files under one directory">
+Includes cannot escape the directory of the top-level config file. Store the base and every override together.
+</Accordion>
+
+<Accordion title="Prefer $include over copy-paste">
+Duplicated YAML drifts between environments. One base with small overrides keeps them in sync.
+</Accordion>
+
+<Accordion title="Lists replace, they don't append">
+If the base lists two items and the override lists one, only the override's item remains. Use one include file per channel set instead of partial list edits.
+</Accordion>
+
+</AccordionGroup>
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Config Reload" icon="arrows-rotate" href="/features/gateway-config-reload">
+    Hot-reload gateway.yaml and its includes
+  </Card>
+  <Card title="Bot Gateway" icon="tower-broadcast" href="/features/bot-gateway">
+    Run multiple bots from one gateway config
+  </Card>
+</CardGroup>
