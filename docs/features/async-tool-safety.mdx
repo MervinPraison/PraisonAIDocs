@@ -360,9 +360,33 @@ agent = Agent(
 await agent.achat("Use slow tool")  # Will timeout after 5 seconds
 ```
 
-#### Timed sync tools don't starve `asyncio.to_thread`
+#### Sync tools don't starve `asyncio.to_thread`
 
-Since [PR #6073](https://github.com/MervinPraison/PraisonAI/pull/6073), when `achat()` runs a **sync** tool under `ToolConfig(timeout=…)`, it uses the same per-agent worker pool as the sync path — not asyncio's shared default executor. A tool hung past its timeout only ties up an agent-scoped worker, so unrelated `asyncio.to_thread(...)` calls elsewhere in your app keep running.
+```python
+import asyncio
+from praisonaiagents import Agent
+
+def fetch_from_db(query: str) -> str:
+    """Blocking DB call (sync tool)."""
+    return "rows"
+
+agent = Agent(
+    name="analyst",
+    instructions="Answer questions from the database.",
+    tools=[fetch_from_db],
+    llm="gpt-4o-mini",
+)
+
+# Hundreds of these can run in parallel from one event loop without starving
+# each other or unrelated asyncio.to_thread(...) callers in the same process.
+asyncio.run(agent.achat("How many users signed up today?"))
+```
+
+Since [PR #7993](https://github.com/MervinPraison/PraisonAI/pull/7993), every **sync** tool awaited from `achat()` / `astart()` runs on a per-event-loop tool pool — up to **64 threads**, started on demand and shared by all agents on that loop — instead of asyncio's default executor (cpu + 4, at most 32). Slow tools can no longer block the `asyncio.to_thread(...)` calls your app (for example FastAPI handlers) depends on, with or without a timeout.
+
+In the PR's benchmark, 200 agents each awaiting a 200 ms sync tool finished in about 1.7 s, down from about 6 s. A cancelled tool's thread now finishes in the background, so `asyncio.run(...)` returns without waiting for it.
+
+When `ToolConfig(timeout=…)` is set, the per-agent worker pool from [PR #6073](https://github.com/MervinPraison/PraisonAI/pull/6073) also applies, so a tool hung past its timeout only ties up an agent-scoped worker.
 
 If every pool worker is busy, a new timed call starts at once on a spill thread (up to 8 per agent) instead of queueing behind a hung worker. Past that cap, the call is refused fast:
 
@@ -399,7 +423,34 @@ graph TB
     class Refuse bad
 ```
 
-With no `tool_timeout` set, nothing changes — async sync-tool calls still use the default executor and are not throttled.
+With no `tool_timeout` set, calls are not throttled per agent — they queue on the loop's 64-thread tool pool when it is full.
+
+<Note>
+**MCP tools still use the loop's default executor.** A custom executor set with `loop.set_default_executor(...)` therefore still shapes MCP tools, but no longer affects sync tools or hook chains.
+</Note>
+
+<Tip>
+For **CPU-bound pure-Python tools**, use a process pool. More threads contending for the GIL can lengthen the longest event-loop pause without improving total wall-clock time.
+</Tip>
+
+#### Nested middleware hooks can't deadlock
+
+With `hooks=[...]`, each tool middleware chain blocks its thread until the tool finishes. Since PR #7993, chains get pools of their own, one per nesting level (`hook`, `hook1`, `hook2`, …), so a hooked tool that calls another agent's hooked tool always finds a free thread. Before, 8 concurrent hooked calls on a 4-core machine could hang. Agents without hooks see no difference.
+
+```mermaid
+graph LR
+    Outer[🪝 Outer chain<br/>hook pool] --> Inner[🪝 Nested chain<br/>hook1 pool]
+    Inner --> Tool[🔧 Sync tool<br/>tool pool]
+    Tool --> Ok[✅ Result]
+
+    classDef hook fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef pool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Outer,Inner hook
+    class Tool pool
+    class Ok ok
+```
 
 ---
 
