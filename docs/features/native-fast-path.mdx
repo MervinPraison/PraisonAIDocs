@@ -1,11 +1,11 @@
 ---
 title: "Native Fast Path"
 sidebarTitle: "Native Fast Path"
-description: "Opt-in fast chat-completion path that skips the openai SDK (PRAISONAI_NATIVE=1)"
+description: "Opt-in fast path for OpenAI chat completions and Responses that skips the openai SDK (PRAISONAI_NATIVE=1)"
 icon: "bolt"
 ---
 
-`PRAISONAI_NATIVE=1` skips the `openai` SDK on eligible chat-completion calls to cut startup time and memory — one env var, no code change.
+`PRAISONAI_NATIVE=1` skips the `openai` SDK on eligible chat-completion **and Responses API** calls to cut startup time and memory — one env var, no code change.
 
 ```mermaid
 graph LR
@@ -36,6 +36,20 @@ graph LR
 export PRAISONAI_NATIVE=1   # also accepts true, yes, on
 ```
 
+<Tabs>
+<Tab title="Default OpenAI (Responses API)">
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Assistant",
+    instructions="You are a helpful assistant.",
+    llm="gpt-4o-mini",  # no base_url — Responses API route
+)
+agent.start("What is the capital of France?")
+```
+</Tab>
+<Tab title="Custom base_url (Chat Completions)">
 ```python
 from praisonaiagents import Agent
 
@@ -47,8 +61,10 @@ agent = Agent(
 )
 agent.start("What is the capital of France?")
 ```
+</Tab>
+</Tabs>
 
-The user sets one env var; eligible chat-completion calls now skip the `openai` SDK.
+The user sets one env var; eligible chat-completion and Responses calls now skip the `openai` SDK.
 </Step>
 
 <Step title="Confirm it's active">
@@ -65,7 +81,7 @@ No `Fast LLM path not used: ...` line means the call went through the fast trans
 </Steps>
 
 <Note>
-The fast path covers **Chat Completions** only. Models that PraisonAI routes to the [Responses API](/models/openai#transparent-responses-api-routing) (default OpenAI endpoint, no `base_url`) still use the `openai` SDK. Set `base_url=` — OpenAI, a local server, or any OpenAI-compatible endpoint — to use Chat Completions.
+The fast path covers both **Chat Completions** and the **[Responses API](/models/openai#transparent-responses-api-routing)**. The default OpenAI route (`/v1/responses`, no `base_url`) is accelerated too — set `PRAISONAI_NATIVE=1` and no code change is needed. Streaming on either endpoint still uses the `openai` SDK.
 </Note>
 
 ---
@@ -82,16 +98,16 @@ sequenceDiagram
     participant API as LLM API
 
     User->>Agent: agent.start(...)
-    Agent->>Client: chat.completions.create(...)
+    Agent->>Client: chat.completions.create / responses.create
     Client->>Client: Eligibility check (nothing sent yet)
     alt Eligible
-        Client->>Fast: POST /chat/completions
+        Client->>Fast: POST /chat/completions or /responses
         Fast->>API: HTTP request
         API-->>Fast: JSON
     else Not eligible
-        Client->>SDK: chat.completions.create(...)
+        Client->>SDK: same call via SDK
         SDK->>API: HTTP request
-        API-->>SDK: ChatCompletion
+        API-->>SDK: ChatCompletion / Response
     end
     Client-->>Agent: Response
     Agent-->>User: Answer
@@ -101,12 +117,15 @@ Eligibility is decided **before any byte is sent**. A request the fast transport
 
 | Goes through the fast path | Falls back to the `openai` SDK |
 |---|---|
-| Non-streaming `chat.completions.create` | `stream=True` |
-| Standard chat fields (`model`, `messages`, `tools`, `temperature`, `response_format`, …) | `responses` API, `beta.*`, and any other client method |
+| Non-streaming `chat.completions.create` and `responses.create` | `stream=True` on either endpoint |
+| Standard chat fields (`model`, `messages`, `tools`, `temperature`, `response_format`, …) | `beta.*` and any other client method |
+| Responses fields (`model`, `input`, `instructions`, `tools`, `reasoning`, `text`, `previous_response_id`, …) | |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `OPENAI_MAX_RETRIES`, `OPENAI_TIMEOUT`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `OPENAI_MODEL_NAME` | Any other `OPENAI_*` env var set, or unknown kwargs such as `extra_body` / `extra_headers` |
 | Plain HTTP proxies and `SSL_CERT_FILE` / `SSL_CERT_DIR`, read as httpx reads them | Proxy or CA settings httpx versions read differently (for example a `socks5://` proxy or an ambiguous `NO_PROXY` entry) |
 | | SDK, `httpx` or `httpcore` classes patched by tracing or mocking tools, so the tool sees the request ([details](#works-with-tracing-and-mocks)) |
 | | INFO-level logging enabled on the `openai` / `httpx` loggers |
+
+`model` and `messages` are required for Chat Completions; `model` and `input` for Responses. The full Responses field list is `include`, `input`, `instructions`, `max_output_tokens`, `metadata`, `model`, `parallel_tool_calls`, `previous_response_id`, `reasoning`, `store`, `stream`, `temperature`, `text`, `tool_choice`, `tools`, `top_p`, `truncation`, `user`. Patches on one endpoint's SDK resource only move that endpoint to the SDK.
 
 If the fast transport cannot load (for example `aiohttp` is missing), PraisonAI logs one warning and uses the SDK.
 
@@ -144,9 +163,9 @@ graph LR
 ```mermaid
 graph TB
     Q{Your calls}
-    Q -->|Non-streaming chat, custom or local base_url| Y[⚡ Turn it on]
-    Q -->|Streaming or Responses API| N1[📦 No effect — SDK used]
-    Q -->|Need isinstance ChatCompletion| N2[📦 Leave it off]
+    Q -->|Non-streaming chat or Responses| Y[⚡ Turn it on]
+    Q -->|Streaming, any endpoint| N1[📦 No effect — SDK used]
+    Q -->|Need isinstance ChatCompletion/Response| N2[📦 Leave it off]
 
     classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef yes fill:#10B981,stroke:#7C90A0,color:#fff
@@ -182,18 +201,28 @@ With the flag off, the first call takes about 640–660 ms on the same bench.
 
 No new dependencies. Direct sync calls use stdlib `http.client` with a keep-alive pool. `agent.start()` on Linux and macOS uses that same pool (connect on the event loop, TLS and exchange on a worker thread), so `aiohttp` is not loaded. True async callers, custom transports and Windows keep using `aiohttp`.
 
+### Responses API (default OpenAI route)
+
+Measured in [PraisonAI PR #7991](https://github.com/MervinPraison/PraisonAI/pull/7991); first task, median of 12 fresh processes against a local TLS server.
+
+| `openai` version | Flag off | Flag on, before #7991 | Flag on, after #7991 |
+|---|---|---|---|
+| 3.76.1 | 703 ms | 703 ms | **308 ms** |
+| 2.54.0 | 1186 ms | 1136 ms | **293 ms** |
+| 1.68.2 | 570 ms | 580 ms | **288 ms** |
+
 ---
 
 ## Faster First Sync Call
 
-With the flag on, a plain synchronous `agent.start()` to a Chat Completions endpoint no longer loads `aiohttp`. This covers any `base_url`: local or remote, `http` or `https`, and calls through an HTTP proxy.
+With the flag on, a plain synchronous `agent.start()` no longer loads `aiohttp`. This covers any `base_url`: local or remote, `http` or `https`, and calls through an HTTP proxy.
 
 | First `agent.start()` (local mock) | Before | After |
 |---|---|---|
 | `https://localhost` | 341 ms | **280 ms** |
 | `http://localhost` | 308 ms | **243 ms** |
 
-Async calls (`agent.astart()`) still use `aiohttp`, and so does Windows for now. The default OpenAI route (`/v1/responses`, no `base_url`) is not affected.
+Non-streaming Responses calls on the default OpenAI route (`/v1/responses`, no `base_url`) use the same sync transport. Async calls (`agent.astart()`) still use `aiohttp`, and so does Windows for now.
 
 <Warning>
 When one of these calls is cancelled or interrupted (for example by Ctrl+C), its connection closes at once and the request is never resent. A `start(timeout=...)` limit is different: it is checked between steps, so a request already in flight runs until the reply arrives or the transport's own timeout fires. Either way, a request that already reached the server may still be processed and billed by the provider.
@@ -203,7 +232,9 @@ When one of these calls is cancelled or interrupted (for example by Ctrl+C), its
 
 ## What Changes for Callers
 
-- Responses are `FastView` objects. Attribute access, `str`/`repr`, `model_dump`, `==`, copy and pickle match the SDK's `ChatCompletion`, but `isinstance(resp, ChatCompletion)` is `False`.
+- Responses are `FastView` (Chat Completions) or `ResponseView` (Responses API) objects. Attribute access, `str`/`repr`, `model_dump`, `==`, copy and pickle match the SDK's `ChatCompletion` / `Response`, but `isinstance(resp, ChatCompletion)` and `isinstance(resp, Response)` are `False`.
+- When passing a view or its output items back through `with_options()`, `with_raw_response`, or another openai client, dump it first with `item.model_dump()` — the SDK only serialises its own objects.
+- Calls on a closed async client raise `RuntimeError("Cannot send a request, as the client has been closed.")` and send nothing — matching a closed SDK async client.
 - Requests carry `User-Agent: praisonaiagents` and no `X-Stainless-*` headers.
 - Errors, retry waits and printed responses still come from the installed `openai` SDK (imported only when an error happens).
 - A proxy that answers `CONNECT` with a malformed reply raises `LLMTransportError("protocol")` and closes its socket, instead of leaking the socket and a raw `http.client` exception. This applies to direct sync calls and `agent.start()`.
@@ -306,8 +337,8 @@ The fast path reads the same `max_retries` and timeout as the SDK client and ret
 Short-lived workers, CLIs and serverless functions gain the most: fewer modules load and the first task finishes sooner.
 </Accordion>
 
-<Accordion title="Leave it off if you need ChatCompletion instances">
-Code that checks `isinstance(resp, ChatCompletion)` sees `False` on fast-path responses. Use attribute access instead, or keep the flag off.
+<Accordion title="Leave it off if you need ChatCompletion or Response instances">
+Code that checks `isinstance(resp, ChatCompletion)` or `isinstance(resp, Response)` sees `False` on fast-path responses. Use attribute access instead, or keep the flag off.
 </Accordion>
 
 <Accordion title="Set retry policy with the usual env vars">
