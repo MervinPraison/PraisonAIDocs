@@ -1,0 +1,166 @@
+---
+title: "Scheduler Run Isolation"
+sidebarTitle: "Run Isolation"
+description: "A scheduled run that finishes can't undo a remove, pause, or edit made while it was running"
+icon: "lock"
+---
+
+Pause, edit, or remove a schedule while it is running — when the run finishes, it records its outcome without undoing your change.
+
+```mermaid
+graph LR
+    A[⏰ Run in flight] --> B[✋ You pause / edit / remove]
+    B --> C[🏁 Run completes]
+    C --> D[✅ Your change is kept]
+
+    classDef run fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef edit fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef done fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class A run
+    class B edit
+    class C done
+    class D ok
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Let an agent manage its own schedule">
+Nothing to enable — both bundled stores (`ConfigYamlScheduleStore` and `FileScheduleStore`) isolate runs by default.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.tools import schedule_add, schedule_pause, schedule_remove
+
+agent = Agent(
+    name="Watcher",
+    instructions="Watch the build. Once it is green, remove your own 'build-watch' schedule.",
+    tools=[schedule_add, schedule_pause, schedule_remove],
+)
+
+agent.start("Every 5 minutes, check the build status. Call the schedule 'build-watch'.")
+```
+
+When a later run calls `schedule_remove("build-watch")`, the schedule stays gone after that run finishes.
+</Step>
+
+<Step title="Pause from another process">
+Pause a schedule from the CLI or a second worker while the gateway is mid-run.
+
+```python
+from praisonaiagents.tools import schedule_pause
+
+schedule_pause("build-watch")
+```
+
+The finishing run still records `run_count` and `last_run_at`, but the job stays paused.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+A finishing run writes only its own outcome, and only if the job still holds the same reservation it claimed.
+
+```mermaid
+sequenceDiagram
+    participant Gateway
+    participant Store
+    participant CLI
+
+    Gateway->>Store: claim job (reservation R1)
+    CLI->>Store: pause job (enabled = False)
+    Gateway->>Gateway: run agent
+    Gateway->>Store: record_run_state(job)
+    Note over Store: Reservation still R1 → save run_count, last_run_at<br/>Keep enabled = False from CLI
+    Gateway->>Store: complete_claim(job, owner) → release R1 only
+```
+
+Previously the finishing run saved its whole in-memory copy of the job, which could bring back a removed job or undo a pause.
+
+| You do this while it runs | What happens when the run finishes |
+|---------------------------|-------------------------------------|
+| Remove the job | It stays removed |
+| Pause the job | It stays paused; `run_count` and `last_run_at` are still recorded |
+| Edit the message or `max_runs` | Your edit is kept |
+| Retime the job | The new timing applies on the next tick |
+| Bump `max_runs` and the run hits a quota limit | Both the new `max_runs` and the quota hold are kept |
+| Another worker reclaims an expired lease | The older run cannot release, wipe, or restore over the newer claim |
+
+A one-shot job that **fails** is kept in the list, disabled, with `run_count` and `last_run_at` reset — resume it to run it again instead of finding it silently gone.
+
+---
+
+## Configuration Options
+
+There are no new options. Two store methods carry the behaviour:
+
+| Method | What it does |
+|--------|--------------|
+| `record_run_state(job)` | Saves a run's outcome without overwriting a newer claim or edit |
+| `ScheduleRunner.complete_claim(job, owner_id)` | Releases only the exact reservation this run holds; falls back to `complete_run(job.id, owner_id)` |
+
+The gateway executor and BotOS record the outcome before releasing the reservation.
+
+---
+
+## Common Patterns
+
+<AccordionGroup>
+<Accordion title="Agent cancels its own schedule">
+An agent that calls `schedule_remove` on its own job mid-run is no longer resurrected when that run completes. Lifecycle hooks see exactly one `SCHEDULE_REMOVE`.
+</Accordion>
+<Accordion title="Bot and CLI share one store">
+The gateway runs a long job while you pause or edit it from the CLI. The edit wins; the run's accounting is still recorded.
+</Accordion>
+<Accordion title="Retry a failed one-shot">
+A failed `once` / `max_runs=1` job stays visible and disabled. Resume it with `schedule_resume` to fire it again.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Custom Stores
+
+<AccordionGroup>
+<Accordion title="Backward compatible">
+Stores without `record_run_state` keep working — the runner falls back to `store.update(job)` and `store.remove(job_id)`, matching the earlier behaviour. Implement `record_run_state` (and optionally `_complete_claim` / `_retire_run`) to get the isolation guarantees.
+</Accordion>
+<Accordion title="Slotted job classes">
+A custom store that returns a job class with `__slots__` no longer breaks the loop; missing internal markers are tolerated, and a failed one-shot still stays retryable.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Edit through the store, not the file">
+Use `schedule_pause`, `schedule_update`, `schedule_remove`, or the store API. Hand-editing the file bypasses the store lock that makes isolation work.
+</Accordion>
+<Accordion title="Keep one host per file store">
+File locks are honoured per host. For cross-host workers, use a shared database-backed store.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Scheduler Replay Safety" icon="shield-check" href="/features/scheduler-replay-safety">
+    Retries that never repeat an effectful tool
+  </Card>
+  <Card title="Provider-Quota Hold" icon="circle-pause" href="/features/scheduler-quota-hold">
+    Park a job past a rate-limit window
+  </Card>
+  <Card title="Schedule Lifecycle Hooks" icon="webhook" href="/features/schedule-lifecycle-hooks">
+    Observe add, remove, and trigger events
+  </Card>
+  <Card title="Async Agent Scheduler" icon="clock" href="/features/async-agent-scheduler">
+    Atomic claims and multi-process safety
+  </Card>
+</CardGroup>
