@@ -110,6 +110,33 @@ Eligibility is decided **before any byte is sent**. A request the fast transport
 
 If the fast transport cannot load (for example `aiohttp` is missing), PraisonAI logs one warning and uses the SDK.
 
+### Sync bridge on Linux / macOS
+
+`agent.start()` is a sync call that drives a coroutine on an internal event loop. When one sync caller waits for one result on that loop (the common case), the fast transport runs the exchange without loading `aiohttp`:
+
+- The TCP connect runs on the event loop, so `asyncio.CancelledError` ends it at once. Happy Eyeballs picks the first working address across IPv4 and IPv6.
+- TLS, any `CONNECT` tunnel, and the request / response exchange run in a worker thread through the same `http.client` code as direct sync calls, sharing the sync connection pool.
+- A cancel shuts down a duplicate of the connection's socket, ending a TLS handshake, read or write in progress. A cancelled call is never redialled or resent, and a connection cancelled after its reply arrived is not pooled.
+
+```mermaid
+graph LR
+    L[🔄 Event loop: TCP connect] --> W[🧵 Worker thread: TLS + exchange] --> R[✅ Response]
+
+    classDef loop fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef worker fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class L loop
+    class W worker
+    class R ok
+```
+
+`aiohttp` is used instead when the call is truly async (not through the sync bridge), a custom transport is installed, the Python runtime lacks the thread-loop Runner, no finite timeout is set, or the OS is Windows.
+
+<Warning>
+**Windows:** `agent.start()` on Windows still uses `aiohttp`. The cancel design relies on a socket shutdown waking a blocked worker thread, which Winsock does not document and the Windows CI job does not yet cover. This lifts once a Windows test proves the behaviour.
+</Warning>
+
 ---
 
 ## When to Use It
@@ -143,7 +170,17 @@ Measured in [PraisonAI PR #7800](https://github.com/MervinPraison/PraisonAI/pull
 | Modules loaded | 1242 | 524 | -58% |
 | Tasks/s at 1 / 4 / 16 / 32 concurrent | 464 / 430 / 461 / 467 | 672 / 686 / 846 / 915 | **+45% to +96%** |
 
-No new dependencies: sync calls use stdlib `http.client` with a keep-alive pool; async calls use `aiohttp`.
+First `agent.start()` across host kinds, measured in [PraisonAI PR #7930](https://github.com/MervinPraison/PraisonAI/pull/7930) (local mock, 7 fresh processes, medians):
+
+| URL | Previous design | PR #7930 | `aiohttp` loaded |
+|---|---|---|---|
+| `https://localhost` | 341 ms | **280 ms** | yes → **no** |
+| `http://localhost` | 308 ms | **243 ms** | yes → **no** |
+| `http://127.0.0.1` | 222 ms | 223 ms | no → no |
+
+With the flag off, the first call takes about 640–660 ms on the same bench.
+
+No new dependencies. Direct sync calls use stdlib `http.client` with a keep-alive pool. `agent.start()` on Linux and macOS uses that same pool (connect on the event loop, TLS and exchange on a worker thread), so `aiohttp` is not loaded. True async callers, custom transports and Windows keep using `aiohttp`.
 
 ---
 
@@ -152,6 +189,8 @@ No new dependencies: sync calls use stdlib `http.client` with a keep-alive pool;
 - Responses are `FastView` objects. Attribute access, `str`/`repr`, `model_dump`, `==`, copy and pickle match the SDK's `ChatCompletion`, but `isinstance(resp, ChatCompletion)` is `False`.
 - Requests carry `User-Agent: praisonaiagents` and no `X-Stainless-*` headers.
 - Errors, retry waits and printed responses still come from the installed `openai` SDK (imported only when an error happens).
+- A proxy that answers `CONNECT` with a malformed reply raises `LLMTransportError("protocol")` and closes its socket, instead of leaking the socket and a raw `http.client` exception. This applies to direct sync calls and `agent.start()`.
+- On the sync-bridge route each warm call pays one `asyncio.to_thread` handoff: about +0.2 to +0.5 ms per later call, against a first call that is about 60 ms faster.
 
 ---
 
@@ -170,6 +209,8 @@ agent = Agent(
 )
 agent.start("Name three primary colours.")
 ```
+
+On Linux and macOS this is the fastest case: the whole exchange goes through `http.client` without loading `aiohttp`.
 
 ### Async agent
 
