@@ -1,0 +1,225 @@
+---
+title: "Gateway-Linked Memory"
+sidebarTitle: "Linked Memory"
+description: "Long-term memory follows one person across Telegram, Slack, WhatsApp and Discord."
+icon: "link"
+---
+
+With a gateway identity resolver, a fact Alice tells the bot on Telegram is recalled for her on Slack, and not for Bob.
+
+```mermaid
+graph LR
+    subgraph "Gateway-Linked Memory"
+        TG["💬 Alice on Telegram"] --> ID["🪪 Identity resolver\n→ alice"]
+        SL["💬 Alice on Slack"] --> ID
+        ID --> Agent["🤖 Agent turn\n(scoped to alice)"]
+        Agent --> Store["🧠 Alice's memories"]
+    end
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class TG,SL input
+    class ID,Agent process
+    class Store output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Link a person across two platforms">
+Give the agent a memory backend that filters by user, link Alice's two accounts, and start the bot. Nothing else to configure.
+
+```python
+from praisonai.bots import BotOS
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.session import FileIdentityResolver
+
+agent = Agent(
+    name="Assistant",
+    instructions="Remember what people tell you.",
+    memory=MemoryConfig(backend="sqlite"),
+)
+
+resolver = FileIdentityResolver()
+resolver.link("telegram", "12345", "alice")
+resolver.link("slack", "U0ALICE", "alice")
+
+BotOS(
+    agent=agent,
+    platforms=["telegram", "slack"],
+    identity_resolver=resolver,
+).run()
+```
+
+```
+Telegram  Alice: Remember I prefer short answers.
+Slack     Alice: How should you answer me?
+Bot:             Short and to the point.
+Slack     Bob:   How should you answer me?
+Bot:             I don't know your preference yet.
+```
+</Step>
+
+<Step title="Share one group's memories">
+Set `session_scope: per_chat` and memories said in a group belong to the group, not to any one speaker.
+
+```yaml
+# gateway.yaml
+channels:
+  telegram:
+    platform: telegram
+    token: "${TELEGRAM_BOT_TOKEN}"
+    session:
+      session_scope: per_chat
+```
+
+A fact said in the group is not recalled in a private chat with the same person, and a private fact is not recalled in the group.
+</Step>
+</Steps>
+
+<Warning>
+**Behaviour change:** with an identity resolver, memories saved earlier under the agent's own user id are no longer recalled in chats. They stay in the store.
+</Warning>
+
+---
+
+## How It Works
+
+Each turn, the gateway resolves who is speaking and binds that person to the turn. Every memory read and write in the turn — including `store_memory`, `search_memory`, auto memory, the pre-compaction flush and background sub-agents — uses that person automatically.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Platform
+    participant Gateway
+    participant Agent
+    participant Memory
+
+    User->>Platform: "Remember I prefer short answers"
+    Platform->>Gateway: raw user id
+    Gateway->>Gateway: canonicalize → resolve identity (alice)
+    Gateway->>Agent: run turn scoped to alice
+    Agent->>Memory: store / search (user_id = alice)
+    Memory-->>Agent: alice's facts only
+    Agent-->>User: reply
+```
+
+| Who wins | When |
+|----------|------|
+| `metadata={"user_id": ...}` passed explicitly | Always — use it to write to a shared scope on purpose |
+| The person of the turn | With an identity resolver wired |
+| `MemoryConfig(user_id=...)` / `Session(user_id=...)` | Outside a gateway turn, or with no resolver |
+
+Without an identity resolver nothing changes: memory stays the agent's own, as before.
+
+### Which scope do I get?
+
+```mermaid
+graph TB
+    Start[Gateway turn] --> R{Identity resolver wired?}
+    R -->|No| Agent["One store per agent\n(today's behaviour)"]
+    R -->|Yes| S{session_scope}
+    S -->|"per_user (default)"| Person["Personal memory,\nrecalled on every platform"]
+    S -->|per_chat| Group["Group memory;\nprivate chats stay separate"]
+
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class R,S decision
+    class Agent config
+    class Person,Group ok
+```
+
+---
+
+## Advanced: Scope Memory From Your Own Code
+
+Outside the gateway, bind the person yourself so every memory call in the block belongs to them.
+
+```python
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.memory.scope import memory_user_scope
+
+agent = Agent(
+    name="Assistant",
+    instructions="Remember what people tell you.",
+    memory=MemoryConfig(backend="sqlite"),
+)
+
+with memory_user_scope("alice@acme.com"):
+    agent.chat("Remember I prefer short answers.")
+# Memory written inside the block belongs to alice@acme.com
+```
+
+| Function | Signature | Returns | What it does |
+|----------|-----------|---------|--------------|
+| `memory_user_scope` | `memory_user_scope(user_id: Optional[str])` | context manager | Binds `user_id` for the block. `None` or `""` changes nothing. |
+| `get_memory_user_id` | `get_memory_user_id(config: Any = None)` | `Optional[str]` | The turn's person, else `config.user_id`. |
+
+The binding follows the turn's context, so nested agents and `spawn_subagent(background=True)` jobs inherit it.
+
+---
+
+## Known Limits
+
+<AccordionGroup>
+<Accordion title="memory=True (file memory) does not filter by person">
+The default `FileMemory` keeps one store per agent, so everyone who talks to that agent shares it. Use a backend that filters by user, such as `MemoryConfig(backend="sqlite")`.
+</Accordion>
+<Accordion title="Separate agents keep separate stores">
+Agents with their own stores still do not see each other's memories.
+</Accordion>
+<Accordion title="Learnings are not per person">
+`learn=` learnings are not scoped to the person of the turn.
+</Accordion>
+<Accordion title="MemoryConfig(session_id=...) is unchanged">
+Facts saved with `store_memory` under a `session_id` are not recalled automatically in the next turn, with or without a resolver.
+</Accordion>
+<Accordion title="Older praisonaiagents cores">
+`praisonai-bot` still accepts `praisonaiagents` 1.9.12 and older, which lack this feature. The bot then logs one warning — *"Long-term memory is not linked across platforms: upgrade praisonaiagents to a release after 1.9.12"* — and memory stays per agent.
+</Accordion>
+<Accordion title="Direct messages under per_chat on Discord and WhatsApp">
+With `per_chat`, Discord chats all count as channels and WhatsApp direct messages are not recognised as private, so their direct messages are not linked across platforms. Stay on `per_user` if you need that.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Pick a backend that filters by user">
+Use `sqlite`, `mem0` or another user-filtering backend whenever cross-platform linking matters.
+</Accordion>
+<Accordion title="Prefer per_user for personal continuity">
+`per_user` gives each person one memory on every platform. Use `per_chat` only for shared group assistants.
+</Accordion>
+<Accordion title="Write shared facts on purpose">
+Pass `metadata={"user_id": "team"}` when a fact should live in a shared scope instead of the speaker's.
+</Accordion>
+<Accordion title="Upgrade the core with the bot">
+Install a `praisonaiagents` release after 1.9.12 so the bot can link memory, and watch for the one-time warning.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Identity Canonicalization" icon="id-card" href="/features/gateway-identity-canonicalization">
+  Reconcile one person's platform ids first
+</Card>
+<Card title="Per-Chat Session Scope" icon="users" href="/features/per-chat-session-scope">
+  Shared group sessions and their memory
+</Card>
+<Card title="Memory" icon="brain" href="/features/memory">
+  The base memory feature
+</Card>
+<Card title="Cross-Platform Sessions" icon="arrows-left-right" href="/features/cross-platform-mirror">
+  Link identities for unified sessions
+</Card>
+</CardGroup>
