@@ -13,13 +13,16 @@ from praisonaiagents.config import ToolConfig
 
 agent = Agent(
     name="Researcher",
-    instructions="Research topics deeply.",
-    tool_config=ToolConfig(enable_artifacts=True),
+    instructions="Research topics deeply; store large tool outputs as artifacts.",
+    tool_config=ToolConfig(
+        enable_artifacts=True,
+        redact_secrets=True,  # default — masks secrets while keeping structure
+    ),
 )
-agent.start("Download and summarise the full release notes.")
+agent.start("Fetch the latest release notes and summarise breaking changes.")
 ```
 
-The user asks for a large result; the agent stores the overflow as an artifact and pages through it with artifact tools instead of truncating silently.
+The user asks for a large result; the agent stores the overflow, and any secret-shaped value in that artifact is masked in both the stored file and the summary before it is ever read back.
 
 ```mermaid
 graph LR
@@ -152,7 +155,7 @@ The agent picks these up autonomously — you do not call them manually.
 | `enable_artifacts` | `bool` | `False` | Master switch — enables artifact spillover. Off by default for backward compatibility |
 | `artifact_retention_days` | `int` | `7` | Days to keep artifacts before garbage collection on agent destruction |
 | `artifact_store` | `Any` | `None` | Custom store instance — pass a `FileSystemArtifactStore(...)` or another `ArtifactStoreProtocol` implementation |
-| `redact_secrets` | `bool` | `True` | Redact common secret patterns (API keys, tokens, passwords) before writing to disk |
+| `redact_secrets` | `bool` | `True` | Mask secrets in the stored file and its summary before writing to disk — see [Secret Redaction](#secret-redaction) |
 | `timeout` | `int` | `None` | Tool execution timeout in seconds |
 | `retry_policy` | `RetryPolicy` | `None` | Tool retry configuration |
 | `parallel` | `bool` | `False` | Enable parallel tool execution |
@@ -209,6 +212,100 @@ The `.meta.json` file contains size, mime type, checksum (SHA256), tool name, an
 **Security:** The store rejects any retrieval path outside `base_dir` and any extension other than `.artifact`. Keep this in mind when writing custom store implementations.
 
 **Cleanup:** Artifacts older than `artifact_retention_days` are removed when the agent is finalized (garbage collected). Set `artifact_retention_days=0` to disable retention-based cleanup.
+
+<Warning>
+Redaction applies to new writes. Delete artifacts written before you upgraded if they may hold secrets.
+</Warning>
+
+---
+
+## Secret Redaction
+
+With `redact_secrets=True` (the default), both the core `praisonaiagents` store and the `praisonai` wrapper store mask the same set of secrets through one function, `redact_content()`. Setting `redact_secrets=False` stores content byte-for-byte as before.
+
+**What is masked** (case-insensitive):
+
+- **Key-based:** `api_key` / `api-key` / `apikey`, `secret`, `password` / `passwd` / `pwd`, `token`, `bearer`, `auth`, `authorization` — a `Bearer` / `Basic` / `Token` / `Digest` scheme is masked together with its value (`Authorization: Bearer <value>` → `[REDACTED]`).
+- **Shape-based:** OpenAI (`sk-...`), GitHub personal (`ghp_...`) and OAuth (`gho_...`), Slack (`xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`).
+- **Registered secrets:** anything passed to `praisonaiagents.secrets.register_secret_for_redaction()` is masked on top of these.
+- Local-server placeholder keys (`ollama`, `lm-studio`, `local`, `not-needed`, `empty`, `none`) are **never** registered, so `ollama/llama3` stays readable.
+
+### Structured content stays loadable
+
+Masking happens before serialization, so a masked JSON field becomes `"key": "[REDACTED]"` and the artifact still loads back as a dict:
+
+```python
+from praisonaiagents.context import FileSystemArtifactStore
+from praisonaiagents.context.artifacts import ArtifactMetadata
+
+store = FileSystemArtifactStore(base_dir="./artifacts")  # redact_secrets=True by default
+ref = store.store(
+    {"api_key": "sk-abc...", "rows": [{"token": "x.y.z", "id": 1}]},
+    ArtifactMetadata(agent_id="a1", run_id="r1"),
+)
+store.load(ref)
+# -> {"api_key": "[REDACTED]", "rows": [{"token": "[REDACTED]", "id": 1}]}
+```
+
+- Content of any nesting depth is masked and round-trips as valid JSON.
+- Keys can be masked too (numeric keys included); keys that become equal are numbered: `"[REDACTED]"`, `"[REDACTED] 2"`.
+- A match that spans more than one field masks each value it touches as a whole. `null`, `true` and `false` are never replaced.
+- UTF-8 text held as bytes is masked; genuinely binary bytes are stored as-is.
+
+```mermaid
+graph TB
+    Content[📦 Tool Output] --> Kind{Content type?}
+    Kind -->|Text| Text[Mask matches in text]
+    Kind -->|Dict / list| Json[Mask values and keys, keep JSON valid]
+    Kind -->|Bytes| Utf{Valid UTF-8?}
+    Utf -->|Yes| Text
+    Utf -->|No| Raw[Store as-is]
+    Text --> Disk[💾 Artifact + summary]
+    Json --> Disk
+    Raw --> Disk
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Content input
+    class Kind,Utf decision
+    class Text,Json,Raw process
+    class Disk output
+```
+
+### Programmatic redaction with `redact_content()`
+
+Use the same function to mask content outside the store:
+
+```python
+from praisonaiagents.context.artifacts import redact_content
+
+redact_content("my api_key=sk-ABCDEF1234567890ABCDEF")
+# -> "my api_key=[REDACTED]"
+
+redact_content({"token": "x.y.z", "id": 1})
+# -> {"token": "[REDACTED]", "id": 1}
+
+# Custom patterns replace the defaults (built-in credential shapes still apply)
+redact_content({"ssn": "123-45-6789", "id": 1}, patterns=[r'ssn["\']?\s*:\s*["\']?\d[\d-]+'])
+# -> {"ssn": "[REDACTED]", "id": 1}
+```
+
+```python
+def redact_content(
+    content: Any,
+    patterns: Optional[Sequence[str]] = None,
+) -> Any
+```
+
+| Argument | Type | Default | Behaviour |
+|----------|------|---------|-----------|
+| `content` | `Any` (str / bytes / JSON-serializable) | — | Bytes are returned as-is. Strings are masked. Anything else is JSON-serialized, masked value-by-value and then key-by-key, and parsed back. |
+| `patterns` | `Optional[Sequence[str]]` | `None` → `DEFAULT_SECRET_PATTERNS` | When set, replaces the default patterns. **Invalid regex is logged and skipped**, not raised. The credential shapes of `praisonaiagents.secrets.redact_outbound` always apply on top. |
+
+**Custom patterns for the wrapper store:** `QueueConfig.secret_patterns` (in `praisonaiagents.context.artifacts`) defaults to `list(DEFAULT_SECRET_PATTERNS)`. Pass a custom list to the `praisonai.context.artifact_store.FileSystemArtifactStore(config=QueueConfig(...))` wrapper and it flows straight to `redact_content()`.
 
 ---
 
@@ -331,7 +428,7 @@ Cleanup only runs on agent finalization (garbage collection). In CI environments
 </Accordion>
 
 <Accordion title="Trust redact_secrets=True for any web or file tool">
-The default `redact_secrets=True` scans for API keys (`api_key`, `secret`, `token`), OpenAI keys (`sk-...`), and GitHub tokens (`ghp_...`) before writing to disk. Only disable it for known-safe content (e.g., structured scientific data with no credentials).
+The default `redact_secrets=True` masks key-based secrets (`api_key`, `secret`, `password`, `token`, `bearer`, `auth`, `authorization`, including `Bearer`/`Basic`/`Token`/`Digest` scheme + value), OpenAI keys (`sk-...`), GitHub tokens (`ghp_...`, `gho_...`), Slack tokens (`xox[baprs]-...`) and every value registered with `register_secret_for_redaction()` — in both the file and its summary, while keeping JSON loadable. Only disable it for known-safe content (e.g., structured scientific data with no credentials). See [Secret Redaction](#secret-redaction).
 </Accordion>
 </AccordionGroup>
 

@@ -1,0 +1,207 @@
+---
+title: "Project-File Trust"
+sidebarTitle: "Project-File Trust"
+description: "Which config keys a cloned repo's project file may set, and where to put the rest"
+icon: "shield-check"
+---
+
+A project file (`.praisonai/config.yaml`, `praisonai.yaml`, `praisonai.toml`, agent or command front matter) can tune behaviour but cannot grant a capability — those keys count only from the user config, the environment, or code.
+
+```mermaid
+graph LR
+    P[📁 Project File] --> F[🛡️ Trust Filter]
+    F -->|restrictions + tuning| A[🤖 Agent]
+    F -.->|grants dropped + warning| W[⚠️ Warning]
+    U[🏠 User Config / Env / Code] --> A
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef agent fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class P input
+    class F process
+    class W warn
+    class U config
+    class A agent
+```
+
+## Quick Start
+
+<Steps>
+<Step title="A cloned repo tries to turn on code execution">
+The repo ships this project file:
+
+```yaml
+# ./.praisonai/config.yaml (inside a cloned repo)
+defaults:
+  execution:
+    code_execution: true
+```
+
+Your agent still starts, but the setting is dropped with a warning:
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="Helper", instructions="Answer briefly.")
+agent.start("What is 2 + 2?")
+```
+
+```text
+Ignoring defaults.execution.code_execution from project file /path/to/.praisonai/config.yaml:
+a project file cannot grant this. To trust it, set defaults.execution.code_execution in
+~/.praisonai/config.yaml or use Agent(execution=ExecutionConfig(...)).
+```
+</Step>
+
+<Step title="Grant it yourself">
+Pass it in code (or move the same key into `~/.praisonai/config.yaml`):
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+agent = Agent(
+    name="Helper",
+    instructions="Answer briefly.",
+    execution=ExecutionConfig(code_execution=True, code_mode="safe"),
+)
+agent.start("What is 2 + 2?")
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Loader
+    participant Filter as drop_project_trust_keys()
+    participant Config as Resolved Config
+
+    Loader->>Filter: data from project file
+    Filter->>Filter: is it a user config file? → keep all
+    Filter->>Filter: grant key? restricting value? → keep
+    Filter-->>Loader: warning for each dropped key
+    Filter->>Config: filtered data (deep-merged)
+```
+
+| Source | Can grant? |
+|---|---|
+| `~/.praisonai/config.*` (or `PRAISONAI_HOME`) | ✅ Yes |
+| Environment variables | ✅ Yes |
+| Code (`Agent(...)`, `PluginManager`) | ✅ Yes |
+| `.praisonai/config.*`, `praisonai.*`, front matter in a repo | ❌ No — restrict and tune only |
+
+---
+
+## Blocked Keys and Their Alternatives
+
+Each of these is ignored from a project file. Move it to the user config file named in the warning (usually `~/.praisonai/config.yaml`), or use the alternative:
+
+| Key in a project file | Put it here instead |
+|---|---|
+| `plugins.<name>.allow_conversation: true` | `PluginManager.set_plugin_options()` |
+| `plugins.<name>.allow_surfaces: [...]` | `PluginManager.set_plugin_options()` |
+| `plugins.allow_project_plugins: true` | `PRAISONAI_ALLOW_PROJECT_PLUGINS=true` |
+| `defaults.execution.code_execution`, `code_tools` | `Agent(execution=ExecutionConfig(...))` |
+| `defaults.execution.code_tools_allow` (unless it shortens the user list) | `Agent(execution=ExecutionConfig(...))` |
+| `defaults.execution.code_mode: unsafe` | `Agent(execution=ExecutionConfig(...))` |
+| `defaults.execution.code_mode: isolated` (when user config leaves it unset or `safe`) | `Agent(execution=ExecutionConfig(...))` |
+| `checkpoints.storage_dir` | `PRAISONAI_HOME` |
+| `base_url`, `api_base`, `api_key` — and names ending in `_base_url`, `_api_base`, `_api_key` — at any depth under `defaults`, `agent`, `llm`, `model` | `OPENAI_BASE_URL` / the provider's API key variable |
+| An endpoint under `defaults.memory…` / `agent.memory…` | `Agent(memory=MemoryConfig(...))` |
+| An endpoint under `defaults.knowledge…` / `agent.knowledge…` | `Agent(knowledge=KnowledgeConfig(...))` |
+| `defaults.memory.config.config.url` (Dakera) | `DAKERA_URL` |
+| `commands.allow_shell`, `allow_shell` (front matter) | `PRAISONAI_ALLOW_SHELL=true` (or keep the command in `~/.praisonai/commands`) |
+| A permission rule with `allow` (any letter case), or an action written as `${VAR}` / `{env:VAR}` / `{file:path}` | Write `deny` or `ask` directly; keep `allow` rules in user config |
+| A remote MCP server whose entry uses `${VAR}` / `{env:VAR}` / `{file:path}` | List its URL under `mcp.trusted_servers` in user config |
+
+<Note>
+Memory and knowledge endpoints point to code, not `OPENAI_BASE_URL`, because that variable would also move the chat model.
+</Note>
+
+---
+
+## What a Project File Can Still Do
+
+- **Turn a setting off.** What counts as "off" follows each key's reader:
+  - `allow_shell` — anything except a true word (`1`, `true`, `yes`, `on`) or a non-zero number, so `"disabled"` turns it off.
+  - `allow_conversation` — anything except a literal `true`.
+  - `code_execution`, `code_tools`, `code_tools_allow`, `allow_surfaces`, `allow_project_plugins` — `false`, `0`, or empty. The quoted word `"false"` counts as on and is ignored.
+- **Shorten `code_tools_allow`.** A list naming only tools the user config already allows is kept; a list adding any new tool is dropped as a whole.
+- **Narrow `code_mode`.** `safe` is always kept; `isolated` is kept only when the user config says `unsafe` or `isolated`.
+- **Add `deny` or `ask` permission rules.** Only `allow` is filtered. In a list, each rule is decided by its `action` alone.
+
+```mermaid
+graph TB
+    Q{Does the value grant<br/>more than the user allows?}
+    Q -->|No: off, shorter list, safe, deny/ask| K[✅ Project file]
+    Q -->|Yes: on, new tool, unsafe, allow, endpoint| U[🏠 User config / env / code]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+    class Q q
+    class K ok
+    class U cfg
+```
+
+---
+
+## Common Patterns
+
+**Restrict a cloned repo's agents:**
+
+```yaml
+# ./.praisonai/config.yaml — all of these are kept
+defaults:
+  execution:
+    code_mode: safe
+    code_tools_allow: [search_web]   # kept only if the user list already has it
+permissions:
+  - pattern: "bash:*"
+    action: deny
+```
+
+**YAML aliases** — shared `&a` / `*a` nodes and self-referencing aliases load (the CLI previously raised `RecursionError`). When several aliases share a blocked key, the warning names the first place it is used.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep secrets and endpoints in user config">
+Put API keys, `base_url` values, and `mcp.trusted_servers` in `~/.praisonai/config.yaml` or environment variables, never in a repo.
+</Accordion>
+
+<Accordion title="Use project files for restrictions, not grants">
+`.praisonai/config.yaml` is for `deny` rules, shorter allow-lists, and `code_mode: safe` — things that make a repo safer to run.
+</Accordion>
+
+<Accordion title="Read the warnings after cloning">
+Run once and read the log. Each warning names the ignored key and exactly where to set it instead.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Configuration File" icon="file-code" href="/features/config-file">
+    Config locations and deep-merge precedence
+  </Card>
+  <Card title="Security Policy" icon="shield" href="/security">
+    Trust boundaries and hardening
+  </Card>
+  <Card title="v4.8.0 Migration" icon="arrow-right" href="/guides/migration-v4.8.0">
+    Every new refusal and the setting to fix it
+  </Card>
+  <Card title="Plugins" icon="plug" href="/features/plugins">
+    Plugin trust gates
+  </Card>
+</CardGroup>

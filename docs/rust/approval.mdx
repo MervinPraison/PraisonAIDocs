@@ -30,46 +30,110 @@ graph LR
 ## Quick Start
 
 <Steps>
-<Step title="Configure Approval with AutonomyConfig">
+<Step title="Require Approval for a Tool">
 ```rust
-use praisonai::AutonomyConfig;
+use praisonai::{Agent, RiskLevel, register_approval_callback, ApprovalDecision};
 
-// Create config that requires approval (default)
-let config = AutonomyConfig::new();
-// require_approval is true by default
+// Ask a human before each call of `delete_file`
+register_approval_callback(|tool, args, risk| {
+    println!("Allow {tool} with {args} ({risk:?})? [y/N]");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).ok();
+    if answer.trim() == "y" { ApprovalDecision::Approve } else { ApprovalDecision::Deny }
+});
 
-// Or disable approval
-let no_approval = AutonomyConfig::new()
-    .no_approval();
-
-println!("Approval required: {}", config.require_approval);  // true
-println!("Approval required: {}", no_approval.require_approval);  // false
+let agent = Agent::new()
+    .instructions("You manage files")
+    .tool(DeleteFileTool) // from `#[tool] fn delete_file(..)`
+    .require_approval("delete_file", RiskLevel::High)
+    .build()?;
 ```
 </Step>
 
-<Step title="Block Dangerous Tools">
+<Step title="Use Your Own Approver">
 ```rust
-use praisonai::AutonomyConfig;
+use async_trait::async_trait;
+use praisonai::{Agent, ApprovalDecision, ApprovalRequest, Approver, RiskLevel};
 
-let config = AutonomyConfig::new()
-    .block_tool("delete_file")
-    .block_tool("rm_directory")
-    .max_actions(10);  // Pause after 10 autonomous actions
+struct Reviewer;
+
+#[async_trait]
+impl Approver for Reviewer {
+    async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
+        // request.notes holds hook / policy notes attached to this call
+        if request.notes.is_empty() { ApprovalDecision::Approve } else { ApprovalDecision::Deny }
+    }
+}
+
+let agent = Agent::new()
+    .tool(DeleteFileTool) // from `#[tool] fn delete_file(..)`
+    .require_approval("delete_file", RiskLevel::High)
+    .approver(Reviewer)
+    .build()?;
 ```
 </Step>
 
-<Step title="Allow Specific Tools">
+<Step title="Block a Tool Completely">
 ```rust
-use praisonai::{AutonomyConfig, AutonomyLevel};
+use std::sync::Arc;
+use praisonai::{Agent, HookEvent, HookRegistry, HookResult};
 
-let config = AutonomyConfig::new()
-    .level(AutonomyLevel::Limited)
-    .allow_tool("read_file")
-    .allow_tool("search")
-    .allow_tool("list_dir");
+let mut hooks = HookRegistry::new();
+hooks.add_hook(HookEvent::BeforeTool, |input| {
+    if input.tool_name.as_deref() == Some("delete_file") {
+        return HookResult::deny("deleting files is not allowed");
+    }
+    HookResult::allow()
+});
+
+let agent = Agent::new()
+    .tool(DeleteFileTool) // from `#[tool] fn delete_file(..)`
+    .hooks(Arc::new(hooks))
+    .build()?;
 ```
+
+The model is told that the call was refused, and goes on. See [Hooks](/rust/hooks).
 </Step>
 </Steps>
+
+<Warning>
+**Deny by default (0.5.0).** Without an `.approver(..)` the callback set with `register_approval_callback` decides; without that callback, every call that needs approval is **denied**. A callback that panics also denies. See [Upgrading to 0.5](/rust/migration-0.5).
+</Warning>
+
+---
+
+## Approval Rules
+
+| Rule | Behaviour |
+|------|-----------|
+| `require_approval(name, risk)` | Name must match exactly; the tool may be added later |
+| No approver and no callback | Denied |
+| `ApproveAll` | Later calls of the same tool up to that risk level are approved without asking; riskier calls are asked again |
+| `DenyAll` | Later calls of the same tool are always denied |
+| Tool replaced with `agent.add_tool(..)` | An earlier "approve all" for that name ends — the new tool is asked about again. A "deny all" stands |
+| Request has `notes` | Asked every time — never answered by an earlier "approve all", and its answer never becomes one |
+| Tool results | A separate question from the call; approving the call does not approve its result |
+
+### `ApprovalRequest`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `tool_name` | `String` | The tool, or the hook event when it is not about a tool |
+| `arguments` | `Value` | The exact arguments it will run with (or what is to be let through, if `event` is set) |
+| `risk_level` | `RiskLevel` | How dangerous it is |
+| `reason` | `Option<String>` | Why approval is needed |
+| `agent_name` | `Option<String>` | The agent that asks |
+| `session_id` | `Option<String>` | The session it belongs to |
+| `event` | `Option<String>` | The hook event that asks, such as `after_tool`; `None` when the question is whether the tool may run |
+| `notes` | `Vec<String>` | Texts that hooks want the model to read, when a policy demands approval for them. Approving lets them through, this once |
+
+<Note>
+The global callback has no parameter for notes, so `CallbackApprover` asks about them as a second question with arguments `{"notes": [...]}`.
+</Note>
+
+<Note>
+The approver may be asked about several calls at once, because tools run in parallel. Use `.max_parallel_tools(1)` to avoid that.
+</Note>
 
 ---
 
@@ -79,22 +143,21 @@ let config = AutonomyConfig::new()
 sequenceDiagram
     participant User
     participant Agent
-    participant AutonomyConfig
+    participant Approver
     participant Tool
     
     User->>Agent: "Delete old files"
-    Agent->>AutonomyConfig: Check require_approval
-    AutonomyConfig-->>Agent: true
-    Agent-->>User: "May I delete these files?"
+    Agent->>Approver: May delete_file run with these arguments?
     
-    alt User approves
-        User->>Agent: Yes
-        Agent->>Tool: delete_files()
+    alt Approved
+        Approver-->>Agent: Approve
+        Agent->>Tool: delete_file()
         Tool-->>Agent: Done
         Agent-->>User: "Files deleted"
-    else User denies
-        User->>Agent: No
-        Agent-->>User: "Action cancelled"
+    else Denied
+        Approver-->>Agent: Deny
+        Agent->>Agent: Tell the model that the call was refused
+        Agent-->>User: "I may not delete these files"
     end
 ```
 
@@ -102,7 +165,11 @@ sequenceDiagram
 
 ## AutonomyConfig
 
-Configuration for agent autonomy and approval behavior.
+Holds autonomy and approval settings as plain values.
+
+<Warning>
+No agent reads `AutonomyConfig`: `block_tool`, `allow_tool`, `max_actions` and `require_approval` in it stop nothing. To control an agent, use `.require_approval(..)`, [hooks](/rust/hooks) or a [policy](/rust/policy), and `.max_iterations(..)`.
+</Warning>
 
 ```rust
 pub struct AutonomyConfig {
