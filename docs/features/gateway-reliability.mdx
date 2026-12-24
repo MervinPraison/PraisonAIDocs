@@ -1,102 +1,91 @@
 ---
 title: "Gateway Reliability Preset"
 sidebarTitle: "Reliability Preset"
-description: "One switch that composes graceful drain + admission control for production gateways"
+description: "One setting for how long a stop waits and how many replies run at once"
 icon: "shield-check"
 ---
 
-<Note>
-The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` still works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
-</Note>
-
-<Note>This page covers the **gateway reliability preset** (drain + admission). For task/workflow retry (retry jitter, `workflow_timeout`, `fail_on_callback_error`), see [Reliability](/features/reliability).</Note>
-
-You now get backpressure by default. Leaving `reliability` unset gives you a bounded admission ceiling, a fair wait queue, strict outbound ordering, and a drain window sized to the bind — no argument required.
+`reliability` sets two things together: how long a stop waits for running work, and how many agent runs may happen at the same time. If you leave it out, you already get safe limits.
 
 ```python
 from praisonaiagents import Agent
-from praisonai_bot.bots.botos import BotOS
+from praisonai_bot.bots import BotOS
 
-# Safe by default: admission ceiling + fair queue + drain, bind-aware.
-BotOS(
-    agent=Agent(name="SupportBot", instructions="Help users with support questions."),
-    platforms=["telegram", "discord"],
-)
+agent = Agent(name="SupportBot", instructions="Help users with support questions.")
+BotOS(agent=agent, platforms=["telegram", "discord"]).run()
 ```
 
 ```mermaid
 graph TB
-    R{reliability=} -->|None| B{bind_host}
-    R -->|"production"| P[15s drain + admission + fair queue + strict]
-    R -->|"default"| D[5s drain, no admission, best-effort]
-    R -->|"off"| O[0s drain, no admission, best-effort]
-    B -->|loopback / localhost / 127.x / ::1| SL[5s drain + admission + fair queue + strict]
-    B -->|0.0.0.0 / real interface / hostname| SE[15s drain + admission + fair queue + strict]
+    R{reliability} -->|not set| U[5 s wait<br/>limited runs + queue]
+    R -->|production| P[15 s wait<br/>limited runs + queue]
+    R -->|default| D[5 s wait<br/>no run limit]
+    R -->|off| O[no wait<br/>no run limit]
 
     classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef legacy fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef optout fill:#8B0000,stroke:#7C90A0,color:#fff
 
-    class R,B q
-    class SL,SE,P result
-    class D input
+    class R q
+    class U,P result
+    class D legacy
     class O optout
 ```
 
-<Warning>
-Operators who deliberately want no-admission / no-drain behaviour must now ask for it explicitly. Pass `reliability="off"` (immediate teardown, no backpressure) or `reliability="default"` (5s drain, no ceiling) — leaving the knob unset no longer gives you the pre-safe posture (PraisonAI #3438).
-</Warning>
+<Note>For retries of tasks and workflows, see [Reliability](/features/reliability).</Note>
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Python (BotOS) — safe by default">
-
-No `reliability=` argument needed — the gateway resolves a bounded admission ceiling, a fair queue, strict ordering, and a bind-aware drain:
+<Step title="Python">
 
 ```python
 from praisonaiagents import Agent
-from praisonai_bot.bots.botos import BotOS
+from praisonai_bot.bots import BotOS
 
+agent = Agent(name="SupportBot", instructions="Help users.")
+BotOS(agent=agent, platforms=["telegram"], reliability="production").run()
+```
+</Step>
+
+<Step title="Change one value">
+
+A value you set yourself always wins over the preset:
+
+```python
+from praisonaiagents import Agent
+from praisonai_bot.bots import BotOS
+
+agent = Agent(name="SupportBot", instructions="Help users.")
 BotOS(
-    agent=Agent(name="SupportBot", instructions="Help users."),
-    platforms=["telegram", "discord"],
+    agent=agent,
+    platforms=["telegram"],
+    reliability="production",
+    drain_timeout=30,          # 30 seconds instead of 15
 ).run()
 ```
 </Step>
 
-<Step title="Override specific knobs">
+<Step title="gateway.yaml">
 
-Explicit args always beat the preset — useful for canary deployments:
-
-```python
-BotOS(
-    agent=Agent(name="SupportBot", instructions="Help users."),
-    platforms=["telegram"],
-    reliability="production",
-    drain_timeout=30,          # override: 30s instead of preset 15s
-)
-```
-</Step>
-
-<Step title="YAML (gateway.yaml)">
+Put it under `gateway:`. A `reliability:` key at the top level of the file is not used by `praisonai gateway start`.
 
 ```yaml
-reliability: production
-# or nested under gateway:
 gateway:
   reliability: production
-  max_concurrent_runs: 8   # explicit override still respected
+  max_concurrent_runs: 8   # your own value still wins
 ```
 </Step>
 
-<Step title="CLI">
+<Step title="Command line">
 
 ```bash
 praisonai gateway start --config gateway.yaml --reliability production
 ```
+
+The flag wins over the file.
 </Step>
 
 </Steps>
@@ -105,179 +94,99 @@ praisonai gateway start --config gateway.yaml --reliability production
 
 ## Profiles
 
-Four distinct postures — the unset posture is bind-aware, so it appears twice.
+The four choices are:
 
-| Preset | Drain | Admission ceiling | Wait queue | Outbound ordering | When to use |
-|--------|-------|-------------------|------------|-------------------|-------------|
-| **Unset** (`reliability=None`, loopback bind) | 5 s | Yes (CPU-scaled) | Yes (bounded, fair) | `strict` | Local dev on `127.0.0.1` / `localhost` — safe by default |
-| **Unset** (`reliability=None`, non-loopback bind) | 15 s | Yes (CPU-scaled) | Yes (bounded, fair) | `strict` | An actual deployment (`0.0.0.0`, real hostname) — full production posture is auto-picked |
-| **`"production"`** (explicit) | 15 s | Yes (CPU-scaled) | Yes (bounded, fair) | `strict` | Explicitly ask for the production window regardless of bind |
-| **`"default"`** (explicit) | 5 s | **No** | No | `best-effort` | Legacy behaviour — you know what you're doing and want the pre-#3438 shape |
-| **`"off"`** | 0 s | **No** | No | `best-effort` | Explicit opt-out — immediate teardown, no backpressure. This is now the only way to get the pre-safe behaviour |
+| Value | Wait on stop | Limit on runs | Queue | Order of replies in a chat |
+|-------|--------------|---------------|-------|----------------------------|
+| *(not set)* | 5 s | Yes | Yes | Always in order |
+| `production` | 15 s | Yes | Yes | Always in order |
+| `default` | 5 s | No | No | Best effort |
+| `off` | 0 s | No | No | Best effort |
 
-<Note>
-`max_concurrent_runs` is CPU-scaled — `max(4, min(32, cpus × 4))`. On a 4-core machine that's 16 concurrent turns; on an 8-core machine, 32. The bounded fair queue uses `overflow_policy="queue"` in the safe posture. Unknown profile names fail fast with `ValueError`.
-</Note>
-
-<Warning>
-`reliability="default"` and `reliability=None` used to be aliases. As of PraisonAI #3438 they are **distinct**: `"default"` is the explicit legacy posture (5s drain, no ceiling, best-effort ordering), while `None` is the new safe-by-default posture. A running deployment that upgrades and passes nothing will silently gain admission, a fair queue, strict ordering, and a bind-aware drain.
-</Warning>
+- `default` is not the same as leaving the setting out. `default` removes the limits.
+- The limit depends on your processor: 4 runs per core, at least 4 and at most 32. The queue holds up to 32 more messages.
+- Any other name stops the start with an error.
+- `off` also turns off [durable runs](/features/gateway-durable-runs) in the gateway, unless you set `durable_runs` yourself.
 
 ---
 
-## What Each Knob Does
+## What Each Part Does
 
 ```mermaid
 sequenceDiagram
-    participant C as Inbound Turn
-    participant G as Admission Gate
-    participant A as Agent Runner
-    participant S as Shutdown
+    participant U as User
+    participant G as Bot or gateway
+    participant A as Agent
 
-    C->>G: arrives
-    G->>G: check concurrent ceiling (production: CPU-scaled)
-    alt under ceiling
-        G->>A: dispatch immediately
-    else at ceiling, queue_depth > 0
-        G->>G: wait in bounded queue (max 32)
-        G->>A: dispatch when slot opens
-    else queue full
-        G-->>C: reject (503-equivalent)
+    U->>G: message
+    alt below the limit
+        G->>A: run now
+    else at the limit
+        G->>G: wait in the queue
+        G->>A: run when a slot is free
+    else queue is full
+        G-->>U: "Busy right now", please resend
     end
-    S->>A: drain(15s) — wait for in-flight turns
-    A-->>S: turns finish
 ```
 
-**Graceful drain** — on `BotOS.stop()`, the gateway quiesces ingress and waits for in-flight agent turns to finish before cancelling tasks. The drain window is the maximum time to wait.
+**Wait on stop.** The most time a stop spends waiting for running work. What is waited for depends on how you run your bots:
 
-**Inbound admission control** — caps the number of concurrent agent runs across all channels. Excess turns either queue (bounded fair wait) or are rejected immediately, depending on the `overflow_policy`.
+- `BotOS`: `await bots.stop()` waits for chat replies and scheduled jobs.
+- `praisonai gateway start` with a config file: it waits for clients connected over WebSocket and for inbound hooks. Replies in chat channels such as Telegram are **not** waited for, whatever preset you choose.
+
+See [Graceful Drain](/features/gateway-graceful-drain) for the details.
+
+**Limit on runs.** The most agent runs at the same time, over all channels. More messages wait in the queue. See [Admission Control](/features/gateway-admission-control).
 
 ---
 
-## Precedence Ladder
+## What Wins
 
-Explicit constructor fields always win over the preset. Only fields left unset are filled by the preset.
+When a value is set in more than one place, the first match in this list is used:
 
-```
-CLI flag
-  > constructor arg (drain_timeout=, max_concurrent_runs=, admission_policy=)
-  > gateway.reliability YAML key
-  > top-level reliability: YAML key
-  > preset default
-```
-
-Example — preset sets drain to 15s, but explicit override wins:
-
-
-```python
-from praisonaiagents import Agent
-from praisonai_bot.bots.botos import BotOS
-
-BotOS(
-    agent=Agent(name="SupportBot", instructions="Help users."),
-    platforms=["telegram"],
-    reliability="production",
-    drain_timeout=30.0,  # 30s wins over preset's 15s
-)
-```
+1. Command line flag, such as `--drain-timeout` or `--max-concurrent-runs`
+2. Your own value in Python or under `gateway:` in the YAML file, such as `drain_timeout`
+3. The preset
 
 ---
 
 ## Which Profile Should I Pick?
 
-Most operators pick nothing — the unset posture is safe, and a non-loopback bind auto-selects the full production window.
-
-```mermaid
-graph TB
-    Q1{Need a specific<br/>posture?}
-    Q1 -->|No — just run it| Unset["Leave reliability unset<br/>(safe by default, bind-aware)"]
-    Q1 -->|Force 15s drain on loopback too| Prod[reliability=production]
-    Q1 -->|Want pre-#3438 no-backpressure| Off[reliability=off]
-    Q1 -->|Want legacy 5s-drain-no-ceiling| Def[reliability=default]
-
-    classDef pick fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef optout fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
-
-    class Unset,Prod pick
-    class Off,Def optout
-    class Q1 question
-```
+- **Most people:** leave it out.
+- **You restart often and replies are long:** `production`, or your own `drain_timeout`.
+- **You have your own limits elsewhere:** `default`.
+- **You want the process to stop at once:** `off`. Not a good choice for a bot that people use.
 
 ---
 
-## What Changed on Restart
+## What It Does Not Change
 
-Before #3442, running the gateway the obvious way gave a no-backpressure deployment that cut in-flight turns on restart. The unset posture now drains gracefully, sized to the bind.
+These work the same with every value:
 
-```mermaid
-sequenceDiagram
-    participant Op as Operator
-    participant Gw as Gateway
-    participant Ag as In-flight turn
-
-    Note over Op: Before #3442
-    Op->>Gw: praisonai gateway start (no reliability flag)
-    Gw-->>Op: (no admission, 5s drain)
-    Op->>Gw: rolling restart
-    Gw-->>Ag: SIGTERM — turn cut mid-response ❌
-
-    Note over Op: After #3442 (safe by default)
-    Op->>Gw: praisonai gateway start --host 0.0.0.0
-    Gw-->>Op: (admission ceiling + fair queue + 15s drain)
-    Op->>Gw: rolling restart
-    Gw-->>Ag: SIGTERM — drain window — turn completes ✅
-```
+- Incoming messages and outgoing replies are recorded on disk.
+- One channel with a bad token does not stop the others. See [Degraded Channel Isolation](/features/gateway-degraded-channels).
 
 ---
 
-## What It Does NOT Change
+## BotOS From a YAML File
 
-These are already default-on regardless of the reliability preset:
-
-- Durable inbound journal (session level)
-- Durable outbound outbox
-
-Degraded-channel isolation is another default-on opt-out from fail-closed behaviour, independent of the reliability preset: one channel's unavailable credential isolates just that channel instead of aborting the gateway. See [Degraded Channel Isolation](/features/gateway-degraded-channels).
-
-Cross-instance Redis pub/sub is self-healing: on connection loss the adapter reconnects with bounded backoff and surfaces the outage via `route:redis-pubsub` in `degraded_owners`. See [Real-Time Push Notifications → HA & cross-instance delivery](/features/push-notifications#ha--cross-instance-delivery).
-
----
-
-## Configuration Surfaces
-
-### Python
-
-```python
-from praisonai_bot.bots.botos import BotOS
-
-# Minimal — safe by default, no reliability= needed
-bot = BotOS(agent=agent, platforms=["telegram"])
-
-# From a YAML config file (reads top-level `reliability:` or `gateway.reliability`)
-bot = BotOS.from_config("gateway.yaml")
-```
-
-### YAML
-
-Both placements are accepted:
+`BotOS.from_config()` reads `reliability` at the top level or under `gateway:`:
 
 ```yaml
-# Top-level
+# botos.yaml
 reliability: production
-
-# Or nested under gateway:
-gateway:
-  reliability: production
-  max_concurrent_runs: 8   # explicit override still respected
+agent:
+  name: assistant
+  instructions: "Help users"
+platforms:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
 ```
 
-### CLI
+```python
+from praisonai_bot.bots import BotOS
 
-```bash
-praisonai gateway start --config gateway.yaml --reliability production
-praisonai gateway start --config gateway.yaml --reliability off
-praisonai gateway start --config gateway.yaml --reliability default
+BotOS.from_config("botos.yaml").run()
 ```
 
 ---
@@ -286,27 +195,16 @@ praisonai gateway start --config gateway.yaml --reliability default
 
 <AccordionGroup>
 
-<Accordion title="Pass nothing — the default is already safe">
-Leaving `reliability` unset gives you a bounded admission ceiling, a fair wait queue, strict ordering, and a bind-aware drain. On a non-loopback bind that resolves to the full production window automatically, so most deployments need no `reliability=` argument.
+<Accordion title="Expect a slower stop">
+A stop can take up to the wait time. Give your process manager a longer limit than `drain_timeout` before it kills the process.
 </Accordion>
 
-<Accordion title="Force production to get the 15s window even on loopback">
-
-`reliability="production"` pins the 15 s drain regardless of bind. Use it when you test on `127.0.0.1` but want the same drain window a real deployment gets. Pair with a process manager that sends `SIGTERM` on deploy.
+<Accordion title="Expect a queue under load">
+With the run limit on, a burst of messages is answered a few at a time. When the queue is full, people are asked to send the message again. Raise `max_concurrent_runs` if this happens often and your model provider allows it.
 </Accordion>
 
-<Accordion title="I want the pre-#3438 behaviour back">
-
-Pass `reliability="off"` for immediate teardown with no admission, or `reliability="default"` for a 5 s drain with no ceiling. `off` also forces [`gateway.durable_runs`](/features/gateway-durable-runs) **off** — the explicit escape hatch to the zero-overhead path. Neither is a recommended default.
-</Accordion>
-
-<Accordion title="Handle admission rejection and a slower restart when upgrading">
-Two behaviours change observably once the unset posture becomes safe: a burst that used to fan out unboundedly now queues (or rejects when the queue is full), and a `SIGTERM`-then-kill loop now waits 5–15 s for in-flight turns. Downstream code that assumed the gateway never says no, and deploy scripts that expected sub-second restarts, need to account for both.
-</Accordion>
-
-<Accordion title="Override individual knobs when needed">
-
-If the preset drain window or admission ceiling doesn't fit your load, pass `drain_timeout=` or `max_concurrent_runs=` directly — they always take precedence over the preset. See the [Graceful Drain](/features/gateway-graceful-drain) and [Admission Control](/features/gateway-admission-control) pages for the full knob reference.
+<Accordion title="Change one value, not the preset">
+If only the wait or only the limit does not fit, set `drain_timeout` or `max_concurrent_runs` and keep the rest.
 </Accordion>
 
 </AccordionGroup>
@@ -317,16 +215,16 @@ If the preset drain window or admission ceiling doesn't fit your load, pass `dra
 
 <CardGroup cols={2}>
 <Card title="Gateway Graceful Drain" icon="hourglass" href="/features/gateway-graceful-drain">
-  Drain-only knob — fine-grained drain control without the full preset
+  What a stop waits for, and how to set the time
 </Card>
 <Card title="Gateway Admission Control" icon="traffic-cone" href="/features/gateway-admission-control">
-  Concurrency ceiling, fair queue — and memory-aware backpressure with `max_rss_mb`
+  Limit how many agent runs happen at once
 </Card>
 <Card title="Memory-Pressure Eviction" icon="memory" href="/features/gateway-memory-pressure-eviction">
   Reclaims memory from idle warm caches on cgroup-aware Linux hosts with a persistent store — no config required
 </Card>
 <Card title="Config Reload" icon="arrows-rotate" href="/features/gateway-config-reload">
-  Hot-reload gateway.yaml without dropping in-flight turns
+  Change gateway.yaml without a restart
 </Card>
 <Card title="Reliability" icon="rotate-ccw" href="/features/reliability">
   Task/workflow retry jitter and failure policies
@@ -338,9 +236,6 @@ If the preset drain window or admission ceiling doesn't fit your load, pass `dra
   Detect a wedged pre-loop startup and restart before it becomes a zombie
 </Card>
 <Card title="Pressure Telemetry" icon="gauge-high" href="/features/gateway-pressure-telemetry">
-  Observe whether the drain + admission preset is holding — admission, queues and loop-lag on `health()`
-</Card>
-<Card title="Kanban Dispatcher (off-loop git)" icon="tower-broadcast" href="/gateway#kanban-dispatcher">
-  Dispatcher git calls run off the event loop and are serialised per gateway process
+  See the load, the queues and the loop delay on `health()`
 </Card>
 </CardGroup>

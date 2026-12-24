@@ -82,11 +82,11 @@ praisonai schedule add "job-name" \
 
 | Option | Short | Description |
 |--------|-------|-------------|
-| `--schedule` | `-s` | When to run: `hourly`, `daily`, `weekly`, `*/30m`, `cron:...`, `at:...`, `in 20 minutes`, `at 9am`, `every day at 9am`, `weekdays at 9am`, `every monday 9am`, `every mon,wed,fri at 9am`. Naive `at:` / `cron:` times resolve per [Timezones](#timezones). |
-| `--tz` | | IANA timezone for `cron:` or naive one-shot `at:` times (e.g. `America/New_York`). See [Timezones](#timezones). |
+| `--schedule` | `-s` | When to run: `hourly`, `daily`, `weekly`, `*/30m`, `cron:...`, `at:...`, `in 20 minutes`, `at 9am`, `every day at 9am`, `weekdays at 9am`, `every monday 9am`, `every mon,wed,fri at 9am`. Naive `at:` / `cron:` times resolve per [Timezones](#timezones-and-portability). |
+| `--tz` | | IANA timezone for `cron:` or naive one-shot `at:` times (e.g. `America/New_York`). See [Timezones](#timezones-and-portability). |
 | `--message` | `-m` | Prompt text to deliver |
 | `--agent` | `-a` | Agent ID to execute this job (default: first registered) |
-| `--deliver` | `-d` | Delivery token: `origin`, `telegram`, `all`, or `platform:chat_id[:thread_id]`. See [Scheduler Delivery](/features/scheduler-delivery) for the full token grammar and Python/YAML equivalents. |
+| `--deliver` | `-d` | Delivery token: `origin`, `telegram`, `all`, or `platform:chat_id[:thread_id]`. Works when a Python [BotOS](/features/botos) runs the job. With the gateway or cron, use `--channel` and `--channel-id` instead. See [Scheduler Delivery](/features/scheduler-delivery). |
 | `--continuable / --no-continuable` | | Default `--continuable`. Seed a resumable session on delivery so a reply resumes the job with context. Use `--no-continuable` for fire-and-forget notifications (pure alerts). Applied only when a delivery target is configured. |
 | `--pre-run` | | Cheap pre-run gate command: exit 0 + output → run (output seeds the prompt); non-zero → skip (no model tokens, no delivery) |
 | `--condition` | | Natural-language / expression alias for the pre-run gate (advisory) |
@@ -176,7 +176,7 @@ A reply in `#C012345` lands as a brand-new turn instead of resuming the maintena
 praisonai schedule add "news" -s daily -m "summarise AI news" --deliver telegram
 ```
 
-Set the platform's home channel first — either by exporting `TELEGRAM_HOME_CHANNEL=<chat_id>` before you run this command, or by adding an explicit `--deliver telegram:<chat_id>` argument. See [Scheduler Delivery](/features/scheduler-delivery) for the full precedence ladder.
+This needs a [BotOS](/features/botos) with `home_channel` set for the platform. With the gateway or cron, use `--channel telegram --channel-id <chat_id>`. See [Scheduler Delivery](/features/scheduler-delivery).
 
 ### Deliver into a thread
 
@@ -320,17 +320,22 @@ praisonai schedule start news-bot "Check AI news" --interval hourly
 praisonai schedule start news-monitor --recipe news-analyzer --interval hourly
 ```
 
-`schedule start` runs one task or recipe in a background process, with a limit of 300 seconds per run and a budget of $1.00 unless you set others. For the options, see [Scheduler](/cli/scheduler#start-options). It does **not** poll store-backed jobs created by `schedule add` — use `schedule run` for those.
+`schedule start` runs one task or recipe in a background process, with a limit of 300 seconds per run and a budget of $1.00 unless you set others. For the options, see [Scheduler](/cli/scheduler#start-options). It does **not** poll store-backed jobs created by `schedule add` — see [how those jobs run](#run-the-store-poller-standalone-no-gateway).
 
 ### Run the store poller standalone (no gateway)
 
 ```bash
-praisonai schedule add "brief" -s daily -m "morning brief" --deliver telegram
-praisonai schedule run          # foreground: polls + fires store jobs (Ctrl-C to stop)
-praisonai schedule run --poll 5 # poll every 5 seconds instead of the default 15s
+praisonai schedule add "disk" -s hourly --command "df -h /" \
+  --channel telegram --channel-id 123456
+praisonai schedule run          # stays running and checks for due jobs (Ctrl-C to stop)
+praisonai schedule run --poll 5 # check every 5 seconds instead of every 15
 ```
 
-`schedule run` hosts the store poller in the foreground — no messaging gateway or UI host required. Use it when you added jobs via `schedule add` and just want them to fire from a plain terminal or a `systemd` unit.
+`schedule run` runs jobs added with `--command` from a terminal or a `systemd` unit, with no gateway.
+
+<Warning>
+It cannot run message jobs (`-m`): they fail with `No agent found`. For those, run `praisonai gateway start`, or use the [cron script](/features/scheduler-delivery#out-of-process-delivery).
+</Warning>
 
 <Note>
 Firing goes through the same lease-based `claim_due_jobs`, so `schedule run` **cannot double-fire** a job when a gateway is also running (at-most-once claim).
@@ -415,8 +420,8 @@ praisonai schedule add "inbox-watch" \
 ### No-LLM command action
 
 ```bash
-praisonai schedule add "disk-watch" -s hourly --command "df -h /" --deliver telegram:-100123
-praisonai schedule add "uptime" -s "*/5m" --command "uptime" --deliver slack:C012345 --no-continuable
+praisonai schedule add "disk-watch" -s hourly --command "df -h /" --channel telegram --channel-id=-100123
+praisonai schedule add "uptime" -s "*/5m" --command "uptime" --channel slack --channel-id C012345 --no-continuable
 ```
 
 `--command` runs the shell command on schedule and delivers its stdout verbatim — model-free, so there is no agent turn, no tokens, and no `--message` needed. `--command` and `--script` are aliases for the same flag. See [Scheduler Command Action](/features/scheduler-command-action) for the full feature page.
@@ -546,8 +551,8 @@ Store-backed jobs (created with `schedule add`) manage state via `pause` / `resu
 graph TD
     Q{"You added a job via schedule add.<br/>How will it fire?"}
     Q -->|"Gateway / UI host running"| Gateway["Gateway hosts the poller<br/>(nothing extra to do)"]
-    Q -->|"Plain terminal / systemd"| Run["praisonai schedule run<br/>(foreground poller, Ctrl-C to stop)"]
-    Q -->|"OS cron / CI"| Tick["praisonai schedule tick<br/>(single tick, then exit)"]
+    Q -->|"Shell command job, no gateway"| Run["praisonai schedule run<br/>(foreground poller, Ctrl-C to stop)"]
+    Q -->|"OS cron / CI"| Tick["run_due_jobs.py<br/>(runs due jobs once, then exits)"]
 
     classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef path fill:#189AB4,stroke:#7C90A0,color:#fff
@@ -555,6 +560,8 @@ graph TD
     class Q q
     class Gateway,Run,Tick path
 ```
+
+You can copy `run_due_jobs.py` from [Out-of-process delivery](/features/scheduler-delivery#out-of-process-delivery).
 
 ### Add a one-shot reminder
 

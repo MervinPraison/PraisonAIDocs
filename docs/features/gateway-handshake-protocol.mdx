@@ -1,60 +1,36 @@
 ---
 title: "Gateway Handshake Protocol"
 sidebarTitle: "Handshake Protocol"
-description: "Versioned WebSocket handshake with capability negotiation and structured errors"
+description: "The first messages a client and the gateway exchange over WebSocket"
 icon: "handshake"
 ---
 
-<Note>
-The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` still works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
-</Note>
+When a client connects to the gateway, both sides first say hello. They agree on a protocol version, list what they support, and continue an earlier session if there is one.
 
-
-```python
-from praisonaiagents import Agent
-
-agent = Agent(name="handshake-agent", instructions="Perform gateway connection handshake.")
-agent.start("Establish a secure handshake with the remote gateway.")
-```
-
-
-The gateway handshake lets clients and servers agree on a protocol version, discover supported features, and recover from disconnects — all in one round trip.
-
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(url="ws://localhost:8765", agent_id="assistant")
-    await client.connect()  # sends hello; receives hello_ok with negotiated protocol
-
-asyncio.run(main())
-```
-
-
-The user connects via GatewayClient; hello and hello_ok negotiate protocol version, features, and session cursor in one round trip.
+<Tip>
+In Python you do not need to do this yourself. [`GatewayClient`](/features/gateway-client) does the handshake for you. Read this page if you write a client in another language, or if you want to use the result of the handshake.
+</Tip>
 
 ```mermaid
 graph LR
-    C[Client] -->|hello| G[Gateway]
-    G -->|hello_ok| C
-    G -.->|hello_error| C
+    C[🔌 Client] -->|hello| G[🗼 Gateway]
+    G -->|hello_ok| OK[✅ Connected]
+    G -->|hello_error| ERR[⚠️ Reason + next step]
 
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef client fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef gateway fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
     classDef err fill:#F59E0B,stroke:#7C90A0,color:#fff
 
-    class C agent
+    class C client
     class G gateway
-    class C ok
-
-    classDef tool fill:#189AB4,color:#fff
-
-    classDef agent fill:#8B0000,color:#fff
+    class OK ok
+    class ERR err
 ```
 
 ## Quick Start
+
+Connect to `ws://localhost:8765/ws?token=YOUR_GATEWAY_TOKEN`, or send the token as an `Authorization: Bearer` header. Then send a `hello` message as JSON.
 
 <Steps>
 
@@ -100,9 +76,7 @@ graph LR
 
 After `hello_ok`, replayed events arrive as `{"type": "replay", "event": …}` before normal traffic resumes.
 
-If the replay that follows is contiguous, the gateway also includes `"sequence": N` in `hello_ok`; seed your gap detector from it (expect `sequence + 1` next) before the `replay` frames arrive.
-
-`GatewayClient` sends `session_id` + `since` only when it already has a session — a first connect omits both. `since` is the last cursor the client consumed; after `client.resync()` it is `0`.
+`since` is the `cursor` of the last event you read. Leave out both fields on the first connect.
 
 </Step>
 
@@ -124,7 +98,7 @@ If the replay that follows is contiguous, the gateway also includes `"sequence":
 }
 ```
 
-The `device` block is optional. When present, the gateway validates its shape and checks that `device_id` matches the public-key fingerprint before any wrapper-level signature check — see [Gateway Device Identity](/features/gateway-device-identity).
+The `device` block is optional. See [Gateway Device Identity](/features/gateway-device-identity).
 
 </Step>
 
@@ -167,20 +141,9 @@ sequenceDiagram
     end
 ```
 
-Negotiated protocol version: `min(client_max, GATEWAY_PROTOCOL_VERSION)` where server version is **1** and minimum accepted client version is **1**.
+The only protocol version today is **1**. Older clients can still use `join`, which is answered with `joined`. New clients should use `hello`.
 
-Legacy `join` → `joined` still works for existing clients. New clients should prefer `hello`.
-
-A `hello` carrying a `device` block adds two rejection paths:
-
-- **Device shape rejected** — `device` is not an object, `public_key`/`device_id`/`signature`/`nonce` is missing or empty, `signed_at` is not an integer, or `public_key` is not padded standard base64 → `configuration_error` / `do_not_retry`.
-- **Spoofed `device_id`** — `device.device_id` does not match the SHA-256 fingerprint of `device.public_key` → `auth_unauthorized` / `reauthenticate`.
-
-A `hello` without a `device` block decodes exactly as before.
-
-### Scope requirement
-
-Handshake frames (`hello`, `join`, `leave`) classify as **`read`** in the [Method → Scope Registry](/features/gateway-operator-scopes#method-scope-registry). They must run *before* a client has negotiated any scope, so requiring anything higher would make the handshake unreachable. Any operator token (viewer, ops, admin) can complete the handshake; scope only starts to matter for the frames that follow.
+Any [operator scope](/features/gateway-operator-scopes) is enough for the handshake. Scopes matter for what you do afterwards.
 
 ---
 
@@ -191,12 +154,10 @@ Handshake frames (`hello`, `join`, `leave`) classify as **`read`** in the [Metho
 | `agent_id` | `str` | — | Agent to connect to |
 | `protocol_min` | `int` | — | Minimum protocol version client supports |
 | `protocol_max` | `int` | — | Maximum protocol version client supports |
-| `capabilities` | `List[str]` | `[]` | e.g. `streaming`, `presence`, `ack` |
+| `capabilities` | `List[str]` | `[]` | Optional events you want: `streaming`, `presence`, `ack` |
 | `session_id` | `Optional[str]` | `None` | Existing session to resume |
 | `since` | `Optional[int]` | `None` | Event cursor for replay. Only sent with `session_id`; `0` requests a full resync of that session |
-| `device` | `Optional[DeviceAuth]` | `None` | Optional device-identity proof. Carries a per-device public key, the signed challenge nonce, and the signing time. Omitting it keeps the frame byte-for-byte compatible with older clients. See [Gateway Device Identity](/features/gateway-device-identity). |
-
-Legacy nested `protocol: {min, max}` is also accepted; missing values fall back to `1`.
+| `device` | `Optional[DeviceAuth]` | `None` | Optional proof of which device is connecting. See [Gateway Device Identity](/features/gateway-device-identity). |
 
 ---
 
@@ -206,11 +167,12 @@ Legacy nested `protocol: {min, max}` is also accepted; missing values fall back 
 |-------|------|-------------|
 | `protocol` | `int` | Negotiated protocol version |
 | `features` | `Dict[str, List[str]]` | Supported `methods` and `events` |
-| `policy` | `Dict[str, Any]` | `max_payload`, `max_buffered_bytes`, `max_queued_frames`, `heartbeat_ms`. The attachment ceilings are **not** advertised in the policy today — the gateway has no attachment store or ingestion path, so advertising them would promise functionality that does not exist. See [Gateway Attachments](/features/gateway-attachments) for the status of the planned wire contract. |
+| `policy` | `Dict[str, Any]` | Limits: `max_payload`, `max_buffered_bytes`, `max_queued_frames`, `heartbeat_ms`. See [Policy Limits](#policy-limits) |
 | `session_id` | `str` | Session ID (new or resumed) |
 | `resumed` | `bool` | `True` if an existing session was resumed |
 | `cursor` | `int` | Current event cursor |
-| `sequence` | `int` *(conditional)* | Sequence anchor for the client's gap detector — the last sequence already delivered, so the next expected event is `sequence + 1`. Present when the client is already caught up or the replay that follows is verified contiguous. Absent when replay is expired or incomplete, so the client's gap detector still fires. |
+| `sequence` | `int` *(sometimes)* | Number of the last event you have. Only sent when nothing is missing. If a resume has no `sequence`, treat it as if events are missing |
+| `resync_required` | `bool` *(sometimes)* | `true` when the events you missed are no longer kept. A `snapshot` message with the current state follows |
 
 Example success frame:
 
@@ -218,24 +180,22 @@ Example success frame:
 {
   "type": "hello_ok",
   "protocol": 1,
-  "features": {"methods": ["message", "leave"], "events": ["message", "error", "token_stream", "tool_call_stream", "stream_end", "reasoning_stream", "tool_progress_stream", "model_fallback_stream", "retry_stream", "todo_stream", "tool_result_stream", "stream_error"]},
-  "policy": {"max_payload": 1048576, "max_buffered_bytes": 8388608, "max_queued_frames": 1000, "heartbeat_ms": 30000},
+  "features": {"methods": ["message", "leave", "abort"], "events": ["message", "error", "message_abort", "gateway_draining", "token_stream", "tool_call_stream", "stream_end", "reasoning_stream", "tool_progress_stream", "model_fallback_stream", "retry_stream", "todo_stream", "tool_result_stream", "stream_error"]},
+  "policy": {"max_payload": 1048576, "max_buffered_bytes": 1048576, "max_queued_frames": 1000, "heartbeat_ms": 30000},
   "session_id": "...",
   "resumed": false,
   "cursor": 0
 }
 ```
 
-The `policy` carries only these four keys. `hello_ok` does not currently include attachment ceilings, regardless of `AttachmentConfig` — see [Gateway Attachments](/features/gateway-attachments).
-
-A resume that is already caught up, or whose replay is contiguous, also carries `sequence`:
+A resumed session where nothing is missing also has `sequence`:
 
 ```json
 {
   "type": "hello_ok",
   "protocol": 1,
-  "features": {"methods": ["message", "leave"], "events": ["message", "error"]},
-  "policy": {"max_payload": 1048576, "heartbeat_ms": 30000},
+  "features": {"methods": ["message", "leave", "abort"], "events": ["message", "error", "message_abort", "gateway_draining"]},
+  "policy": {"max_payload": 1048576, "max_buffered_bytes": 1048576, "max_queued_frames": 1000, "heartbeat_ms": 30000},
   "session_id": "abc-123",
   "resumed": true,
   "cursor": 42,
@@ -243,9 +203,7 @@ A resume that is already caught up, or whose replay is contiguous, also carries 
 }
 ```
 
-The gateway only sends `sequence` on a caught-up or contiguous resume; when it is missing, treat the replay as having a gap.
-
-Base `methods`: `message`, `leave` only (`abort` is not implemented). Base `events`: `message`, `error`.
+On a planned stop the gateway sends a `gateway_draining` event. See [Graceful Drain](/features/gateway-graceful-drain#drain-notice-for-websocket-clients).
 
 ---
 
@@ -257,11 +215,8 @@ Base `methods`: `message`, `leave` only (`abort` is not implemented). Base `even
 | `message` | `str` | Human-readable explanation (display only) |
 | `next_step` | `Optional[ConnectRecoveryStep]` | Machine-readable recovery hint |
 | `retry_after_seconds` | `Optional[int]` | Backoff hint, only meaningful with `wait_then_retry` |
-| `next_action` | `Optional[str]` | **Deprecated** free-text hint; prefer `next_step` |
 
-<Note>
-Wire frame also includes a legacy `next` key for backward compatibility — it mirrors `next_action` (or falls back to `next_step.value`). The `next_step`, `retry_after_seconds`, and `next` keys are **omitted entirely** when no recovery hint is set — they are never `null`.
-</Note>
+Fields without a value are left out, they are never `null`. Older clients also find the next step in a field named `next`.
 
 Example wire frame (rate-limited):
 
@@ -280,22 +235,18 @@ Example wire frame (rate-limited):
 
 | Code | Meaning | Typical `next_step` |
 |------|---------|---------------------|
-| `auth_required` | Authentication missing on a non-loopback bind | `reauthenticate` |
+| `auth_required` | No token was sent | `reauthenticate` |
 | `auth_unauthorized` | Invalid credentials or wrong agent for session | `reauthenticate` |
 | `protocol_unsupported` | Client/server version mismatch | `upgrade_client` or `downgrade_client` |
 | `pairing_required` | Client must complete pairing first | `repair` |
 | `agent_not_found` | Unknown `agent_id` | `do_not_retry` |
-| `rate_limited` | Too many connection attempts — driven by an injectable [`RateLimitPolicyProtocol`](/features/gateway-rate-limit-policy) or, on the operator-token Bearer / `?token=` path, by the shared [auth attempt limiter](/features/gateway-redis-auth-rate-limiting) (10 failures / 60 s per source, close code `4008`) | `wait_then_retry` (+ `retry_after_seconds`) |
-| `origin_not_allowed` | Origin not in allowed list (CSWSH defence) | `do_not_retry` |
-| `configuration_error` | Server is misconfigured (e.g. external bind with no allowlist) | `do_not_retry` |
-
-<Note>
-The `rate_limited` code is driven by an injectable `RateLimitPolicyProtocol` — see [Gateway Rate Limit Policy](/features/gateway-rate-limit-policy) for `SlidingWindowRateLimitPolicy`, YAML `gateway.rate_limit`, and custom policies.
-</Note>
+| `rate_limited` | Too many connection attempts, or too many wrong tokens (10 in 60 seconds). See [Rate Limit Policy](/features/gateway-rate-limit-policy) | `wait_then_retry` (+ `retry_after_seconds`) |
+| `origin_not_allowed` | The web page that connects is not in the gateway's list of allowed origins | `do_not_retry` |
+| `configuration_error` | Server is misconfigured (for example, a public address without allowed origins) | `do_not_retry` |
 
 ### ConnectRecoveryStep
 
-Machine-readable recovery hint. Clients branch on `(code, next_step)` instead of parsing `message`.
+What the client should do next. Use `code` and `next_step` in your program, and show `message` to people.
 
 | Value | Meaning |
 |-------|--------|
@@ -310,167 +261,103 @@ Machine-readable recovery hint. Clients branch on `(code, next_step)` instead of
 
 ## Capability Matrix
 
-| Capability | Events unlocked | Server prerequisite |
+| Capability | Events you get | Needs |
 |------------|-----------------|---------------------|
-| (none) | `message`, `error` | — |
+| (none) | `message`, `error`, `message_abort`, `gateway_draining` | — |
 | `streaming` | `token_stream`, `tool_call_stream`, `stream_end`, `reasoning_stream`, `tool_progress_stream`, `model_fallback_stream`, `retry_stream`, `todo_stream`, `tool_result_stream`, `stream_error` | — |
-| `presence` | `presence_join`, `presence_leave`, `presence_update` | server has `_presence_tracker` |
-| `ack` | `message_ack`, `message_nack`, `delivery_retry` | server has `_delivery_tracker` |
+| `presence` | `presence_join`, `presence_leave`, `presence_update` | Presence is on in the gateway |
+| `ack` | `message_ack`, `message_nack`, `delivery_retry` | Delivery tracking is on in the gateway |
 
-Events are advertised only if the client requested the matching capability. The ten `streaming` events — including their payloads and the `accepted` vs `final` response frame — are detailed in [Gateway Stream Events](/features/gateway-stream-events).
+See [Gateway Stream Events](/features/gateway-stream-events) for the ten `streaming` events.
 
 ---
 
 ## Server-side state after handshake
 
-After `hello_ok` is sent, the gateway records the negotiated protocol version and the client's advertised capabilities on the session itself. Both are read-only and survive resume.
+Code that runs inside the gateway can read what was agreed from the session:
 
 ```python
 session = gateway.get_session(session_id)
-session.protocol_version    # → 1   (negotiated min(client_max, GATEWAY_PROTOCOL_VERSION))
-session.capabilities        # → ["streaming", "presence", "ack"]   (defensive copy)
+session.protocol_version    # 1
+session.capabilities        # ["streaming", "ack"]
 ```
 
 | Property | Type | Notes |
 |----------|------|-------|
-| `session.protocol_version` | `int` | Read-only. Set by the `hello` handler from the negotiated value. |
-| `session.capabilities` | `List[str]` | Read-only. Returns a copy — mutating the returned list does not change session state. Empty list when the client advertised no capabilities. |
+| `session.protocol_version` | `int` | Read-only |
+| `session.capabilities` | `List[str]` | Read-only copy. Empty when the client asked for nothing |
 
-Both properties are populated on the `hello` path **and** the legacy `join` path, so server code can branch on `session.capabilities` without checking which handshake the client used.
-
-<Tip>
-Use this to tailor delivery — e.g. only enqueue `token_stream` events when `"streaming" in session.capabilities` — without re-parsing the original `hello` frame.
-</Tip>
+Both are kept when the session is resumed, also after a gateway restart.
 
 ---
 
 ## Client-side wiring (`praisonai-bot`)
 
-The bundled `praisonai-bot` client speaks the modern handshake for you — construct it with the capabilities you handle, `connect()`, then read the negotiated manifest off the instance.
+[`GatewayClient`](/features/gateway-client) does the handshake in the background after `connect()`. Wait until the state is `connected`, then read the result:
 
 ```python
 import asyncio
-from praisonai_bot.gateway import GatewayClient, PayloadTooLarge
+import os
+from praisonai.gateway import GatewayClient
 
 async def main():
     client = GatewayClient(
-        url="ws://localhost:8765",
+        url="ws://localhost:8765/ws",
         agent_id="assistant",
-        capabilities=["streaming", "ack"],   # what to advertise in `hello`
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
+        capabilities=["streaming", "ack"],
     )
+    connected = asyncio.Event()
+    client.on_state_change = lambda state: connected.set() if state == "connected" else None
+
     await client.connect()
+    await asyncio.wait_for(connected.wait(), timeout=10)
 
-    # Read the negotiated manifest — empty on legacy gateways.
-    print("protocol   :", client.features)               # {"methods": [...], "events": [...]}
-    print("policy     :", client.policy)                 # {"max_payload": ..., "heartbeat_ms": ...}
-    print("heartbeat  :", client.heartbeat_ms, "ms")     # convenience getter
+    print("features :", client.features)       # {"methods": [...], "events": [...]}
+    print("policy   :", client.policy)         # {"max_payload": 1048576, ...}
+    print("heartbeat:", client.heartbeat_ms, "ms")
+    print("streams text:", client.supports_event("token_stream"))
 
-    # Gate optional behaviour on the negotiated event set instead of probing.
-    if client.supports_event("token_stream"):
-        # enable streaming UI
-        pass
-    if client.supports_event("reasoning_stream"):
-        # render live reasoning bubble
-        pass
-    if client.supports_event("tool_progress_stream"):
-        # render tool progress indicator
-        pass
-
-    # Self-guarded send — oversized frame fails locally, never hits the wire.
-    try:
-        await client.send({"type": "message", "content": "hello"})
-    except PayloadTooLarge as e:
-        print("dropped:", e)
+    await client.disconnect()
 
 asyncio.run(main())
 ```
 
-The client **always** sends `hello` first — `capabilities=` controls *what* it advertises, not whether the modern handshake is used.
-
-### Client construction
-
-| Argument | Type | Default | Description |
-|----------|------|---------|-------------|
-| `capabilities` | `Optional[List[str]]` | `None` → `["streaming", "ack"]` | Capability tokens advertised in the outbound `hello` frame. `None` uses the default; `[]` explicitly opts out of every capability. The list is defensively copied into `self.capabilities`. |
-
 ### Negotiated accessors
 
-`connect()` populates these from the server's `hello_ok`. Against a legacy gateway they stay at permissive defaults so existing code keeps working.
+Before the connection is ready, and with old gateways that do not know `hello`, these are empty.
 
-| Attribute | Type | Legacy default | Description |
-|-----------|------|----------------|-------------|
-| `client.capabilities` | `List[str]` | echoed from constructor | The capability tokens actually sent in `hello`. Client intent, never mutated by the handshake. |
-| `client.features` | `Dict[str, List[str]]` | `{}` | Negotiated feature manifest: `{"methods": [...], "events": [...]}`. Empty dict on a legacy gateway. |
-| `client.policy` | `Dict[str, int]` | `{}` | Negotiated transport policy (`max_payload`, `max_buffered_bytes`, `max_queued_frames`, `heartbeat_ms`). Empty dict on legacy. |
-| `client.heartbeat_ms` | `Optional[int]` | `None` | Convenience getter → `policy["heartbeat_ms"]` coerced to a non-negative `int`. Strings and floats coerce; booleans and unparseable values yield `None`. |
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `client.capabilities` | `List[str]` | What the client asks for. The default is `["streaming", "ack"]`, and `[]` asks for nothing |
+| `client.features` | `Dict[str, List[str]]` | What the gateway supports: `{"methods": [...], "events": [...]}` |
+| `client.policy` | `Dict[str, int]` | The limits of the gateway |
+| `client.heartbeat_ms` | `Optional[int]` | The heartbeat interval from the policy |
 
 ### `supports_event(event)`
 
-Gate optional behaviour on the negotiated event set instead of `try: … except:` probing.
+Check if the gateway can send an event:
 
 ```python
-from praisonaiagents.gateway import EventType
-
-client.supports_event("token_stream")            # str lookup
-client.supports_event("reasoning_stream")        # new streaming event
-client.supports_event("tool_progress_stream")    # new streaming event
-client.supports_event(EventType.MESSAGE)         # EventType — uses .value
+client.supports_event("reasoning_stream")
 ```
 
-- Accepts a `str` (e.g. `"token_stream"`) or an `EventType` member; the enum's `.value` is used for lookup.
-- Returns `True` for **legacy gateways** (empty `features["events"]`) so code that assumed everything worked keeps working — this is the intentional permissive default.
-- Otherwise returns `True` iff `event in client.features["events"]`.
-
-### Handshake flow — client branch on the server's first reply
-
-The wire is documented server-side above; this is what the *client* does with each reply.
-
-```mermaid
-graph TB
-    Hello[📤 send hello] --> Reply{First reply?}
-    Reply -->|hello_ok| OK[✅ Adopt HelloResult<br/>features, policy, session]
-    Reply -->|hello_error| Err{Recoverable?}
-    Err -->|terminal| Raise[🛑 GatewayConnectError]
-    Err -->|transient| Retry[🔁 ConnectionError → backoff]
-    Reply -->|error version_unsupported| Ver[🛑 ValueError]
-    Reply -->|error other code| Legacy1[↩️ fall back to legacy join]
-    Reply -->|joined bare| Legacy2[↩️ adopt legacy join<br/>_negotiated=False]
-    Reply -->|anything else| Guard[🛑 ConnectionError]
-
-    classDef send fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef fallback fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef error fill:#6366F1,stroke:#7C90A0,color:#fff
-
-    class Hello send
-    class Reply,Err decision
-    class OK success
-    class Legacy1,Legacy2 fallback
-    class Raise,Retry,Ver,Guard error
-```
-
-| Server's reply to `hello` | Client action | Notes |
-|---------------------------|---------------|-------|
-| `hello_ok` | Adopt `HelloResult` → populate `features`, `policy`, `session_id`, `cursor`, `protocol_version`. Set `_negotiated=True`. | Canonical modern path. |
-| `hello_error` | Classify via `ConnectErrorCode`: terminal → raise `GatewayConnectError`, transient → raise `ConnectionError` (reconnect loop backs off, honouring `retry_after_seconds`). | Same classification, now reachable via `hello_error`. |
-| `error` (bare), `code="version_unsupported"` | Raise `ValueError("Protocol version unsupported: …")`. | Preserved legacy behaviour. |
-| `error` (bare), any other code | **Fall back to legacy `join`** (`_legacy_join`). | Older gateway that doesn't understand `hello`. Compatibility fallback #1. |
-| `joined` (bare) | Adopt legacy join → session bookkeeping populated, `_negotiated=False`, `features`/`policy` stay `{}`. | Server treated `hello` as `join`. Compatibility fallback #2. |
-| Anything else | Raise `ConnectionError("Unexpected handshake reply: …")`. | Guard against a broken server. |
+It returns `True` when the event is in `client.features["events"]`. It also returns `True` when that list is empty, so wait until you are connected before you ask.
 
 ### `PayloadTooLarge`
 
+`send()` raises `PayloadTooLarge` when a message is bigger than `max_payload`. Nothing is sent. Catch it when people can send long texts:
+
 ```python
-from praisonai_bot.gateway import PayloadTooLarge
+from praisonai.gateway import PayloadTooLarge
+
+try:
+    await client.send(user_text)
+except PayloadTooLarge:
+    print("This message is too long.")
 ```
 
-Raised inside `client.send(...)`, **before** the WebSocket write, when `len(payload.encode("utf-8")) > client.policy["max_payload"]`.
-
-- The frame never leaves the client — nothing reaches the server and no round-trip is spent.
-- Size is measured in **UTF-8 bytes**, not `len(str)`, matching how the server counts. Size payloads by encoded length, not string length.
-- Catch it and shrink/split the payload or accept the loss — retrying the same frame fails identically.
-- A `max_payload` of `0` is honoured as "reject everything"; `None`/missing means unbounded. On a legacy gateway (`policy == {}`) this exception is unreachable and the previous server-side reject still applies.
+The size is counted in bytes, so letters like `é` or emoji count more than once.
 
 ---
 
@@ -479,58 +366,11 @@ Raised inside `client.send(...)`, **before** the WebSocket write, when `len(payl
 | Key | Default | Description |
 |-----|---------|-------------|
 | `max_payload` | `1048576` (1 MB) | Maximum message payload size |
-| `max_buffered_bytes` | `8388608` (8 MB) | Maximum buffered bytes per connection |
-| `max_queued_frames` | `1000` | Maximum queued outbound frames per client. Clients can read this to pace their own sends. |
-| `heartbeat_ms` | `30000` | Heartbeat interval (`heartbeat_interval * 1000`, default 30 s) |
+| `max_buffered_bytes` | `1048576` (1 MB) | Maximum buffered bytes per connection |
+| `max_queued_frames` | `1000` | Maximum queued outbound frames per client.  |
+| `heartbeat_ms` | `30000` | Time between heartbeats, 30 seconds |
 
-Clients should self-configure from the `policy` object in `hello_ok`. See [Gateway Flow Control](/features/gateway-flow-control) for tuning `max_buffered_bytes` and `max_queued_frames`.
-
----
-
-## Persisted Session State
-
-After `hello_ok`, the gateway records both the negotiated protocol version and the client-advertised capabilities on the `GatewaySession`. These values survive disconnect and resume.
-
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="assistant",
-        capabilities=["streaming", "ack"],
-    )
-    await client.connect()
-    # After hello_ok, the server-side session exposes:
-    # session.protocol_version  → "1"  (negotiated version string)
-    # session.capabilities      → ["streaming", "ack"]  (client-advertised)
-
-asyncio.run(main())
-```
-
-| Property | Type | Description |
-|---|---|---|
-| `session.protocol_version` | `str` | The negotiated protocol version agreed during `hello`. |
-| `session.capabilities` | `list[str]` | The capabilities the client advertised in the `hello` message. |
-
-Both properties are written into `session.to_dict()` and restored by `from_dict()`, so they survive server restarts and session persistence backends.
-
-**Server-side hooks** and **custom routing code** can read these off any live session:
-
-```python
-def on_message(session, payload):
-    if "streaming" in session.capabilities:
-        # send token_stream events
-        ...
-    else:
-        # send complete message at once
-        ...
-```
-
-<Note>
-If `to_dict()` / `from_dict()` encounters a non-list value for capabilities (e.g. from an older snapshot), it is safely restored as `[]` to avoid errors.
-</Note>
+Read the limits from `hello_ok` instead of writing them into your client. To change them, see [Gateway Flow Control](/features/gateway-flow-control).
 
 ---
 
@@ -538,36 +378,15 @@ If `to_dict()` / `from_dict()` encounters a non-list value for capabilities (e.g
 
 <AccordionGroup>
 
-<Accordion title="Always advertise protocol_min and protocol_max">
-Even when you only support version 1 today, send an explicit range so future servers can negotiate.
+<Accordion title="Ask only for events you use">
+With `streaming` you get many small events. Leave it out if you only need the final answer.
 </Accordion>
 
-<Accordion title="Only request capabilities you handle">
-Requesting `streaming` without handling `token_stream` events wastes bandwidth and confuses clients.
+<Accordion title="Resume after a disconnect">
+Send `session_id` and `since`, and read the `replay` messages before you send something new.
 </Accordion>
 
-<Accordion title="Use session_id + since on reconnect">
-Resume cleanly after disconnect and process `replay` envelopes before sending new messages.
-</Accordion>
-
-<Accordion title="Advertise only the capabilities you handle">
-Requesting `streaming` you don't consume wastes bandwidth *and* the server advertises `token_stream` back at you — you'll get events your loop drops silently.
-</Accordion>
-
-<Accordion title="Prefer client.supports_event(...) over try/except probing">
-The manifest is the source of truth once negotiated; probing races the server's advertisement. Use `client.supports_event("token_stream")` to gate optional behaviour.
-</Accordion>
-
-<Accordion title="Catch PayloadTooLarge around client.send(...) for user-generated content">
-The local guard is the fast-fail seam; without a catch, a single oversized user message crashes the send loop.
-</Accordion>
-
-<Accordion title="Do not depend on client.features being populated on a legacy gateway">
-Fall through to `supports_event(...)`'s permissive `True` default so a mixed-version fleet keeps working.
-</Accordion>
-
-<Accordion title="Branch on (code, next_step) from hello_error">
-Use the structured `(code, next_step)` pair instead of parsing `message`. The legacy `next` key is still emitted for older clients but new code should branch on `next_step`.
+<Accordion title="React to code and next_step">
 
 ```python
 if frame.get("type") == "hello_error":
@@ -576,12 +395,10 @@ if frame.get("type") == "hello_error":
         await asyncio.sleep(frame.get("retry_after_seconds", 1))
         await reconnect()
     elif step == "reauthenticate":
-        await refresh_credentials()
+        await get_new_token()
         await reconnect()
-    elif step in ("do_not_retry", "upgrade_client", "downgrade_client", "repair"):
-        surface_to_user(frame["message"])
     else:
-        await reconnect()  # default: try again
+        print(frame["message"])
 ```
 </Accordion>
 
@@ -592,8 +409,8 @@ if frame.get("type") == "hello_error":
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Gateway & Control Plane" icon="gateway" href="/gateway">
-    Unified gateway architecture
+  <Card title="Gateway Client" icon="plug" href="/features/gateway-client">
+    The Python client that does the handshake for you
   </Card>
   <Card title="Gateway Overview" icon="tower-broadcast" href="/features/gateway-overview">
     WebSocket gateway features
@@ -605,6 +422,6 @@ if frame.get("type") == "hello_error":
     Structured connection errors
   </Card>
   <Card title="Gateway Attachments" icon="file-arrow-up" href="/features/gateway-attachments">
-    The attachment ceilings advertised in the `hello_ok` policy
+    What is planned for files over WebSocket
   </Card>
 </CardGroup>

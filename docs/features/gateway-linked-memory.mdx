@@ -1,0 +1,292 @@
+---
+title: "Gateway-Linked Memory"
+sidebarTitle: "Linked Memory"
+description: "Long-term memory follows one person across Telegram, Slack, WhatsApp and Discord."
+icon: "link"
+---
+
+Link a person's accounts once, and a fact Alice tells the bot on Telegram is recalled for her on Slack, and not for Bob.
+
+```mermaid
+graph LR
+    subgraph "Gateway-Linked Memory"
+        TG["💬 Alice on Telegram"] --> ID["🪪 Identity resolver<br/>→ alice"]
+        SL["💬 Alice on Slack"] --> ID
+        ID --> Agent["🤖 Agent turn<br/>for alice"]
+        Agent --> Store["🧠 Alice's memories"]
+    end
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class TG,SL input
+    class ID,Agent process
+    class Store output
+```
+
+<Note>
+Needs a `praisonaiagents` release after 1.9.12. With an older one the bot still answers, but logs one warning ("Long-term memory is not linked across platforms") and memory stays per agent.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Link a person across two platforms">
+Give the agent a memory backend that filters by person, such as `sqlite`, link Alice's two accounts, and start the bot.
+
+```python
+from praisonai.bots import BotOS
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.session import FileIdentityResolver
+
+agent = Agent(
+    name="Assistant",
+    instructions="Remember what people tell you.",
+    memory=MemoryConfig(backend="sqlite", user_id="assistant"),
+)
+
+resolver = FileIdentityResolver()
+resolver.link("telegram", "12345", "alice")
+resolver.link("slack", "U0ALICE", "alice")
+
+BotOS(
+    agent=agent,
+    platforms=["telegram", "slack"],
+    identity_resolver=resolver,
+).run()
+```
+
+```
+Telegram  Alice: Remember I prefer short answers.
+Slack     Alice: How should you answer me?
+Bot:             Short and to the point.
+Slack     Bob:   How should you answer me?
+Bot:             I don't know your preference yet.
+```
+
+<Warning>
+Always set `user_id` here. It names the agent's memory store. Without it, the agent gets a random id and a new, empty store at every start, so everything it remembered seems lost.
+</Warning>
+</Step>
+
+<Step title="Share one group's memories">
+With the `per_chat` session scope, what is said in a group belongs to the group, not to one speaker.
+
+```python
+from praisonai.bots import Bot, BotOS
+from praisonai_bot.bots._config_schema import SessionConfigSchema
+from praisonaiagents import BotConfig
+
+config = BotConfig()
+config.session = SessionConfigSchema(session_scope="per_chat")
+
+BotOS(
+    bots=[Bot("telegram", agent=agent, config=config)],
+    identity_resolver=resolver,
+).run()
+```
+
+A fact said in the group is not recalled in a private chat, and a private fact is not recalled in the group.
+</Step>
+</Steps>
+
+---
+
+## Keep Memories Saved Before Linking
+
+<Warning>
+**Older memories are no longer recalled in linked chats.** Before linking, facts were saved under the agent's own user id. Once an identity resolver is set, the bot only looks up facts saved for the person who is speaking. The old facts are not deleted: they stay in the store, and you can copy them to a person.
+</Warning>
+
+You need two ids:
+
+| Id | What it looks like |
+|----|--------------------|
+| The old id | The `user_id` in the agent's `MemoryConfig`, such as `assistant`. If you never set one, see [If the agent had no fixed id](#if-the-agent-had-no-fixed-id). |
+| The person's id | The name you linked, such as `alice`. For someone you have not linked it is `platform:user id`, such as `telegram:67890`. With [`StoreBackedIdentityResolver`](/features/cross-platform-mirror#storebackedidentityresolver), a paired account uses its pairing label. |
+
+`resolver.resolve("telegram", "12345")` returns the person's id for any account.
+
+<Steps>
+<Step title="List the old memories">
+Run this from the folder you start the bot in, because the store is in `.praisonai/` there.
+
+```python
+from praisonaiagents import Memory
+
+old_id = "assistant"  # the agent's own user id
+
+# Same backend and user_id as the agent, so the same store opens
+memory = Memory({"provider": "sqlite", "user_id": old_id})
+
+for row in memory.get_all_memories():
+    if row["type"] == "long_term" and row["metadata"].get("user_id") == old_id:
+        print(row["id"], row["text"])
+```
+
+```
+1 Alice prefers short answers
+2 Bob likes tea
+```
+
+The old id was shared by everyone who talked to the bot, so read the list and pick only the rows that belong to the person. Whole exchanges are saved too, as `User: ... Assistant: ...`.
+</Step>
+
+<Step title="Copy the chosen rows to the person">
+```python
+from praisonaiagents import Memory
+
+old_id = "assistant"
+person_id = "alice"
+chosen = {"1"}  # row ids from the list that belong to this person
+
+memory = Memory({"provider": "sqlite", "user_id": old_id})
+rows = [r for r in memory.get_all_memories() if r["type"] == "long_term"]
+known = {r["text"] for r in rows if r["metadata"].get("user_id") == person_id}
+
+for row in rows:
+    if row["id"] in chosen and row["text"] not in known:
+        memory.store_long_term(row["text"], metadata={**row["metadata"], "user_id": person_id})
+        print("Copied:", row["text"])
+```
+
+The bot now recalls these facts for Alice on every linked platform. The originals stay where they are, and running the script again adds nothing twice.
+</Step>
+</Steps>
+
+If the agent uses other store settings, pass the same ones to `Memory`, for example `{"provider": "sqlite", "db_path": "bot.db", "user_id": old_id}`. For Chroma, use `{"provider": "chroma", "user_id": old_id, "collection_name": f"memory_{old_id}"}`.
+
+### If the agent had no fixed id
+
+Without a `user_id`, each start of the agent made its own store with a random id. The file names in `.praisonai/` show them: `long_term_agent-5aee40604bd9.db` belongs to the id `agent-5aee40604bd9`. Give the agent a fixed `user_id`, then copy from the old store into the new one:
+
+```python
+from praisonaiagents import Memory
+
+old_store = Memory({"provider": "sqlite", "user_id": "agent-5aee40604bd9"})
+new_store = Memory({"provider": "sqlite", "user_id": "assistant"})
+
+for row in old_store.get_all_memories():
+    if row["type"] == "long_term":
+        new_store.store_long_term(row["text"], metadata={**row["metadata"], "user_id": "alice"})
+```
+
+This copies every row, so check first that they are all Alice's.
+
+---
+
+## How It Works
+
+For each message, the gateway works out who is speaking and ties the whole turn to that person. `store_memory`, `search_memory`, automatic recall, auto memory, the [pre-compaction flush](/features/pre-compaction-memory-flush) and background sub-agents all use that person.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Gateway
+    participant Agent
+    participant Memory
+
+    User->>Gateway: "Remember I prefer short answers"
+    Gateway->>Gateway: Who is this? → alice
+    Gateway->>Agent: Run the turn for alice
+    Agent->>Memory: Save and search as alice
+    Memory-->>Agent: Alice's facts only
+    Agent-->>User: Reply
+```
+
+| Whose memory is used | When |
+|----------|------|
+| The id in `metadata={"user_id": ...}` | Your code passes it to a `store_...` call |
+| The person speaking, or the group with `per_chat` | An identity resolver is set |
+| `Session(user_id=...)` or `MemoryConfig(user_id=...)` | Outside a gateway turn, or without a resolver |
+
+Without an identity resolver nothing changes: memory stays the agent's own.
+
+---
+
+## Use It in Your Own Code
+
+Outside the gateway, name the person yourself. Every memory call inside the block belongs to them.
+
+```python
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.memory.scope import memory_user_scope
+
+agent = Agent(
+    name="Assistant",
+    instructions="Remember what people tell you.",
+    memory=MemoryConfig(backend="sqlite", user_id="assistant"),
+)
+
+with memory_user_scope("alice"):
+    agent.chat("Remember I prefer short answers.")
+```
+
+| Function | What it does |
+|----------|--------------|
+| `memory_user_scope(user_id)` | Uses `user_id` for memory inside the `with` block. `None` or `""` changes nothing. |
+| `get_memory_user_id(config=None)` | Returns the current person, else `config.user_id`, else `None`. |
+
+---
+
+## Known Limits
+
+<AccordionGroup>
+<Accordion title="File memory (memory=True) does not separate people">
+`memory=True` uses file memory, which keeps one store per agent. Everyone who talks to that agent shares it, with or without linking. Use `MemoryConfig(backend="sqlite", user_id=...)` instead. An agent also falls back to file memory, with a warning in the log, when the Python package of its backend is missing, for example `chromadb` for Chroma.
+</Accordion>
+<Accordion title="Agents defined in gateway.yaml use file memory">
+In `gateway.yaml`, an agent's `memory:` only accepts `true` or `false`, and `true` means file memory. For memory per person, create the agent in Python and start it with `BotOS`, as in the Quick Start.
+</Accordion>
+<Accordion title="Separate agents keep separate stores">
+Agents with their own stores do not see each other's memories.
+</Accordion>
+<Accordion title="Learnings are not per person">
+What the agent saves with `learn=` is not separated by person.
+</Accordion>
+<Accordion title="MemoryConfig(session_id=...)">
+When `session_id` is set, facts saved with `store_memory` are not recalled automatically, with or without a resolver.
+</Accordion>
+<Accordion title="Personal facts in a group">
+With the default `per_user` scope, the bot can use a person's memories when it answers them in a group, where others can read the reply. Use `per_chat` to keep the two apart.
+</Accordion>
+<Accordion title="Private chats with per_chat on some platforms">
+With `per_chat`, private chats are linked on Telegram and Slack. On Discord, WhatsApp, Signal, email and AgentMail each private chat keeps memories of its own. Stay on `per_user` if you need those linked.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Prefer per_user for personal assistants">
+`per_user` (the default) gives each person one memory on every platform. Use `per_chat` for shared group assistants.
+</Accordion>
+<Accordion title="Link people before they start chatting">
+Facts told before an account is linked are saved under `platform:user id`. Copy them with the [steps above](#keep-memories-saved-before-linking): in the list script, compare with that id in the `if` line and leave `old_id` as it is.
+</Accordion>
+<Accordion title="Save shared facts on purpose">
+Facts are only recalled for the id they were saved under. From your own code, pass `metadata={"user_id": "team"}` to keep a fact out of the speaker's memory.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Cross-Platform Sessions" icon="arrows-left-right" href="/features/cross-platform-mirror">
+  Ways to link a person's accounts
+</Card>
+<Card title="Per-Chat Session Scope" icon="users" href="/features/per-chat-session-scope">
+  Shared group sessions and their memory
+</Card>
+<Card title="Identity Canonicalization" icon="id-card" href="/features/gateway-identity-canonicalization">
+  When one platform gives a person two ids
+</Card>
+<Card title="Memory" icon="brain" href="/features/memory">
+  The base memory feature
+</Card>
+</CardGroup>

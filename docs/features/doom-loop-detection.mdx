@@ -5,28 +5,22 @@ description: "Detect and break stuck tool-call loops automatically"
 icon: "rotate"
 ---
 
-<Note>
-There are **three** loop-detection subsystems. This page covers the always-on, per-agent **result-aware tool-loop detector** (tool-call fingerprints). For the session-level **escalation** detector that records actions and progress markers and recommends a `RecoveryAction` — including the `NO_PROGRESS` recency-window fix — see [Escalation Doom-Loop Detection](/features/escalation-doom-loop).
-
-Third subsystem: when you attach a `PermissionManager` (via `approval={"permissions": {...}}`), its `DoomLoopDetector` is now consulted at the tool-execution gate ([PR #5338](https://github.com/MervinPraison/PraisonAI/pull/5338)). It runs independently of the two other detectors on this page and is the one that responds to `doom_loop: allow` permissions and the interactive-approval override. See [Permissions → Doom-loop protection](/features/permissions#doom-loop-protection).
-
-As of [PR #5959](https://github.com/MervinPraison/PraisonAI/pull/5959) the permissions `DoomLoopDetector`'s per-tool "called excessively" check is **windowed** (previously lifetime) and the detector is **thread-safe**. See [Permissions → Doom-loop protection](/features/permissions#doom-loop-protection) for the user-facing behaviour change.
-</Note>
-
-Loop detection prevents agents from calling the same tool repeatedly with no progress.
+Loop detection stops an agent that keeps making the same tool call without getting anywhere. It is on for every `Agent`, with nothing to import or configure.
 
 ```python
 from praisonaiagents import Agent
 
+def read_log(path: str) -> str:
+    """Read a log file."""
+    return "error: connection refused"
+
 agent = Agent(
-    name="assistant",
-    instructions="Stop repeating the same failing tool pattern",
+    instructions="Find out why the deployment failed.",
+    tools=[read_log],
 )
 
-agent.start("Fix the deployment issue")
+agent.start("Check deploy.log and explain the failure")
 ```
-
-Every `Agent` you create has this protection on by default — no import, no flag. Polling a status endpoint that actually changes state is **not** flagged; a genuine stall or `A -> B -> A -> B` oscillation is.
 
 ```mermaid
 graph LR
@@ -34,8 +28,8 @@ graph LR
         A["🔄 Generic Repeat<br/>Same tool + same args"] --> Check{Threshold?}
         B["📊 Poll No Progress<br/>Same result each time"] --> Check
         C["🏓 Ping Pong<br/>A → B → A → B"] --> Check
-        Check -->|Warning| W["⚠️ Warn Agent"]
-        Check -->|Critical| S["🛑 Block Execution"]
+        Check -->|10 calls| W["⚠️ Warning"]
+        Check -->|20 calls| S["🛑 Tool call blocked"]
     end
 
     classDef detector fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -47,82 +41,60 @@ graph LR
     class Check check
     class W result
     class S critical
-
 ```
-
-<Note>
-Result-aware tool-loop detection is wired into every `Agent` as of [PR #3005](https://github.com/MervinPraison/PraisonAI/pull/3005) (release after 2026-07-14). Earlier releases required `import praisonaiagents.plugins.loop_detection_plugin` to activate the `BEFORE_TOOL` hook — that plugin still works but is no longer necessary. Upgrade to pick up the built-in detection plus the fixed doom-loop consecutive-failure signal.
-</Note>
-
-<Note>
-Async parity added in PraisonAI PR [#3877](https://github.com/MervinPraison/PraisonAI/pull/3877): the async tool dispatch path used by `achat()` / `astart()` and middleware-driven async tool calls now records tool calls, checks all three detectors, and back-fills result hashes just like the sync path. Async poll-loops with identical output are now caught.
-</Note>
-
-<Note>
-Async parity for the human-override approval on a `critical` verdict added in PraisonAI PR [#4858](https://github.com/MervinPraison/PraisonAI/pull/4858): the async tool dispatch path (`achat()` / `astart()`) now routes a critical verdict through the same `doom_loop` approval gate as sync. A `PermissionManager` rule (`doom_loop: allow`), YAML `permissions: { doom_loop: allow }`, `PRAISONAI_AUTO_APPROVE`, or an interactive-backend continue can now recover a false-positive stop on async runs — see [Approval → Doom-loop safety gate](/features/approval#doom-loop-safety-gate). Fail-closed: deny / timeout / no backend / any error still stops with `loop_blocked: True`. The agent's own `approval=` backend is asked first, runs with no approval backend and no terminal deny at once, and an attached `ConsoleBackend` on a non-terminal stdin waits up to 300 seconds for a piped answer before denying ([PR #7559](https://github.com/MervinPraison/PraisonAI/pull/7559), [PR #7564](https://github.com/MervinPraison/PraisonAI/pull/7564)).
-</Note>
-
-<Note>
-Unattended tool-loop denial added in PraisonAI PR [#7559](https://github.com/MervinPraison/PraisonAI/pull/7559): with no terminal attached and no approval backend configured, a `critical` verdict is denied immediately with `loop_blocked: True` and a logged warning — instead of blocking forever on a console prompt. Interactive sessions still prompt, configured backends are still asked, and `PRAISONAI_AUTO_APPROVE=true` still overrides.
-</Note>
-
-<Note>
-Since PraisonAI PR [#7564](https://github.com/MervinPraison/PraisonAI/pull/7564), a `critical` verdict asks the agent's own `approval=` backend (with its `timeout`) instead of only the global registry. `approval=True` does **not** approve loops — use `PRAISONAI_AUTO_APPROVE=true` or `doom_loop: allow`. An answer that lands after the turn was stopped, or after `approval_timeout`, is dropped and no grant is saved. See [Approval → Doom-loop safety gate](/features/approval#doom-loop-safety-gate).
-</Note>
 
 ## Quick Start
 
 <Steps>
-<Step title="It's already on">
-Result-aware tool-loop detection runs on every `Agent`. No import, no configuration.
+<Step title="Use the defaults">
+Create an agent as usual. It warns after 10 repeats and blocks after 20.
 
 ```python
 from praisonaiagents import Agent
 
-agent = Agent(
-    name="assistant",
-    instructions="You are a helpful assistant.",
-)
-
-# Result-aware tool-loop detection is enabled on every Agent.
-# No import, no configuration - just run the agent.
-agent.start("Read config.yaml and summarise it.")
+agent = Agent(instructions="You are a helpful assistant.")
+agent.start("Summarise the benefits of unit tests")
 ```
 </Step>
 
-<Step title="Tune the thresholds">
-Override the per-agent config before the first tool call.
+<Step title="Change the limits">
+Set both attributes before the agent's first tool call.
 
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.agent.loop_detection import LoopDetectionConfig
 
-agent = Agent(instructions="Poll a job status endpoint.")
+def lookup_order(order_id: str) -> str:
+    """Look up an order."""
+    return "Order not found"
+
+agent = Agent(instructions="Answer questions about orders.", tools=[lookup_order])
 
 agent._loop_detector_config = LoopDetectionConfig(
     enabled=True,
-    warn_threshold=5,
-    critical_threshold=10,
+    warn_threshold=3,
+    critical_threshold=5,
 )
+agent._loop_detector_history = []
 
-agent.start("Check whether job-42 finished.")
+agent.start("Where is order 42?")
 ```
+
+<Warning>
+Keep the `agent._loop_detector_history = []` line. Without it, the agent's first tool call fails with `'NoneType' object has no attribute 'append'`.
+</Warning>
 </Step>
 
 <Step title="Turn it off">
-Disable detection for deterministic replay agents that repeat identical calls on purpose.
+Only do this for agents that repeat identical calls on purpose.
 
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.agent.loop_detection import LoopDetectionConfig
 
-agent = Agent(instructions="Deterministic replay agent")
+agent = Agent(instructions="Replay recorded steps exactly.")
 agent._loop_detector_config = LoopDetectionConfig(enabled=False)
 ```
-
-<Warning>
-Disabling loop detection removes the safety net for tools that get stuck in identical-argument loops.
-</Warning>
 </Step>
 </Steps>
 
@@ -130,40 +102,110 @@ Disabling loop detection removes the safety net for tools that get stuck in iden
 
 ## How It Works
 
-The detector records each tool call before execution, checks three detectors, then back-fills the result hash after execution so progress breaks the streak.
+The agent remembers its last 30 tool calls and checks each new call against them.
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant Agent
-    participant Detector
-    participant Tool
+| Level | When | What happens |
+|-------|------|--------------|
+| Warning | `warn_threshold` reached | The tool still runs and a warning is logged. In an [autonomous run](/features/autonomy-loop), the next turn's prompt also asks the agent to try a different approach. |
+| Critical | `critical_threshold` reached | The tool does not run. The agent sees `{"error": "...", "loop_blocked": True}` as the result and can change course. |
 
-    User->>Agent: agent.start("...")
-    loop Each tool call
-        Agent->>Detector: record_tool_call(name, args)
-        Detector-->>Agent: verdict
-        alt Not stuck
-            Agent->>Tool: Execute
-            Tool-->>Agent: Result
-            Agent->>Detector: record_tool_outcome(result-hash)
-        else Warning
-            Agent->>Tool: Execute anyway (one chance)
-            Tool-->>Agent: Result
-            Agent->>Agent: Queue self-correction nudge<br/>for next autonomous turn
-        else Critical
-            Agent-->>Agent: Skip tool<br/>Result = { error, loop_blocked: true }
-        end
-    end
-```
+A critical loop can be approved by a person or an approval backend. With nobody to ask, it is blocked. See [Approval: Doom-loop safety gate](/features/approval#doom-loop-safety-gate).
 
-A warning fires once per autonomous turn — the next iteration's prompt is prefixed with `[System: repeated <detector> detected. Try a different approach. …]`, giving the model one chance to change course before a critical verdict blocks execution entirely.
+Sync (`start()`, `chat()`) and async (`astart()`, `achat()`) agents behave the same way.
 
 ---
 
-## Fresh window per conversation
+## Detectors
 
-`agent.clear_history()` also resets the tool-loop window. The same tool call repeated in a new conversation does not count toward the loop threshold.
+| Detector | What it counts | Example |
+|----------|----------------|---------|
+| `generic_repeat` | Same tool and arguments, whatever the result | `lookup_order("42")` called 20 times |
+| `poll_no_progress` | Same polling tool, arguments **and** result | `check_status("job-1")` keeps returning `"pending"` |
+| `ping_pong` | Two calls taking turns, whatever the results | `read_a`, `read_b`, `read_a`, `read_b` |
+
+`ping_pong` adds up the calls of both tools. With the default limits, the 10th call in a row that switches between them gives a warning and the 20th is blocked.
+
+### Which tools count as polling
+
+A tool counts as polling when its name contains `status`, `poll`, `check`, `wait`, `ping` or `health`, or is exactly `get_command_output`. Upper and lower case do not matter.
+
+Polling tools can be called repeatedly while their results keep changing. Any other tool is counted by `generic_repeat`, even when its results change, so give a polling tool a name such as `check_deployment`.
+
+---
+
+## Configuration Options
+
+Options for `LoopDetectionConfig`:
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | `bool` | `False` | Turns detection on. Agents use `True` by default, so set it when you pass your own config. |
+| `history_size` | `int` | `30` | How many recent tool calls are remembered |
+| `warn_threshold` | `int` | `10` | Repeats before a warning |
+| `critical_threshold` | `int` | `20` | Repeats before the call is blocked. If it is not above `warn_threshold`, it becomes `warn_threshold + 1`. |
+| `detectors` | `dict[str, bool]` | all `True` | Turn single detectors on or off |
+
+<Warning>
+Keep `history_size` larger than `critical_threshold`. The agent can only count calls it remembers, so `critical_threshold=60` with the default `history_size=30` never blocks anything.
+</Warning>
+
+---
+
+## Common Patterns
+
+### Allow more repeats
+
+Raise `history_size` together with the thresholds.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.agent.loop_detection import LoopDetectionConfig
+
+def check_deployment(name: str) -> str:
+    """Get the status of a deployment."""
+    return "in progress"
+
+agent = Agent(instructions="Report deployment status.", tools=[check_deployment])
+
+agent._loop_detector_config = LoopDetectionConfig(
+    enabled=True,
+    history_size=100,
+    warn_threshold=30,
+    critical_threshold=60,
+)
+agent._loop_detector_history = []
+
+agent.start("What is the status of deployment-42?")
+```
+
+<Note>
+These limits count calls across turns. Within one turn, [Loop Guard](/features/loop-guard) also applies: by default it stops the turn with a `ToolExecutionError` after 8 identical results in a row. For long waits, let the tool do the waiting and return once, instead of polling many times.
+</Note>
+
+### Poll a background shell command
+
+`get_command_output` is a polling tool, so it is not flagged while the command keeps printing new output. Pass `wait=N` to wait up to N seconds in one call instead of polling often. See [Background Shell Execution](/features/background-shell-execution).
+
+### Turn off one detector
+
+Turn off `ping_pong` when two tools are meant to alternate. The other two detectors stay on.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.agent.loop_detection import LoopDetectionConfig
+
+agent = Agent(instructions="Alternate between the two tools.")
+
+agent._loop_detector_config = LoopDetectionConfig(
+    enabled=True,
+    detectors={"generic_repeat": True, "poll_no_progress": True, "ping_pong": False},
+)
+agent._loop_detector_history = []
+```
+
+### Start a new conversation
+
+Counts carry over from one `start()` or `chat()` call to the next. `agent.clear_history()` clears the chat and the counts.
 
 ```python
 from praisonaiagents import Agent
@@ -174,210 +216,40 @@ def get_weather(city: str) -> str:
 
 agent = Agent(instructions="Answer briefly.", tools=[get_weather])
 
-agent.start("What is the weather in Paris?")  # Conversation 1
-agent.clear_history()                          # New conversation — fresh loop window
-agent.start("What is the weather in Paris?")  # Not counted with conversation 1
+agent.start("What is the weather in Paris?")
+agent.clear_history()
+agent.start("What is the weather in Paris?")  # Counted from zero
 ```
 
-```mermaid
-graph LR
-    Conv1["💬 Conversation 1"] -->|clear_history| Reset["🧹 Loop window reset"]
-    Reset --> Conv2["💬 Conversation 2"]
-    Conv2 --> OK["✅ Counted fresh"]
-
-    Run["🔁 run_autonomous(clear_context=True)"] --> Iter1["Iteration 1"]
-    Iter1 -->|clear chat, keep loop window| Iter2["Iteration 2"]
-    Iter2 --> Block["🛑 Cross-iteration loop still caught"]
-
-    classDef conv fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef reset fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef run fill:#189AB4,stroke:#7C90A0,color:#fff
-
-    class Conv1,Conv2 conv
-    class Reset reset
-    class OK ok
-    class Block stop
-    class Run,Iter1,Iter2 run
-```
-
-| Action | Chat history | Loop window |
-|--------|--------------|-------------|
-| `agent.clear_history()` or `/clear` | Cleared | Cleared |
-| Autonomy iteration with `clear_context=True` | Cleared | **Kept** (same run) |
+An autonomous run with `clear_context=True` clears the chat between iterations but keeps the counts, so a loop that spans iterations is still caught.
 
 ---
 
-## Detectors
+## Other Loop Checks
 
-| Detector | What It Detects | Example |
-|----------|----------------|---------|
-| `generic_repeat` | Same tool + identical args N times | `read_file("config.py")` called 10 times |
-| `poll_no_progress` | Same args AND same result (no progress) | `check_status("job-1")` returns identical "pending" 10 times |
-| `ping_pong` | Alternating A → B → A → B pattern | Two tools oscillating back and forth |
+These run separately, and each has its own limits. Changing `LoopDetectionConfig` does not change them.
 
-<Note>
-`poll_no_progress` classifies a tool as a "poll" in two ways:
-
-1. **Keyword heuristic** — any tool whose name contains `status`, `poll`, `check`, `wait`, `ping`, `health`, or `command_status` (case-insensitive substring match).
-2. **Built-in `get_command_output`** — matched by exact name (case-insensitive), since it contains none of the keywords above. Repeated calls with changing output count as progress (no detector fires); repeated calls with identical output trigger `poll_no_progress`. If no result has been recorded yet (e.g. only observer hooks ran), it falls back to `generic_repeat`. Other tools that merely contain `command_output` (e.g. `write_command_output`) are **not** matched and stay under `generic_repeat`.
-</Note>
-
----
-
-## Configuration Options
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `enabled` | `bool` | `True` (per-`Agent`) / `False` (bare `LoopDetectionConfig()`) | `Agent._ensure_loop_detector()` constructs a config with `enabled=True`. Constructing `LoopDetectionConfig()` directly still defaults to `False`, matching the module docstring. |
-| `history_size` | `int` | `30` | Sliding window of recent tool calls |
-| `warn_threshold` | `int` | `10` | Identical calls before warning |
-| `critical_threshold` | `int` | `20` | Identical calls before blocking (auto-corrected to `critical > warn`) |
-| `detectors` | `dict[str, bool]` | `{generic_repeat: True, poll_no_progress: True, ping_pong: True}` | Enable / disable individual detectors |
-
-<Note>
-Background shell polling fixed in PraisonAI PR [#6994](https://github.com/MervinPraison/PraisonAI/pull/6994): repeated `get_command_output` calls are now classified by their results — changing output is no longer a `generic_repeat` false positive, and a stalled background command is reported as `poll_no_progress`. See [Polling a background shell command](#polling-a-background-shell-command).
-</Note>
-
-<Note>
-Per-`Agent` detection is created lazily on the first tool call, so `Agent(...)` init has zero overhead. Set `agent._loop_detector_config = LoopDetectionConfig(...)` before the first tool call to override defaults.
-</Note>
-
----
-
-## Common Patterns
-
-### Polling a status endpoint
-
-Raise thresholds and keep detection on.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.agent.loop_detection import LoopDetectionConfig
-
-agent = Agent(instructions="Poll deployment status every second.")
-agent._loop_detector_config = LoopDetectionConfig(
-    enabled=True,
-    warn_threshold=30,
-    critical_threshold=60,
-)
-agent.start("Wait for deployment-42 to finish.")
-```
-
-### Polling a background shell command
-
-Polling a background command with `get_command_output` is safe while its output keeps changing. If the command stalls and returns identical output, `poll_no_progress` warns at `warn_threshold` and soft-blocks at `critical_threshold`.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.tools import execute_command, get_command_output, stop_command
-
-agent = Agent(
-    instructions=(
-        "Start long commands with run_in_background=True, poll them with "
-        "get_command_output, and stop them with stop_command if they hang."
-    ),
-    tools=[execute_command, get_command_output, stop_command],
-)
-agent.start("Run 'for i in 1 2 3 4 5; do echo step $i; sleep 1; done' in the background and report the output.")
-```
-
-Use `get_command_output(..., wait=N)` to coalesce several polls into one tool call. See [Background Shell Execution](/features/background-shell-execution).
-
-### Aggressive detection for short-lived agents
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.agent.loop_detection import LoopDetectionConfig
-
-agent = Agent(instructions="Quick web scraper")
-agent._loop_detector_config = LoopDetectionConfig(
-    enabled=True,
-    warn_threshold=3,
-    critical_threshold=5,
-)
-agent.start("Fetch the homepage title.")
-```
-
-### Disable a specific detector
-
-Turn off `ping_pong` when two tools legitimately alternate.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.agent.loop_detection import LoopDetectionConfig
-
-agent = Agent(instructions="Two-tool workflow")
-agent._loop_detector_config = LoopDetectionConfig(
-    enabled=True,
-    detectors={"generic_repeat": True, "poll_no_progress": True, "ping_pong": False},
-)
-```
-
----
-
-## User Interaction Flow
-
-Here's what a user sees when the detector fires during an autonomous run.
-
-```mermaid
-graph TB
-    Turn1["Turn 1: agent calls read_file'missing.txt' 10x"] --> Warn["Warning verdict<br/>Streak reaches warn_threshold"]
-    Warn --> Nudge["Queue self-correction:<br/>System: repeated generic_repeat detected"]
-    Nudge --> Turn2["Turn 2 starts with the nudge<br/>injected as a user message"]
-    Turn2 --> Correct{Agent changes<br/>approach?}
-    Correct -->|Yes| Done["Continue as normal"]
-    Correct -->|No, hits critical_threshold| Block["Tool call blocked<br/>result = error, loop_blocked=true"]
-
-    classDef step fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Turn1,Turn2,Nudge step
-    class Warn,Correct warn
-    class Done ok
-    class Block stop
-```
-
-- After the warning fires, the next autonomous turn's prompt is prefixed with `[System: repeated <detector> detected. Try a different approach. <message>]`.
-- If the agent still cannot break out of the pattern and hits `critical_threshold` on the same `(tool, args)` fingerprint, the offending call is skipped and the tool result becomes `{"error": "...", "loop_blocked": True}` — the model sees this on its next observation and typically self-corrects.
-- The whole path is a soft-block, not an exception — trace spans, stream events, and `AFTER_TOOL` hooks all still fire, so telemetry stays consistent.
-
----
-
-## Relationship to Loop Guard
-
-Loop Detection is now always-on alongside **Loop Guard** ([docs](/features/loop-guard)). Loop Detection catches identical-argument / no-progress / ping-pong fingerprints at any frequency and back-fills result hashes so polling with progress is not flagged. Loop Guard counts per-turn tool calls with idempotent-vs-mutating thresholds. Both fire through the same `blocked_result` path, so trace spans, stream events, and `AFTER_TOOL` hooks stay consistent regardless of which one triggers.
+| Check | When it applies |
+|-------|-----------------|
+| [Loop Guard](/features/loop-guard) | Every agent, within a single turn |
+| [Permissions](/features/permissions#doom-loop-protection) | Agents with permission rules. By default it blocks a call already made 3 times with the same arguments in the last 60 seconds. |
+| [Escalation](/features/escalation-doom-loop) | Sessions that track actions and recovery steps |
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Trust the defaults">
-Every `Agent` already has result-aware detection with reasonable thresholds. Only tune when a legitimate use case (long polling, deterministic replay) requires it.
+<Accordion title="Start with the defaults">
+Change the limits only when a real task needs more repeats.
 </Accordion>
 
-<Accordion title="Tune thresholds, not the on/off switch">
-Set `agent._loop_detector_config = LoopDetectionConfig(enabled=True, warn_threshold=...)` before the first tool call. Disabling entirely removes the safety net.
+<Accordion title="Raise limits instead of turning detection off">
+Higher thresholds still catch a stuck agent. `enabled=False` does not.
 </Accordion>
 
-<Accordion title="Polling != loop">
-The detector uses **name + args + result-hash**, so a poll that returns changing output does not increment the streak. If your polling tool returns *identical* output while it waits, disable the `poll_no_progress` detector for that agent.
-</Accordion>
-
-<Accordion title="Keep the get_command_output name">
-The poll exemption for the built-in shell tool matches the exact name `get_command_output`. Wrapping or re-registering it under another name (e.g. `fetch_output`) loses the exemption and reverts to `generic_repeat` behaviour.
-</Accordion>
-
-<Accordion title="Zero overhead">
-The detector is stdlib-only (`hashlib`, `json`) and lazy-constructed on the first tool call. `Agent(...)` init is unaffected.
-</Accordion>
-
-<Accordion title="Legacy plugin (advanced)">
-The `praisonaiagents.plugins.loop_detection_plugin` module still exists as an advanced hook-based override — most users no longer need it. Use it only to override thresholds globally via the `BEFORE_TOOL` hook without per-agent code.
+<Accordion title="Return useful errors from tools">
+An agent is less likely to repeat a call when the result says what went wrong and what to try next.
 </Accordion>
 </AccordionGroup>
 
@@ -387,9 +259,9 @@ The `praisonaiagents.plugins.loop_detection_plugin` module still exists as an ad
 
 <CardGroup cols={2}>
 <Card title="Loop Guard" icon="shield-halved" href="/features/loop-guard">
-  Always-on per-turn tool-call guardrails
+  Limits on tool calls within one turn
 </Card>
 <Card title="Autonomy Loop" icon="robot" href="/features/autonomy-loop">
-  Self-directed execution and doom loop thresholds
+  Agents that work through a task over many turns
 </Card>
 </CardGroup>

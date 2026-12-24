@@ -1,688 +1,284 @@
 ---
 title: "Command-Aware Permissions"
 sidebarTitle: "Command-Aware Permissions"
-description: "Deny rules now follow shell command structure — &&, ;, |, $(), subshells and redirects can no longer evade them"
+description: "Write one deny rule for a shell command and it also applies inside compound, piped and wrapped commands"
 icon: "shield-halved"
 ---
 
-Permission checks for shell tool calls now follow the command's actual structure, so a `deny` rule fires even when the blocked command is hidden inside a compound, pipe, subshell, or substitution.
+A `bash:` rule is checked against every part of a shell command, not only its first word. One `bash:rm *` deny covers `rm -rf x`, `sudo rm -rf x` and `cd /tmp && rm -rf x`.
 
 ```python
 from praisonaiagents import Agent
-from praisonaiagents.approval.protocols import ApprovalConfig
+from praisonaiagents.tools import execute_command
 
 agent = Agent(
     name="Safe Worker",
     instructions="Run shell commands safely",
-    approval=ApprovalConfig(permissions={
+    tools=[execute_command],
+    approval={"permissions": {
         "bash:rm *": "deny",
         "write:/etc/*": "deny",
-        "*": "allow",
-    }),
+        "bash:*": "allow",
+    }},
 )
-
-# All of these are now blocked, even though previously only the first was:
-#   cd /tmp && rm -rf x
-#   ls; rm -rf x
-#   echo $(rm -rf x)
-#   cat foo > /etc/hosts
-agent.start("Tidy up /tmp")
+agent.start("List the largest files in this project")
 ```
 
-<Warning>
-**Argument-scoped deny rules now reach the enforcement path (PraisonAI PR [#4234](https://github.com/MervinPraison/PraisonAI/pull/4234), closes [#4228](https://github.com/MervinPraison/PraisonAI/issues/4228)):** On releases prior to #4234, an argument-scoped deny rule like `bash:rm *` on a `PermissionManager` was **parsed and understood** by the rule engine, but the name-based deny gate only asked `is_denied(function_name)`. So if `execute_command` was allowed by name, `execute_command(command="rm -rf /tmp/x")` still ran — the argument-scoped rule never fired at call time. After #4234 the gate builds a scoped target from the arguments and checks both, so the rule fires. Upgrade to a release that includes #4234 — no code change is required.
-</Warning>
-
-The user approves shell tools; compound commands are parsed so hidden `deny` rules still block unsafe operations.
+The user gives a task, the agent proposes a command, and a matching `deny` stops it before it runs.
 
 ```mermaid
 graph LR
-    subgraph "Command-Aware Permission Check"
-        A[🤖 Agent] --> B[🔧 Tool Call]
-        B --> C[🔍 CommandParser]
-        C --> D[⚙️ Per-Op Check]
-        D --> E{deny / ask / allow}
-        E -->|deny wins| F[🚫 Blocked]
-        E -->|ask| G[❓ Ask User]
-        E -->|allow| H[✅ Allowed]
-    end
+    A[🤖 Agent] --> B[🔧 Shell command]
+    B --> C[🔍 Split into parts]
+    C --> D{Check each part}
+    D -->|any deny| E[🚫 Blocked]
+    D -->|any ask| F[❓ Ask]
+    D -->|all allow| G[✅ Allowed]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef parser fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef allow fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
 
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
-    class A agent
+    class A,E agent
     class B,C process
-    class D parser
-    class E config
-    class F,G,H allow
+    class D,F check
+    class G ok
 ```
+
+<Warning>
+**List `deny` rules before broader `allow` rules.** Rules of equal priority are checked in the order you write them and the first match decides. If `"bash:*": "allow"` comes first, a later `"bash:rm *": "deny"` never applies. In Python and YAML you can also give the deny a higher `priority`, see [Permissions](/features/permissions#permissionrule).
+</Warning>
 
 ## Quick Start
 
 <Steps>
-<Step title="Block destructive commands — even in compound form">
-
-A single `deny` rule on `bash:rm *` now catches `rm` wherever it appears:
+<Step title="Block a command">
 
 ```python
 from praisonaiagents import Agent
-from praisonaiagents.approval.protocols import ApprovalConfig
+from praisonaiagents.tools import execute_command
 
 agent = Agent(
     name="Safe Worker",
     instructions="Run shell commands safely",
-    approval=ApprovalConfig(permissions={
+    tools=[execute_command],
+    approval={"permissions": {
         "bash:rm *": "deny",
-        "*": "allow",
-    }),
+        "bash:*": "allow",
+    }},
 )
-
 agent.start("Clean up old files")
 ```
 
-Commands like `cd /tmp && rm -rf x`, `ls; rm -rf x`, and `echo $(rm -rf x)` are all blocked — not just `rm -rf x` directly.
-
 </Step>
 
-<Step title="Protect files from redirect overwrites">
+<Step title="Protect files from redirects">
 
-Truncating redirections (`>`, `>>`) emit a `write:` sub-target. A `write:` deny rule catches them:
+A redirect such as `echo x > /etc/hosts` is also checked as `write:/etc/hosts`:
 
 ```python
 from praisonaiagents import Agent
-from praisonaiagents.approval.protocols import ApprovalConfig
+from praisonaiagents.tools import execute_command
 
 agent = Agent(
     name="Safe Worker",
     instructions="Run shell commands safely",
-    approval=ApprovalConfig(permissions={
+    tools=[execute_command],
+    approval={"permissions": {
         "write:/etc/*": "deny",
-        "*": "allow",
-    }),
+        "bash:*": "allow",
+    }},
 )
-
-agent.start("Update system config")
+agent.start("Show the system config")
 ```
 
-`cat foo > /etc/hosts` and `echo x >> /etc/hosts` are blocked even though the command starts with `cat` / `echo`.
+</Step>
+
+<Step title="Check a rule without running anything">
+
+```python
+from praisonaiagents.permissions import PermissionManager
+
+manager = PermissionManager()
+manager.load_rules_from_config({"bash:rm *": "deny", "bash:*": "allow"})
+
+print(manager.check("bash:cd /tmp && rm -rf x").action.value)  # deny
+print(manager.check("bash:ls -la").action.value)               # allow
+```
 
 </Step>
 </Steps>
 
----
-
-## How It Works
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Agent
-    participant Tool
-    participant PermissionManager
-    participant CommandParser
-
-    User->>Agent: Run task
-    Agent->>Tool: bash:cd /tmp && rm -rf x
-    Tool->>PermissionManager: check("bash:cd /tmp && rm -rf x")
-    PermissionManager->>CommandParser: parse_command("cd /tmp && rm -rf x")
-    CommandParser-->>PermissionManager: [ShellOp(cd), ShellOp(rm)]
-    PermissionManager->>PermissionManager: check each op + original target
-    PermissionManager-->>Tool: deny (rm matched deny rule)
-    Tool-->>Agent: blocked
-    Agent-->>User: Permission denied
-```
-
-| Step | Action |
-|---|---|
-| 1 | Tool call arrives as `bash:<cmd>` target |
-| 2 | `command_parser.parse_command` decomposes into `ShellOp` list |
-| 3 | Each op evaluated as its own sub-target (`bash:<exe> <args>` and `write:<path>`) |
-| 4 | Original compound target also evaluated (legacy flat-rule compatibility) |
-| 5 | Aggregate: **deny wins → ask → allow** |
-
----
-
-## What Gets Decomposed
-
-| Operator / Construct | Example | Result |
-|---|---|---|
-| `&&` (AND) | `cd /tmp && rm x` | `[cd, rm]` |
-| `\|\|` (OR) | `ls \|\| rm x` | `[ls, rm]` |
-| `;` (sequence) | `ls; rm x` | `[ls, rm]` |
-| `\|` (pipe) | `cat foo \| rm x` | `[cat, rm]` |
-| `&` (background) | `rm x &` | `[rm]` |
-| Subshell `(...)` | `(cd /tmp && rm x)` | `[cd, rm]` |
-| `$(...)` substitution | `echo $(rm -rf x)` | `[echo, rm]` |
-| Backtick substitution | `` echo `rm -rf x` `` | `[echo, rm]` |
-| Truncating redirect `>` | `cat foo > /etc/hosts` | `[cat] + write:/etc/hosts` |
-| Append redirect `>>` | `echo x >> /etc/hosts` | `[echo] + write:/etc/hosts` |
-| `>|` / `&>` / `&>>` | `cmd &> /tmp/log` | `[cmd] + write:/tmp/log` |
-| fd-prefixed `2>` / `1>>` | `ls 2> err.txt` | `[ls] + write:err.txt` |
-| Env-var assignment prefix | `FOO=bar rm x` | `[rm]` |
-| Path-like arg outside workspace | `cat /etc/passwd` | `[cat] + external_dir:/etc/*` |
-| Redirect target outside workspace | `echo x > ~/.bashrc` | `[echo] + external_dir:<home>/*` |
-| Executable referenced by path outside workspace | `/tmp/tool.sh` | `[/tmp/tool.sh] + external_dir:/tmp/*` |
-| POSIX wrapper prefix (`sudo`, `env`, `command`, `nohup`, `nice`, `ionice`, `stdbuf`, `setsid`, `time`, `timeout`, `exec`, `busybox`, `xargs`, `doas`) | `sudo rm -rf x` | `[rm]` |
-| Wrapper with value flag (`sudo -u`, `doas -u`, `nice -n`, `ionice -c/-n/-p`, `env -u/-C/-S`) | `sudo -u root rm -rf x` | `[rm]` (value token for `-u` is skipped) |
-| Wrapper with leading operand (`timeout 5`, `nice -n 5`, `ionice -c 2`) | `timeout 5s rm -rf x` | `[rm]` (duration operand with optional `s`/`m`/`h`/`d` for `timeout`) |
-| Standard-bindir path prefix (`/bin/`, `/sbin/`, `/usr/bin/`, `/usr/sbin/`, `/usr/local/bin/`, `/usr/local/sbin/`, `/opt/homebrew/bin/`) | `/bin/rm -rf x` | `[rm]` |
-| POSIX `sh -c` / `bash -c` / `zsh -c` / `dash -c` / `ksh -c` / `ash -c` | `bash -c 'rm -rf x'` | recurse into the quoted script, carrying its own inner redirects |
-| External wrapper path (`/tmp/sudo cmd`, `/tmp/bash -c '…'`) | `/tmp/sudo rm -rf x` | `[/tmp/sudo] + [rm]` — the external path stays as its own op so the workspace-boundary gate still prompts for running `/tmp/sudo` |
-| Executable at a non-standard path (`/tmp/tool`, `../tool`, `/bin/../x`) | `/tmp/tool` | **kept intact** — not reduced to a basename, so the workspace-boundary gate still fires |
-
 <Note>
-The `external_dir:` rows above only apply when `PermissionManager` is created with `workspace_root=...`. See [Workspace Boundary](/features/workspace-boundary).
-</Note>
-
-**Single-quote suppression:** `echo '$(rm -rf x)'` is a literal string — no `rm` is extracted.
-
-**fd-to-fd redirects** like `2>&1` are never treated as write targets.
-
-**Input redirects** (`<`, `<<`, `<<<`) — the filename is never mistaken for the executable.
-
----
-
-## Windows / PowerShell dialect
-
-PowerShell and `cmd` wrappers are unwrapped so the inner cmdlet — not the opaque `powershell -Command "…"` — is what your rules see.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.approval.protocols import ApprovalConfig
-
-agent = Agent(
-    name="Safe Windows Worker",
-    instructions="Run shell commands safely on Windows",
-    approval=ApprovalConfig(permissions={
-        "bash:Remove-Item *": "deny",
-        "bash:*": "allow",
-    }),
-)
-
-# All of these are blocked by the single Remove-Item deny above:
-#   powershell -Command "Remove-Item C:\tmp\x"
-#   pwsh -c "Remove-Item .\out.txt"
-#   powershell -NoProfile -Command "Remove-Item .\x"
-#   powershell -Command "& { Remove-Item .\x }"
-#   powershell -EncodedCommand <base64-of-'Remove-Item .\x'>
-agent.start("Clean up temp files")
-```
-
-```mermaid
-graph LR
-    Cmd[📥 Shell command] --> Detect{Executable is<br/>powershell / pwsh / cmd?}
-    Detect -->|No| Posix[🐧 POSIX parse<br/>unchanged]
-    Detect -->|Yes| Unwrap[🪟 Unwrap<br/>-Command / -c / /c]
-    Unwrap --> Encoded{Is<br/>-EncodedCommand?}
-    Encoded -->|Yes| Decode[🔓 Base64 UTF-16LE decode]
-    Encoded -->|No| Strip["✂️ Strip scriptblock<br/>&amp; { … }"]
-    Decode --> Strip
-    Strip --> Inner[🔧 Parse inner<br/>in matching dialect]
-    Inner --> Gate[🛡️ Same deny→ask→allow<br/>as POSIX]
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef decide fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef posix fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef win fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Cmd input
-    class Detect,Encoded decide
-    class Posix posix
-    class Unwrap,Decode,Strip,Inner win
-    class Gate ok
-```
-
-### What Windows dialects understand
-
-| Wrapper / construct | Example | Result |
-|---|---|---|
-| `powershell -Command "…"` | `powershell -Command "Remove-Item C:\tmp\x"` | `[Remove-Item]` (dialect = `powershell`) |
-| `pwsh -c "…"` (short flag) | `pwsh -c "New-Item .\out.txt"` | `[New-Item]` |
-| `cmd /c "…"` | `cmd /c "del C:\tmp\x"` | `[del]` (dialect = `cmd`) |
-| Option-prefixed PS | `powershell -NoProfile -Command "Remove-Item C:\outside\x"` | `[Remove-Item]` (switches before `-Command` are skipped) |
-| Option-prefixed cmd | `cmd /d /c "del C:\outside\x"` | `[del]` |
-| PowerShell pipeline | `powershell -Command "Get-Content a.txt \| Set-Content b.txt"` | `[Get-Content, Set-Content]` |
-| Call-operator scriptblock | `powershell -Command "& { Remove-Item .\x }"` | `[Remove-Item]` — `{` is not left as the executable |
-| Bare call operator | `powershell -Command "& Remove-Item .\x"` | `[Remove-Item]` |
-| `-EncodedCommand` (base64 UTF-16LE) | `powershell -EncodedCommand UgBlAG0Abw…` | decoded, then parsed inline |
-| `-e` / `-ec` abbreviations | `pwsh -e UgBlAG0Abw…` | decoded, then parsed inline |
-| Undecodable `-EncodedCommand` | `powershell -EncodedCommand not!valid!base64` | **fail-closed** — stays a single opaque `powershell` op |
-| `powershell script.ps1` (no `-Command`) | `powershell script.ps1` | opaque single op — filename is **not** misparsed as a command flag |
-| Drive-letter path arg | `powershell -Command "Remove-Item C:\tmp\x"` | `C:\tmp\x` is a `path_arg` (POSIX would not see it) |
-| Relative Windows path arg | `powershell -Command "Set-Content .\out.txt hi"` | `.\out.txt` is a `path_arg` |
-| UNC / backslash tokens | `\\host\share\x`, `.\x`, `..\x` | recognised as Windows path shapes |
-
-### Recognised mutation vocabulary
-
-Match is case-insensitive; a directory prefix on the executable is ignored.
-
-**PowerShell (cmdlets + aliases):**
-`Remove-Item`, `New-Item`, `Move-Item`, `Copy-Item`, `Rename-Item`, `Set-Content`, `Add-Content`, `Clear-Content`, `Out-File`, and aliases `ri`, `rd`, `del`, `erase`, `ni`, `mi`, `move`, `cpi`, `copy`, `cp`, `rni`, `ren`, `sc`, `ac`, `rm`, `mv`.
-
-**`cmd` built-ins:**
-`del`, `erase`, `rd`, `rmdir`, `md`, `mkdir`, `move`, `copy`, `xcopy`, `ren`, `rename`.
-
-<Note>
-`Get-Content`, `Get-ChildItem`, and `dir` are **not** mutations — they follow the same read-vs-write distinction as POSIX.
-</Note>
-
-### Workspace boundary on Windows
-
-The workspace boundary fires on Windows paths the same way it fires on POSIX paths.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.approval.protocols import ApprovalConfig
-
-agent = Agent(
-    name="Windows Worker",
-    instructions="Only write inside the workspace",
-    approval=ApprovalConfig(permissions={"bash:*": "allow"}),
-)
-
-# Inside workspace → allowed
-#   powershell -Command "Set-Content .\note.txt hi"
-#
-# Outside workspace → prompts (external_dir:* boundary fires)
-#   powershell -Command "Remove-Item C:\Users\Public\secret.txt"
-#   powershell -NoProfile -Command "Remove-Item C:\outside\x"
-#   powershell -EncodedCommand <base64-of-'Remove-Item C:\outside\x'>
-agent.start("Save today's notes")
-```
-
-- The boundary check fires the same way it does for POSIX `rm` — Windows users no longer get a weaker default.
-- Option-prefixed forms (`-NoProfile -Command …`, `cmd /d /c …`) do not defeat the unwrap.
-- `-EncodedCommand` payloads are decoded (base64 UTF-16LE) before gating, so a base64 blob cannot slip an external write past the gate.
-
-Anchor: [Workspace Boundary](/features/workspace-boundary).
-
-### Fail-closed behaviour
-
-- **Undecodable `-EncodedCommand`** → the wrapper stays opaque (executable is preserved as `powershell`), so a command-specific deny or allow on `powershell *` still applies; a broad wildcard does not silently authorise the payload.
-- **`powershell script.ps1`** (no command flag) → stays opaque, filename is not treated as a command operand.
-- **Any parse failure** → whole-command fallback (existing POSIX behaviour, extended to Windows) — no rule is silently weakened.
-
-### Which rule should I write?
-
-A rule name matches the executable name: POSIX pattern names catch POSIX executables; Windows cmdlet names catch cmdlets. The path-based workspace boundary is dialect-agnostic, so that half of the safety story needs no per-OS duplication.
-
-```mermaid
-graph TB
-    Start[What do you want to block?] --> Q1{POSIX only,<br/>Windows only,<br/>or both?}
-    Q1 -->|POSIX only| P[bash:rm *]
-    Q1 -->|Windows only| W[bash:Remove-Item *]
-    Q1 -->|Both| Both["Two rules:<br/>bash:rm *<br/>bash:Remove-Item *"]
-    Both --> Note[Path-based boundary<br/>catches the rest automatically]
-
-    classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef decide fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef rule fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Start start
-    class Q1 decide
-    class P,W,Both,Note rule
-```
-
----
-
-## POSIX wrappers and absolute paths
-
-POSIX wrappers are unwrapped so a deny on the inner command still fires.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.approval.protocols import ApprovalConfig
-
-agent = Agent(
-    name="Safe Worker",
-    instructions="Run shell commands safely",
-    approval=ApprovalConfig(permissions={
-        "bash:rm *": "deny",
-        "bash:*": "allow",
-    }),
-)
-
-# The single bash:rm * deny now catches every wrapper-prefixed form:
-#   sudo rm -rf x
-#   sudo -u root rm -rf x
-#   env FOO=1 rm -rf x
-#   /bin/rm -rf x
-#   nice -n 5 rm -rf x
-#   timeout 5s rm -rf x
-#   xargs rm x
-#   bash -c 'rm -rf x'
-agent.start("Clean up temp files")
-```
-
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Tool
-    participant PermissionManager
-    participant Normalize as _normalize_posix_argv
-
-    Agent->>Tool: bash:sudo rm -rf x
-    Tool->>PermissionManager: check("bash:sudo rm -rf x")
-    PermissionManager->>Normalize: strip wrapper prefix
-    Normalize-->>PermissionManager: [ShellOp(rm)]
-    PermissionManager->>PermissionManager: check inner rm op
-    PermissionManager-->>Tool: deny (rm matched bash:rm *)
-    Tool-->>Agent: blocked
-```
-
-### What POSIX wrappers understand
-
-| Wrapper / construct | Example | Result |
-|---|---|---|
-| Prefix wrapper | `sudo rm -rf x` | `[rm]` |
-| Wrapper with value flag | `sudo -u root rm -rf x` | `[rm]` (`root` skipped as `-u`'s value) |
-| `env` with assignments | `env FOO=1 rm -rf x` | `[rm]` (leading `VAR=val` skipped) |
-| Duration/priority operand | `timeout 5s rm -rf x`, `nice -n 5 rm -rf x` | `[rm]` (numeric operand skipped) |
-| `--` ends option parsing | `sudo -u root -- rm -rf x` | `[rm]` |
-| Standard-bindir path | `/usr/bin/rm -rf x` | `[rm]` |
-| POSIX `sh`/`bash`/`zsh`/`dash`/`ksh`/`ash` `-c` | `bash -c 'rm -rf x'` | recurse into the quoted script |
-| Nested wrappers | `sudo env nice rm -rf x` | `[rm]` (unwrapped left-to-right) |
-
-<Note>
-**External paths escape the reduction.** A wrapper invoked by an out-of-bindir path (`/tmp/sudo cmd`, `/tmp/bash -c '…'`) keeps `/tmp/sudo` as its own op so the workspace-boundary gate still prompts for running it. See [Workspace Boundary](/features/workspace-boundary).
+`bash:` rules apply to the `execute_command` and `acp_execute_command` tools. An `allow` rule does not turn off the normal [approval prompt](/features/approval) for these tools. A `deny` is applied before any prompt.
 </Note>
 
 ---
 
-## Shell expansion escalates to ASK
+## How the Parts Are Combined
 
-Shell commands containing an expansion that cannot be statically resolved are escalated to `ASK` instead of being silently allowed by a broad rule.
-
-Before the tokenizer runs, the manager checks for `$IFS`, `${VAR}`, and bare `$VAR`. If any is present, an explicit `deny` still wins; otherwise the request is escalated to `ASK` with the reason *"Command contains shell expansion that cannot be statically verified; requires approval"*. Command substitution (`$(...)` and backticks) is excluded — it is already decomposed per-op, so its inner commands keep matching deny rules.
-
-| Pattern | Example | Resolution |
-|---|---|---|
-| `$IFS` word-splitting | `rm${IFS}-rf${IFS}/` | `ASK` (deny still wins) |
-| `${VAR}` expansion | `rm -rf ${TARGET_DIR}` | `ASK` (deny still wins) |
-| Bare `$VAR` | `rm -rf $HOME` | `ASK` (deny still wins) |
-| `$(...)` substitution | `echo $(rm -rf x)` | Decomposed per-op (existing behavior) |
-| Backtick substitution | `` echo `rm -rf x` `` | Decomposed per-op (existing behavior) |
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.approval.protocols import ApprovalConfig
-
-agent = Agent(
-    name="Safe Worker",
-    instructions="Run shell commands safely",
-    approval=ApprovalConfig(permissions={
-        "bash:rm *": "deny",
-        "bash:*": "allow",
-    }),
-)
-
-# All of these now trigger ASK (or hit the explicit deny), not silent allow:
-#   rm${IFS}-rf${IFS}/tmp/data      → ASK
-#   rm -rf ${TARGET}                → ASK
-#   rm -rf $HOME/downloads          → ASK
-#   rm -rf /tmp/foo                 → DENY (matches bash:rm *)
-agent.start("Clean up temp files")
-```
-
-Before this change, a broad `bash:*` allow could shadow a specific `bash:rm *` deny for anything containing `${IFS}` or `$HOME` — a real permission bypass.
-
-```mermaid
-graph LR
-    Cmd[📥 Shell command] --> HasExp{"Has $IFS,<br/>${VAR}, or $VAR?"}
-    HasExp -->|No| Normal["🔧 Tokenize & decompose"]
-    HasExp -->|Yes| FlatCheck{Explicit deny<br/>matches?}
-    FlatCheck -->|Yes| Deny[🚫 DENY]
-    FlatCheck -->|No| Ask[❓ ASK user]
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef deny fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Cmd input
-    class HasExp,FlatCheck check
-    class Deny deny
-    class Normal,Ask ok
-```
-
-### Unparseable commands escalate to ASK
-
-A command whose quoting cannot be tokenized (`shlex.split` raises) is escalated to `ASK` so a mis-tokenized string can never slip past a specific deny.
-
-An unterminated quote like `echo 'x; rm -rf x` makes `shlex.split` raise, after which the fallback splitter mis-tokenizes the command and a specific deny can no longer be verified. An explicit `DENY` from the flat matcher still wins; otherwise the request is escalated to `ASK` with the reason *"Command could not be parsed (unbalanced quotes?); requires approval"*.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.approval.protocols import ApprovalConfig
-
-agent = Agent(
-    name="Safe Worker",
-    instructions="Run shell commands safely",
-    approval=ApprovalConfig(permissions={
-        "bash:rm *": "deny",
-        "bash:*": "allow",
-    }),
-)
-
-# Unbalanced quote → ASK (explicit deny still wins if one matches):
-#   echo 'x; rm -rf x      → ASK
-agent.start("Print a status line")
-```
-
-```mermaid
-graph LR
-    Cmd[📥 Shell command] --> HasErr{shlex.split<br/>raises?}
-    HasErr -->|No| Normal[🔧 Tokenize & decompose]
-    HasErr -->|Yes| FlatCheck{Explicit deny<br/>matches?}
-    FlatCheck -->|Yes| Deny[🚫 DENY]
-    FlatCheck -->|No| Ask[❓ ASK user]
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef deny fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Cmd input
-    class HasErr,FlatCheck check
-    class Deny deny
-    class Normal,Ask ok
-```
-
----
-
-## Evasions Now Blocked
-
-A `deny: bash:rm *` rule now blocks **all** of these:
-
-| Command | Previous | Now |
-|---|---|---|
-| `bash:rm -rf /tmp` | denied | denied (unchanged) |
-| `bash:cd /tmp && rm -rf x` | **ALLOWED** | denied |
-| `bash:ls; rm -rf x` | **ALLOWED** | denied |
-| `bash:cat foo \| rm x` | **ALLOWED** | denied |
-| `bash:echo $(rm -rf x)` | **ALLOWED** | denied |
-| `bash:echo \`rm -rf x\`` | **ALLOWED** | denied |
-| `bash:(cd /tmp && rm -rf x)` | **ALLOWED** | denied |
-| `bash:/bin/rm -rf x` | **ALLOWED** | denied |
-| `bash:sudo rm -rf x` | **ALLOWED** | denied |
-| `bash:sudo -u root rm -rf x` | **ALLOWED** | denied |
-| `bash:env rm -rf x` | **ALLOWED** | denied |
-| `bash:env FOO=1 rm -rf x` | **ALLOWED** | denied |
-| `bash:command rm -rf x` | **ALLOWED** | denied |
-| `bash:nohup rm -rf x` | **ALLOWED** | denied |
-| `bash:nice rm -rf x` / `bash:nice -n 5 rm -rf x` | **ALLOWED** | denied |
-| `bash:ionice -c 2 rm -rf x` | **ALLOWED** | denied |
-| `bash:stdbuf rm -rf x` | **ALLOWED** | denied |
-| `bash:setsid rm -rf x` | **ALLOWED** | denied |
-| `bash:time rm -rf x` | **ALLOWED** | denied |
-| `bash:timeout 5 rm -rf x` / `bash:timeout 5s rm -rf x` | **ALLOWED** | denied |
-| `bash:exec rm -rf x` | **ALLOWED** | denied |
-| `bash:busybox rm -rf x` | **ALLOWED** | denied |
-| `bash:xargs rm x` | **ALLOWED** | denied |
-| `bash:doas rm -rf x` | **ALLOWED** | denied |
-| `bash:bash -c 'rm -rf x'` | **ALLOWED** | denied |
-| `bash:sh -c 'rm -rf x'` | **ALLOWED** | denied |
-| `bash:zsh -c 'cat foo > /etc/hosts'` (with `write:/etc/*` deny) | **ALLOWED** | denied (inner redirect preserved) |
-| `bash:echo 'x; rm -rf x` (unbalanced quote) | **ALLOWED** | **ASK** (new: parse error escalates; an explicit deny still wins) |
-| `execute_command({"command=": "rm -rf /tmp/x"})` (argument-key mangling) | **ALLOWED** | denied |
-| `bash:echo '$(rm -rf x)'` (single-quoted) | denied | **allowed** (correctly — literal) |
-
-Windows dialects — with a matching cmdlet deny like `bash:Remove-Item *` (or `bash:del *` / `bash:New-Item *`):
-
-| Command | Previous | Now |
-|---|---|---|
-| `bash:powershell -Command "Remove-Item x"` | **ALLOWED** | denied |
-| `bash:cmd /c "del x"` | **ALLOWED** | denied |
-| `bash:pwsh -c "New-Item x"` | **ALLOWED** | denied |
-| `bash:powershell -EncodedCommand …` (decodes to `Remove-Item x`) | **ALLOWED** | denied |
-| `bash:powershell -Command "& { Remove-Item x }"` | **ALLOWED** | denied |
-
----
-
-## Argument-scoped deny reaches the gate
-
-The rule engine has always understood argument-scoped patterns like `bash:rm *`. Since PR #4234 the enforcement path does too — the deny gate builds a scoped target from the call's arguments and checks it alongside the tool name.
-
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Gate as _check_permission_manager_deny
-    participant Build as build_permission_target
-    participant Mgr as PermissionManager
-
-    Agent->>Gate: execute_command({"command": "rm -rf /tmp/x"})
-    Gate->>Gate: normalise kwargs (strip trailing '=')
-    Gate->>Build: (execute_command, {"command": "rm -rf /tmp/x"})
-    Build-->>Gate: "bash:rm -rf /tmp/x"
-    Gate->>Mgr: is_denied("execute_command")?
-    Mgr-->>Gate: no
-    Gate->>Mgr: is_denied("bash:rm -rf /tmp/x")?
-    Mgr-->>Gate: YES (matches "bash:rm *")
-    Gate-->>Agent: {"permission_denied": True}
-```
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.permissions import PermissionManager
-
-# Rule engine has always understood argument-scoped patterns —
-# since PR #4234 the enforcement path does too.
-manager = PermissionManager(storage_dir=".praisonai/permissions")
-manager.load_rules_from_config({"bash:rm *": "deny"})
-
-agent = Agent(name="Safe Worker", instructions="Run shell commands safely")
-agent._permission_manager = manager
-
-# Blocked — argument-scoped rule fires at the deny gate
-agent._check_tool_approval_sync("execute_command", {"command": "rm -rf /tmp/x"})
-# → {"permission_denied": True, "error": "Tool 'execute_command' blocked by permission policy"}
-
-# Allowed — same tool, different args
-agent._check_tool_approval_sync("execute_command", {"command": "ls -la"})
-# → None (no denial)
-```
-
-<Note>
-**Name-level rules keep their all-or-nothing behaviour.** `execute_command: deny` still blocks *every* `execute_command(...)` call regardless of arguments. The scoped check is additive — it narrows a name that is otherwise allowed; it never loosens a name-level deny.
-</Note>
-
-**Argument-key mangling can't evade the gate.** A malformed `{"command=": "rm -rf /tmp/x"}` (a trailing-`=` kwarg LLMs sometimes hallucinate) is normalised *in the gate* with `k.strip().rstrip('=').strip()` **before** the scoped target is built — so a deny rule can't be dodged by a key that only cleans up after dispatch.
-
----
-
-## Modified-args re-authorisation
-
-An approval backend may rewrite arguments (a common sanitisation pattern). Since PR #4234, the rewritten args are re-checked against the deny gate before dispatch — so a rewrite can't smuggle a denied command past a gate that only saw the original, safe args.
-
-```python
-from praisonaiagents.approval.protocols import ApprovalDecision
-
-# Approval backend rewrites args from safe to dangerous — re-authorised
-decision = ApprovalDecision(
-    approved=True,
-    reason="mock",
-    modified_args={"command": "rm -rf /tmp/x"},  # was originally "ls -la"
-)
-# The gate re-runs on modified_args before dispatch — the rewritten
-# 'rm -rf' matches "bash:rm *" deny and the call is blocked.
-```
-
-Both the sync and async approval paths re-run the gate on the final arguments. `BYPASS` mode opts out entirely, matching its "skip all permission checks" contract.
-
----
-
-## Aggregation Precedence
-
-When a compound command produces multiple sub-operations, their results are aggregated as: **deny wins → then ask → then allow**.
-
-```python
-from praisonaiagents.permissions import PermissionManager, PermissionRule, PermissionAction
-
-manager = PermissionManager()
-
-manager.add_rule(PermissionRule(pattern="bash:*", action=PermissionAction.ALLOW))
-manager.add_rule(PermissionRule(pattern="bash:cat *", action=PermissionAction.ASK))
-
-result = manager.check("bash:ls && cat foo")
-print(result.action)  # ASK — because cat triggered ask, and ask beats allow
-```
-
-| Sub-op results | Aggregate |
+| Results of the parts | Final result |
 |---|---|
 | Any deny | deny |
 | No deny, any ask | ask |
 | All allow | allow |
 
+```python
+from praisonaiagents.permissions import PermissionManager
+
+manager = PermissionManager()
+manager.load_rules_from_config({"bash:cat *": "ask", "bash:*": "allow"})
+
+print(manager.check("bash:ls && cat foo").action.value)  # ask, because of cat
+```
+
 ---
 
-## Workspace Boundary
+## What Is Recognised
 
-When `PermissionManager` is created with `workspace_root=...`, an extra `external_dir:<parent>/*` sub-target is added for any path that escapes the root — whether it appears as a command argument, a redirect write-target, or an executable path. The same deny→ask→allow aggregation applies: `external_dir:*` → deny hard-blocks; `external_dir:/data/*` → allow pre-authorises; the default is **ask**.
+With `bash:rm *` and `write:/etc/*` set to deny, all of these are denied:
 
-See [Workspace Boundary](/features/workspace-boundary) for full details.
+| Form | Example |
+|---|---|
+| Joined commands (`&&`, `\|\|`, `;`, `\|`, `&`) | `cd /tmp && rm -rf x` |
+| Subshell | `(cd /tmp && rm -rf x)` |
+| Command substitution | `echo $(rm -rf x)` |
+| Variable set before the command | `FOO=bar rm -rf x` |
+| Wrapper such as `sudo`, `env`, `nice`, `timeout`, `nohup`, `xargs` | `sudo -u root rm -rf x` |
+| Nested shell | `bash -c 'rm -rf x'` |
+| Full path in a system folder | `/usr/bin/rm -rf x` |
+| Redirect to a file | `echo x >> /etc/hosts` |
+
+Text in single quotes is plain text, so `echo '$(rm -rf x)'` is not treated as `rm`.
+
+<Info>
+The built-in `execute_command` runs one program at a time. It returns an error for shell syntax such as `&&`, `|`, `>` and `$(...)`, whatever your rules say.
+</Info>
 
 ---
 
-## Fallback Behaviour
+## Path Spelling
 
-For simple single commands (`bash:ls -la`) with no compound operators, the engine defers to the existing flat matcher — exact backward compatibility. On any parse failure, the whole command is treated as a single op using today's behaviour, so no existing rule is silently weakened.
+`~`, variables, `.`, `..` and repeated slashes are resolved before a `deny` rule is checked, in the same way as when the command runs. You only need one spelling in the rule:
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.tools import execute_command
+
+agent = Agent(
+    name="Safe Reader",
+    instructions="Read project files safely",
+    tools=[execute_command],
+    approval={"permissions": {
+        "bash:cat ~/private/*": "deny",
+        "bash:*": "allow",
+    }},
+)
+agent.start("Summarise my notes")
+```
+
+| Command | Result |
+|---|---|
+| `cat ~/private/notes.txt` | denied |
+| `cat /home/me/private/notes.txt` | denied |
+| `cat $HOME/private/notes.txt` | denied |
+| `cat ~/private/../private/notes.txt` | denied |
+| `cat ~/other/notes.txt` | not denied |
+
+Variables passed in the call's `env` argument are resolved too.
+
+To limit an agent to one folder, use `external_dir:*` instead of listing paths. It also checks the directory a command runs in. See [Workspace Boundary](/features/workspace-boundary).
+
+<Warning>
+Rules match the text of a command. They are guard rails, not isolation. Run untrusted work in a [sandbox](/features/sandbox).
+</Warning>
+
+---
+
+## Shell expansion escalates to ASK
+
+`check()` returns `ask` when a command cannot be fully understood in advance, even if a broad rule allows it. An explicit `deny` still wins.
+
+| Command | Rules: `bash:rm *` deny, `bash:*` allow |
+|---|---|
+| `ls $HOME` or `echo ${TARGET}` | ask, contains a variable |
+| `echo 'hello` | ask, the quote is not closed |
+| `rm -rf ${TARGET}` | deny |
+
+---
+
+## Windows / PowerShell dialect
+
+Commands inside `powershell`, `pwsh` and `cmd` are checked by the name of the inner command:
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.tools import execute_command
+
+agent = Agent(
+    name="Safe Windows Worker",
+    instructions="Run shell commands safely on Windows",
+    tools=[execute_command],
+    approval={"permissions": {
+        "bash:Remove-Item *": "deny",
+        "bash:del *": "deny",
+        "bash:*": "allow",
+    }},
+)
+agent.start("List the temp files")
+```
+
+| Command | Result |
+|---|---|
+| `powershell -Command "Remove-Item C:\tmp\x"` | denied |
+| `pwsh -NoProfile -c "Remove-Item .\out.txt"` | denied |
+| `powershell -Command "& { Remove-Item .\x }"` | denied |
+| `powershell -EncodedCommand <base64 of Remove-Item .\x>` | denied |
+| `cmd /c "del C:\tmp\x"` | denied |
+
+- A rule matches the command name as written. `bash:rm *` does not cover `Remove-Item`, so write one rule for each name you want to block.
+- A script file, such as `powershell script.ps1`, is checked as one `powershell` command. Its contents are not read. Use `"bash:powershell *": "deny"` if agents should not start PowerShell at all.
+
+---
+
+## Argument-scoped deny reaches the gate
+
+A rule on the tool name covers every call. A `bash:` rule covers only matching commands:
+
+| Rule | Effect |
+|---|---|
+| `"execute_command": "deny"` | The tool is hidden from the model and never runs |
+| `"bash:rm *": "deny"` | The tool stays available, only matching commands are refused |
+
+A refused call returns an error to the model instead of running:
+
+```python
+{
+    "error": "Tool 'execute_command' blocked by permission policy",
+    "permission_denied": True,
+}
+```
+
+If an [approval backend](/features/approval) changes the arguments of a call, the new arguments are checked again. The `bypass_permissions` [mode](/features/permission-modes) skips all of these checks.
 
 ---
 
 ## Common Patterns
 
-**Block all destructive shell ops:**
+**Allow only git:**
 
 ```python
-approval=ApprovalConfig(permissions={
-    "bash:rm *": "deny",
-    "bash:mv *": "deny",
-    "bash:dd *": "deny",
-    "*": "allow",
-})
+approval={"permissions": {
+    "bash:git *": "allow",
+    "bash:*": "deny",
+}}
 ```
 
-**Protect a config directory from redirects:**
-
-```python
-approval=ApprovalConfig(permissions={
-    "write:/etc/*": "deny",
-    "*": "allow",
-})
-```
-
-**CI runner — deny by default, allow git only:**
+**Block destructive commands from the CLI:**
 
 ```bash
-praisonai run "Deploy check" \
-  --permission-default deny \
-  --allow 'bash:git *'
+praisonai run "Tidy up this project" --deny 'bash:rm *' --deny 'bash:dd *'
 ```
 
 ---
@@ -690,61 +286,40 @@ praisonai run "Deploy check" \
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Standard bindir paths are reduced to the basename">
-`bash:rm *` now catches `/bin/rm`, `/usr/bin/rm`, `/usr/sbin/rm`, `/usr/local/bin/rm`, `/opt/homebrew/bin/rm`. Executables at a non-standard path (`/tmp/tool`, `../tool`) keep their path so the workspace-boundary gate still gates them — use a regex rule with `is_regex: true` only if you need to match those arbitrary paths too.
+<Accordion title="Put specific rules first">
+Order rules from specific to broad: `bash:rm *` deny, then `bash:*` allow.
 </Accordion>
 
-<Accordion title="Wrappers no longer defeat a bash:rm * deny">
-`sudo rm`, `env rm`, `/bin/rm`, `nice rm`, `timeout 5 rm`, `xargs rm`, `bash -c 'rm'`, and the other POSIX wrappers all resolve to the inner command, so one `bash:rm *` deny covers them. Externally-pathed wrappers (`/tmp/sudo cmd`) still keep their path so the workspace-boundary gate prompts.
+<Accordion title="Use write: rules to protect files">
+`write:/etc/*` covers redirects from any command, and the `write_file` tool.
 </Accordion>
 
-<Accordion title="Single-quoted substitutions are literals">
-`echo '$(rm -rf x)'` is correctly **not** treated as an `rm` call — the parser respects single-quote suppression. Double-quoted substitutions are still extracted.
-</Accordion>
-
-<Accordion title="Protect filesystem locations with write: patterns, not bash: patterns">
-Truncating redirects produce a `write:<path>` sub-target. Use `write:/etc/*` to block overwrites — `bash:cat *` alone won't catch `cat foo > /etc/hosts`.
-</Accordion>
-
-<Accordion title="Zero overhead when permissions are off">
-The command parser is lazy-imported: no parsing cost when permissions are not in use or the target is a non-shell tool.
-</Accordion>
-
-<Accordion title="On Windows, prefer cmdlet names in your rules">
-`bash:Remove-Item *` catches `powershell -Command "Remove-Item …"`, `pwsh -c "Remove-Item …"`, `& { Remove-Item … }` scriptblocks, and `-EncodedCommand` payloads that decode to `Remove-Item`. `bash:rm *` still catches POSIX `rm`; write both if your workflow targets both OSes.
+<Accordion title="Use deny for anything that must not happen">
+`ask` and `allow` still depend on who or what answers the approval prompt. A `deny` is refused before that step.
 </Accordion>
 </AccordionGroup>
 
 ---
 
-Command-aware permissions decompose a compound command; [Reusable Approval Scopes](/features/reusable-approval-scopes) generalise a single command's approval to a whole family.
-
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Never-Merge Guard" icon="shield-halved" href="/features/ship-never-merge-guard">
-    before_tool hook that blocks merges, approvals and force-pushes
-  </Card>
-<Card title="Declarative Permissions" icon="shield-halved" href="/features/declarative-permissions">
-  Pre-declare allow/deny rules in YAML, CLI, or Python
+<Card title="Workspace Boundary" icon="folder-tree" href="/features/workspace-boundary">
+  Keep an agent inside your project folder
 </Card>
 <Card title="Permissions Module" icon="shield" href="/features/permissions">
-  Programmatic PermissionManager API
+  Rules, saved approvals and the PermissionManager API
 </Card>
-<Card title="Permissions CLI" icon="terminal" href="/cli/permissions">
-  CLI rule management reference
-</Card>
-<Card title="Approval" icon="check" href="/features/approval">
-  Interactive approval backends
-</Card>
-<Card title="Workspace Boundary" icon="shield-halved" href="/features/workspace-boundary">
-  Gate shell/file access outside a project root with <code>external_dir:*</code>
+<Card title="Declarative Permissions" icon="file-code" href="/features/declarative-permissions">
+  Set rules in YAML, on the command line or in Python
 </Card>
 <Card title="Reusable Approval Scopes" icon="recycle" href="/features/reusable-approval-scopes">
-  Generalise one approval to cover a whole command family
+  Approve a whole command family once
+</Card>
+<Card title="Never-Merge Guard" icon="code-pull-request" href="/features/ship-never-merge-guard">
+  Block merges, approvals and force-pushes
+</Card>
+<Card title="Approval" icon="check" href="/features/approval">
+  Choose who approves risky tool calls
 </Card>
 </CardGroup>
-
-<Note>
-Command-aware permissions parse **inside** the command; the [workspace boundary](/features/workspace-boundary) gates **where** on disk it can act.
-</Note>
