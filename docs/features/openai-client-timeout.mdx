@@ -1,16 +1,16 @@
 ---
 title: "OpenAI Client Timeout"
 sidebarTitle: "OpenAI Client Timeout"
-description: "Bound every native OpenAI client request with an env var so a stuck provider can't hang your agent"
+description: "Limit how long an OpenAI request may wait, so a stuck provider can't hang your agent"
 icon: "clock"
 ---
 
-Set one env var, `OPENAI_TIMEOUT`, to cap how long each request on the native OpenAI client path may take.
+Set `OPENAI_TIMEOUT` to limit how many seconds an agent waits for OpenAI to answer. Without it the limit is 600 seconds.
 
 ```mermaid
 graph LR
     subgraph "OpenAI Client Timeout"
-        A[🤖 Agent] --> C[🧰 OpenAIClient]
+        A[🤖 Agent] --> C[🧰 OpenAI client]
         C --> T{⏱️ OPENAI_TIMEOUT}
         T -->|within limit| S[🌐 OpenAI API]
         T -->|timed out| R[🔁 SDK retry]
@@ -32,10 +32,12 @@ graph LR
 ## Quick Start
 
 <Steps>
-<Step title="Set the env var (zero code change)">
-```python
-# export OPENAI_TIMEOUT=60
+<Step title="Set the env var, no code change">
+```bash
+export OPENAI_TIMEOUT=60
+```
 
+```python
 from praisonaiagents import Agent
 
 agent = Agent(
@@ -43,29 +45,26 @@ agent = Agent(
     instructions="You are a helpful assistant.",
 )
 agent.start("Summarise today's news.")
-# Native OpenAI client requests now give up after 60 seconds and retry.
+# A request with no answer after 60 seconds is stopped and retried.
 ```
 </Step>
 
-<Step title="Build a client — it reads the env var">
+<Step title="Or change it on a client you build yourself">
 ```python
-import os
-from praisonaiagents.llm import get_openai_client
+from praisonaiagents.llm import OpenAIClient
 
-os.environ["OPENAI_TIMEOUT"] = "60"
-client = get_openai_client()  # sync and async clients use timeout=60.0
+client = OpenAIClient()
+client.timeout = 60  # used from the next request
 ```
-
-The value is part of the client cache key, so changing `OPENAI_TIMEOUT` mid-process rebuilds the cached SDK client on the next `get_openai_client()` call.
 </Step>
 
 <Step title="Pair it with OPENAI_MAX_RETRIES">
-```python
-# export OPENAI_TIMEOUT=60
-# export OPENAI_MAX_RETRIES=3
+```bash
+export OPENAI_TIMEOUT=60
+export OPENAI_MAX_RETRIES=1
 ```
 
-The OpenAI SDK retries timed-out requests automatically, up to `max_retries`. See [OpenAI Client Retries](/features/openai-client-retries).
+A timed-out request is retried, twice by default. With these two values that is up to 2 x 60 seconds. The [agent's own retries](/features/agent-retry) come on top. See [OpenAI Client Retries](/features/openai-client-retries).
 </Step>
 </Steps>
 
@@ -73,31 +72,28 @@ The OpenAI SDK retries timed-out requests automatically, up to `max_retries`. Se
 
 ## How It Works
 
-`OpenAIClient` reads `OPENAI_TIMEOUT` when it is built and passes it to both the sync `OpenAI` and async `AsyncOpenAI` SDK clients.
-
 ```mermaid
 sequenceDiagram
-    participant App as Your code
-    participant Client as OpenAIClient
-    participant SDK as openai SDK
+    participant Agent
+    participant SDK as OpenAI SDK
     participant API as OpenAI API
 
-    App->>Client: get_openai_client()
-    Client->>SDK: OpenAI(..., timeout=60.0)
-    App->>SDK: chat.completions.create(...)
-    SDK->>API: POST /v1/chat/completions
-    API--xSDK: no reply within 60s
-    SDK->>API: retry (up to max_retries)
+    Agent->>SDK: request
+    SDK->>API: send
+    API--xSDK: no reply within 60 seconds
+    SDK->>API: send again
     API-->>SDK: 200 OK
-    SDK-->>App: response
+    SDK-->>Agent: answer
 ```
 
-| Behaviour | Detail |
-|-----------|--------|
-| Applies to | The native `OpenAIClient` / `get_openai_client` path — used by `AutoAgents`, the OpenAI fallback leg of `praisonai --auto`, and direct callers. |
-| Unset | The SDK default of 600 seconds applies. |
-| Invalid value | Non-numeric values (e.g. `"abc"`) are silently ignored; the SDK default applies — no crash. |
-| Cache | Part of the `get_openai_client` cache key — a new value rebuilds the client. |
+The limit is for each wait, not for the whole answer. A streaming answer can run longer than `OPENAI_TIMEOUT` as long as new text keeps arriving.
+
+| Where | Does `OPENAI_TIMEOUT` apply? |
+|---|---|
+| `Agent` with an OpenAI model name such as `gpt-6-luna`, also with `OPENAI_BASE_URL` | Yes |
+| `AutoAgents`, and the OpenAI step of `praisonai --auto` | Yes |
+| [Native Fast Path](/features/native-fast-path) (`PRAISONAI_NATIVE=1`) | Yes |
+| Models that go through LiteLLM: `provider/model` names, or `base_url=` with LiteLLM installed | No. Use `llm={"model": ..., "timeout": ...}` |
 
 ---
 
@@ -105,9 +101,7 @@ sequenceDiagram
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `OPENAI_TIMEOUT` (env var) | `float` (string, seconds) | unset (SDK default `600`s) | Per-request timeout forwarded to the OpenAI SDK's sync and async clients on the native path. Non-numeric values silently fall back to the SDK default (no crash). |
-
-Precedence: `OPENAI_TIMEOUT env var  >  SDK default (600s)`. There is no constructor argument for the timeout on `OpenAIClient` — the env var is the only lever.
+| `OPENAI_TIMEOUT` (env var) | number of seconds | not set (SDK default: `600`) | Limit for each request. A value that is not a number is ignored. |
 
 ---
 
@@ -115,9 +109,9 @@ Precedence: `OPENAI_TIMEOUT env var  >  SDK default (600s)`. There is no constru
 
 ```mermaid
 graph TB
-    Q{Which call path?}
-    Q -->|Native OpenAIClient<br/>AutoAgents / praisonai --auto fallback| Env["OPENAI_TIMEOUT env var"]
-    Q -->|Agent llm calls<br/>LiteLLM path| AgentT["Agent(llm={'timeout': N})"]
+    Q{Which model do you use?}
+    Q -->|OpenAI model name<br/>gpt-6-luna| Env["OPENAI_TIMEOUT env var"]
+    Q -->|Through LiteLLM<br/>provider/model| AgentT["llm={'model': ..., 'timeout': N}"]
     Q -->|Framework registry / gateway| Reg["PRAISONAI_LLM_TIMEOUT env var"]
 
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -127,23 +121,35 @@ graph TB
     class Env,AgentT,Reg cfg
 ```
 
-See [LLM Timeouts](/features/llm-timeouts) for the agent-level and registry layers.
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    instructions="Answer briefly",
+    llm={"model": "anthropic/claude-sonnet-5-5", "timeout": 60},
+)
+```
+
+Always name the `model` in the dict. See [LLM Timeouts](/features/llm-timeouts) for the agent-level and registry layers.
 
 ---
 
 ## Common Patterns
 
-**Fail fast while learning** — a short bound surfaces a stuck provider quickly.
+**Fail fast while learning:** a short limit shows a stuck provider quickly.
+
+```bash
+export OPENAI_TIMEOUT=60
+```
 
 ```python
-# export OPENAI_TIMEOUT=60
 from praisonaiagents import Agent
 
 agent = Agent(instructions="Answer briefly")
 agent.start("What is 2 + 2?")
 ```
 
-**Leave it unset for reasoning models** — long non-streaming reasoning calls can legitimately run for minutes; the 600s SDK default covers them.
+**Leave it unset for reasoning models:** a reasoning call without streaming can take minutes. The 600 second default covers that.
 
 ---
 
@@ -154,16 +160,8 @@ agent.start("What is 2 + 2?")
 Long enough for normal chat calls, short enough that a stuck request retries quickly.
 </Accordion>
 
-<Accordion title="Keep the 600s default for reasoning models">
-Lowering the bound can cut off slow but healthy reasoning calls.
-</Accordion>
-
-<Accordion title="Don't double-stack timeouts">
-`OPENAI_TIMEOUT` covers only the native client path. For agent `llm` calls use `Agent(llm={"timeout": N})` — set the one that matches your path.
-</Accordion>
-
-<Accordion title="Retry-on-timeout is automatic">
-The SDK retries timed-out requests on its own. Combine with `OPENAI_MAX_RETRIES` to control how many times.
+<Accordion title="Set the timeout that matches your model">
+`OPENAI_TIMEOUT` has no effect on models that go through LiteLLM, and `llm={"timeout": ...}` is the setting for those.
 </Accordion>
 </AccordionGroup>
 
