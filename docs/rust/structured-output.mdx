@@ -50,6 +50,16 @@ graph LR
 
 ## Quick Start
 
+The examples also need `serde_json`, and `serde` for your own types:
+
+```toml
+[dependencies]
+praisonai = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+```
+
 <Steps>
 <Step title="Every run returns JSON">
 `.output_schema(...)` on the builder applies the schema to every run, streamed ones too. `run.content` holds the JSON text.
@@ -88,7 +98,7 @@ async fn main() -> praisonai::Result<()> {
 use praisonai::{Agent, OutputSchema};
 use serde_json::json;
 
-#[derive(Debug, serde::Deserialize)] // needs the `serde` crate
+#[derive(Debug, serde::Deserialize)]
 struct City {
     name: String,
     population: u64,
@@ -149,10 +159,10 @@ sequenceDiagram
     end
 ```
 
-1. The schema is sent to the API when it can enforce it (OpenAI strict mode, Anthropic `output_config`, Gemini `responseSchema`).
+1. The schema is sent to the API when it can enforce it (OpenAI strict mode, Anthropic `output_config`, Gemini `responseFormat`).
 2. Otherwise the agent asks for the JSON in the request instructions.
 3. The answer is **always validated locally**, even when the API enforced it.
-4. A wrong answer goes back to the model with what is wrong, until retries run out.
+4. A wrong answer goes back to the model with what is wrong, until retries run out. An answer that is nothing but one Markdown code block of JSON is unwrapped first.
 
 `OutputSchema::new(name, schema)` takes a name of 1–64 ASCII letters, digits, `_` or `-` (OpenAI's rule), such as `invoice`.
 
@@ -170,8 +180,8 @@ The SDK checks answers itself, so it accepts only keywords it can check.
 | Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` |
 | Strings | `minLength`, `maxLength`, `pattern` (as in the `regex` crate: no lookaround) |
 | `format` | `date-time`, `date`, `time`, `duration`, `email` (no quoted names, no IP address as host), `hostname`, `ipv4`, `ipv6`, `uuid`, `uri` (ASCII only), or a number type such as `int32` |
-| References | `$ref` within the schema, `$defs`, `definitions` — nothing is ever fetched |
-| Notes | `title`, `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`, `$comment` — these do not restrict an answer |
+| References | `$ref` within the schema, `$defs`, `definitions`. Nothing is ever fetched |
+| Notes | `title`, `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`, `$comment`, and at the top `$schema`, `$id`. These do not restrict an answer |
 
 <Warning>
 A schema with any other keyword, or an invalid name, is refused at `build()` (or before the model is asked, for `execute_structured`) with `Error::Config`.
@@ -183,14 +193,15 @@ Numbers are compared as they are read: a number with a fractional part is compar
 
 ## Retries and Failure
 
-A wrong answer is sent back to the model, up to `max_retries` of the output guardrails — **3** when no guardrails are set. Schema retries and guardrail retries share that counter, and all of them stay within `max_iterations`.
+A wrong answer is sent back to the model, up to `max_retries` of the [output guardrails](/rust/guardrails) (**3** when no guardrails are set). Schema retries and guardrail retries share that counter, and all of them stay within `max_iterations`.
 
 | Behaviour | Detail |
 |-----------|--------|
 | Tool calls on retry | Already-run tool calls are not repeated; the model may ask for new ones, under the same controls |
-| Order per iteration | Schema → output guardrails → `AfterAgent` hooks → schema again if any of them rewrote the answer |
+| Order per answer | Schema → output guardrails → `AfterAgent` hooks → schema again if any of them rewrote the answer |
+| Answer replaced | If a guardrail or hook changed the answer so that it no longer matches, the run fails without a retry |
 | Final failure | `Error::InvalidOutput { problem, run }`, and nothing is stored in history |
-| Cut-off answer | Also `Error::InvalidOutput` |
+| Cut-off answer | Also `Error::InvalidOutput`, without a retry. Raise `max_tokens` |
 | Matches schema, not your type | `Error::InvalidOutput` from `execute_structured`; the turn stays in history |
 
 ```rust
@@ -206,7 +217,7 @@ match agent.execute_structured::<City>(question, &schema).await {
 }
 ```
 
-`error.partial_run()` also returns the run so far for `Error::InvalidOutput`.
+`run` holds what was done, tool calls included; `error.partial_run()` returns it too. `run.content` is empty if the agent has output guardrails or `AfterAgent` hooks, because they have not accepted the answer.
 
 ---
 
@@ -216,17 +227,19 @@ Each provider tells the agent whether its API can enforce a schema; the local ch
 
 | Provider | How the schema reaches the model |
 |----------|---------------------------------|
-| OpenAI-compatible | `response_format` strict mode; a server that refuses it gets the schema in the system message |
-| Anthropic (Claude) | `output_config` when Claude can hold to the schema; Claude refuses some common keywords such as `minimum`, so such schemas are asked for in the instructions |
-| Gemini | `responseSchema`, except for keywords Gemini ignores, and before Gemini 3 not beside tools |
+| OpenAI and compatible servers | Through the API, in strict mode if the schema allows it (see below). A schema whose top is not `"type": "object"`, or that the server refuses, is asked for in the instructions |
+| Anthropic (Claude) | `output_config`. Claude does not take some common keywords such as `minimum`; a schema with one is asked for in the instructions |
+| Gemini | `responseFormat`. A schema with keywords that Gemini ignores, such as `pattern`, is asked for in the instructions, as is every schema beside tools before Gemini 3 |
+| [Failover](/rust/failover) | Through the API only if every model in the list can take the schema |
+| [Your own `LlmProvider`](/rust/providers) | In the instructions, unless it implements `supports_output_schema` |
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Set additionalProperties to false">
-    Closed objects keep answers predictable and let strict modes enforce the schema.
+  <Accordion title="Write schemas that OpenAI's strict mode takes">
+    In every object, set `additionalProperties` to `false` and list all properties in `required`. For a value that may be missing, allow null: `"type": ["string", "null"]`.
   </Accordion>
 
   <Accordion title="Keep schema and Rust type in step">

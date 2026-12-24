@@ -5,27 +5,24 @@ description: "Track and limit token usage to control costs in Rust agents"
 icon: "coins"
 ---
 
-Set token limits so your Rust agents stay within budget and never generate unexpectedly long responses.
+Limit how long answers get, read how many tokens each run used, and keep long conversations within the model's context window.
 
 ```mermaid
 graph LR
     subgraph "Token Control"
-        I[📥 Input] --> T[🔢 Count Tokens]
-        T --> L{Within Limit?}
-        L -->|Yes| P[🤖 Process]
-        L -->|No| C[✂️ Truncate / Stop]
-        P --> U[📊 Update Usage]
+        I[📥 Prompt + History] --> T[✂️ Trim to context_config]
+        T --> P[🤖 Model]
+        P --> L[🔢 Answer up to max_tokens]
+        L --> U[📊 run.usage]
     end
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef output fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
 
     class I input
-    class T,L,U process
-    class P output
-    class C stop
+    class T,P,L process
+    class U output
 ```
 
 ## Quick Start
@@ -38,7 +35,8 @@ use praisonai::Agent;
 let agent = Agent::new()
     .name("Assistant")
     .instructions("You are concise")
-    .max_tokens(500)  // Limit output to 500 tokens
+    .max_tokens(500)            // Limit each model reply to 500 tokens
+    .reasoning_effort("none")   // Reasoning would count towards the limit
     .build()?;
 
 let response = agent.chat("Explain quantum computing").await?;
@@ -55,27 +53,31 @@ let agent = Agent::new()
     .instructions("You are helpful")
     .build()?;
 
-let response = agent.chat("Hello").await?;
+// Like chat, but returns more than the text
+let run = agent.execute("Hello").await?;
+println!("{}", run.content);
 
-// Check usage after the call
-let usage = agent.token_usage();
-println!("Input tokens:  {}", usage.input_tokens);
-println!("Output tokens: {}", usage.output_tokens);
-println!("Total tokens:  {}", usage.total_tokens);
+// None if the provider reported no usage
+if let Some(usage) = run.usage {
+    println!("Input tokens:  {}", usage.prompt_tokens);
+    println!("Output tokens: {}", usage.completion_tokens);
+    println!("Total tokens:  {}", usage.total_tokens);
+}
 ```
 </Step>
 
 <Step title="Set Context Window Limit">
 ```rust
-use praisonai::Agent;
+use praisonai::{Agent, ContextConfig};
 
 let agent = Agent::new()
     .name("Assistant")
-    .instructions("You summarize long documents")
-    .max_tokens(1000)      // Output limit
-    .max_context(8192)     // Context window limit
+    .instructions("You answer questions in a long conversation")
+    .context_config(ContextConfig::new().max_tokens(8192))  // Context window limit
     .build()?;
 ```
+
+When the conversation gets too long, older tool results and messages are left out of the request. The stored history does not change.
 </Step>
 </Steps>
 
@@ -89,13 +91,14 @@ sequenceDiagram
     participant Agent
     participant LLM
 
-    User->>Agent: chat("question")
-    Agent->>Agent: Count input tokens
-    Agent->>LLM: Request (max_tokens=500)
-    LLM-->>Agent: Response + usage stats
-    Agent->>Agent: Record usage
-    Agent-->>User: Response
-    Note over Agent: token_usage() updated
+    User->>Agent: execute("question")
+    loop Each model call
+        Agent->>Agent: Trim messages (with context_config)
+        Agent->>LLM: Request (max_tokens=500)
+        LLM-->>Agent: Reply + usage
+        Agent->>Agent: Add up usage
+    end
+    Agent-->>User: Answer + usage of the whole run
 ```
 
 ---
@@ -104,8 +107,8 @@ sequenceDiagram
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `max_tokens` | `u32` | provider default | Maximum output tokens per request |
-| `max_context` | `u32` | provider default | Maximum context window size |
+| `max_tokens` | `u32` | Not set | Maximum output tokens of each model reply, reasoning included |
+| `context_config` | `ContextConfig` | Off | Trims requests to a context window: `ContextConfig::max_tokens`, or the window of the agent's model if you do not set it |
 
 ---
 
@@ -113,7 +116,7 @@ sequenceDiagram
 
 ### Budget-Aware Loops
 
-Stop processing when cumulative cost gets too high:
+Stop when the runs so far have used too many tokens:
 
 ```rust
 use praisonai::Agent;
@@ -122,35 +125,43 @@ let agent = Agent::new()
     .name("Analyst")
     .instructions("Analyze text")
     .max_tokens(200)
+    .reasoning_effort("none")
     .build()?;
 
-let questions = vec!["Q1", "Q2", "Q3"];
-let token_limit = 1000u32;
+let questions = ["Q1", "Q2", "Q3"];
+let token_limit = 1000;
+let mut used = 0;
 
-for question in &questions {
-    let usage = agent.token_usage();
-    if usage.total_tokens >= token_limit {
-        println!("Token budget exhausted after {} tokens", usage.total_tokens);
+for question in questions {
+    if used >= token_limit {
+        println!("Token budget exhausted after {} tokens", used);
         break;
     }
-    let answer = agent.chat(question).await?;
-    println!("{}", answer);
+    let run = agent.execute(question).await?;
+    used += run.usage.map_or(0, |usage| usage.total_tokens);
+    println!("{}", run.content);
 }
 ```
 
-### Verbose Usage Reporting
+### Usage of a Streamed Run
 
 ```rust
-use praisonai::Agent;
+use futures::StreamExt;  // needs the `futures` crate
+use praisonai::{Agent, AgentEvent};
 
 let agent = Agent::new()
     .name("Reporter")
     .instructions("Generate reports")
-    .max_tokens(800)
-    .verbose(true)  // Logs token usage after each request
     .build()?;
 
-agent.chat("Write a weekly summary").await?;
+let mut events = agent.execute_stream("Write a weekly summary");
+while let Some(event) = events.next().await {
+    match event? {
+        AgentEvent::TextDelta(text) => print!("{text}"),
+        AgentEvent::Completed(run) => println!("\n{:?}", run.usage),
+        _ => {}
+    }
+}
 ```
 
 ---
@@ -159,19 +170,19 @@ agent.chat("Write a weekly summary").await?;
 
 <AccordionGroup>
   <Accordion title="Set max_tokens for predictable output">
-    Always set `max_tokens` when you know the expected output length. For short answers use 200, for summaries 500–1000, for detailed analysis 2000+. This prevents runaway generation and unexpected costs.
+    Set `max_tokens` when you know how long the answer should be, with some room to spare. Reasoning counts towards the limit, and `gpt-6-luna` reasons by default. With a small limit, add `.reasoning_effort("none")`, or the answer can be empty.
+  </Accordion>
+
+  <Accordion title="Check for answers that were cut off">
+    `run.finish_reason` is `"length"` if the answer stopped at the token limit. Raise `max_tokens` or lower the reasoning effort.
   </Accordion>
 
   <Accordion title="Monitor cumulative usage">
-    Call `agent.token_usage()` after each request to track total spend. In loops or multi-turn conversations, check the running total and stop when approaching your budget.
+    Use `execute` instead of `chat` and add up `run.usage`. It covers all model calls of one run, but not those of other agents that it used as tools.
   </Accordion>
 
   <Accordion title="Respect context window limits">
-    Set `max_context` slightly below the model's documented limit to leave headroom. Running at 100% of the context window can cause errors with some providers.
-  </Accordion>
-
-  <Accordion title="Use verbose mode in development">
-    Enable `.verbose(true)` during development to see token counts logged automatically after each request. Disable in production to reduce noise.
+    Set a `context_config` for long conversations. Tokens are estimated, and 20% of the window is kept free for the answer; change that with `output_reserve_pct`. If the instructions, tools and newest messages alone are too long, the run fails.
   </Accordion>
 </AccordionGroup>
 
@@ -181,7 +192,7 @@ agent.chat("Write a weekly summary").await?;
 
 <CardGroup cols={2}>
   <Card title="Budget" icon="wallet" href="/rust/budget">
-    Dollar-based spending limits
+    Limit what your agents spend
   </Card>
   <Card title="Context Management" icon="window-maximize" href="/rust/context-management">
     Context window strategies

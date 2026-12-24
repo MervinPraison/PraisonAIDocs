@@ -103,13 +103,15 @@ sequenceDiagram
 Define custom tools by implementing the `Tool` trait:
 
 ```rust
+use praisonai::async_trait;
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
     async fn execute(&self, args: Value) -> Result<Value>;
-    fn definition(&self) -> ToolDefinition;  // default impl
+    fn definition(&self) -> ToolDefinition { /* default */ }
 }
 ```
 
@@ -127,13 +129,7 @@ pub trait Tool: Send + Sync {
 
 ## ToolRegistry
 
-Manages a collection of tools for an agent.
-
-```rust
-pub struct ToolRegistry {
-    tools: HashMap<String, Arc<dyn Tool>>,
-}
-```
+Manages a collection of tools. An agent builds its own from `.tool(..)`; use a registry yourself to run tools without a model. Tools keep the order in which you add them.
 
 ### Methods
 
@@ -141,13 +137,13 @@ pub struct ToolRegistry {
 |--------|-----------|-------------|
 | `new()` | `fn new() -> Self` | Create empty registry |
 | `register(tool)` | `fn register(&mut self, impl Tool + 'static)` | Add a tool; one with the same name is replaced (a warning is logged) |
-| `try_register(tool)` | `fn try_register(&mut self, impl Tool + 'static) -> Result<()>` | Add a tool; error on a duplicate name or a name providers refuse |
+| `try_register(tool)` | `fn try_register(&mut self, impl Tool + 'static) -> Result<()>` | Add a tool; error on a duplicate name, a name providers refuse, or a parameter schema that is not an object |
 | `get(name)` | `fn get(&self, &str) -> Option<Arc<dyn Tool>>` | Get tool by name |
 | `has(name)` | `fn has(&self, &str) -> bool` | Check if tool exists |
-| `list()` | `fn list(&self) -> Vec<&str>` | List all tool names |
+| `list()` | `fn list(&self) -> Vec<&str>` | All tool names, in the order added |
 | `definitions()` | `fn definitions(&self) -> Vec<ToolDefinition>` | Get all definitions |
-| `execute(name, args)` | `async fn execute(&self, &str, Value) -> Result<ToolResult>` | Run tool |
-| `len()` | `fn len(&self) -> usize` | Number of tools |
+| `execute(name, args)` | `async fn execute(&self, &str, Value) -> Result<ToolResult>` | Run a tool. If the tool fails, you get `Ok` with `success: false`; `Err` means there is no such tool |
+| `len()` / `is_empty()` | `fn len(&self) -> usize` | Number of tools |
 
 ---
 
@@ -191,15 +187,15 @@ pub struct ToolDefinition {
 
 ### Using #[tool] Macro (Recommended)
 
-`#[tool]` keeps your function callable and adds a unit struct named after it: `greet` → `GreetTool`. Pass that struct to `.tool(..)`.
+`#[tool]` keeps your function callable and adds a unit struct named after the tool: `greet` gives `GreetTool`. Pass that struct to `.tool(..)`.
 
 | Attribute | Description |
 |-----------|-------------|
 | `description` | What the tool does, for the model. Defaults to the doc comment |
-| `name` | Tool name (default: function name). 1–64 ASCII letters, digits, `_` or `-` |
+| `name` | Tool name (default: function name). 1 to 64 ASCII letters, digits, `_` or `-`. It also names the struct: `name = "web_search"` gives `WebSearchTool` |
 | `crate` | Path of the `praisonai` crate, if renamed or re-exported |
 
-Parameters can be any `Deserialize` type, plus `&str`, `&[T]` and `&T`. `Option<T>` parameters may be left out by the model; all others are required. A doc comment on a parameter becomes its description. Return any `Serialize` type, or a `Result` of one.
+Parameters can be any `Deserialize` type, plus `&str`, `&[T]` and `&T`. `Option<T>` parameters may be left out by the model; all others are required. A doc comment on a parameter becomes its description. The macro cannot see inside your own types, so describe their fields there. Return any `Serialize` type, or a `Result` of one.
 
 ```rust
 use praisonai::tool;
@@ -222,6 +218,18 @@ async fn get_weather(city: String) -> String {
     format!("Weather in {}: Sunny", city)
 }
 
+// Described and optional parameters
+#[tool(name = "find_books", description = "Search the library")]
+fn search_library(
+    /// Title or author
+    query: &str,
+    /// Most results to return (default 10)
+    limit: Option<u32>,
+) -> Vec<String> {
+    vec![format!("{query}, at most {}", limit.unwrap_or(10))]
+}
+// Add it with `.tool(FindBooksTool)`
+
 // Fallible tool: `Err` is reported to the model as a failed call
 #[tool(description = "Read a text file")]
 fn read_file(path: String) -> std::io::Result<String> {
@@ -230,6 +238,8 @@ fn read_file(path: String) -> std::io::Result<String> {
 ```
 
 ### Using FunctionTool
+
+A `#[tool]` function cannot hold state. For a tool with state, such as a database pool, use a closure that captures it, or a struct that implements `Tool`.
 
 ```rust
 use praisonai::FunctionTool;
@@ -271,7 +281,8 @@ impl Tool for MyTool {
             "type": "object",
             "properties": {
                 "input": {"type": "string"}
-            }
+            },
+            "required": ["input"]
         })
     }
     
@@ -330,6 +341,7 @@ let agent = Agent::new()
     .tool(SearchTool)
     .max_parallel_tools(5)                 // default 5; use 1 to run them in order
     .tool_timeout(Duration::from_secs(30)) // default: no limit
+    .tool_output_limit(16_000)             // default 16,000 characters
     .build()?;
 ```
 
@@ -338,10 +350,12 @@ let agent = Agent::new()
 | Several tool calls in one reply | Run at the same time, up to `max_parallel_tools` (default `5`) |
 | A tool takes longer than `tool_timeout` | The model is told about the timeout and the run goes on |
 | A tool panics | Turned into a tool error the model sees (only where panics unwind, not with `panic = "abort"`) |
-| A `#[tool]` function returns `Err` | A **failed** call, reported to the model as an error |
+| A tool returns `Err` | A **failed** call, reported to the model as an error |
+| A result is longer than `tool_output_limit` | The model sees its start and end; the middle is left out. `RunOutput` and the events keep all of it |
+| The model asks for a tool that does not exist | The model is told which tools there are |
 | Arguments are not a JSON object (including the literal `null`) or not valid JSON | Tool is **not run**; the model is asked to call it again |
 | The reply was cut off while calling tools | **None** of its tools are run |
-| Two tools share a name | `build()` returns an error |
+| Two tools share a name, or a name is not allowed | `build()` returns an error |
 
 <Warning>
 Changed in 0.5.0: a `#[tool]` function returning `Err` used to count as a success with `{"Err": ..}`, and a call with arguments `null` used to run the tool. See [Upgrading to 0.5](/rust/migration-0.5).
@@ -349,6 +363,8 @@ Changed in 0.5.0: a `#[tool]` function returning `Err` used to count as a succes
 
 <Note>
 `tool_timeout` stops a tool at its next `.await`. A tool that blocks its thread cannot be stopped, so keep non-`async` tools short.
+
+Each tool runs in a Tokio task of its own: a `tokio::task_local!` value set around `chat(..)` is not visible in it, and `spawn_local` panics there.
 </Note>
 
 ---
@@ -382,6 +398,12 @@ Changed in 0.5.0: a `#[tool]` function returning `Err` used to count as a succes
     Agent API
   </Card>
   <Card title="MCP" icon="plug" href="/rust/mcp">
-    Model Context Protocol
+    Use the tools of MCP servers
+  </Card>
+  <Card title="Agent as Tool" icon="robot" href="/rust/agent-as-tool">
+    Let one agent call another
+  </Card>
+  <Card title="Approval" icon="check" href="/rust/approval">
+    Ask before a tool runs
   </Card>
 </CardGroup>
