@@ -16,16 +16,53 @@ A third parity gap closed in [PR #4858](https://github.com/MervinPraison/Praison
 
 - **Doom-loop approval override** — a critical doom-loop verdict on `achat()` / `astart()` now routes through the same approval pipeline as `chat()` / `start()`, so a `PermissionManager` rule (`doom_loop: allow`), YAML permission, or interactive backend continue can override the stop. The async path uses `approve_async(...)` natively, so event-loop-bound approval backends work.
 
+[PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016) closes the last ordering gap: the full pipeline — middleware, `BEFORE_TOOL`, loop detection, tool validator, approval, policy, tool, result guardrails, `AFTER_TOOL` — now runs in that exact order on both paths, and every step sees the final arguments (any `BEFORE_TOOL` `modified_input` is already applied).
+
 ```python
 from praisonaiagents import Agent
 
+def get_weather(city: str) -> str:
+    """Look up the weather for a city."""
+    return f"Sunny in {city}"
+
 agent = Agent(
-    name="assistant",
-    instructions="Call tools safely from async runs.",
+    name="Weather Agent",
+    instructions="Answer weather questions",
+    tools=[get_weather],
 )
+
+# Sync and async go through the exact same tool pipeline:
+agent.start("What's the weather in Paris?")
+await agent.astart("What's the weather in Paris?")
 ```
 
-The user runs tools via `achat()`; approvals, circuit breakers, and timeouts apply the same way as synchronous execution.
+You don't need to change anything: approvals, circuit breakers, timeouts, hooks, and middleware apply the same way on `chat()` and `achat()`.
+
+```mermaid
+graph LR
+    User[👤 User] --> Agent[🤖 Agent]
+    Agent --> MW[🧩 Middleware]
+    MW --> BT[🪝 BEFORE_TOOL]
+    BT --> Safety[🛡️ Loop guard → Validator → Approval → Policy]
+    Safety --> Tool[🔧 Tool]
+    Tool --> RG[🛡️ Result guardrails]
+    RG --> AT[🪝 AFTER_TOOL]
+    AT --> Reply[✅ Response]
+
+    classDef agent fill:#8B0000,color:#fff
+    classDef mw fill:#189AB4,color:#fff
+    classDef hook fill:#F59E0B,color:#fff
+    classDef safety fill:#6366F1,color:#fff
+    classDef tool fill:#10B981,color:#fff
+
+    class User,Agent,Reply agent
+    class MW mw
+    class BT,AT hook
+    class Safety,RG safety
+    class Tool tool
+```
+
+This diagram is identical for `chat()` and `achat()`.
 
 <Note>
 `Agent._tool_executor` teardown on `astop()` and concurrent sync tool submission now share one underlying `threading.Lock` via `DualLock` ([PR #5338](https://github.com/MervinPraison/PraisonAI/pull/5338)). Previously a sync `submit()` and an async cleanup could race and leave a submitted future stranded on an executor that had already been shut down. See [Thread Safety](/features/thread-safety).
@@ -107,26 +144,31 @@ task = Task(
 
 ## How It Works
 
+Every tool call runs these steps in this order — exactly the same on `chat()` and `achat()`:
+
 ```mermaid
 sequenceDiagram
     participant User
     participant Agent
-    participant ToolSafety
+    participant Middleware
+    participant Hooks
+    participant Safety
     participant Tool
-    
-    User->>Agent: achat("Use tool X")
-    Agent->>ToolSafety: execute_tool_async()
-    ToolSafety->>ToolSafety: Check approval
-    alt Approval Required
-        ToolSafety-->>User: Approval prompt
-        User->>ToolSafety: Approve/Deny
-    end
-    ToolSafety->>ToolSafety: Type casting
-    ToolSafety->>ToolSafety: Circuit breaker check
-    ToolSafety->>Tool: Execute with timeout
-    Tool-->>ToolSafety: Result
-    ToolSafety->>ToolSafety: Emit trace events
-    ToolSafety-->>Agent: Wrapped result
+
+    User->>Agent: chat() or achat()
+    Agent->>Middleware: wrap_tool_call
+    Middleware->>Hooks: BEFORE_TOOL
+    Hooks-->>Middleware: (may modify args or block)
+    Middleware->>Safety: Loop detection
+    Middleware->>Safety: Validator
+    Middleware->>Safety: Approval
+    Middleware->>Safety: Policy
+    Middleware->>Tool: Execute (circuit breaker, timeout, retry)
+    Tool-->>Middleware: Result
+    Middleware->>Safety: Result guardrails
+    Middleware->>Hooks: AFTER_TOOL
+    Hooks-->>Middleware: (may rewrite result)
+    Middleware-->>Agent: Final result
     Agent-->>User: Response
 ```
 
@@ -148,6 +190,15 @@ sequenceDiagram
 | **MCP timeout normalization** (`{"error": …, "timeout": True}`) | ✅ | ✅ (parity restored in PR #4634)[^mcp-async] |
 | **Tool-name self-repair** (`WebSearch` → `web_search`) | ✅ | ✅ (parity restored in PR #4634)[^selfrepair-async] |
 | **Corrective error dict with `available_tools` on a miss** | ✅ | ✅ (parity restored in PR #4634)[^selfrepair-async] |
+| **One pipeline order** (middleware → BEFORE_TOOL → loop → validator → approval → policy → tool → result guardrails → AFTER_TOOL) | ✅ | ✅ (parity restored in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016))[^order-8016] |
+| **MCP tool safety pipeline on async** (breaker + loop guard + time limit + retry + output limit, non-blocking) | ✅ | ✅ (parity restored in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016)) |
+| **`tool_search` / `tool_describe` / `tool_call` bridge tools on `achat()`** | ✅ | ✅ (parity restored in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016)) |
+| **AFTER_TOOL duration includes hook time** | ✅ | ✅ (parity restored in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016)) |
+| **Hook and approval time kept out of the tool time limit** | ✅ | ✅ (added in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016))[^clock-8016] |
+
+[^order-8016]: Before [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016) the async path ran `BEFORE_TOOL` / `AFTER_TOOL` *outside* your `wrap_tool_call` middleware and checked a few gates in a different order. Both paths now share one order, and on `achat()` the hooks run inside middleware just like on `chat()`. If an async hook relied on the old order, move that check into middleware — see [Hooks → Migration](/features/hooks).
+
+[^clock-8016]: When tool middleware wraps an async call, its time limit is paused while `BEFORE_TOOL` / `AFTER_TOOL` hooks and approval prompts run — a hook that waits 30 s for a human no longer eats into a 10 s tool timeout. All retries of one call share that same limit. See [Tool Timeout → What counts against the timeout](/features/tool-timeout#what-counts-against-the-timeout).
 
 [^parity]: The async column was broken before PR #4141 — a raised exception was retried zero times regardless of `RetryPolicy`. See [Tool Retry Policy → Sync / async parity](/features/tool-retry-policy).
 
@@ -164,7 +215,9 @@ sequenceDiagram
 **Architecture**: The unified async dispatcher now calls `execute_tool_async` for tool invocations, so long-running tools no longer block the event loop.
 
 <Note>
-**Guardrails don't block the event loop.** A per-tool or agent-wide guardrail that does blocking I/O — an LLM moderation call, a database lookup, an HTTP request — runs on a worker thread (`asyncio.to_thread`) on the async path ([PR #5247](https://github.com/MervinPraison/PraisonAI/pull/5247)). The event loop keeps serving other coroutines while your guardrail runs, so one slow guardrail can't stall unrelated `astart()` calls sharing the loop. The offload covers the up-front policy gate, the MCP early-return branch, and the native post-execution branch.
+**Guardrails don't block the event loop.** A per-tool or agent-wide guardrail that does blocking I/O — an LLM moderation call, a database lookup, an HTTP request — runs on a worker thread (`asyncio.to_thread`) on the async path ([PR #5247](https://github.com/MervinPraison/PraisonAI/pull/5247)). The event loop keeps serving other coroutines while your guardrail runs, so one slow guardrail can't stall unrelated `astart()` calls sharing the loop. The offload covers the up-front policy gate and the post-execution result guardrails — MCP calls take the same path as native tools since [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016).
+
+MCP I/O doesn't block the loop either: four parallel async MCP calls of 0.5 s each now take 0.5 s wall-clock (was 2.0 s before PR #8016).
 
 ```python
 import time
