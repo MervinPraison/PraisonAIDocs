@@ -436,7 +436,7 @@ This gate decides **whether a plugin loads at all**. A separate boundary decides
 
 ## Security: Conversation-Content Capability Gate
 
-A plugin that isn't bundled must be explicitly granted `allow_conversation` before it can read or rewrite prompts, responses, and outbound messages — its tools still run either way.
+A plugin that isn't bundled needs a grant before it can read or rewrite prompts, responses, and outbound messages: `allow_surfaces` for chosen hooks, or `allow_conversation: true` for all of them. Its tools run either way.
 
 ```mermaid
 graph LR
@@ -444,9 +444,9 @@ graph LR
     Kind -->|No — tool/channel/utility| Fire[✅ Dispatch]
     Kind -->|Yes| Origin{🏛️ First-party?}
     Origin -->|Yes — bundled| Fire
-    Origin -->|No| Grant{🔐 allow_conversation<br/>= true?}
+    Origin -->|No| Grant{🔐 Hook granted?}
     Grant -->|Yes| Fire
-    Grant -->|No| Skip[⏭️ Silently skipped]
+    Grant -->|No| Skip[⏭️ Skipped, one warning]
 
     classDef event fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -482,31 +482,38 @@ The outbound `message_sending` / `message_sent` / `message_undelivered` events a
 
 ### Grant a third-party plugin access
 
-Add `allow_conversation: true` to the plugin's own option block in your user config `~/.praisonai/config.yaml`:
+List the hooks the plugin needs in its own option block in your user config `~/.praisonai/config.yaml`:
 
 ```yaml
 plugins:
+  my_logger:
+    allow_surfaces: [after_llm]   # only this hook
   my_pii_redactor:
-    allow_conversation: true      # opt in to before_llm / after_llm / message_*
-    # ...any other plugin options are still delivered to on_config as before
+    allow_conversation: true      # every conversation hook
 ```
+
+`allow_surfaces` takes `before_agent`, `after_agent`, `before_llm`, `after_llm`, `message_received`, `message_sending`, `message_sent` and `message_undelivered`. An unknown name is ignored with a warning. Prefer it over `allow_conversation`: a plugin update that asks for another hook then gets nothing new.
 
 Or grant it in code:
 
 ```python
-from praisonaiagents.plugins.manager import PluginManager
+from praisonaiagents.plugins import get_plugin_manager
 
-manager = PluginManager()
-manager.set_plugin_options({"my_pii_redactor": {"allow_conversation": True}})
+manager = get_plugin_manager()
+manager.set_plugin_options({"my_logger": {"allow_surfaces": ["after_llm"]}})
+```
+
+A changed grant applies to hooks that are already wired, without a restart.
+
+When a blocked hook is skipped, the log says so once and names the setting to add:
+
+```text
+Plugin 'my_logger' requested conversation hook 'before_llm' but is not granted; the hook is inert. Grant it with plugins.my_logger.allow_surfaces: [before_llm] in ~/.praisonai/config.yaml
 ```
 
 <Warning>
 **In a cloned repo**, `plugins.<name>.allow_conversation: true` and `allow_surfaces: [...]` are ignored from a project `.praisonai/config.yaml` with a warning — put them in your user config (`~/.praisonai/config.yaml`) or call `PluginManager.set_plugin_options({...})` in code. A project file may still set `allow_conversation: false`. See [Project-File Trust](/features/project-file-trust).
 </Warning>
-
-<Note>
-`allow_conversation` is **framework-reserved** — the manager interprets it and does **not** pass it through to the plugin's `on_config`. Every other key in the block still reaches `on_config` as before.
-</Note>
 
 ### What "first-party" means
 
@@ -523,12 +530,13 @@ A malicious pip package that sets `__module__ = "praisonaiagents.evil"` is **rej
 
 ### Interaction with the project-plugin trust gate
 
-The two gates are complementary. A project-local single-file plugin authorised to *load* via `PRAISONAI_ALLOW_PROJECT_PLUGINS=true` is still **not** first-party — it must also carry `allow_conversation: true` in its config block before it sees any conversation-content hook.
+The two gates are complementary. A project-local single-file plugin authorised to *load* via `PRAISONAI_ALLOW_PROJECT_PLUGINS=true` is still **not** first-party — it must also be granted a conversation-content hook before it sees one.
 
 | Plugin origin | `before_tool`, tools, channels | `before_llm` / `after_llm` / `message_*` |
 |---------------|:------------------------------:|:----------------------------------------:|
 | First-party (bundled) | ✅ Fires | ✅ Fires |
-| Third-party, no grant | ✅ Fires | ❌ Silently skipped |
+| Third-party, no grant | ✅ Fires | ❌ Skipped, with one warning per hook |
+| Third-party with `allow_surfaces: [after_llm]` | ✅ Fires | ✅ `after_llm` only |
 | Third-party with `allow_conversation: true` | ✅ Fires | ✅ Fires |
 
 ### Tools and channels are never gated
@@ -555,7 +563,7 @@ sequenceDiagram
 ```
 
 <Warning>
-**Upgrading?** Any third-party plugin whose value depended on `before_llm` / `after_llm` / `message_*` — guardrails, PII redactors, translators, message-lifecycle telemetry — silently stops rewriting until you grant it. Enumerate the affected plugins:
+**Upgrading?** Any third-party plugin whose value depended on `before_llm` / `after_llm` / `message_*` — guardrails, PII redactors, translators, message-lifecycle telemetry — stops rewriting until you grant it. List the plugins without a full grant:
 
 ```bash
 praisonai plugins list --json | jq '.[] | select(.requests_conversation == true and .conversation_granted == false)'
@@ -575,7 +583,7 @@ for p in get_plugin_registry():
     print(p["name"], p["source"], p["enabled"], p["hooks"])
 ```
 
-Each entry is a dict: `{name, version, description, source, enabled, hooks, requests_conversation, conversation_granted}` (single-file entries also include `path`). The `source` field records provenance:
+Each entry is a dict: `{name, version, description, source, enabled, hooks, requests_conversation, conversation_granted, granted_surfaces}` (single-file entries also include `path`). The `source` field records provenance:
 
 | `source` | Origin |
 |----------|--------|
@@ -587,12 +595,13 @@ Each entry is a dict: `{name, version, description, source, enabled, hooks, requ
 `enabled` reflects **both** the live manager state and the persisted config allow-list, so it renders correctly even before any agent starts.
 </Note>
 
-Two fields surface the [conversation-content capability gate](#security-conversation-content-capability-gate):
+Three fields surface the [conversation-content capability gate](#security-conversation-content-capability-gate):
 
 | Field | Type | Meaning |
 |-------|------|---------|
 | `requests_conversation` | `bool` or `null` | `true` if the plugin declares any of the eight conversation-content hooks. `null` for an entry-point plugin not yet loaded — its hooks are unknown without executing it, which the runtime avoids. |
-| `conversation_granted` | `bool` | `true` if the plugin is first-party or has `allow_conversation: true`. |
+| `conversation_granted` | `bool` | `true` if every conversation hook is granted: a first-party plugin, `allow_conversation: true`, or all eight hooks listed. |
+| `granted_surfaces` | `list` | The conversation hooks the plugin may use, e.g. `["after_llm"]`. |
 
 ---
 

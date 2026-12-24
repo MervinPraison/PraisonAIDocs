@@ -676,20 +676,19 @@ async def main():
 asyncio.run(main())
 ```
 
-<Note>
-**Real cost tracking ([PR #2171](https://github.com/MervinPraison/PraisonAI/pull/2171)):** Before #2171, both schedulers added a fixed `$0.0001` to `total_cost` per run, so the default `max_cost=1.00` only tripped after ~10,000 runs regardless of model. The scheduler now pulls `usage` (input/output tokens) and `model` off the agent response and prices it through `praisonai.cli.features.cost_tracker.ModelPricing`. Responses with no `usage` metadata contribute **$0** — the brake errs on the side of running rather than tripping on missing data. Negative token counts are clamped to `0` so they can never bypass the brake.
-</Note>
-
 ```mermaid
 graph TB
     Start[Execution Start] --> Check{total_cost >= max_cost?}
     Check -->|Yes| Stop[stop_event.set] --> Halt[Scheduler Halts]
     Check -->|No| Run[Run Agent]
-    Run --> Extract[Extract usage from result]
+    Run --> Delta{agent.total_cost present?}
+    Delta -->|Yes| ReadTotal[run_cost = growth of agent.total_cost]
+    Delta -->|No| Extract[Extract usage from result]
+    ReadTotal --> AddCost[total_cost += run_cost]
     Extract --> HasUsage{usage present?}
     HasUsage -->|Yes| Price[ModelPricing.calculate_cost in + out tokens]
     HasUsage -->|No| Zero[run_cost = $0.00]
-    Price --> AddCost[total_cost += run_cost]
+    Price --> AddCost
     Zero --> AddCost
     AddCost --> NextLoop[Wait for next interval]
 
@@ -700,11 +699,21 @@ graph TB
     classDef calc fill:#189AB4,stroke:#7C90A0,color:#fff
 
     class Start start
-    class Check,HasUsage check
+    class Check,Delta,HasUsage check
     class Stop,Halt stop
     class Run,NextLoop run
-    class Extract,Price,Zero,AddCost calc
+    class ReadTotal,Extract,Price,Zero,AddCost calc
 ```
+
+### What counts against the budget
+
+- **Every scheduled run**, with its retries, and also when it fails. The amount comes from the agent's `total_cost`, an estimate from token prices. A model without a known price is counted at a generic rate.
+- **Not** what the agent spent before you gave it to the scheduler.
+- An agent without `total_cost`, such as a recipe, counts only if its result reports token usage, priced from `DEFAULT_PRICING`.
+
+The budget is checked before each run: the run that crosses it finishes, and the next one does not start. Give each scheduler its own `Agent`, because schedulers that share one also count each other's runs.
+
+Before [PR #8090](https://github.com/MervinPraison/PraisonAI/pull/8090), an `Agent`'s runs counted as $0, so an older schedule may now stop at its budget.
 
 ### Manual one-shot runs
 
@@ -1048,7 +1057,7 @@ scheduler = AgentScheduler.from_blueprint("morning-brief", slots={"topic": "AI"}
 </Accordion>
 
 <Accordion title="Budget Control">
-The default `max_cost=1.00` caps unattended cost runaway. Since [PR #2171](https://github.com/MervinPraison/PraisonAI/pull/2171), `total_cost_usd` is the real per-token spend computed from each response's `usage` field — pick a value that matches your approved budget, not a multiple chosen to compensate for an undercount.
+The default `max_cost=1.00` caps unattended cost runaway. `total_cost_usd` is what the agent really spent, so pick a value that matches your approved budget. See [What counts against the budget](#what-counts-against-the-budget).
 
 ```python
 # Production with explicit budget
@@ -1069,7 +1078,7 @@ This is the same code path as any other budget trip, so `stats["is_running"]` fl
 
 When the budget triggers, the scheduler logs a warning and calls `stop_event.set()` internally — `stats["is_running"]` flips to `False`.
 
-If your model is missing from `DEFAULT_PRICING`, the run is priced at `$0` and `total_cost_usd` will under-report — register it via the [custom pricing](/cli/cost-tracking#custom-pricing) snippet so the brake stays meaningful.
+If a run is priced from its result's token usage and the model is missing from `DEFAULT_PRICING`, it counts as `$0` and `total_cost_usd` will under-report — register it via the [custom pricing](/cli/cost-tracking#custom-pricing) snippet so the brake stays meaningful.
 </Accordion>
 
 <Accordion title="Timeout Configuration">
