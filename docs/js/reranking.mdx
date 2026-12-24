@@ -30,7 +30,7 @@ graph LR
 
 
 ```typescript
-import { Agent, createCohereReranker, createPineconeStore } from 'praisonai';
+import { Agent, createCohereReranker, createPineconeStore, embed } from 'praisonai';
 
 const vectorStore = createPineconeStore({ apiKey: process.env.PINECONE_API_KEY! });
 const reranker = createCohereReranker({ apiKey: process.env.COHERE_API_KEY! });
@@ -40,10 +40,15 @@ const agent = new Agent({
   name: 'Research Assistant',
   instructions: 'Answer questions accurately using the knowledge base.',
   knowledge: {
-    vectorStore,
-    indexName: 'documents',
-    reranker,  // Rerank results before using as context
-    topK: 5
+    search: async (query: string) => {
+      const found = await vectorStore.query({
+        indexName: 'documents',
+        vector: (await embed(query)).embedding,
+        topK: 20
+      });
+      const documents = found.map(r => ({ id: r.id, content: r.content ?? '' }));
+      return reranker.rerank(query, documents, { topK: 5 });
+    }
   }
 });
 
@@ -68,7 +73,7 @@ Add a reranking tool or LLM scorer — see sections below.
 Give your Agent explicit control over reranking:
 
 ```typescript
-import { Agent, createTool, createCohereReranker, createPineconeStore } from 'praisonai';
+import { Agent, createTool, createCohereReranker, createPineconeStore, embed } from 'praisonai';
 
 const vectorStore = createPineconeStore({ apiKey: process.env.PINECONE_API_KEY! });
 const reranker = createCohereReranker({ apiKey: process.env.COHERE_API_KEY! });
@@ -85,16 +90,20 @@ const searchWithReranking = createTool({
     },
     required: ['query']
   },
-  execute: async ({ query, count = 5 }) => {
+  run: async ({ query, count = 5 }) => {
     // 1. Broad initial search
     const initialResults = await vectorStore.query({
       indexName: 'documents',
-      vector: await getEmbedding(query),
+      vector: (await embed(query)).embedding,
       topK: 20  // Get more than needed
     });
     
     // 2. Rerank for precision
-    const reranked = await reranker.rerank(query, initialResults, { topK: count });
+    const reranked = await reranker.rerank(
+      query,
+      initialResults.map(r => ({ id: r.id, content: r.content ?? '' })),
+      { topK: count }
+    );
     
     // 3. Return best results to Agent
     return reranked.map(r => `[Score: ${r.score.toFixed(2)}] ${r.content}`).join('\n\n');
@@ -113,7 +122,7 @@ const response = await agent.chat('Find the most relevant information about pric
 ## Multi-Agent RAG with Reranking
 
 ```typescript
-import { Agent, Agents, createCohereReranker, createPineconeStore } from 'praisonai';
+import { Agent, AgentTeam, createTool, createCohereReranker, createPineconeStore, embed } from 'praisonai';
 
 const vectorStore = createPineconeStore({ apiKey: process.env.PINECONE_API_KEY! });
 const reranker = createCohereReranker({ apiKey: process.env.COHERE_API_KEY! });
@@ -122,7 +131,13 @@ const reranker = createCohereReranker({ apiKey: process.env.COHERE_API_KEY! });
 const retriever = new Agent({
   name: 'Retriever',
   instructions: 'Search the knowledge base and retrieve relevant documents.',
-  knowledge: { vectorStore, indexName: 'docs' }
+  knowledge: {
+    search: async (query: string) => vectorStore.query({
+      indexName: 'docs',
+      vector: (await embed(query)).embedding,
+      topK: 5
+    })
+  }
 });
 
 // Agent 2: Reranks and filters
@@ -140,7 +155,7 @@ const ranker = new Agent({
       },
       required: ['query', 'documents']
     },
-    execute: async ({ query, documents }) => {
+    run: async ({ query, documents }) => {
       const reranked = await reranker.rerank(query, documents, { topK: 3 });
       return reranked;
     }
@@ -154,15 +169,16 @@ const answerer = new Agent({
 });
 
 const agents = new AgentTeam({
+  variables: { query: 'What are the system requirements?' },
   agents: [retriever, ranker, answerer],
   tasks: [
-    { agent: retriever, description: 'Retrieve documents for: {query}' },
+    { agent: retriever, description: 'Retrieve documents for: {{query}}' },
     { agent: ranker, description: 'Rerank the retrieved documents' },
     { agent: answerer, description: 'Answer the question using the top documents' }
   ]
 });
 
-await agents.start({ query: 'What are the system requirements?' });
+await agents.start();
 ```
 
 ## LLM-Based Reranking Agent
@@ -170,7 +186,9 @@ await agents.start({ query: 'What are the system requirements?' });
 Use an Agent itself to judge document relevance:
 
 ```typescript
-import { Agent, createLLMReranker } from 'praisonai';
+import { Agent, createLLMReranker, createPineconeStore, embed } from 'praisonai';
+
+const vectorStore = createPineconeStore({ apiKey: process.env.PINECONE_API_KEY! });
 
 // Scoring Agent
 const scorerAgent = new Agent({
@@ -189,8 +207,15 @@ const mainAgent = new Agent({
   name: 'Research Assistant',
   instructions: 'Answer questions using the knowledge base.',
   knowledge: {
-    vectorStore,
-    reranker: agentReranker
+    search: async (query: string) => {
+      const found = await vectorStore.query({
+        indexName: 'documents',
+        vector: (await embed(query)).embedding,
+        topK: 20
+      });
+      const documents = found.map(r => ({ id: r.id, content: r.content ?? '' }));
+      return agentReranker.rerank(query, documents, { topK: 5 });
+    }
   }
 });
 ```
@@ -217,10 +242,10 @@ const reranker = createCohereReranker({
 ### Cross-Encoder (No External API)
 
 ```typescript
-import { createCrossEncoderReranker } from 'praisonai';
+import { createCrossEncoderReranker, embedMany } from 'praisonai';
 
 const reranker = createCrossEncoderReranker({
-  embedFn: async (texts) => await getEmbeddings(texts)
+  embedFn: async (texts) => (await embedMany(texts)).embeddings
 });
 ```
 
