@@ -262,6 +262,89 @@ gateway:
 
 ---
 
+## Revoked Access Cancels In-Flight Runs
+
+Before a reload drains any channel, the gateway checks every running turn: would the new config still admit this sender in this chat? If not, the turn is stopped before the drain starts, so it cannot keep calling tools or reply.
+
+```mermaid
+graph LR
+    Edit[📝 gateway.yaml edit] --> Diff{🔍 Channel config changed?}
+    Diff -->|no| Skip[⏭️ Skip channel]
+    Diff -->|yes| Check{🛡️ New config admits sender + chat?}
+    Check -->|yes| Drain[⏳ Drain finishes the turn]
+    Check -->|no| Stop[🛑 Stop run: access_revoked]
+    Stop --> Restart[🔄 Channel restart]
+    Drain --> Restart
+
+    classDef sig fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Edit sig
+    class Diff,Check gate
+    class Stop stop
+    class Skip,Drain proc
+    class Restart good
+```
+
+A run is stopped when any of these holds:
+
+| Trigger | Runs stopped |
+|---|---|
+| The sender was admitted by the old config and is not admitted by the new one | That sender's runs in that chat |
+| The sender is newly on `blocklist` | All of that sender's runs, whatever else the config says |
+| The channel is removed from `gateway.yaml`, or its block now has `enabled: false` | Every run on the channel |
+
+```yaml
+# gateway.yaml — before
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["111111111", "222222222"]
+```
+
+```yaml
+# gateway.yaml — after: user 222222222 removed
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["111111111"]
+```
+
+User `222222222`'s in-flight turn is stopped before the Telegram channel restarts. User `111111111`'s turn still finishes inside `reload_drain_timeout`. The log shows:
+
+```text
+Stopped 1 in-flight run(s) on channel 'telegram': access revoked
+```
+
+How the check works:
+
+- It runs on both reload paths — the full channel restart and the per-channel restart — before any drain.
+- Channels whose config block did not change are skipped.
+- Each run is judged by its own raw platform sender id and chat id, not by profile or linked identity. A user with several linked identities, profiles or shared sessions has every matching run stopped.
+- The stop uses the same interrupt controller as `/stop`, with reason `access_revoked`. The sender gets the channel's fixed failure reply, and the abandoned answer is not saved — see [Bot Run Control](/features/bot-run-control#stopping-runs-from-a-supervisor).
+- Admission uses the same checks as each platform's message handler, so `allowed_users`, `allowlist`, `blocklist`, `allowed_channels`, `unknown_user_policy`, `owner_user_id` and pairings mean exactly what they mean on an inbound message — see [Bot Channel Access](/features/bot-channel-access#what-happens-on-reload).
+
+| Platform | Admitted on reload |
+|---|---|
+| Telegram, Discord, Slack | Listed users, paired users, or everyone with `unknown_user_policy: allow`; only in `allowed_channels` chats. The owner is not exempt. |
+| Email, AgentMail | Same as above, plus the owner |
+| WhatsApp Cloud, Signal | Everyone until a user list, a written `deny` or `allowed_channels` restricts it; in Signal groups only `allowed_channels` counts |
+| WhatsApp Web | The account's own chat, plus what its access settings, `allowed_numbers`, `allowed_groups` or `respond_to_all` open. Runs the account itself started in other chats only with `respond_to_all` |
+| Webhook, Linear, Local, plugins | Everyone not on `blocklist` |
+
+<Warning>
+Work that was accepted but had not started when the reload began is not stopped early. Stopped runs are not resumed if the reload is rolled back.
+</Warning>
+
+<Note>
+Webhook, Linear, Local and plugin channels have no admission check of their own — on reload only `blocklist` can newly revoke a user there. Signal group-membership changes on the Signal server are not inspected.
+</Note>
+
+---
+
 ## Windows / No-Watchdog Fallback
 
 | Environment | File watching | SIGHUP |
