@@ -584,7 +584,7 @@ agent = Agent(
     knowledge=["docs/handbook.pdf"],
 )
 
-for chunk in agent.start_stream("Summarise the onboarding policy"):
+for chunk in agent.iter_stream("Summarise the onboarding policy"):
     print(chunk, end="", flush=True)
 ```
 
@@ -607,16 +607,58 @@ LM Studio, vLLM, and llama.cpp stream tool calls correctly — the `LocalOpenAIA
 </Note>
 
 <Note>
-**Follow-up loops through chained tool calls.** The follow-up completion after tools is issued by the custom-LLM streaming path (`praisonaiagents/llm/llm.py::get_response_stream`). It is non-streamed, keeps `tools` available, and now **loops** — if the model responds with another `tool_calls`, those tools are executed with the same executor path as the first turn and the follow-up repeats until the model returns plain content. Loop bound: `kwargs["max_iterations"]` (fallback `self.max_iter`, default 20). Fixed in PraisonAI [PR #5400](https://github.com/MervinPraison/PraisonAI/pull/5400) (closes [#5399](https://github.com/MervinPraison/PraisonAI/issues/5399)).
+**Follow-up loops through chained tool calls.** The follow-up completion after tools is issued by the custom-LLM streaming path (`praisonaiagents/llm/llm.py::get_response_stream`). It is non-streamed, keeps `tools` available, and now **loops** — if the model responds with another `tool_calls`, those tools are executed with the same executor path as the first turn and the follow-up repeats until the model returns plain content. Loop bound: `max_steps`, else `max_iter` (default 20). Fixed in PraisonAI [PR #5400](https://github.com/MervinPraison/PraisonAI/pull/5400) (closes [#5399](https://github.com/MervinPraison/PraisonAI/issues/5399)).
 </Note>
 
 <Note>
 **Fixed in PraisonAI PR [#4757](https://github.com/MervinPraison/PraisonAI/pull/4757).** Before #4757, `get_response_stream` called an undefined `_create_tool_message`. The first tool result raised `AttributeError`, was silently swallowed by a broad `except Exception`, and the run fell through to a non-streaming branch that discarded `tool_calls` — so **every tool turn under `stream=True` produced an empty answer**. Providers whose `_supports_streaming_tools()` returns `False` — **Anthropic, Gemini and Ollama** — took that broken branch on every tools turn. Since #4757, `_create_tool_message` is a real method and the non-streaming fallback runs a bounded tool loop that actually executes tools and asks the model again with the results.
 </Note>
 
-<Warning>
-This fix is scoped to the custom-LLM path (`llm.py::get_response_stream`). The native sync-OpenAI streaming path (`agent/chat_mixin.py::_start_stream_impl`) is a **separate** path that PR #4757 does not touch: it does **not** yet issue a follow-up completion after a tool runs — the streamed generator ends once tool results are appended to chat history. If you rely on `start(stream=True)` with tools on the sync OpenAI adapter and see no synthesized answer, use the non-streaming path (`chat()` / `start()` without `stream=True`) for that turn.
-</Warning>
+### Limits on a streamed turn
+
+A streamed turn honours `max_steps` and `max_tool_calls_per_turn` as `chat()` does, on plain OpenAI models and on `provider/model` agents ([PR #8091](https://github.com/MervinPraison/PraisonAI/pull/8091)).
+
+```mermaid
+graph LR
+    Chunks[🤖 Streamed turn] --> Tools[🔧 Tool rounds]
+    Tools --> Limit{Limit reached?}
+    Limit -->|No| Chunks
+    Limit -->|Yes| Ask[Model is asked to answer<br/>without more tools]
+    Ask --> Answer[✅ Answer from the results so far]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Chunks agent
+    class Tools,Ask process
+    class Limit decision
+    class Answer output
+```
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+def get_price(product: str) -> str:
+    """Get the price of a product."""
+    return f"{product}: $25"
+
+agent = Agent(
+    name="Shopper",
+    instructions="Compare prices.",
+    tools=[get_price],
+    execution=ExecutionConfig(max_steps=5, max_tool_calls_per_turn=8),
+)
+
+for chunk in agent.iter_stream("Which of our products is cheapest?"):
+    print(chunk, end="", flush=True)
+```
+
+- A reply that asks for more tools than the turn has left runs the ones that fit.
+- A turn that ends at either limit sets `agent.last_stop_reason` to `"max_steps"`. One exception: when a `provider/model` agent skips the extra calls of one reply and the model then answers, the reason is `"completed"`.
+- With `message_steering=True`, guidance sent with [`agent.steer()`](/features/message-steering) while a tool runs reaches the next request of the stream.
+- The `llm_start` and `tool_call` [display callbacks](/features/display-callbacks#streaming-coverage) fire for every round, not only the first.
 
 ### Chained follow-up tool calls
 
@@ -657,13 +699,13 @@ sequenceDiagram
     Agent-->>User: yield answer
 ```
 
-- **Bounds.** The total tools-executed count is capped by `max_tool_calls_per_turn` (seeded with the first streamed batch, so the cap spans every follow-up batch); the follow-up iteration count is capped by `max_iterations` (fallback `self.max_iter`, default 20).
+- **Bounds.** The total tools-executed count is capped by `max_tool_calls_per_turn` (seeded with the first streamed batch, so the cap spans every follow-up batch); the number of rounds is capped by `max_steps`, else `max_iter` (default 20). The first streamed request counts as a round.
 - **Ollama.** In the single-shot (non-parallel) mode, follow-up batches resolve chained-arg placeholders and run one call at a time, mirroring the first streamed batch so an argument that references an earlier call's result in the same batch is resolved before dispatch.
 - **Cancellation.** A Stop between follow-up iterations short-circuits with the existing stream-cancel sentinel.
 
-<Warning>
-This loop lives on the custom-LLM path (`llm.py::get_response_stream`). The native sync-OpenAI streaming path (`agent/chat_mixin.py::_start_stream_impl`) is a **separate** path this fix does not touch.
-</Warning>
+<Note>
+This loop is the one for `provider/model` agents. Plain OpenAI models use their own loop with the same [limits](#limits-on-a-streamed-turn).
+</Note>
 
 ### Parallel tool calls under streaming
 
@@ -722,7 +764,7 @@ sequenceDiagram
     U->>S: start(stream=True) with tools
     Note over S: provider does not stream with tools<br/>(Anthropic / Gemini / Ollama)
 
-    loop bounded by max_iter and max_tool_calls_per_turn
+    loop bounded by max_steps and max_tool_calls_per_turn
         S->>M: request (tools=..., stream=False)
         M-->>S: tool_calls (+ optional prose)
         S-->>U: yield prose (if any)
@@ -751,7 +793,7 @@ Four ways the loop can stop early:
 |---|---|
 | `repeated tool call` | The provider re-emitted the identical tool call (same name and arguments) with no prose. Those results are already in `messages`, so calling the tool again cannot add information. |
 | `empty final answer` | Tools ran, the provider ended the turn with no `tool_calls` and no `content`. |
-| `iteration limit` | The `max_iter` bound was reached. |
+| `iteration limit` | The `max_steps` bound (else `max_iter`) was reached. |
 | `tool call limit` | `max_tool_calls_per_turn` was reached. |
 
 After any of these, the loop asks the model once more with `tools=` removed and the wrap-up prompt `"The tools have already been called and their results are above. Do not call any tools. Answer the original question now using those results."` — the same bounded finalisation `get_response` and `get_response_async` already use.
@@ -776,8 +818,8 @@ Prose emitted alongside tool calls is still yielded to the caller. `_create_tool
 
 | Parameter | Default | Bounds |
 |---|---|---|
-| `max_iterations` | falls back to `execution=ExecutionConfig(max_iter=...)` | How many model round trips the fallback makes |
-| `max_tool_calls_per_turn` | `10` | Tool calls per model turn; when reached, the batch is truncated and a warning is logged |
+| `max_steps` | falls back to `max_iter` (`20`) | How many tool rounds the fallback makes before it asks for the answer |
+| `max_tool_calls_per_turn` | `10` | Tool calls in the whole turn; when reached, the batch is truncated to the calls that fit and a warning is logged |
 
 #### Tool activity telemetry
 
@@ -1237,6 +1279,32 @@ for chunk in agent.iter_stream("Announce our new espresso machine"):
 
 ---
 
+## Model hooks on streams
+
+[Model middleware](/features/middleware#hooks-on-each-way-of-calling) runs on streamed turns too ([PR #8029](https://github.com/MervinPraison/PraisonAI/pull/8029)): `before_model` may edit each request, `after_model` sees the full reply but cannot change text you already received, and `wrap_model_call` is skipped with a warning. Use `chat()` when a hook must rewrite the answer.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.hooks import after_model, before_model
+
+@before_model
+def add_rule(request):
+    request.messages.append({"role": "system", "content": "Reply in British English."})
+    return request
+
+@after_model
+def measure(response):
+    print(f"\n[{len(response.content)} characters]")
+    return response
+
+agent = Agent(name="Writer", instructions="Write product copy", hooks=[add_rule, measure])
+
+for chunk in agent.iter_stream("Announce our new espresso machine"):
+    print(chunk, end="", flush=True)
+```
+
+---
+
 ## Streaming also runs the full after-turn pipeline
 
 A completed streamed turn runs the same after-turn pipeline as `chat()` — memory persistence, `AFTER_AGENT` hooks, auto-memory, auto-learning, and skill review all fire once the stream ends ([PR #7480](https://github.com/MervinPraison/PraisonAI/pull/7480)). Before this fix, streamed turns were never written to memory.
@@ -1273,9 +1341,10 @@ print(b.start("what's my codename?"))
 | Event / step | Fires on a completed stream? |
 |---|---|
 | `BEFORE_AGENT` | Yes |
-| `BEFORE_LLM` | **No — not yet** |
-| `AFTER_LLM` | **No — not yet** |
-| `BEFORE_TOOL_DEFINITIONS` | **No — not yet** |
+| `BEFORE_TOOL_DEFINITIONS` | Yes, once per turn, when the agent has tools |
+| `BEFORE_LLM` | Yes: for every request on plain OpenAI models, once per turn on `provider/model` agents |
+| `AFTER_LLM` | Yes, as often as `BEFORE_LLM` |
+| `BEFORE_TOOL` / `AFTER_TOOL` | Yes, for every tool call |
 | `AFTER_AGENT` | Yes |
 | Memory turn persistence | Yes |
 | `auto_memory` extraction | Yes |
@@ -1525,7 +1594,7 @@ praisonai chat --stream --verbose "Explain quantum computing"
   </Accordion>
 
   <Accordion title="Anthropic, Gemini and Ollama don't natively stream with tools">
-    These providers do not natively stream with tools. `start(stream=True)` still works, but under the hood the tool loop runs non-streamed and each model turn's answer is yielded as one block. Since PR [#4757](https://github.com/MervinPraison/PraisonAI/pull/4757), tool calls on this path actually execute — earlier versions silently produced an empty stream. `max_iterations` (falls back to `execution=ExecutionConfig(max_iter=...)`) bounds how many round trips the fallback makes, and `max_tool_calls_per_turn` bounds tool calls per model turn. Since PR [#5081](https://github.com/MervinPraison/PraisonAI/pull/5081), this fallback loop also honours `cancel_token` between iterations and between per-tool dispatch — a Stop during the fallback breaks the loop instead of running every batched tool to completion. See [The non-streaming fallback loop](#the-non-streaming-fallback-loop).
+    These providers do not natively stream with tools. `start(stream=True)` still works, but under the hood the tool loop runs non-streamed and each model turn's answer is yielded as one block. Since PR [#4757](https://github.com/MervinPraison/PraisonAI/pull/4757), tool calls on this path actually execute — earlier versions silently produced an empty stream. `max_steps` (else `max_iter`) bounds how many tool rounds the fallback makes, and `max_tool_calls_per_turn` bounds the tool calls of the whole turn. Since PR [#5081](https://github.com/MervinPraison/PraisonAI/pull/5081), this fallback loop also honours `cancel_token` between iterations and between per-tool dispatch — a Stop during the fallback breaks the loop instead of running every batched tool to completion. See [The non-streaming fallback loop](#the-non-streaming-fallback-loop).
   </Accordion>
 </AccordionGroup>
 
