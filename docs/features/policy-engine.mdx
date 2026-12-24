@@ -202,11 +202,12 @@ graph LR
     class Block deny
 ```
 
-Attach a network policy, then consult the engine before any outbound call:
+Attach a network policy, and the agent's web tools refuse every host it does not allow:
 
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.policy import PolicyEngine, create_network_policy
+from praisonaiagents.tools import web_crawl
 
 engine = PolicyEngine()
 engine.add_policy(create_network_policy(
@@ -217,41 +218,43 @@ engine.add_policy(create_network_policy(
 agent = Agent(
     name="Fetcher",
     instructions="Fetch pages only from approved hosts.",
+    tools=[web_crawl],
 )
 agent.policy = engine
+agent.start("Summarise api.mycorp.com/status")
 
-# Before any outbound request, the caller consults:
+# Ask the engine yourself:
 assert engine.check_network("api.mycorp.com").allowed is True
 assert engine.check_network("docs.mycorp.com").allowed is False        # not on the allow-list
 assert engine.check_network("169.254.169.254").allowed is False        # deny wins
 assert engine.check_network("API.mycorp.com.").allowed is True         # case/dot normalized
 ```
 
-<Note>
-**Enforced automatically under `agent.policy`.** When `agent.policy` is a `PolicyEngine` carrying any `net:` rule, the runtime applies it to every tool call that agent makes — the sync path, the async path, tools called from isolated code mode, and the Crawl4AI worker thread. `search_web` also checks each provider's API host before sending the query. MCP connections, shell commands and model calls are not covered. See [Agent Network Egress](/features/agent-network-egress) for the full coverage list and known limits.
-</Note>
+### What the agent checks
 
-### Attached to an agent
+Once `agent.policy` has a network rule, each tool call of that agent runs under it, sync or async. When a tool refuses a host, the model gets an error instead of a result.
+
+| | |
+|---|---|
+| **Checked** | Tools that check URLs with PraisonAI's shared URL guard, such as `web_crawl`, and tools called from isolated code |
+| **Checked** | `search_web`: a search provider whose API host is refused is skipped, so allow the host of the provider you use, for example `api.tavily.com` or `html.duckduckgo.com` |
+| **Not covered** | MCP connections, shell commands, model calls, and requests that a provider's own library makes, as in the Tavily and Exa tools |
+
+`ALLOW_LOCAL_CRAWL=true` does not lift the policy. When an agent runs inside another agent's tool, both policies must allow the host. For what is not covered, use a firewall or proxy.
+
+<Accordion title="A custom tool that starts its own thread">
+A new thread does not inherit the policy. Wrap the function it runs in `keep_egress_policy`:
 
 ```python
-from praisonaiagents import Agent
-from praisonaiagents.policy import PolicyEngine, create_network_policy
-from praisonaiagents.tools import web_crawl
+from concurrent.futures import ThreadPoolExecutor
+from praisonaiagents.tools.url_safety import keep_egress_policy, safe_fetch
 
-engine = PolicyEngine()
-engine.add_policy(create_network_policy(allow_hosts=["api.mycorp.com"]))
-
-agent = Agent(
-    name="Fetcher",
-    instructions="Fetch only from the approved host.",
-    tools=[web_crawl],
-)
-agent.policy = engine
-
-agent.start("Fetch the latest entry from api.mycorp.com and from evil.example.net")
-# The request to evil.example.net is refused with EgressBlockedError before
-# the socket is opened; api.mycorp.com succeeds.
+def fetch_in_background(url: str) -> str:
+    """Fetch a page on a worker thread."""
+    with ThreadPoolExecutor() as pool:
+        return pool.submit(keep_egress_policy(safe_fetch), url).result().text
 ```
+</Accordion>
 
 ### Which policy shape fits
 
@@ -325,9 +328,9 @@ assert engine.check_network("api.example.com").allowed is False
 
 ---
 
-## Configuration-driven rules
+## Rules in the configuration
 
-Pass rules straight into `PolicyConfig` — no `add_policy` call needed.
+Pass rules to `PolicyConfig` instead of building a policy for them.
 
 ```python
 from praisonaiagents import Agent
@@ -336,7 +339,7 @@ from praisonaiagents.policy import PolicyEngine, PolicyConfig
 agent = Agent(name="Assistant", instructions="Help with files")
 agent.policy = PolicyEngine(PolicyConfig(
     rules=[
-        {"action": "allow", "match": "tool:*"},
+        {"action": "allow", "resource": "tool:*"},
         {"action": "deny", "resource": "tool:run_shell", "priority": 5},
     ],
 ))
@@ -344,117 +347,33 @@ agent.policy = PolicyEngine(PolicyConfig(
 agent.start("List the files in this folder")
 ```
 
-```mermaid
-graph LR
-    subgraph "Policy sources"
-        Inline[📝 PolicyConfig rules] --> Engine
-        Learned[💾 Learned rules file<br/>learn=True] --> Engine
-        Added[➕ add_policy] --> Engine
-    end
-    Engine[🛡️ PolicyEngine] --> Check{Match?}
-    Check -->|allow| Tool[🔧 Tool runs]
-    Check -->|deny| Block[🚫 Blocked]
+A rule is a dict with `action` and `resource` (or `match`), or a `PolicyRule`. A rule without a resource, or with an unknown action, raises `ValueError` when the engine is created.
 
-    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef eng fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef bad fill:#F59E0B,stroke:#7C90A0,color:#fff
+### Saved rules
 
-    class Inline,Learned,Added cfg
-    class Engine,Check eng
-    class Tool ok
-    class Block bad
-```
-
-### Inline rules
-
-Each rule is a dict (`action` plus `resource` or `match`, optional `priority` and `reason`) or a `PolicyRule` object. Use a `PolicyRule` when you need a `condition=` callable.
-
-```python
-from praisonaiagents.policy import PolicyEngine, PolicyConfig, PolicyRule
-
-engine = PolicyEngine(PolicyConfig(rules=[
-    PolicyRule(
-        action="deny",
-        resource="tool:run_shell",
-        condition=lambda ctx: ctx["tool_input"].get("sudo", False),
-    ),
-]))
-
-engine.check_tool("run_shell", {"sudo": True}).allowed   # False
-engine.check_tool("run_shell", {"sudo": False}).allowed  # True
-```
-
-### Learned rules
-
-With `learn=True`, the engine also enforces rules saved in `rules_file` (default `~/.praisonai/rules/default.rules`).
+`save_learned_rule()` writes a rule to `rules_file`. An engine created with `learn=True` enforces the rules in that file.
 
 ```python
 from praisonaiagents.policy import PolicyEngine, PolicyConfig
 
-engine = PolicyEngine(PolicyConfig(
-    rules=[{"action": "deny", "resource": "tool:run_shell"}],
-    rules_file="/path/to/policy.rules",
-    learn=True,
-))
+config = PolicyConfig(learn=True, rules_file="./policy.rules")
+config.save_learned_rule("tool:delete_file", "deny")
 
-engine.check_tool("run_shell").allowed    # False — inline deny
-engine.check_tool("delete_file").allowed  # False — denied in the saved rules file
-engine.check_tool("read_file").allowed    # True  — no matching rule
+engine = PolicyEngine(config)
+engine.check_tool("delete_file").allowed  # False
 ```
 
-The rules file is JSON:
+Saving a rule for the same resource again replaces the earlier answer.
 
-```json
-{"rules": [{"resource": "tool:delete_file", "action": "deny"}]}
-```
+### Which rule wins
 
-<Note>
-Learned rules rank below every other policy. A saved "always allow" never overrides a deny you configured or added later.
-</Note>
+Policies are checked from the highest priority to the lowest, and the first match decides.
 
-### Which config to pick
-
-```mermaid
-graph TB
-    Q{Where do rules live?} --> Static[In code only]
-    Q --> Persist[Persist user approvals]
-    Q --> Both[Both]
-
-    Static --> C1["PolicyConfig(rules=[...])"]
-    Persist --> C2["PolicyConfig(learn=True, rules_file='...')"]
-    Both --> C3["PolicyConfig(rules=[...], learn=True, rules_file='...')"]
-
-    classDef q fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef opt fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef res fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Q q
-    class Static,Persist,Both opt
-    class C1,C2,C3 res
-```
-
-### Precedence
-
-Policies are checked from highest priority to lowest; the first matching rule decides.
-
-| Rank | Source | Priority |
-|------|--------|----------|
-| 1 | Policy added with `priority=N` (`N > 0`) | `N` |
-| 2 | `PolicyConfig(rules=...)` inline rules (policy `config_rules`) | `0` |
-| 3 | `engine.add_policy(...)` with no priority | `0` |
-| 4 | `learn=True` rules file (policy `learned_rules`) | lowest |
-
-Inline rules are checked before an added policy with the same priority. Give an added policy a higher `priority` if it must win over an inline allow.
-
-### Validation errors
-
-| Mistake | Result |
-|---------|--------|
-| Rule dict with no non-empty `resource` or `match` (e.g. misspelled `"resouce"`) | `ValueError` when the engine is created |
-| Unknown action string (e.g. `"dney"`) | `ValueError` when the rule is built |
-
-Both checks also apply to rules read from the saved rules file.
+| Order | Source |
+|-------|--------|
+| 1 | Policies added with a `priority` above `0` |
+| 2 | `PolicyConfig(rules=...)`, then policies added with no priority |
+| 3 | Saved rules, so a saved "allow" never overrides a deny you configured |
 
 ---
 
@@ -495,15 +414,15 @@ Pattern examples: `tool:read_file`, `tool:delete_*`, `tool:*`.
 | `default_action` | `str` | `"allow"` | Action when no rule matches |
 | `log_decisions` | `bool` | `True` | Log each policy decision |
 | `strict_mode` | `bool` | `False` | Deny operations not explicitly allowed |
-| `learn` | `bool` | `False` | Enforce saved rules from `rules_file` as the lowest-priority policy |
-| `rules` | `list[dict \| PolicyRule] \| None` | `None` | Inline rules enforced at priority `0`; dicts need a non-empty `resource` or `match` |
-| `rules_file` | `str \| None` | `~/.praisonai/rules/default.rules` | Path to the learned-rules JSON file |
+| `rules` | `list` | `None` | Rules to enforce: dicts or `PolicyRule` objects |
+| `learn` | `bool` | `False` | Also enforce the saved rules in `rules_file` |
+| `rules_file` | `str` | `~/.praisonai/rules/default.rules` | JSON file with the saved rules |
 
 ### PolicyRule
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `action` | `PolicyAction \| str` | — | `ALLOW`, `DENY`, `ASK`, `LOG`, `RATE_LIMIT` (or `"allow"`, `"deny"`, …); unknown values raise `ValueError` |
+| `action` | `PolicyAction` or `str` | — | `"allow"`, `"deny"`, `"ask"`, `"log"` or `"rate_limit"` |
 | `resource` | `str` | `None` | Glob pattern by resource type: `tool:<name>`, `file:<op>`, or `net:<host>` (e.g. `net:*.mycorp.com`) |
 | `priority` | `int` | `0` | Higher priority rules evaluate first |
 
@@ -607,8 +526,5 @@ Prefer `tool:delete_*` over `tool:*` deny rules so read tools keep working.
 </Card>
 <Card title="Approval" icon="hand" href="/features/approval">
   Require human confirmation for sensitive actions
-</Card>
-<Card title="Agent Network Egress" icon="globe" href="/features/agent-network-egress">
-  Fence an agent's web tools to approved hosts
 </Card>
 </CardGroup>

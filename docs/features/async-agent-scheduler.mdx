@@ -439,7 +439,7 @@ Statistics can be read in both sync and async contexts with different guarantees
 | `successful_executions` | `int` | Number of successful executions |
 | `failed_executions` | `int` | Number of failed executions |
 | `success_rate` | `float` | Success percentage (0-100) |
-| `total_cost_usd` | `float` | Running total cost in USD (4 dp). For an `Agent`, this is what the agent actually spent during this scheduler's runs (`agent.total_cost`), not a re-estimate from tokens ([PR #8090](https://github.com/MervinPraison/PraisonAI/pull/8090)). Recipe runs count as $0. |
+| `total_cost_usd` | `float` | Running total cost in USD (4 dp) |
 | `remaining_budget` | `float \| None` | `max_cost - total_cost_usd`, or `None` if `max_cost` is disabled |
 | `runtime_seconds` | `float` | **NEW (PR #1857)** — Seconds since `start()` was called. `0` when scheduler hasn't started. Also appears on `AsyncAgentScheduler.get_stats_sync()` as of [PR #5322](https://github.com/MervinPraison/PraisonAI/pull/5322). |
 | `cost_per_execution` | `float` | **NEW (PR #1857)** — `total_cost_usd / total_executions`, rounded to 4 dp. `0` when no executions yet. Also appears on `AsyncAgentScheduler.get_stats_sync()` as of [PR #5322](https://github.com/MervinPraison/PraisonAI/pull/5322). |
@@ -676,21 +676,13 @@ async def main():
 asyncio.run(main())
 ```
 
-<Note>
-**Real cost tracking ([PR #2171](https://github.com/MervinPraison/PraisonAI/pull/2171)):** Before #2171, both schedulers added a fixed `$0.0001` to `total_cost` per run, so the default `max_cost=1.00` only tripped after ~10,000 runs regardless of model. For results that carry `usage` metadata, the scheduler prices the input/output tokens through `praisonai.cli.features.cost_tracker.ModelPricing`. Responses with no `usage` metadata contribute **$0** — the brake errs on the side of running rather than tripping on missing data. Negative token counts are clamped to `0` so they can never bypass the brake.
-</Note>
-
-<Note>
-**Agent spend is the source of truth ([PR #8090](https://github.com/MervinPraison/PraisonAI/pull/8090)):** A plain `Agent` answers with text, not an object with `usage`, so before #8090 every `Agent` run was billed **$0** and the default `max_cost=1.00` never tripped. Both schedulers now read the agent's own `agent.total_cost` (which already includes retries) and bill the change since the last run. Blueprint jobs add up each run's spend the same way. If the agent has no `total_cost`, the scheduler falls back to the `usage` path above. **Existing schedules that never stopped on budget will now stop at `max_cost`.**
-</Note>
-
 ```mermaid
 graph TB
     Start[Execution Start] --> Check{total_cost >= max_cost?}
     Check -->|Yes| Stop[stop_event.set] --> Halt[Scheduler Halts]
     Check -->|No| Run[Run Agent]
     Run --> Delta{agent.total_cost present?}
-    Delta -->|Yes| ReadTotal[run_cost = agent.total_cost - baseline]
+    Delta -->|Yes| ReadTotal[run_cost = growth of agent.total_cost]
     Delta -->|No| Extract[Extract usage from result]
     ReadTotal --> AddCost[total_cost += run_cost]
     Extract --> HasUsage{usage present?}
@@ -713,22 +705,19 @@ graph TB
     class ReadTotal,Extract,Price,Zero,AddCost calc
 ```
 
-### What counts against `max_cost`
+### What counts against the budget
 
-- **Every scheduled run, including failed ones** — if the model call succeeded but the agent raised afterwards, that spend is still billed.
-- **Retries inside a run** — `agent.total_cost` already includes them.
-- **Not** what the agent spent before you handed it to the scheduler — the scheduler records `agent.total_cost` when it is created and only counts what comes after.
-- **Not recipe schedules** — the recipe runner does not report per-run cost yet, so recipe runs count as **$0** and can never trip the brake.
+- **Every scheduled run**, with its retries, and also when it fails. The amount comes from the agent's `total_cost`, an estimate from token prices. A model without a known price is counted at a generic rate.
+- **Not** what the agent spent before you gave it to the scheduler.
+- An agent without `total_cost`, such as a recipe, counts only if its result reports token usage, priced from `DEFAULT_PRICING`.
 
-The budget is still checked **before** each run: the run that crosses the cap finishes, and the next one is skipped.
+The budget is checked before each run: the run that crosses it finishes, and the next one does not start. Give each scheduler its own `Agent`, because schedulers that share one also count each other's runs.
 
-<Warning>
-Reusing one `Agent` instance across several schedulers is allowed, but each scheduler reads the same `agent.total_cost`, so their totals overlap. Give each scheduler its own agent if you need clean per-schedule budgets.
-</Warning>
+Before [PR #8090](https://github.com/MervinPraison/PraisonAI/pull/8090), an `Agent`'s runs counted as $0, so an older schedule may now stop at its budget.
 
 ### Manual one-shot runs
 
-`execute_once()` runs the agent once outside the schedule loop and honours `max_cost` like the scheduled loop does. Its spend is billed the same way — from `agent.total_cost` ([PR #8090](https://github.com/MervinPraison/PraisonAI/pull/8090)).
+`execute_once()` runs the agent once outside the schedule loop and honours `max_cost` like the scheduled loop does.
 
 ```python
 scheduler = AsyncAgentScheduler(agent, task, max_cost=1.00)
@@ -1068,7 +1057,7 @@ scheduler = AgentScheduler.from_blueprint("morning-brief", slots={"topic": "AI"}
 </Accordion>
 
 <Accordion title="Budget Control">
-The default `max_cost=1.00` caps unattended cost runaway. Since [PR #2171](https://github.com/MervinPraison/PraisonAI/pull/2171) the scheduler bills real spend instead of a fixed per-run constant, and since [PR #8090](https://github.com/MervinPraison/PraisonAI/pull/8090) an `Agent`'s spend is read from `agent.total_cost` — so the default `$1.00` brake now really stops the loop. Pick a value that matches your approved budget, not a multiple chosen to compensate for an undercount.
+The default `max_cost=1.00` caps unattended cost runaway. `total_cost_usd` is what the agent really spent, so pick a value that matches your approved budget. See [What counts against the budget](#what-counts-against-the-budget).
 
 ```python
 # Production with explicit budget
@@ -1089,7 +1078,7 @@ This is the same code path as any other budget trip, so `stats["is_running"]` fl
 
 When the budget triggers, the scheduler logs a warning and calls `stop_event.set()` internally — `stats["is_running"]` flips to `False`.
 
-If your model is missing from `DEFAULT_PRICING`, the run is priced at `$0` and `total_cost_usd` will under-report — register it via the [custom pricing](/cli/cost-tracking#custom-pricing) snippet so the brake stays meaningful.
+If a run is priced from its result's token usage and the model is missing from `DEFAULT_PRICING`, it counts as `$0` and `total_cost_usd` will under-report — register it via the [custom pricing](/cli/cost-tracking#custom-pricing) snippet so the brake stays meaningful.
 </Accordion>
 
 <Accordion title="Timeout Configuration">
