@@ -1,491 +1,188 @@
 ---
 title: "Bot Run Control"
 sidebarTitle: "Run Control"
-description: "Responsive UX for bots during long-running agent tasks — busy acknowledgments, /stop, and pending message handling"
+description: "Stop a running reply, and choose what happens to messages that arrive while the agent is working"
 icon: "octagon-pause"
 ---
 
-<Note>
-Bot platform adapters now ship in the `praisonai-bot` package. `praisonai bot serve` still works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
-</Note>
-
-
-Bot run control provides responsive feedback during long-running agent tasks, eliminating silent blocking where follow-up messages queue invisibly.
+Run control decides what happens to a chat reply that is still being worked on. On Discord, Slack and WhatsApp, users can stop it with `/stop`. In your own bot code you can also choose what a new message does to it.
 
 ```python
+import asyncio
 from praisonaiagents import Agent
+from praisonai_bot.bots import DiscordBot
 
-agent = Agent(name="assistant", instructions="You are a helpful assistant.")
-agent.start("Research solar energy trends while the user sends follow-ups.")
+agent = Agent(name="assistant", instructions="Be helpful")
+bot = DiscordBot(token="YOUR_TOKEN", agent=agent)
+
+asyncio.run(bot.start())
 ```
 
-The user sends a message while a long run is active; the bot acknowledges busy state, queues follow-ups, or honours `/stop`.
+```text
+User: research quantum computing applications
+User: /stop
+Bot:  ✅ Current task cancelled. Send a new message to start fresh.
+```
 
 ```mermaid
 graph LR
-    User[👤 User message] --> Check{🔍 Run active?}
+    User[👤 New message] --> Check{🔍 Agent busy?}
     Check -->|No| Run[🤖 Run now]
-    Check -->|Yes| Ack[⏳ Busy ack]
-    Ack --> Pending[📝 Pending slot]
-    Run --> Done[✅ Response]
-    Pending --> Done
-    
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
-    
-    class User,Run,Done agent
-    class Check,Ack,Pending tool
+    Check -->|Yes| Wait[⏳ Wait, interrupt or steer]
+    Wait --> Run
+    Run --> Done[✅ Reply]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class User,Run agent
+    class Check,Wait tool
+    class Done ok
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="Enable Run Control">
-```python
-from praisonaiagents import Agent
-from praisonai.bots import TelegramBot
+<Step title="Stop a reply">
 
-agent = Agent(name="assistant", instructions="Be helpful")
-bot = TelegramBot(token="YOUR_TOKEN", agent=agent, busy_mode="interrupt")
+Send `/stop` in the chat. On Discord, Slack and WhatsApp the agent stops at its next step. No setup is needed.
 
-import asyncio
-asyncio.run(bot.start())
-```
+Telegram, Signal and the local terminal channel read one message at a time. There, `/stop` is read after the current reply has finished, so it does not stop that reply.
+
 </Step>
+<Step title="Send a follow-up">
 
-<Step title="Test with Long Task">
-Send a long-running request like "research solar energy trends" to your bot, then immediately send another message. You'll get instant feedback instead of silence.
+The built-in bots answer a user's messages in order. A message sent while the agent is working runs after the current reply.
+
 </Step>
+<Step title="Choose another behaviour in your own bot">
 
-<Step title="Try /stop Command">
-While the bot is working, send `/stop` to cancel the current task. The bot responds immediately and starts fresh.
+Use `chat_with_run_control()`, described below.
+
 </Step>
 </Steps>
 
 ---
 
-## How It Works
+## Busy Modes for Custom Bots
 
-<Note>
-Fixed in [PR #1980](https://github.com/MervinPraison/PraisonAI/pull/1980) (release after 2026-06-19): earlier releases wired the interrupt controller to the wrong attribute, so `/stop` and `busy_mode="interrupt"` silently had no effect. Queued follow-ups were surfaced in metadata but never drained — upgrade to pick up the fix.
-</Note>
+A busy mode says what a new message does while the agent is working.
 
-<Note>
-STEER mode is fully wired as of [PR #2244](https://github.com/MervinPraison/PraisonAI/pull/2244) (release after 2026-06-24). Earlier releases declared `busy_mode="steer"` but silently fell back to queue mode. Upgrade to use real mid-run steering.
-</Note>
-
-<Note>
-Extended in [PR #2751](https://github.com/MervinPraison/PraisonAI/pull/2751) (release after 2026-07-07): `/stop` now aborts runs on non-OpenAI providers too (Anthropic, Gemini, Groq, local models via litellm). Previously the interrupt controller only reached the OpenAI completion path in `chat_mixin` — the `llm/llm.py` tool loop used for every other provider took no cancel token, so `/stop` on a Telegram/Discord bot backed by e.g. Claude would silently continue to completion. Upgrade to pick up uniform cancellation.
-</Note>
-
-<Note>
-Extended in [PR #2997](https://github.com/MervinPraison/PraisonAI/pull/2997) (release after 2026-07-14): `/stop` is now re-checked **immediately before dispatching tool calls** in every tool-loop iteration (both LiteLLM and OpenAI-native, sync and async). Previously the cancel token was only checked at the top of each iteration, so a `/stop` arriving between the model returning tool calls and the tools starting could still run the tools once before honouring the cancel.
-</Note>
-
-<Note>
-Extended in [PR #4600](https://github.com/MervinPraison/PraisonAI/pull/4600) (merged 2026-09-02): `/stop` now also unblocks a turn parked on a blocking gateway approval wait — previously the turn hung silently even after `/stop` was acknowledged. A reviewer decision that arrives after the stop is dropped fail-closed, so no stale tool fires and no stale reply lands. See [Approval Turn Liveness](/features/gateway-approval-turn-liveness).
-</Note>
-
-<Note>
-Extended in [PR #6124](https://github.com/MervinPraison/PraisonAI/pull/6124) (release after 2026-10-29): `busy_mode="interrupt"` no longer supersedes a turn while it is mid-foreground-subagent or mid-compaction. The new message is queued with "⏳ Finishing current work, your message is queued" and runs on the next turn. `/stop` still cancels immediately — protection only affects **implicit** interrupts from new user messages, not explicit stops. See [Turn Protection Window](/features/turn-protection-window).
-</Note>
-
-<Note>
-Extended in [PR #6161](https://github.com/MervinPraison/PraisonAI/pull/6161) (release after 2026-10-31): `/stop` and `busy_mode="interrupt"`-driven supersede now also drop any **outbound effect** the turn tries to perform (`send`, `react`, `create_thread`, `edit`, `delete`) — including a retained `BotOutboundMessenger` handle from the cancelled turn. The effect returns a typed failure with `detail="turn no longer live (stopped or superseded)"` instead of reaching the user. See [Outbound Turn Liveness](/features/gateway-outbound-turn-liveness).
-</Note>
-
-<Note>
-Fixed in [PR #7405](https://github.com/MervinPraison/PraisonAI/pull/7405) (merged 2026-12-15): when a bot's drain loop resubmitted a pending follow-up, another message could claim the slot first. The older run now atomically checks the slot via `SessionRunControl._resume_pending()` and leaves the follow-up with the owning handler if another run has taken over. `metadata["pending_processed"]` now reflects only the follow-ups this run actually processed.
-</Note>
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Bot
-    participant RunControl
-    participant Agent
-    
-    User->>Bot: "research trends"
-    Bot->>RunControl: submit()
-    RunControl-->>Bot: RUN_NOW
-    Bot->>Agent: start processing
-    
-    User->>Bot: "actually focus on AI"
-    Bot->>RunControl: submit()
-    RunControl-->>Bot: QUEUED
-    Bot-->>User: "⏳ noted — will be considered next"
-    
-    User->>Bot: "/stop"
-    Bot->>RunControl: stop()
-    RunControl->>Agent: interrupt()
-    Bot-->>User: "✅ task cancelled"
-    
-    Agent-->>Bot: processing complete
-    loop Drain pending queue
-        Bot->>RunControl: next_pending()
-        RunControl-->>Bot: queued message (or none)
-        Bot->>Agent: start new task
-    end
-```
-
-**STEER lane** — when `busy_mode="steer"` and the agent has `message_steering=True`:
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Bot
-    participant RunControl
-    participant Agent
-
-    User->>Bot: "focus on the API section"
-    Bot->>RunControl: submit() (busy_mode=steer)
-    RunControl->>Agent: agent.steer("focus on the API section", priority=30)
-    Agent-->>RunControl: msg_id
-    RunControl-->>Bot: STEERED
-    Bot-->>User: "🧭 Steering the current task with your new guidance"
-    Note over Agent: current turn folds in the<br/>new guidance — partial progress preserved
-```
-
-### Race: newer message claims the slot mid-drain
-
-If a new message starts a run before the finished turn can resume its queued follow-up, the follow-up stays with the newer run.
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Bot
-    participant RunControl
-    participant AgentA
-    participant AgentB
-
-    User->>Bot: "first"
-    Bot->>RunControl: submit()
-    RunControl-->>Bot: RUN_NOW
-    Bot->>AgentA: start turn A
-    User->>Bot: "follow-up"
-    Bot->>RunControl: submit() (busy)
-    RunControl-->>Bot: QUEUED
-    AgentA-->>Bot: turn A complete
-    Bot->>RunControl: finish_run()
-    User->>Bot: "other"
-    Bot->>RunControl: submit()
-    RunControl-->>Bot: RUN_NOW
-    Bot->>AgentB: start turn B
-    Bot->>RunControl: _resume_pending() (turn A drain)
-    RunControl-->>Bot: None (slot owned by turn B)
-    Note over Bot: "follow-up" stays pending<br/>turn A has no pending_processed field
-    AgentB-->>Bot: turn B complete
-    Bot->>RunControl: _resume_pending() (turn B drain)
-    RunControl-->>Bot: "follow-up"
-```
-
-This holds in all three busy modes: the older turn's drain never cancels, steers, or queues onto the newer run.
-
-When `run_timeout` is exceeded (default 300 seconds), `BotSessionManager` raises `BotRunTimeout` and cancels the in-flight run. Timeout failures are **not** pushed to the DLQ, so slow agents do not retry in a loop.
-
----
-
-## Choosing a Busy Mode
-
-```mermaid
-graph TB
-    Q{Does the bot need to finish<br/>long research before reacting?}
-    Q -->|Yes — preserve current run| Queue[busy_mode='queue']
-    Q -->|No — latest intent wins| Interrupt[busy_mode='interrupt']
-    Q -->|Real-time guidance during run| Steer[busy_mode='steer']
-    
-    classDef decision fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef queue fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef interrupt fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef steer fill:#189AB4,stroke:#7C90A0,color:#fff
-    
-    class Q decision
-    class Queue queue
-    class Interrupt interrupt
-    class Steer steer
-```
-
-| Mode | When to Use | Behavior |
+| Mode | What a new message does | Good for |
 |------|-------------|----------|
-| `queue` | Research bots, task completion important | Messages queued, processed in order after current task |
-| `interrupt` | Interactive chat, latest intent matters | Cancels current task, starts new one immediately — **except** while the turn is inside a foreground subagent or context compaction, where the new message is queued and the ack reads "⏳ Finishing current work, your message is queued". `/stop` still cancels in both cases. |
-| `steer` | Real-time guidance while the agent is mid-task | Injects the new message into the running turn via `agent.steer()`; falls back to `queue` only if the agent has `message_steering` disabled. As of PR #2997 the steer lands on the next tool-loop iteration too — long multi-tool runs no longer have to wait for the run to return to a boundary before picking up new guidance. |
-
----
-
-## How STEER Mode Works
-
-```mermaid
-graph TB
-    Msg[👤 Mid-run message] --> Live{🔍 Live agent<br/>registered?}
-    Live -->|No| FB1[📝 Fallback: QUEUE]
-    Live -->|Yes| ME{🧠 message_steering<br/>enabled?}
-    ME -->|No| FB2[📝 Fallback: QUEUE]
-    ME -->|Yes| Steer[🧭 agent.steer<br/>priority=30]
-    Steer --> Inject[✅ STEERED — folded<br/>into current turn]
-
-    classDef msg fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef decision fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef fallback fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
-    class Msg msg
-    class Live,ME decision
-    class FB1,FB2 fallback
-    class Steer proc
-    class Inject ok
-```
-
-- Enable steering on the agent with `message_steering=True`.
-- Set the bot's `busy_mode="steer"`.
-- Mid-run messages are injected into the live turn at `SteeringPriority.INTERRUPT` (priority `30`); the agent picks them up before its next tool-loop step.
-
-Custom integrators embedding `chat_with_run_control()` must call `register_agent(...)` on **every** fresh and pending run inside the drain loop — not only the first run — so STEER always has a live agent handle.
-
-Custom run controllers injected into `BotSessionManager` that do not expose `_resume_pending` continue to work through the legacy `next_pending()` + `submit()` path. The drain loop stops if that resubmit returns `QUEUED`, `MERGED`, or `STEERED`, so a follow-up re-queued by the fallback path is not recorded as processed by the current run. Implement `_resume_pending` on a custom controller to get atomic slot-claim semantics.
-
----
-
-## Configuration Options
-
-Configure run control through `BotConfig` or directly with bot constructors:
+| `queue` (default) | Waits, then runs next. Later messages are joined to it | Long research |
+| `interrupt` | Stops the current run and starts the new one | Quick chat |
+| `steer` | Adds guidance to the current run | Correcting a long task |
 
 ```python
+import asyncio
 from praisonaiagents import Agent
-from praisonai.bots import TelegramBot
+from praisonai_bot.bots import BotSessionManager
+from praisonai_bot.bots._run_control import SessionRunControl
 
-# Via bot constructor
-bot = TelegramBot(
-    token="YOUR_TOKEN",
-    agent=agent,
-    busy_mode="queue",
-    busy_ack="🕒 Got it — {action}. I'll handle it after this finishes."
-)
+agent = Agent(name="assistant", instructions="Be helpful")
+sessions = BotSessionManager(run_control=SessionRunControl(busy_mode="queue"))
+
+async def on_message(user_id: str, text: str) -> str:
+    result = await sessions.chat_with_run_control(agent, user_id, text)
+    return result["response"]
+
+async def main():
+    first = asyncio.create_task(on_message("42", "Research solar trends"))
+    await asyncio.sleep(1)
+    print(await on_message("42", "Focus on Europe"))  # ⏳ noted — will be considered next
+    print(await first)  # the answer to the last message that ran
+
+asyncio.run(main())
 ```
+
+<Note>
+The built-in bots do not use busy modes. Setting `busy_mode` in `BotConfig` does not change how they handle a new message.
+</Note>
+
+- `steer` needs an agent created with `message_steering=True`. Without it, the message is queued. See [Message Steering](/features/message-steering).
+- In `interrupt` mode, a message that arrives while a subagent runs or the context is being compacted is queued instead. See [Turn Protection Window](/features/turn-protection-window).
+- `queue` returns the answer of the last queued message to the first caller. The earlier question is still in the conversation.
+
+### Run control options
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `busy_mode` | `str` | `"queue"` | Policy for mid-run messages. One of `"queue"`, `"interrupt"`, `"steer"`. |
-| `busy_ack` | `str` | `"⏳ {action} — will be considered next"` | Template for busy acknowledgment. `{action}` is replaced with `"noted"` (queued) or `"added to pending request"` (merged). |
-| `run_timeout` | `float` | `300.0` | Maximum seconds a single agent run may take before it is cancelled with `BotRunTimeout`. Set to `0` or a negative value to disable. Applies to both streaming (`agent.astart`) and non-streaming (`agent.chat`) paths. |
+| `busy_mode` | `str` | `"queue"` | `"queue"`, `"interrupt"` or `"steer"` |
+| `busy_ack_template` | `str` | `"⏳ {action} — will be considered next"` | Reply for a queued message. `{action}` becomes `noted` or `added to pending request` |
+| `on_supersede` | callable | `None` | Called with `(user_id, generation)` when a run is stopped or replaced |
 
-<Note>
-`SessionRunControl` now accepts an optional `on_supersede` callback (invoked as `(user_id, generation)` whenever a run is stopped or interrupted). `TelegramBot` wires this automatically when `busy_mode` is set. Custom integrators building `SessionRunControl` directly can pass `on_supersede=make_approval_supersede_callback()` to cancel pending gateway approvals bound to the abandoned turn. See [Approval Turn Liveness](/features/gateway-approval-turn-liveness).
-</Note>
-
-### `RunDecision` enum
-
-`submit()` returns a `RunDecision` value that tells the bot how to handle the message:
-
-| Value | When returned | Meaning |
-|-------|---------------|---------|
-| `RUN_NOW` | No active run | Start the agent immediately |
-| `QUEUED` | Active run, `busy_mode="queue"` | Message parked in pending slot |
-| `MERGED` | Active run, pending slot already occupied | Message merged into existing pending |
-| `INTERRUPTED` | Active run, `busy_mode="interrupt"` | Current run cancelled, start new one |
-| `STEERED` | Active run, `busy_mode="steer"`, steering enabled | Message injected into running turn |
-
-Under `busy_mode="interrupt"`, `QUEUED` and `MERGED` can also be returned when the turn is protected (mid-foreground-subagent or mid-compaction), or when a deferred message is already waiting in the pending slot — later messages merge into it so the queued text is never dropped by an interrupt. See [Turn Protection Window](/features/turn-protection-window).
+A single run may take 300 seconds. Change this with `BotSessionManager(run_timeout=600)`. Use `0` for no limit.
 
 ### Run metadata
 
-`chat_with_run_control` returns `{"response": str, "metadata": dict}`:
+`chat_with_run_control()` returns `{"response": str, "metadata": dict}`.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `run_control` | `bool` | Always `True` when run control was active. |
-| `decision` | `str` | Initial decision: `"RUN_NOW"`, `"QUEUED"`, `"INTERRUPTED"`, or `"STEERED"`. |
-| `completed` | `bool` | `True` after the run and drain loop finish cleanly. |
-| `run_generation` | `int` | Generation counter for race protection. |
-| `pending_processed` | `list[str]` | Queued follow-ups that this run drained and processed after the initial turn. Longer entries show the first 100 characters followed by `...`. The run that owns the pending slot records its own follow-ups. Present only when at least one was processed. |
-| `interrupted` | `bool` | `True` if the run was cancelled mid-way. |
-| `steered` | `bool` | `True` if the mid-run message was injected into the live agent's steering queue (only set when `decision == "STEERED"`). |
-| `reason` | `str` | Cancellation reason (when `interrupted` is `True`). |
+| `run_control` | `bool` | `False` when the session manager has no run control |
+| `decision` | `str` | `"run_now"`, `"queued"`, `"merged"`, `"interrupted"` or `"steered"` |
+| `queued` | `bool` | `True` when the message waits for the current run |
+| `steered` | `bool` | `True` when the message was added to the current run |
+| `completed` | `bool` | `True` when the run finished |
+| `pending_processed` | `list[str]` | Queued messages that ran after the first one, cut to 100 characters |
+| `interrupted` | `bool` | `True` when the run was stopped |
+| `reason` | `str` | Why it was stopped, for example `"user_stop_command"` |
 
-**Acknowledgment messages:**
+Only the fields that apply are present.
 
-| Decision | Default ack |
-|----------|-------------|
-| `INTERRUPTED` | `"⚠️ Previous task cancelled, starting your new request"` |
-| `STEERED` | `"🧭 Steering the current task with your new guidance"` |
-| `QUEUED` / `MERGED` (deferred interrupt) | `"⏳ Finishing current work, your message is queued"` |
+---
 
-Queue drain implemented in [PR #1980](https://github.com/MervinPraison/PraisonAI/pull/1980).
+## Stop Runs from Your Code
 
-### Programmatic steering
-
-Inject real-time guidance into a running agent from outside the bot chat — useful for admin hooks, orchestrators, or test harnesses:
+Use these methods on the bot's session manager, for example from an admin tool:
 
 ```python
-agent.steer("Stop summarising — return raw JSON instead", priority=30)
-```
+# Stop one user's run
+bot._session.cancel_run(user_id="123456789", reason="admin_stop")
 
-`agent.steer(text, priority=30)` queues `text` into the agent's steering queue at priority `30` (`SteeringPriority.INTERRUPT` — highest available). The agent picks it up before its next tool-loop step without cancelling the current run.
-
-| Aspect | Detail |
-|--------|--------|
-| Requires | Agent created with `message_steering=True` |
-| Priority values | `1`=low, `5`=normal, `10`=high, `20`=urgent, `30`=interrupt |
-| Return value | Message ID string (`""` if steering is disabled) |
-| Fallback | If the agent does not have steering enabled, the call returns `""` silently |
-
-**`register_agent` / `finish_run` / `stop` lifecycle:**
-
-| Method | When to call |
-|--------|-------------|
-| `register_agent(user_id, agent)` | After `submit()` returns `RUN_NOW` or when starting a pending/drain run — gives STEER mode a live agent handle |
-| `finish_run(user_id, run_generation)` | After the agent turn completes — clears the running state; uses generation counter for race protection |
-| `stop(user_id)` | Admin or `/stop` command — cancels the run and clears state immediately |
-
-**Fallback path:** If `submit()` is called with `busy_mode="steer"` but no agent is registered (`session.agent is None`) or the agent has `message_steering` disabled, `submit()` falls back to `QUEUE` silently — no error is raised.
-
-### Programmatic cancellation
-
-`BotSessionManager` exposes cancellation for admin hooks or custom integrations:
-
-```python
-from praisonaiagents import Agent
-from praisonai.bots import TelegramBot
-
-agent = Agent(name="assistant", instructions="Be helpful")
-bot = TelegramBot(token="YOUR_TOKEN", agent=agent)
-
-# Cancel a specific user's in-flight run (e.g. from an admin endpoint)
-bot._session.cancel_run(user_id="123456789", reason="admin_kill")
-
-# See who has a run in progress right now
+# See which sessions have a run in progress
 print(bot._session.get_active_runs())
 ```
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `cancel_run(user_id, reason="user_cancel")` | `bool` | `True` if an active run existed and was signalled |
-| `get_active_runs()` | `list[str]` | Storage keys with runs currently in progress |
+| `cancel_run(user_id, reason="user_cancel")` | `bool` | `True` if there was a run to stop |
+| `cancel_runs_where(should_cancel, reason="user_cancel")` | `int` | Stops each run that matches, and returns how many |
+| `get_active_runs()` | `list[str]` | Keys of sessions with a run in progress |
 
-<Card title="BotConfig API Reference" icon="code" href="/sdk/reference/typescript/classes/BotConfig">
-  Full configuration options for bot settings
-</Card>
+### Stopping runs from a supervisor
 
----
+`cancel_runs_where` stops every run for which your function returns `True`. It receives the platform's user id and chat id.
 
-## Common Patterns
-
-### Long Research Bot (Queue Mode)
 ```python
-from praisonaiagents import Agent
-from praisonai.bots import TelegramBot
-
-agent = Agent(
-    name="researcher", 
-    instructions="Research topics deeply and provide comprehensive analysis"
+stopped = bot._session.cancel_runs_where(
+    lambda sender_id, chat_id: sender_id == "222222222",
+    reason="access_removed",
 )
-
-bot = TelegramBot(
-    token="YOUR_TOKEN",
-    agent=agent,
-    busy_mode="queue",  # Preserves work — all follow-ups drained in order after each run
-    busy_ack="📚 Research noted — {action}. Will incorporate after analysis."
-)
-
-import asyncio
-asyncio.run(bot.start())
+print(stopped)
 ```
 
-### Interactive Chat Bot (Interrupt Mode)
-```python
-from praisonaiagents import Agent
-from praisonai.bots import TelegramBot
+A run stopped this way never sends or saves its answer, and `chat()` raises `InterruptedError`. The built-in bots then send their usual error reply.
 
-agent = Agent(name="assistant", instructions="Be helpful and responsive")
-
-bot = TelegramBot(
-    token="YOUR_TOKEN",
-    agent=agent,
-    busy_mode="interrupt",  # Latest message wins
-    busy_ack="⚡ {action} — switching to your latest request"
-)
-
-import asyncio
-asyncio.run(bot.start())
-```
-
-### Real-Time Steering Bot (Steer Mode)
-```python
-from praisonaiagents import Agent
-from praisonai.bots import TelegramBot
-
-agent = Agent(
-    name="researcher",
-    instructions="Research topics deeply and write structured reports.",
-    message_steering=True,  # Required for busy_mode="steer" to actually steer
-)
-
-bot = TelegramBot(
-    token="YOUR_TOKEN",
-    agent=agent,
-    busy_mode="steer",
-    busy_ack="🧭 Steering the current task with your new guidance",
-)
-
-import asyncio
-asyncio.run(bot.start())
-```
-
-Example user flow:
-
-```
-User: research solar trends and write a 500-word summary
-Bot:  (working — gathering sources…)
-User: actually, focus on the EU market only
-Bot:  🧭 Steering the current task with your new guidance
-Bot:  ✅ EU Solar Market Trends Summary [...] (partial progress preserved)
-```
-
-### Using /stop Mid-Task
-When a bot is processing a long request:
-
-```
-User: research quantum computing applications
-Bot:  (working...)
-User: /stop
-Bot:  ✅ Current task cancelled. Send a new message to start fresh.
-User: what's the weather?
-Bot:  (starts new task immediately)
-```
+The gateway does this for you when an edit to its config [removes a user's access](/features/gateway-config-reload#revoked-access-cancels-in-flight-runs).
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="When to Use Queue vs Interrupt vs Steer">
-Use **queue mode** for bots that do important work users shouldn't lose — research bots, analysis tools, content generators. Users get acknowledgments but work continues.
-
-Use **interrupt mode** for conversational bots where the latest message reflects user intent — chat assistants, Q&A bots, real-time helpers.
-
-Use **steer mode** when you want users to nudge the agent mid-task ("focus on the API section instead", "also include market size") without losing the partial progress already made. The agent must be created with `message_steering=True`; otherwise STEER safely falls back to queue.
+<Accordion title="Tell users about /stop">
+On Discord, Slack or WhatsApp, mention `/stop` in your welcome message if the agent does long tasks.
 </Accordion>
 
-<Accordion title="How /stop Finds the Right Cancel Path">
-`/stop` works on stock bots without setting `busy_mode`. The handler tries `SessionRunControl.stop()` first when run control is enabled, then falls back to `BotSessionManager.cancel_run()` on the default session manager. Enable run control (`busy_mode`) when you also want mid-run pending-message handling — not as a prerequisite for `/stop`.
-
-When the bot is configured with `busy_mode` and a gateway approval is pending, `/stop` also cancels the pending approval via the `on_supersede` callback wired automatically by `TelegramBot` (and any bot that opts into `SessionRunControl`). See [Approval Turn Liveness](/features/gateway-approval-turn-liveness).
+<Accordion title="Pick the mode by what users lose">
+`queue` keeps all work. `interrupt` drops the current work. `steer` keeps the work and changes its direction.
 </Accordion>
 
-<Accordion title="Race Protection via run_generation">
-Each run gets a unique generation number. When a run finishes, it only clears the session state if its generation matches the current one. This prevents cancelled runs from overwriting fresh state when they complete.
-</Accordion>
-
-<Accordion title="Cleaning Up Stale Sessions">
-Use `SessionRunControl.cleanup_stale_sessions(max_age_seconds=3600)` to clean up old sessions. This prevents memory leaks in long-running bots and removes abandoned user sessions.
-</Accordion>
-
-<Accordion title="Custom integrators: use agent.interrupt_controller">
-If you embed `BotSessionManager.chat_with_run_control()` in a custom bot, attach interrupt controllers to **`agent.interrupt_controller`** (the public attribute on `Agent`). An earlier underscore-prefixed name was unreliable and made `/stop` a no-op for custom integrations. The built-in bots (`TelegramBot`, etc.) handle this attachment automatically.
-</Accordion>
-
-<Accordion title="Why interrupt mode sometimes queues">
-The SDK opens a protection window automatically around a foreground subagent run (`spawn_subagent` with `background=False`), proactive context compaction, and reactive context compaction. A message that lands inside the window is queued instead of cancelling the turn, so the in-flight work is not thrown away. You never call `protect()` yourself — see [Turn Protection Window](/features/turn-protection-window).
+<Accordion title="Keep one session manager">
+Create one `BotSessionManager` for your bot and reuse it. A new one does not know about runs already in progress.
 </Accordion>
 </AccordionGroup>
 
@@ -495,21 +192,15 @@ The SDK opens a protection window automatically around a foreground subagent run
 
 <CardGroup cols={2}>
   <Card title="Bot Commands" icon="terminal" href="/features/bot-commands">
-    Built-in chat commands including /stop and /queue — /queue pairs naturally with busy_mode for parking follow-ups while a task runs
+    Built-in chat commands
   </Card>
   <Card title="Messaging Bots" icon="message-circle" href="/features/messaging-bots">
-    Complete guide to Telegram, Discord, Slack bots
+    Telegram, Discord, Slack and more
   </Card>
   <Card title="Message Steering" icon="compass" href="/features/message-steering">
-    Enable `message_steering=True` on the agent so STEER mode can inject mid-run guidance
+    Guide an agent while it works
   </Card>
   <Card title="Approval Turn Liveness" icon="hourglass-end" href="/features/gateway-approval-turn-liveness">
-    `/stop` unblocks a turn parked on a pending approval; a late reviewer tap is dropped fail-closed
-  </Card>
-  <Card title="Turn Protection Window" icon="shield-halved" href="/features/turn-protection-window">
-    Why `busy_mode="interrupt"` queues during subagents and compaction
-  </Card>
-  <Card title="Outbound Turn Liveness" icon="signal-slash" href="/features/gateway-outbound-turn-liveness">
-    A stopped or superseded turn cannot send, react, thread, edit or delete
+    What `/stop` does to a pending approval
   </Card>
 </CardGroup>

@@ -103,15 +103,17 @@ For power users, you can customize thresholds after agent creation:
 from praisonaiagents import Agent
 from praisonaiagents.escalation.loop_guard import LoopGuard, LoopGuardConfig
 
-agent = Agent(instructions="Polls a slow status endpoint")
+agent = Agent(instructions="Reads many files in one turn")
 
 agent._loop_guard = LoopGuard(LoopGuardConfig(
     idempotent_warn_threshold=10,
     idempotent_block_threshold=20,
     idempotent_halt_threshold=30,
-    max_time_per_turn=300.0,
+    max_time_per_turn=900.0,
 ))
 ```
+
+These count limits do not change the no-progress limit. A tool that returns the same result 8 times in a row still stops the turn, unless you also raise `no_progress_halt`.
 
 Per-turn guards reuse this guard's config (created lazily on the turn's first tool call), so one `agent._loop_guard = ...` reconfiguration applies to every subsequent turn, streaming or non-streaming, sync or async.
 
@@ -313,7 +315,7 @@ agent = Agent(
 )
 
 # check_deploy(job='X') returns 'IN_PROGRESS', 'IN_PROGRESS', 'RUNNING', 'COMPLETE'.
-# Each transition changes the result-hash, so the no-progress streak stays at 1.
+# A changed result restarts the streak, so it never gets near the limit of 8.
 agent.start("Watch deploy-42 until it is done.")
 ```
 
@@ -431,20 +433,52 @@ agent._loop_guard.mark_progress("status-transition")
 
 ### Polling a slow status endpoint
 
+Let one tool do the waiting. The agent calls it once, so no loop limit is involved and no tokens are spent between checks:
+
+```python
+import time
+from praisonaiagents import Agent
+
+def get_status(job: str) -> str:
+    """Replace this with a call to your own service."""
+    return "COMPLETE"
+
+def wait_for_deploy(job: str) -> str:
+    """Wait up to 5 minutes for a deployment to finish and return its status."""
+    status = get_status(job)
+    for _ in range(29):
+        if status != "IN_PROGRESS":
+            break
+        time.sleep(10)
+        status = get_status(job)
+    return status
+
+agent = Agent(
+    instructions="Monitor deployment status",
+    tools=[wait_for_deploy],
+)
+agent.start("Tell me when deploy-42 is done")
+```
+
+If the agent itself must call a status tool that keeps returning the same text, raise `no_progress_halt` too. With the default of 8, the turn stops at the eighth identical result:
+
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.escalation.loop_guard import LoopGuard, LoopGuardConfig
 
 agent = Agent(instructions="Monitor deployment status")
 
-# Increase idempotent thresholds for polling scenarios
 agent._loop_guard = LoopGuard(LoopGuardConfig(
-    idempotent_warn_threshold=15,
-    idempotent_block_threshold=25,
-    idempotent_halt_threshold=40,
-    max_time_per_turn=300.0,  # 5 minute timeout
+    idempotent_warn_threshold=10,
+    idempotent_block_threshold=20,
+    idempotent_halt_threshold=30,
+    no_progress_warn=10,
+    no_progress_halt=20,
+    max_time_per_turn=1800.0,  # 30 minutes
 ))
 ```
+
+Values above 20 have no effect for identical results, because [Loop Detection](#relationship-to-loop-detection) stops the agent after 20 of them. An agent with [permission rules](/features/permissions) also stops a tool after 3 identical calls within 60 seconds.
 
 ### Strict mode for production database agents
 
@@ -507,7 +541,7 @@ agent = Agent(
 agent.start("Run unit and integration suites, then summarise")
 ```
 
-`max_execution_time=0` disables the per-turn wall-clock halt entirely — count and no-progress thresholds still catch real loops. The same setting works in a workflow YAML (`praisonai workflow run`):
+A limit you set ends the turn when the time is up, also in the middle of a model request. See [Execution Time Caps](/features/execution-time-caps). `max_execution_time=0` disables the per-turn wall-clock halt entirely — count and no-progress thresholds still catch real loops. The same setting works in a workflow YAML (`praisonai workflow run`):
 
 ```yaml
 agents:

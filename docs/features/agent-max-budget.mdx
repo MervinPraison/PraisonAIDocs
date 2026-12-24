@@ -5,47 +5,7 @@ description: "Set a USD cap on agent spend via ExecutionConfig"
 icon: "wallet"
 ---
 
-Cap how much an agent can spend per run with `ExecutionConfig(max_budget=...)` — when the limit is hit, PraisonAI stops the run and raises `BudgetExceededError`.
-
-<Note>
-**Async enforcement.** `max_budget` is now enforced on async paths (`astart()` / `achat()`) as well as sync paths. Gateway bots using async agents will receive `BudgetExceededError` when their configured ceiling is reached. Previously only sync dispatch enforced the limit.
-</Note>
-
-<Note>
-**Sync chat parity.** The sync OpenAI chat path (`agent.chat()`, `agent.start()`) raises `BudgetExceededError` on a budget trip, matching the async and custom-LLM paths. Older versions could return `None` instead of raising.
-</Note>
-
-<Note>
-**Hierarchical teams.** `BudgetExceededError` also propagates out of `process="hierarchical"` teams: a budget trip during manager selection stops the run and raises from `team.start()` / `team.astart()` without retrying. See [Terminal Errors](/features/hierarchical-process#terminal-errors).
-</Note>
-
-<Note>
-**PR [#5841](https://github.com/MervinPraison/PraisonAI/pull/5841):** the `max_budget` pre-call guard now uses the canonical CJK-aware [token estimator](/features/context-token-estimation). Agents that process Chinese, Japanese or Korean text will see the pre-call cost estimate rise toward the real token count; raise `max_budget` if a previously-passing agent starts hitting the guard.
-</Note>
-
-<Note>
-**Provider/model agents are now capped too** ([PR #6062](https://github.com/MervinPraison/PraisonAI/pull/6062)). Agents built from a `provider/model` string (`anthropic/...`, `mistral/...`, `ollama/...`, `openrouter/...`), an `llm={...}` dict, a `base_url`, or a model object used to skip `max_budget` and report `total_cost == 0`. They now share the same accounting as OpenAI-style models, and the cap is checked on **every** LLM call — so it can stop a single turn partway through its tool loop.
-</Note>
-
-<Note>
-**Reflection is now budgeted** ([PR #7613](https://github.com/MervinPraison/PraisonAI/pull/7613)). [Reflection](/features/reflection) calls — the structured-output parse (sync + async) and the async regeneration — count toward `max_budget` and `cost_summary`. A budget trip inside reflection raises `BudgetExceededError`; the sync path rolls back the chat history to its pre-turn state before raising. Older versions swallowed the raise as a "reflection parse failed" and continued.
-
-```python
-from praisonaiagents import Agent, ExecutionConfig
-
-agent = Agent(
-    name="Reviewer",
-    instructions="Review and refine answers.",
-    reflection=True,
-    execution=ExecutionConfig(max_budget=0.10),
-)
-agent.start("Draft a 1000-word launch post.")  # reflection spend counts toward the $0.10 cap
-```
-</Note>
-
-<Note>
-**Prompt-cache aware budget tracking** ([PR #5996](https://github.com/MervinPraison/PraisonAI/pull/5996)). Models with prompt caching (OpenAI, Anthropic, Gemini, DeepSeek) now have their cached-input tokens priced at the provider's cache-read multiplier before the budget guard runs. A long context that was fully cached will spend far less of your `max_budget` than the same context on the first (uncached) call. The guard also prefers a **provider-reported** cost over the local estimate when the reported figure is higher — so running against OpenRouter or a litellm proxy records real spend, not an undercount.
-</Note>
+Cap how much an agent can spend with `ExecutionConfig(max_budget=...)`. When its total spend reaches the limit, the run stops and raises `BudgetExceededError`.
 
 ```python
 from praisonaiagents import Agent, ExecutionConfig
@@ -58,7 +18,7 @@ agent = Agent(
 agent.start("Summarise today's AI news")
 ```
 
-The user sets a spend cap; the agent stops the run and raises `BudgetExceededError` once estimated cost exceeds the limit.
+The cap covers everything this agent object spends, across all its `chat()` and `start()` calls. It does not reset between them.
 
 ```mermaid
 graph LR
@@ -76,7 +36,7 @@ graph LR
 ```
 
 <Warning>
-The top-level `Agent(max_budget=...)` shortcut was **removed** (PraisonAI PR #1642). Use `execution=ExecutionConfig(max_budget=...)` — see [CLI budget handling](/features/cli-budget-handling).
+`Agent(max_budget=...)` does not work and raises a `TypeError`. Use `execution=ExecutionConfig(max_budget=...)`.
 </Warning>
 
 ## Three ways to set it
@@ -165,7 +125,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`astart()` raises `BudgetExceededError` the same way `start()` does — the async path now has identical pre-call guards and post-call cost accounting.
+`astart()` raises `BudgetExceededError` the same way `start()` does.
 
 </Step>
 
@@ -190,10 +150,6 @@ With `on_budget_exceeded="warn"`, the agent logs a warning but continues. Defaul
 
 </Step>
 </Steps>
-
-<Note>
-`max_budget` is enforced on both sync (`start()`) and async (`astart()`) paths as of **1.6.88+**. Gateway bots that call `astart()` internally now honour the budget cap and raise `BudgetExceededError` identically to sync runs.
-</Note>
 
 ## How It Works
 
@@ -228,7 +184,15 @@ Every way of building the agent's LLM is covered:
 | `llm=LLM(...)` model object | ✅ | ✅ |
 | A turn answered by a `fallback_models` entry | ✅ priced as the model that answered | ✅ |
 
-The cap is checked after each LLM call, including calls inside a tool loop:
+What counts toward the cap:
+
+- Every model call, including the calls between tools and [reflection](/features/reflection) calls.
+- Cached input tokens count at the provider's lower cached price.
+- If the provider reports a higher cost than the local estimate, the reported cost is used.
+
+In a hierarchical team, the error stops the whole run. See [Terminal Errors](/features/hierarchical-process#terminal-errors).
+
+The cap is checked after each LLM call, so it can stop a turn partway through its tool loop:
 
 ```python
 from praisonaiagents import Agent, ExecutionConfig
@@ -259,7 +223,7 @@ Schedulers use the same brake — see [Async Scheduler → Budget-aware Scheduli
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `max_budget` | `float \| None` | `None` | Hard USD limit per agent run. `None` disables tracking. |
+| `max_budget` | `float \| None` | `None` | USD limit for everything this agent object spends. `None` means no limit |
 | `on_budget_exceeded` | `"stop" \| "warn" \| callable` | `"stop"` | Action when the cap is reached |
 
 <CardGroup cols={2}>
@@ -284,8 +248,9 @@ agents:
 ```
 
 - The cap counts per agent copy: each channel copy and each room copy has its own $0.50, until the gateway restarts.
-- Room clones inherit the cap.
-- The value must be a finite number above zero. Zero, negative, `inf` or `nan` is rejected when the config loads, and a cap that can't be applied raises instead of being dropped.
+- The value must be a number above zero. Anything else stops the config from loading.
+
+You can also limit [time per turn](/features/execution-time-caps#on-the-gateway) and [steps per turn](/features/max-steps#on-the-gateway). The same keys work under `agent:` in a [`bot.yaml`](/features/standalone-bot-yaml#agent-section) that you run with `praisonai bot start`.
 
 See [AI Team Chat in Telegram](/features/gateway-team-chat) for a full example.
 

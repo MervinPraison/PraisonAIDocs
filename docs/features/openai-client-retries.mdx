@@ -1,22 +1,18 @@
 ---
 title: "OpenAI Client Retries"
 sidebarTitle: "OpenAI Client Retries"
-description: "Turn on the OpenAI SDK's built-in Retry-After + backoff for the native client path"
+description: "Change how many times OpenAI requests are retried after a rate limit or network problem"
 icon: "rotate"
 ---
 
-OpenAI client retries turn on the OpenAI SDK's built-in retry engine so transient 429s and network blips on the native client path are retried automatically.
-
-> The same "native OpenAI client path" referenced here is where the Responses API routing lives — see [OpenAI → Transparent Responses API routing](/models/openai#transparent-responses-api-routing).
-
-> Restricted keys (`Missing scopes: api.responses.write`) are not retried here. They fall back to Chat Completions instead, see [OpenAI](/models/openai#when-a-refused-call-falls-back-to-chat-completions).
+The OpenAI SDK retries a request that hits a rate limit, a server error or a network problem. It does this twice by default. Set `OPENAI_MAX_RETRIES` to change the number.
 
 ```mermaid
 graph LR
     subgraph "OpenAI Client Retries"
-        A[🤖 Agent] --> C[🧰 OpenAIClient]
+        A[🤖 Agent] --> C[🧰 OpenAI client]
         C --> S{🌐 OpenAI API}
-        S -->|429 / 5xx / blip| R[⏳ Retry-After + backoff]
+        S -->|Rate limit, server error<br/>or network problem| R[⏳ Wait, then retry]
         R --> S
         S -->|200| OK[✅ Response]
     end
@@ -34,15 +30,13 @@ graph LR
 
 ## Quick Start
 
-<Note>
-If an `Agent` has an explicit `base_url=` (built-in client route) and an explicit `retry=`, the agent's retry loop owns the budget and the OpenAI client is created with `max_retries=0`, so SDK retries don't stack (PraisonAI PR [#7560](https://github.com/MervinPraison/PraisonAI/pull/7560)). See [Agent Retry → Custom LLM support](/features/agent-retry#custom-llm-support).
-</Note>
-
 <Steps>
-<Step title="Turn it on with one env var (zero code change)">
-```python
-# export OPENAI_MAX_RETRIES=5
+<Step title="Set one env var, no code change">
+```bash
+export OPENAI_MAX_RETRIES=5
+```
 
+```python
 from praisonaiagents import Agent
 
 agent = Agent(
@@ -50,26 +44,22 @@ agent = Agent(
     instructions="You are a helpful assistant.",
 )
 agent.start("Summarise today's news.")
-# Transient 429s and network blips are now retried automatically.
-```
-
-The user runs an agent; transient rate limits and network blips retry automatically on the native OpenAI client path.
-</Step>
-
-<Step title="Pass max_retries through the client factory">
-```python
-from praisonaiagents.llm import get_openai_client
-
-client = get_openai_client(max_retries=5)
 ```
 </Step>
 
-<Step title="Construct the client directly">
+<Step title="Or set it on a client you build yourself">
 ```python
 from praisonaiagents.llm import OpenAIClient
 
 client = OpenAIClient(max_retries=5)
+response = client.create_completion(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(response.choices[0].message.content)
 ```
+
+`get_openai_client(max_retries=5)` returns the same kind of client and reuses it on later calls with the same arguments.
 </Step>
 </Steps>
 
@@ -77,46 +67,51 @@ client = OpenAIClient(max_retries=5)
 
 ## How It Works
 
-The value is forwarded into the underlying `openai` SDK, which honours `Retry-After` on 429s and applies exponential backoff for transient errors.
-
-With [Native Fast Path](/features/native-fast-path) (`PRAISONAI_NATIVE=1`) on, eligible calls skip the SDK transport but keep the same `OPENAI_MAX_RETRIES` / `OPENAI_TIMEOUT` values and the SDK's retry rules.
+The SDK waits as long as the `Retry-After` header asks. If there is no such header, each wait is longer than the last.
 
 ```mermaid
 sequenceDiagram
-    participant App as Your code
-    participant Client as OpenAIClient
-    participant SDK as openai SDK
+    participant Agent
+    participant SDK as OpenAI SDK
     participant API as OpenAI API
 
-    App->>Client: get_openai_client(max_retries=5)
-    Client->>SDK: OpenAI(..., max_retries=5)
-    App->>SDK: chat.completions.create(...)
-    SDK->>API: POST /v1/chat/completions
+    Agent->>SDK: request
+    SDK->>API: send
     API-->>SDK: 429 Too Many Requests (Retry-After: 2)
-    SDK->>SDK: sleep(2s) + exponential backoff
-    SDK->>API: retry
+    SDK->>SDK: wait 2 seconds
+    SDK->>API: send again
     API-->>SDK: 200 OK
-    SDK-->>App: response
+    SDK-->>Agent: answer
 ```
 
-<Note>
-`OPENAI_MAX_RETRIES` is orthogonal to the sync→async loop handling. Since [PraisonAI PR #5682](https://github.com/MervinPraison/PraisonAI/pull/5682), the cached `AsyncOpenAI` is rebuilt whenever the running loop changes — so sync callers bridging into the async path via per-call `asyncio.run` no longer see `Event loop is closed` on reuse, independent of the retry budget. See [OpenAI → Fallback is quieter now](/models/openai#fallback-is-quieter-now).
-</Note>
+| Where | Does `OPENAI_MAX_RETRIES` apply? |
+|---|---|
+| `Agent` with an OpenAI model name such as `gpt-4o-mini`, also with `OPENAI_BASE_URL` | Yes |
+| `AutoAgents`, and the OpenAI step of `praisonai --auto` | Yes |
+| [Native Fast Path](/features/native-fast-path) (`PRAISONAI_NATIVE=1`) | Yes, same rules |
+| Models that go through LiteLLM: `provider/model` names, or `base_url=` with LiteLLM installed | No. Use the agent's [`retry=`](/features/agent-retry) |
+| `Agent(retry=False)` | No. The SDK does not retry |
+| `Agent(base_url=..., retry=...)` without LiteLLM | No. Only the agent's `retry=` counts |
 
-<Note>
-For the request-level timeout on the same client, see [OpenAI Client Timeout](/features/openai-client-timeout). `OPENAI_TIMEOUT` and `OPENAI_MAX_RETRIES` compose — the SDK retries on timeout automatically up to `max_retries`.
-</Note>
+A timed-out request is retried too. See [OpenAI Client Timeout](/features/openai-client-timeout). A restricted key (`Missing scopes: api.responses.write`) is not retried, it [falls back to Chat Completions](/models/openai#when-a-refused-call-falls-back-to-chat-completions).
 
-| Behaviour | Detail |
-|-----------|--------|
-| Applies to | The native `OpenAIClient` / `get_openai_client` path (used internally by `AutoAgents` **and, since PR for [#2963](https://github.com/MervinPraison/PraisonAI/issues/2963), by the OpenAI fallback leg of `praisonai --auto` / `AutoGenerator`**), plus any direct callers. |
-| Not affected | The LiteLLM leg of `praisonai --auto` (LiteLLM runs first; `OPENAI_MAX_RETRIES` only kicks in when the OpenAI fallback runs). The LiteLLM-backed `LLM` class and agent-loop resilience engine also live in a separate layer — see [Agent Retry](/features/agent-retry). Since the fix for [#3135](https://github.com/MervinPraison/PraisonAI/issues/3135), that agent-loop layer is on by default; pass `Agent(..., retry=False)` to opt out of it. Since PR [#7565](https://github.com/MervinPraison/PraisonAI/pull/7565), `retry=False` also forces `max_retries=0` on that agent's built-in OpenAI client, overriding `OPENAI_MAX_RETRIES`. |
-| When unset | Behaviour is byte-identical to before — `max_retries` is only forwarded when it is not `None`. |
-| Cache | `get_openai_client()` caches on `max_retries`, so changing it mid-process rebuilds the SDK client. |
+### Together with the agent's own retries
 
-<Note>
-`praisonai --auto` uses LiteLLM first and only falls back to OpenAI on error. `OPENAI_MAX_RETRIES` therefore only takes effect on that fallback path — see [Auto Mode Providers](/features/auto-generator-providers) for the fallback flow. The LiteLLM leg has its own separate [retry policy](/features/auto-generator-providers#automatic-retries-on-litellm) (2 retries, 1s → 2s backoff).
-</Note>
+An `Agent` also retries, up to 3 times by default. The two multiply when both apply:
+
+**requests = (1 + `OPENAI_MAX_RETRIES`) x (1 + agent retries)**
+
+| `OPENAI_MAX_RETRIES` | Agent `retry=` | Most requests for one failing call |
+|---|---|---|
+| not set (2) | default (3) | 12 |
+| `5` | default (3) | 24 |
+| not set (2) | `{"max_retries": 1}` | 6 |
+| `0` | default (3) | 4 |
+| any | `False` | 1 |
+
+These numbers are for one endpoint. On OpenAI itself, a model that uses the [Responses API](/models/openai#transparent-responses-api-routing) also tries Chat Completions when a call keeps failing with a rate limit, which doubles them.
+
+After a tool call the two never multiply: the SDK retries that follow-up request, or the agent does if `OPENAI_MAX_RETRIES=0`.
 
 ---
 
@@ -124,109 +119,67 @@ For the request-level timeout on the same client, see [OpenAI Client Timeout](/f
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `max_retries` (arg on `OpenAIClient` / `get_openai_client`) | `Optional[int]` | `None` | Number of automatic retries for transient errors on the native OpenAI client path. |
-| `OPENAI_MAX_RETRIES` (env var) | `int` (string) | unset | Fallback used when `max_retries` is not passed. Non-integer values silently fall back to the SDK default. |
+| `OPENAI_MAX_RETRIES` (env var) | integer | not set (SDK default: `2`) | Retries for each request. A value that is not a whole number is ignored. |
+| `max_retries` (argument of `OpenAIClient` and `get_openai_client`) | `int` | `None` | Same, for one client. Wins over the env var. |
 
-Precedence: `explicit arg  >  OPENAI_MAX_RETRIES env var  >  SDK default`.
-
-<Note>
-Non-integer `OPENAI_MAX_RETRIES` (e.g. `"abc"`) is silently ignored and the SDK default takes over — no crash.
-</Note>
-
----
-
-## Which Approach to Use
-
-Match the retry surface to how broadly you want the policy to apply.
-
-```mermaid
-graph TB
-    Q1{Where should retries apply?}
-    Q1 -->|Every native call<br/>in the process| Env["OPENAI_MAX_RETRIES env var<br/>(zero code change)"]
-    Q1 -->|One client / hot path| Q2{Need to tweak<br/>other client options?}
-    Q2 -->|No| Factory["get_openai_client(max_retries=5)"]
-    Q2 -->|Yes| Direct["OpenAIClient(max_retries=5)"]
-    Q1 -->|Local server<br/>LM Studio / vLLM| Off["Leave off<br/>(no Retry-After to honour)"]
-
-    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef off fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Q1,Q2 question
-    class Env cfg
-    class Factory,Direct proc
-    class Off off
-```
+You can also change `client.max_retries` on a client you already have. It applies from the next request.
 
 ---
 
 ## Common Patterns
 
-**Turn it on globally with one env var** — for production deployments where every call should retry the same way.
+**Local server (LM Studio, vLLM):** a local server rarely has rate limits, so you can fail fast.
 
-```python
-# export OPENAI_MAX_RETRIES=5
-from praisonaiagents import Agent
-
-agent = Agent(name="Assistant", instructions="You are a helpful assistant.")
-agent.start("Draft a weekly status report.")
+```bash
+export OPENAI_BASE_URL=http://localhost:1234/v1
+export OPENAI_MAX_RETRIES=0
 ```
 
-**Scope it to one call site** — pass `max_retries` explicitly when you build the client for a hot path.
+**Only one layer of retries:** let the agent do all the retrying, so its hooks see every attempt.
+
+```bash
+export OPENAI_MAX_RETRIES=0
+```
 
 ```python
-from praisonaiagents.llm import get_openai_client
+from praisonaiagents import Agent
 
-# Only this client retries; the rest of the process is unaffected.
-client = get_openai_client(max_retries=5)
+agent = Agent(
+    instructions="You are a helpful assistant.",
+    retry={"max_retries": 5},
+)
 ```
 
 <Note>
-`AutoAgents` also accepts a `max_retries` argument, but that controls its own config-generation retries — it is separate from the SDK-level `max_retries` documented here. Use `OPENAI_MAX_RETRIES` for a process-wide native-client policy.
+`AutoAgents` has its own `max_retries` argument. It counts attempts to generate a valid agent configuration, not requests.
 </Note>
 
-**Local server (LM Studio / vLLM) — leave it off** — local endpoints rarely emit `Retry-After`, so retries are wasted latency.
-
-```python
-from praisonaiagents.llm import get_openai_client
-
-# No max_retries: keep local calls fast and fail fast.
-client = get_openai_client(base_url="http://localhost:1234/v1")
-```
+<Note>
+`praisonai --auto` calls LiteLLM first, with its own [2 retries](/features/auto-generator-providers#automatic-retries-on-litellm). `OPENAI_MAX_RETRIES` applies only if it then falls back to OpenAI.
+</Note>
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Prefer the env var for cluster-wide policy">
-One place, no code change, easy to bump per environment. Set `OPENAI_MAX_RETRIES` once and every native call inherits it.
+<Accordion title="Check the total before raising the number">
+`OPENAI_MAX_RETRIES=5` with a default agent can send 24 requests or more for one failing call. Lower one of the two layers to keep the total small.
 </Accordion>
 
-<Accordion title="Start with 3–5">
-This matches the SDK's typical rate-limit budget without inflating tail latency.
-</Accordion>
-
-<Accordion title="Don't stack with agent-level retry unless you mean to">
-As of the fix for [#3135](https://github.com/MervinPraison/PraisonAI/issues/3135), a default `Agent()` retries transient errors (`RetryBackoffConfig()`, up to 3 retries) even without `retry=True`. If you also set `OPENAI_MAX_RETRIES=5`, both layers fire — 5 × 3 = 15 attempts on a rate limit.
-
-Since PR [#7565](https://github.com/MervinPraison/PraisonAI/pull/7565), `Agent(..., retry=False)` turns off **both** layers for that agent — the SDK client gets `max_retries=0` even when `OPENAI_MAX_RETRIES` is set — so the combined policy is 1 × 1 = **1 attempt** on the native OpenAI-client path. It is not a way to keep only the SDK-level policy: to cap the total instead, lower one layer, for example `retry={"max_retries": 1}` with `OPENAI_MAX_RETRIES=5`. See [Agent Retry](/features/agent-retry).
-
-**Follow-up requests after a tool call always use exactly one budget (PR [#7997](https://github.com/MervinPraison/PraisonAI/pull/7997)).** On any route (default OpenAI, `OPENAI_BASE_URL`, explicit `base_url=`): if the SDK's `max_retries` is above zero, the SDK owns the follow-up retries; otherwise the agent's `retry=` policy owns them. One exception: with `OPENAI_MAX_RETRIES=0`, token streaming (`iter_stream()`, `start(stream=True)`) retries follow-ups only when both `base_url=` and `retry=` are set. The two are never stacked. The agent-owned path fires `ON_RETRY`; the SDK-owned path does not.
-
-A 404 on an explicit `base_url=` now carries an actionable hint (`/v1`, `praisonaiagents[llm]`), so a `retry=False` + wrong `base_url=` run no longer ends in a bare `Error code: 404` — see [Structured LLM Errors](/features/structured-llm-errors).
+<Accordion title="Turn all retries off with retry=False">
+`Agent(..., retry=False)` turns off both layers for that agent, even when `OPENAI_MAX_RETRIES` is set.
 </Accordion>
 
 <Accordion title="Not a substitute for failover">
-Retries help transient blips; for provider outages use `LLMConfig(fallbacks=[...])` — see [Model Fallback](/features/model-fallback).
+Retries help with short problems. For a provider outage use `LLMConfig(fallbacks=[...])`. See [Model Fallback](/features/model-fallback).
 </Accordion>
 </AccordionGroup>
 
 ---
 
 <Tip>
-Stop interrupts backoff sleeps within ~200 ms. See [Cancel during LLM retry backoff](/features/cooperative-tool-cancellation#cancel-during-llm-retry-backoff).
+Stopping an agent also ends the wait between its own retries. See [Cancel during LLM retry backoff](/features/cooperative-tool-cancellation#cancel-during-llm-retry-backoff).
 </Tip>
 
 ---
@@ -235,7 +188,7 @@ Stop interrupts backoff sleeps within ~200 ms. See [Cancel during LLM retry back
 
 <CardGroup cols={2}>
 <Card title="Agent Retry" icon="clock-rotate-left" href="/features/agent-retry">
-Retry the LiteLLM-backed agent loop with jittered exponential backoff.
+The agent's own retry settings.
 </Card>
 <Card title="Model Fallback" icon="shuffle" href="/features/model-fallback">
 Fail over to alternate models during provider outages.

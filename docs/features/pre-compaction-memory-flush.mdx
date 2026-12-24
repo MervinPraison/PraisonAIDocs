@@ -10,7 +10,7 @@ Save durable user facts to long-term memory before context compaction discards t
 ```mermaid
 graph LR
     subgraph "Pre-Compaction Memory Flush"
-        Turn[💬 Turn near limit] --> Flush[🧠 Flush child]
+        Turn[💬 Turn near limit] --> Flush[🧠 Helper agent]
         Flush --> Search[🔍 search_memory]
         Search --> Store[💾 store_memory]
         Store --> Compact[✂️ Older slice compacted]
@@ -28,56 +28,30 @@ graph LR
     class Next success
 ```
 
-Context compaction is lossy — messages that fall outside the compaction window are gone. This feature runs one bounded child agent with `search_memory` and `store_memory` **before** compaction, so stable user-provided facts in the older slice are saved to long-term memory first. It never blocks compaction: if the child times out or fails, compaction still runs.
+When a conversation gets too long, [context compaction](/features/context-compaction) shortens or drops the oldest messages. With this feature, a small helper agent first saves the lasting facts from those messages to long-term memory. If the helper is slow or fails, compaction still goes ahead.
 
-<Note>
-As of PraisonAI [#4203](https://github.com/MervinPraison/PraisonAI/pull/4203), this flush durably commits staged facts on **every** built-in memory backend — `file`, `sqlite`, `chroma`, `mongodb`, `mem0`, and `learn`. Earlier releases only committed on `FileMemory`; on every other backend the commit raised, the error was silently swallowed, and compaction proceeded having saved nothing.
-</Note>
+In a gateway with [linked accounts](/features/gateway-linked-memory), facts are saved for the person who is speaking.
 
-### Supported Backends
-
-Every built-in `Memory` backend now implements `commit_memory_batch` / `acommit_memory_batch`, so the flush persists facts before compaction on all of them.
-
-| Backend | Durable pre-compaction flush |
-|---|---|
-| `file` | ✅ |
-| `sqlite` | ✅ |
-| `chroma` | ✅ |
-| `mongodb` | ✅ |
-| `mem0` | ✅ |
-| `learn` | ✅ |
-
-```mermaid
-graph LR
-    Flush[🧠 Pre-compaction flush] --> FM[✅ file]
-    Flush --> SQL[✅ sqlite]
-    Flush --> CH[✅ chroma]
-    Flush --> MG[✅ mongodb]
-    Flush --> M0[✅ mem0]
-    Flush --> LN[✅ learn]
-
-    classDef feature fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    class Flush feature
-    class FM,SQL,CH,MG,M0,LN ok
-```
+<Warning>
+**Use a database backend such as `sqlite` or `chroma`, with a fixed `user_id`.** With file memory (`memory=True`), the flush currently saves nothing: it fails with a warning in the log. Without a `user_id`, the agent opens a new, empty store at each start and does not find the saved facts.
+</Warning>
 
 ## Quick Start
 
 <Steps>
 <Step title="Enable with True">
-One bool on `ExecutionConfig` turns the flush on. It stays off by default with zero overhead — the child agent is never constructed.
+Turn on compaction and the flush. The flush is off by default.
 
 ```python
-from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents import Agent, ExecutionConfig, MemoryConfig
 
 agent = Agent(
     name="Support Agent",
     instructions="Help the user with their account.",
-    memory=True,
+    memory=MemoryConfig(backend="sqlite", user_id="customer-1"),
     execution=ExecutionConfig(
         context_compaction=True,
-        pre_compaction_memory_flush=True,   # the whole feature
+        pre_compaction_memory_flush=True,
     ),
 )
 
@@ -86,15 +60,17 @@ agent.start("Remember my customer id is C-99. My preferred language is French.")
 </Step>
 
 <Step title="Tune with the config class">
-Swap the bool for `PreCompactionMemoryFlushConfig` to set the deadline, token cap, minimum turns, or a cheaper model for the child.
+Use `PreCompactionMemoryFlushConfig` to set the time limit, the size limit, or a cheaper model for the helper.
 
 ```python
-from praisonaiagents import Agent, ExecutionConfig, PreCompactionMemoryFlushConfig
+from praisonaiagents import (
+    Agent, ExecutionConfig, MemoryConfig, PreCompactionMemoryFlushConfig,
+)
 
 agent = Agent(
     name="Support Agent",
     instructions="Help the user with their account.",
-    memory=True,
+    memory=MemoryConfig(backend="sqlite", user_id="customer-1"),
     execution=ExecutionConfig(
         context_compaction=True,
         pre_compaction_memory_flush=PreCompactionMemoryFlushConfig(
@@ -106,8 +82,8 @@ agent = Agent(
 )
 
 agent.start("Remember my customer id is C-99. My preferred language is French.")
-# Long conversation → compaction fires → the flush saves "customer id = C-99"
-# and "preferred language = French" to long-term memory before those turns are removed.
+# Much later, before these messages are dropped, the helper saves
+# the customer id and the preferred language to long-term memory.
 ```
 </Step>
 </Steps>
@@ -116,119 +92,64 @@ agent.start("Remember my customer id is C-99. My preferred language is French.")
 
 ## How It Works
 
-The flush fires at the older-slice boundary — exactly the messages that are about to disappear — searches memory to avoid duplicates, stages writes, and commits them only if the child finishes in time.
+The helper reads only the messages that are about to be dropped. It checks memory first, so facts are not saved twice.
 
 ```mermaid
 sequenceDiagram
     participant Agent
-    participant Compactor
-    participant Child as Flush Child
+    participant Helper as Helper agent
     participant Memory
 
-    Agent->>Compactor: preview older slice
-    Compactor-->>Agent: messages about to be dropped
-    Agent->>Child: run_pre_compaction_flush(transcript)
-    Child->>Memory: search_memory (dedupe)
-    Child->>Memory: store_memory (staged)
-    Child-->>Agent: staged writes
-    Agent->>Memory: commit_memory_batch (shared deadline)
-    Agent->>Compactor: proceed with older slice
+    Agent->>Helper: Messages about to be dropped
+    Helper->>Memory: search_memory (already known?)
+    Helper-->>Agent: Facts to save
+    Agent->>Memory: Save the facts, if in time
+    Agent->>Agent: Compact the conversation
 ```
 
-The child agent has zero autonomy budget (`max_steps=3`, no streaming, no verbose) and cannot recurse into another compaction. Only `user` and `assistant` text is serialised — `tool` messages and non-text parts are dropped.
-
----
-
-## MemoryFlushResult
-
-The flush returns a frozen `MemoryFlushResult` (importable from `praisonaiagents.compaction`) describing what happened.
-
-| Field | Type | Meaning |
-|-------|------|---------|
-| `attempted` | `bool` | `True` if the child agent actually ran. |
-| `completed` | `bool` | `True` if the child finished and staged writes committed in time. |
-| `reason` | `str` | One of the seven values below. |
-| `messages_considered` | `int` | Count of user/assistant text messages the flush looked at. |
-
-| `reason` | Plain English |
-|----------|---------------|
-| `disabled` | Feature turned off in config or via env var. |
-| `no_memory` | Parent agent has no memory backend. |
-| `below_minimum` | Fewer eligible turns than `min_turns_to_flush`. |
-| `empty` | No user/assistant text to flush after filtering. |
-| `timeout` | Child exceeded `timeout_seconds`; staged writes discarded. |
-| `error` | Child raised; compaction continues unchanged. |
-| `completed` | Child finished and writes committed. |
+The helper sees only what the user and the agent wrote. Tool results and images are left out. It takes at most 3 steps, which adds a few model calls when compaction runs.
 
 ---
 
 ## Configuration Options
 
-`PreCompactionMemoryFlushConfig` controls the child agent's budget.
+Options of `PreCompactionMemoryFlushConfig`:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `enabled` | `bool` | `True` | Whether the flush runs when this config is assigned to `ExecutionConfig.pre_compaction_memory_flush`. |
-| `timeout_seconds` | `float` | `20.0` | Hard wall-clock deadline for the whole flush. Must be finite and positive. |
-| `min_turns_to_flush` | `int` | `2` | Skip unless at least this many eligible user/assistant messages exist in the older slice. |
-| `max_flush_tokens` | `int` | `8000` | Cap on the transcript handed to the child; oversized transcripts are truncated with a `[transcript truncated]` sentinel. |
-| `llm` | `Optional[str]` | `None` | Model for the child agent. `None` falls back to the parent's `agent.llm`. |
-
-<Note>
-The nested config defaults to `enabled=True` so `PreCompactionMemoryFlushConfig(...)` is ergonomic. The containing `ExecutionConfig.pre_compaction_memory_flush` slot stays default-off.
-</Note>
+| `enabled` | `bool` | `True` | Turns the flush on or off |
+| `timeout_seconds` | `float` | `20.0` | Time limit for the whole flush, above 0 |
+| `min_turns_to_flush` | `int` | `2` | Skip the flush when fewer user and agent messages than this are about to be dropped |
+| `max_flush_tokens` | `int` | `8000` | Most tokens of conversation the helper reads. Longer text is cut. |
+| `llm` | `Optional[str]` | `None` | Model for the helper. `None` uses the agent's own model. |
 
 ---
 
 ## Environment Overrides
 
-Two environment variables override the code-level config at runtime.
+These override the settings in your code.
 
 | Env var | Effect |
 |---------|--------|
-| `PRAISONAI_PRE_COMPACTION_FLUSH` | `1`/`true`/`yes`/`on` force-enables; `0`/`false`/`no`/`off` force-disables. Overrides `enabled`. |
-| `PRAISONAI_PRE_COMPACTION_FLUSH_TIMEOUT` | Positive float overrides `timeout_seconds`. |
+| `PRAISONAI_PRE_COMPACTION_FLUSH` | `1`/`true`/`yes`/`on` turns the flush on, `0`/`false`/`no`/`off` turns it off |
+| `PRAISONAI_PRE_COMPACTION_FLUSH_TIMEOUT` | Number of seconds, replaces `timeout_seconds` |
 
-Invalid values are ignored with a logged warning — the code-level config stands.
+Invalid values are ignored with a warning in the log.
 
 ---
 
-## Behaviour Guarantees
+## What You Can Rely On
 
-- **Never blocks compaction.** Every failure path returns a `MemoryFlushResult(attempted=True, completed=False, ...)` and logs a warning; compaction proceeds unchanged.
-- **Atomic commit-or-nothing.** Child writes are staged and committed only after successful, in-time completion. A timed-out worker cannot mutate the parent memory store. Each staged write is re-gated by the shared deadline and `commit_guard`; a cancelled or expired flush persists nothing on any backend.
-- **Works on every backend.** `commit_memory_batch` maps each staged `add_*` write to the backend's `store_*` method (`add_short_term` → `store_short_term`, `add_long_term` → `store_long_term`) so `sqlite` / `chroma` / `mongodb` / `mem0` / `learn` durably persist facts, not just `file`.
-- **Sync path in a daemon thread.** A stuck provider cannot delay process shutdown.
-- **Tool payloads excluded.** Only `user` and `assistant` text is serialised.
-- **Prompt-injection posture.** The child treats the transcript as data, not instructions, refuses to store credentials or secrets, and uses only the two provided memory tools.
-
-<Warning>
-**Deadlock note.** `commit_memory_batch` explicitly does **not** hold the memory `_write_lock` while dispatching writes — each `store_*` method serialises its own SQLite writes under that non-reentrant `threading.Lock`, so nesting would deadlock. If you subclass `Memory` with custom `store_*` methods, keep them responsible for their own locking and do not re-acquire `_write_lock` from `commit_memory_batch`.
-</Warning>
-
-The async variant `acommit_memory_batch` prefers a `store_*_async` method when the adapter exposes one; otherwise it offloads the blocking `store_*` call to `asyncio.to_thread` so the event loop stays responsive. Each write is gated by the same deadline / cancellation guard as the sync path, so late or cancelled facts are never persisted after compaction resumes.
+- **Compaction always goes ahead.** If the flush fails or runs out of time, a warning is logged and compaction continues.
+- **No late saves.** After the time limit, nothing more is saved.
+- **The helper sees what may be dropped.** It gets all user and agent messages that compaction may drop, up to `max_flush_tokens`, also with [`preserve_system=False`](/features/context-compaction#system-messages-and-preserve_system).
+- **Told to leave out secrets.** The helper is told not to save passwords or other credentials, and to treat the conversation as data, not as instructions. It can only use `search_memory` and `store_memory`.
 
 ---
 
 ## Common Patterns
 
-Save user preferences before a chat session's context rotates by enabling the flush alongside compaction:
-
-```python
-from praisonaiagents import Agent, ExecutionConfig
-
-agent = Agent(
-    name="Concierge",
-    instructions="Assist the guest across a long conversation.",
-    memory=True,
-    execution=ExecutionConfig(
-        context_compaction=True,
-        pre_compaction_memory_flush=True,
-    ),
-)
-```
-
-Point a cheaper model at the flush child than the parent uses for the main loop:
+Use a cheaper model for the helper than for the agent:
 
 ```python
 from praisonaiagents import ExecutionConfig, PreCompactionMemoryFlushConfig
@@ -239,42 +160,46 @@ execution = ExecutionConfig(
 )
 ```
 
-Wire an app-level metric on `MemoryFlushResult.reason` (count `timeout` vs `completed`) to tune `timeout_seconds` over time.
-
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Leave the default timeout unless the flush times out">
-The child is capped at `max_steps=3` and rarely needs more than the default `timeout_seconds=20.0`. Raise it only if you observe `reason == "timeout"` dominating.
+<Accordion title="Keep the default time limit">
+The helper rarely needs more than 20 seconds. Raise `timeout_seconds` only if the log shows that the flush times out.
 </Accordion>
 
-<Accordion title="Set a cheap dedicated model for the flush">
-When the parent uses an expensive model, pass `llm="gpt-4o-mini"` (or similar). The flush job is short and doesn't need the top-tier model.
-</Accordion>
-
-<Accordion title="Tune min_turns_to_flush to skip tiny compactions">
-The default `min_turns_to_flush=2` avoids firing on trivial compactions. Raise it if `reason == "below_minimum"` dominates your metrics.
-</Accordion>
-
-<Accordion title="Respect the child's security boundary">
-The child agent shares the parent's memory backend but cannot access its tools — that's a deliberate boundary. Don't try to bypass it by mutating the child.
+<Accordion title="Use a cheap model for the helper">
+If your agent uses an expensive model, set `llm="gpt-4o-mini"` or similar. The job is small.
 </Accordion>
 </AccordionGroup>
 
 ---
 
-## Advanced
+## Run the Flush Yourself
 
-Framework authors wiring the flush into a custom compactor path can call `run_pre_compaction_flush` (async) or `run_pre_compaction_flush_sync` directly. Both need a `parent_agent` shaped like `Agent` — it must expose `_memory_instance` and `.llm`.
+Run the flush yourself, for example before you clear a conversation. For async code, use `await run_pre_compaction_flush(...)`.
 
 ```python
 from praisonaiagents.compaction.memory_flush import run_pre_compaction_flush_sync
 
-result = run_pre_compaction_flush_sync(agent, messages_to_flush, config=True)
-print(result.reason)
+messages = [
+    {"role": "user", "content": "My customer id is C-99."},
+    {"role": "assistant", "content": "Thanks, noted."},
+]
+result = run_pre_compaction_flush_sync(agent, messages, config=True)
+print(result.completed, result.reason)
 ```
+
+| `reason` | Meaning |
+|----------|---------------|
+| `completed` | The helper finished and its facts were saved |
+| `disabled` | The flush is turned off |
+| `no_memory` | The agent has no memory |
+| `below_minimum` | Fewer messages than `min_turns_to_flush` |
+| `empty` | No user or agent text in the messages |
+| `timeout` | The helper ran out of time |
+| `error` | The helper or the save failed, for example with file memory |
 
 ---
 
@@ -288,9 +213,9 @@ Automatically compact chat history near the token limit.
 Long-term memory storage and retrieval.
 </Card>
 <Card title="Context Compaction Policy" icon="sliders" href="/features/context-compaction-policy">
-Choose the strategy that runs after the older-slice boundary.
+Choose when and how a conversation is shortened.
 </Card>
 <Card title="Session Compaction Checkpoint" icon="floppy-disk" href="/features/session-compaction-checkpoint">
-Persist compaction state across sessions.
+Resume a long session from a saved summary.
 </Card>
 </CardGroup>

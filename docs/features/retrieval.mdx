@@ -30,7 +30,7 @@ graph LR
     subgraph "Retrieval"
         Query[📋 User Query] --> Agent[🤖 Agent]
         Agent --> Retrieve[🔍 Retrieve Context]
-        Retrieve --> Response[✅ Answer + Citations]
+        Retrieve --> Response[✅ Answer]
     end
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -79,7 +79,6 @@ agent = Agent(
         embedder="openai",
         chunking_strategy="semantic",
         chunk_size=1000,
-        chunk_overlap=200,
         retrieval_k=5,
         retrieval_threshold=0.3,
         rerank=True,
@@ -100,7 +99,7 @@ agent = Agent(
 
 ## How It Works
 
-The user asks a question; the agent embeds the query, retrieves the top-k chunks, then generates an answer with citations.
+The user asks a question; the agent embeds the query, retrieves the top-k chunks, then answers from them. For a list of sources, use `agent.query()`, described below.
 
 ```mermaid
 sequenceDiagram
@@ -112,7 +111,7 @@ sequenceDiagram
     Agent->>Knowledge: Retrieve top-k chunks
     Knowledge-->>Agent: Relevant context + scores
     Agent->>Agent: Generate answer with context
-    Agent-->>User: Response + citations
+    Agent-->>User: Response
 ```
 
 ---
@@ -121,20 +120,20 @@ sequenceDiagram
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `sources` | `List[str]` | `[]` | Files, directories, or URLs to index |
-| `embedder` | `str` | `"openai"` | Provider shorthand; `"openai"` means "no override". See [Use a non-OpenAI embedder](/features/knowledge#use-a-non-openai-embedder). |
+| `sources` | `List[str]` | `[]` | Files, directories or plain text to index. Web addresses are skipped with a warning |
+| `embedder` | `str` | `"openai"` | Provider name. On the default Chroma store use `embedder_config` with a model instead. See [Use a non-OpenAI embedder](/features/knowledge#use-a-non-openai-embedder). |
 | `embedder_config` | `Dict[str, Any]` | `None` | Full embedder dict `{"provider": ..., "config": {...}}` |
-| `chunking_strategy` | `str` | `"semantic"` | Chunking method |
-| `chunk_size` | `int` | `1000` | Target chunk size in tokens |
-| `chunk_overlap` | `int` | `200` | Overlap between chunks |
+| `chunking_strategy` | `str` | `"recursive"` | `"recursive"`, `"semantic"`, `"token"` or `"sentence"` |
+| `chunk_size` | `int` | `512` | Target chunk size in tokens |
+| `chunk_overlap` | `int` | `50` | Overlap between chunks, for the `token` and `sentence` strategies |
 | `retrieval_k` | `int` | `5` | Number of chunks to retrieve |
 | `retrieval_threshold` | `float` | `0.0` | Minimum relevance score (0.0–1.0) |
-| `rerank` | `bool` | `False` | Enable reranking |
-| `rerank_model` | `str` | `None` | Custom rerank model |
+| `rerank` | `bool` | `False` | Turn on [reranking](#reranking) |
+| `rerank_model` | `str` | `None` | Only for a store that can rerank |
 | `auto_retrieve` | `bool` | `True` | Inject context automatically |
 | `vector_store` | `dict` | `None` | Vector store provider config |
 
-For the retrieval-time tuning surface (`top_k`, `rerank`, `citations`, `strategy`, …), see the full [`RetrievalConfig` field reference](/features/rag#every-retrievalconfig-field) on the RAG page.
+For the retrieval-time tuning surface (`top_k`, `min_score`, `rerank`, `policy` and more), see the full [`RetrievalConfig` field reference](/features/rag#every-retrievalconfig-field) on the RAG page.
 
 ---
 
@@ -162,7 +161,7 @@ See [RAG → Pass retrieval tuning directly to `Agent`](/features/rag#pass-retri
 
 ### `agent.start()` / `agent.chat()`
 
-Conversation with automatic retrieval when `auto_retrieve=True`:
+Conversation with automatic retrieval when `auto_retrieve=True`. Every prompt is searched unless you [choose a policy](/features/rag#when-the-agent-searches) or skip it for one call, and `achat()` and streams take the same two arguments:
 
 ```python
 response = agent.start("What is the main topic?")
@@ -181,6 +180,8 @@ for citation in result.citations:
     print(f"[{citation.id}] {citation.source} (score: {citation.score:.2f})")
 ```
 
+`agent.query()` and `agent.retrieve()` also take `top_k` and `rerank` for one call: see [Per-call overrides](/features/rag#per-call-overrides).
+
 ### `agent.retrieve()`
 
 Retrieval only — no LLM generation:
@@ -194,30 +195,39 @@ print(f"Found {len(context_pack.citations)} sources")
 
 ## Multi-Agent Shared Knowledge
 
+Index once under a `user_id` of your choice, then let each agent search with that id:
+
 ```python
 from praisonaiagents import Agent, Knowledge
 
 shared = Knowledge(config={"vector_store": {"provider": "chroma", "config": {"collection_name": "shared_docs"}}})
-shared.add("company_docs/")
+shared.add("company_docs/", user_id="company")
 
 analyst = Agent(
     name="Analyst",
     instructions="Analyse data from documents.",
-    knowledge={"sources": shared, "retrieval_k": 10},
+    knowledge={"sources": shared, "retrieval_k": 10, "auto_retrieve": False},
 )
-
 summariser = Agent(
     name="Summariser",
     instructions="Summarise key points.",
-    knowledge={"sources": shared, "retrieval_k": 5},
+    knowledge={"sources": shared, "retrieval_k": 5, "auto_retrieve": False},
 )
+
+question = "What changed in the travel policy?"
+context = analyst.retrieve(question, user_id="company", agent_id=None)
+print(analyst.chat_with_context(question, context))
 ```
+
+<Warning>
+Pass `agent_id=None` as shown. An agent normally sees only the documents it indexed itself, so `analyst.start(question)` finds nothing in shared knowledge.
+</Warning>
 
 ---
 
 ## Reranking
 
-Reranking reorders retrieved chunks by relevance to the query before the LLM sees them. Turn it on in one line:
+Reranking looks at more chunks than you asked for (four times `top_k`), sorts them by how well they match the question, and gives the model the best 3. Turn it on in one line:
 
 ```python
 from praisonaiagents import Agent
@@ -225,58 +235,46 @@ from praisonaiagents import Agent
 agent = Agent(
     name="Researcher",
     instructions="Answer from the knowledge base.",
-    knowledge=["docs/*.pdf"],
-    retrieval_config={"rerank": True},  # zero-dependency keyword reranker
+    knowledge=["docs/"],
+    retrieval_config={"rerank": True},
 )
 agent.start("What does the on-call runbook say about rolling back a deploy?")
-```
-
-Since PraisonAI PR [#6060](https://github.com/MervinPraison/PraisonAI/pull/6060), `rerank=True` is wired through the agent's RAG pipeline — earlier releases accepted it without reranking anything.
-
-```mermaid
-graph TD
-    Q{rerank?} -->|False - default| None[No reranking]
-    Q -->|True, no rerank_model| Simple[SimpleReranker<br/>keyword overlap, zero deps]
-    Q -->|True + rerank_model| Backend[Vector backend reranks]
-
-    classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef off fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef on fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef be fill:#189AB4,stroke:#7C90A0,color:#fff
-    class Q q
-    class None off
-    class Simple on
-    class Backend be
 ```
 
 | Setting | What reranks |
 |---------|--------------|
 | `rerank=False` (default) | Nothing |
-| `rerank=True` | Built-in `SimpleReranker` — keyword overlap, no extra install |
-| `rerank=True, rerank_model="cohere/rerank-v3"` | The vector backend; the SDK does not add a second reranker |
-
-**How to tell it ran:** `metadata["reranked"]` reports whether a reranker actually ran, not just whether it was requested.
-
-```python
-pack = agent.rag.retrieve("rollback steps", user_id=agent.user_id, agent_id=agent.agent_id)
-print(pack.metadata["reranked"])  # True when a reranker ran
-```
+| `rerank=True` | The built-in `SimpleReranker`. Nothing extra to install |
+| `rerank=True` with `rerank_model="cohere/rerank-v3"` | The store, if it can rerank (such as mem0). It then keeps the best `top_k` |
 
 <Warning>
-`agent.query()` and `agent.rag_query()` scope retrieval to the agent automatically. Direct `agent.rag.retrieve()`, `agent.rag.query()` and `agent.rag.stream()` calls do not: pass `user_id=agent.user_id, agent_id=agent.agent_id` so they search the agent's own indexed knowledge.
+Leave `rerank_model` out with the default Chroma store, and with SQLite or MongoDB. They ignore it, and it switches the built-in reranker off, so nothing is reranked.
 </Warning>
 
-With a `rerank_model`, `reranked` is `True` only when the knowledge backend declares a reranker, e.g. mem0 configured with `{"reranker": {"default_rerank": True, "provider": ...}}`.
+To see whether reranking was on for a search, check `metadata["reranked"]`:
+
+```python
+pack = agent.retrieve("rollback steps")
+print(pack.metadata["reranked"])  # True
+```
+
+With a `rerank_model`, `True` means that a reranker is configured, not that the store used it.
+
+To keep more than 3 chunks, or to change `rerank` for one call, see [Per-call overrides](/features/rag#per-call-overrides).
 
 <Note>
-`SimpleReranker` scores by keyword overlap — no embeddings. For semantic reranking, set a `rerank_model` on a backend that supports it. It reads dict hits (`"text"`), mem0-style hits (`"memory"`), and `SearchResultItem` objects.
+`agent.query()` and `agent.retrieve()` search the agent's own documents. If you call `agent.rag.query()`, `agent.rag.retrieve()` or `agent.rag.stream()` instead, pass `user_id=agent.user_id, agent_id=agent.agent_id` yourself.
+</Note>
+
+<Note>
+`SimpleReranker` scores by keyword overlap, not by meaning. For reranking by meaning, use a store that supports a `rerank_model`.
 </Note>
 
 ---
 
 ## Handling Retrieval Failures
 
-A failed vector-store call returns empty `chunks` with `retrieval_failed=True` and an `error` message on the `RetrievalResult` — it does not raise. Check the flag before trusting an empty result so a broken store never looks like a genuine no-match. See [Detect Retrieval Failures](/features/smart-retrieval#detect-retrieval-failures) for the full pattern.
+This applies when you use [`SmartRetriever`](/features/smart-retrieval) directly. A failed vector-store call returns empty `chunks` with `retrieval_failed=True` and an `error` message on the `RetrievalResult`; it does not raise. Check the flag before trusting an empty result so a broken store never looks like a genuine no-match. See [Detect Retrieval Failures](/features/smart-retrieval#detect-retrieval-failures) for the full pattern.
 
 ---
 
@@ -290,21 +288,21 @@ Use `retrieval_threshold=0.3` or higher when low-scoring chunks pollute answers.
 
 </Accordion>
 
-<Accordion title="Retrieve more, rerank down">
+<Accordion title="Rerank large collections">
 
-For large bases, set `retrieval_k=20` with `rerank=True` — cast a wide net, then keep the best chunks.
+Set `rerank=True` when the right chunk is often found but not first. The agent then compares more chunks and keeps the best ones.
 
 </Accordion>
 
 <Accordion title="Use skip_retrieval for non-RAG prompts">
 
-Arithmetic, greetings, and meta questions do not need retrieval — pass `skip_retrieval=True`.
+Arithmetic, greetings, and meta questions do not need retrieval — pass `skip_retrieval=True` for one call, or set `retrieval_config={"policy": "auto"}` to leave short, question-free prompts unsearched.
 
 </Accordion>
 
 <Accordion title="Index once, share across agents">
 
-Create one `Knowledge` instance and pass it as `sources` to multiple agents to avoid re-indexing.
+Create one `Knowledge` instance and pass it as `sources` to multiple agents to avoid re-indexing. See [Multi-Agent Shared Knowledge](#multi-agent-shared-knowledge) for the id to search with.
 
 </Accordion>
 

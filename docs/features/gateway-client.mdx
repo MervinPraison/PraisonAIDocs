@@ -1,31 +1,105 @@
 ---
 title: "Gateway Client"
 sidebarTitle: "Gateway Client"
-description: "Reconnecting WebSocket client with protocol negotiation, exponential backoff, and gap detection"
+description: "Talk to a running gateway from Python, with automatic reconnect"
 icon: "plug"
 ---
 
-<Note>
-The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` still works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
-</Note>
-
-
-```python
-from praisonaiagents import Agent
-
-agent = Agent(name="gateway-client", instructions="Connect to the gateway as a client.")
-agent.start("Send a message through the gateway client.")
-```
-
-
-`GatewayClient` is a reconnecting WebSocket client that handles version negotiation, exponential backoff with jitter, and event-sequence gap detection — so your integration stays connected without you writing the socket loop.
+`GatewayClient` connects your Python code to a running gateway over WebSocket. You send messages, read events, and the client reconnects by itself when the connection drops.
 
 ```python
 import asyncio
+import os
 from praisonai.gateway import GatewayClient
 
 async def main():
-    client = GatewayClient(url="ws://localhost:8765", agent_id="my-agent", reconnect=True)
+    client = GatewayClient(
+        url="ws://localhost:8765/ws",
+        agent_id="assistant",
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
+    )
+    await client.connect()
+    await client.send("Hello", queue=True)
+
+    async for event in client.events():
+        if event.type == "response" and event.data["status"] == "final":
+            print(event.data["content"])
+            break
+
+    await client.disconnect()
+
+asyncio.run(main())
+```
+
+```mermaid
+graph LR
+    App[👤 Your code] --> Client[🔌 GatewayClient]
+    Client -->|messages| GW[🗼 Gateway]
+    GW -->|events| Client
+    Client -->|connection lost| Backoff[⏱ Wait]
+    Backoff -->|connect again, same session| GW
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef wait fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class App input
+    class Client process
+    class GW output
+    class Backoff wait
+```
+
+## Quick Start
+
+<Steps>
+
+<Step title="Start a gateway">
+
+Start one with an agent named `assistant`. See [Gateway](/gateway).
+
+```bash
+praisonai gateway start --config gateway.yaml
+```
+
+</Step>
+
+<Step title="Set the token">
+
+The gateway needs a token, also on your own machine. If you did not set one, the gateway made one and saved it as `GATEWAY_AUTH_TOKEN` in `~/.praisonai/.env`.
+
+```bash
+export GATEWAY_AUTH_TOKEN="your-gateway-token"
+```
+
+</Step>
+
+<Step title="Connect and send">
+
+Run the sample at the top of this page. Three things to know:
+
+- The address must end in `/ws`. Without it the gateway refuses the connection.
+- `connect()` returns at once and connects in the background. Use `queue=True` to send right away: the message waits until the connection is ready. Without `queue=True`, `send()` raises `ConnectionError` while you are not connected.
+- Each message gets two `response` events: `accepted` first, then `final` with the answer.
+
+</Step>
+
+<Step title="Follow the connection">
+
+```python
+import asyncio
+import os
+from praisonai.gateway import GatewayClient
+
+async def main():
+    client = GatewayClient(
+        url="ws://localhost:8765/ws",
+        agent_id="assistant",
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
+    )
+    client.on_state_change = lambda state: print("Connection:", state)
+    client.on_reconnect_paused = lambda code, next_step: print("Stopped:", code.value, next_step)
+
     await client.connect()
     async for event in client.events():
         print(event.type)
@@ -33,116 +107,6 @@ async def main():
 asyncio.run(main())
 ```
 
-
-The user’s integration connects with `GatewayClient`; the client negotiates the handshake, streams events, and reconnects after disconnects.
-
-```mermaid
-graph LR
-    subgraph "Gateway Client"
-        App[👤 Your App] --> Client[🔌 GatewayClient]
-        Client -->|join + min/max version| GW[🗼 Gateway]
-        GW -->|joined + cursor + sequence| Client
-        Client -->|events with sequence| App
-        Client -->|on disconnect| Backoff[⏱ Backoff + Jitter]
-        Backoff -->|re-join with last cursor| GW
-    end
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class App input
-    class Client process
-    class GW output
-    class Backoff agent
-
-    classDef tool fill:#189AB4,color:#fff
-
-    classDef agent fill:#8B0000,color:#fff
-```
-
-## Quick Start
-
-<Steps>
-
-<Step title="Simplest Usage">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="my-agent",
-        reconnect=True
-    )
-
-    await client.connect()
-
-    async for event in client.events():
-        print(f"Event: {event.type}, Data: {event.data}")
-
-asyncio.run(main())
-```
-</Step>
-
-<Step title="With Backoff Tuning">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient, BackoffConfig
-
-async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="my-agent",
-        reconnect=True,
-        backoff=BackoffConfig(
-            initial=1.0,
-            max=30.0,
-            multiplier=2.0,
-            jitter=0.2
-        )
-    )
-
-    await client.connect()
-
-    async for event in client.events():
-        print(f"Event: {event.type}")
-
-asyncio.run(main())
-```
-</Step>
-
-<Step title="With Gap and State Callbacks">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient, BackoffConfig
-
-async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="my-agent",
-        reconnect=True,
-    )
-
-    def on_gap(expected: int, received: int):
-        print(f"Gap detected: expected {expected}, got {received}")
-        asyncio.create_task(client.resync())
-
-    def on_state_change(state: str):
-        print(f"Connection state changed: {state}")
-
-    client.on_gap = on_gap
-    client.on_state_change = on_state_change
-
-    await client.connect()
-
-    async for event in client.events():
-        print(f"Event: {event.type}")
-
-asyncio.run(main())
-```
 </Step>
 
 </Steps>
@@ -153,41 +117,32 @@ asyncio.run(main())
 
 ```mermaid
 sequenceDiagram
-    participant App as Your App
+    participant App as Your code
     participant Client as GatewayClient
     participant GW as Gateway
 
     App->>Client: connect()
-    Client->>GW: join (min_version=1, max_version=1, agent_id)
-    GW-->>Client: joined (protocol_version, cursor, sequence, presence, health)
-    Client-->>App: state = "connected"
+    Client->>GW: hello (agent_id, versions, capabilities)
+    GW-->>Client: hello_ok (session, features, policy)
+    Client-->>App: state "connected"
 
     loop Events
-        GW-->>Client: event (sequence=N)
-        Client-->>App: yield event
+        GW-->>Client: event
+        Client-->>App: event
     end
 
-    GW--xClient: disconnect
-    Client-->>App: on_state_change("reconnecting")
-    Note over Client: backoff delay (initial * multiplier^attempts + jitter)
-    Client->>GW: join (session_id, since=last consumed cursor)
-    GW-->>Client: joined (resumed=true, replayed events)
-    Client-->>App: state = "connected"
+    GW--xClient: connection lost
+    Client-->>App: state "reconnecting"
+    Note over Client: wait, longer after each failure
+    Client->>GW: hello (session_id, last event seen)
+    GW-->>Client: hello_ok + the events you missed
+    Client-->>App: state "connected"
 ```
 
-| Stage | What happens |
-|-------|--------------|
-| **Connect** | TCP/WS opened; `join` includes `min_version`, `max_version`, optional `agent_id`, `token` |
-| **Negotiate** | Server picks `min(client_max, MAX_PROTOCOL_VERSION)` or rejects with `version_unsupported` |
-| **Stream** | Each event carries a monotonic `sequence`; client tracks `_expected_sequence` |
-| **Drop** | `on_state_change("reconnecting")` fires; backoff with jitter (`initial * multiplier^attempts`, clamped to `max`). A server-supplied `retry_after_seconds` from the last rejection is honoured **once** as a lower bound on the next backoff delay, then cleared |
-| **Resume** | Re-`join` with `session_id` + `since=<last consumed cursor>`; server replays from cursor; `presence` + `health` returned |
-| **Gap** | If received `sequence` ≠ expected, `on_gap(expected, received)` fires; caller can `await client.resync()` |
-| **Server-pushed snapshot** | Client re-anchors its cursor and sequence from the snapshot; for older snapshots without `sequence`, the next live event sets the watermark so `on_gap` is not fired |
-
-<Note>
-Calling `client.connect()` on an instance whose previous loop had a server-supplied `retry_after` floor **clears** that floor before the new loop starts. Reusing a `GatewayClient` after a terminal failure will not inherit a stale backoff from the prior connection cycle — the clear happens on **every** `connect()` call, not only the first.
-</Note>
+- **Waiting time.** The first wait is about 1 second and doubles up to 30 seconds. If the gateway says how long to wait, the client waits at least that long.
+- **Same session.** After a reconnect the client continues the same session and gets the events it missed, if the gateway still has them.
+- **Planned stop.** Before a planned stop the gateway sends one `gateway_draining` event, then the client reconnects as usual. See [Graceful Drain](/features/gateway-graceful-drain#drain-notice-for-websocket-clients).
+- **Old gateways.** If the gateway does not know `hello`, the client uses the older `join` message by itself.
 
 ### Which cursor is sent on reconnect
 
@@ -197,7 +152,7 @@ Calling `client.connect()` on an instance whose previous loop had a server-suppl
 | Reconnect after a drop | Yes | Last cursor the client consumed |
 | After `client.resync()` | Yes | `0` |
 
-The resume cursor follows replayed events, is re-anchored by snapshots, and advances on live events recorded for the client's own session — so events consumed just before a drop are not replayed again.
+Events that you already read are not sent again.
 
 ---
 
@@ -207,12 +162,19 @@ The resume cursor follows replayed events, is re-anchored by snapshots, and adva
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `url` | `str` | — | WebSocket URL (e.g. `ws://localhost:8765`) |
-| `agent_id` | `str` | — | Agent ID to join as |
-| `token` | `Optional[str]` | `None` | Auth token, appended as `?token=` query param |
+| `url` | `str` | — | Address of the gateway, ending in `/ws`, such as `ws://localhost:8765/ws` |
+| `agent_id` | `str` | — | Which agent of the gateway to talk to |
+| `token` | `Optional[str]` | `None` | The gateway token |
 | `reconnect` | `bool` | `True` | Auto-reconnect on disconnect |
 | `backoff` | `Optional[BackoffConfig]` | `BackoffConfig()` | Backoff configuration |
-| `max_reconnect_attempts` | `Optional[int]` | `None` (infinite) | Max reconnect attempts before giving up |
+| `max_reconnect_attempts` | `Optional[int]` | `None` (no limit) | How many times to reconnect before giving up. After that `events()` still waits, so set your own time limit in jobs that must end |
+| `capabilities` | `Optional[List[str]]` | `["streaming", "ack"]` | Which optional events you want. See [Handshake Protocol](/features/gateway-handshake-protocol#capability-matrix) |
+| `auto_resync` | `bool` | `True` | Ask for missed events again when a gap is found |
+| `resync_gap_threshold` | `int` | `1` | How many events must be missing before that happens |
+
+<Warning>
+Use `wss://` for a gateway on another machine. `ws://` sends your token without encryption, and the client refuses it for public IP addresses.
+</Warning>
 
 **`BackoffConfig` fields:**
 
@@ -229,311 +191,58 @@ The resume cursor follows replayed events, is re-anchored by snapshots, and adva
 |-------|---------|
 | `disconnected` | No active connection |
 | `connecting` | Attempting initial connection |
-| `connected` | Joined and streaming events |
+| `connected` | Ready to send and receive |
 | `reconnecting` | Waiting before next retry |
 
 **Callbacks** (set as attributes on the client instance):
 
 | Attribute | Signature | When it fires |
 |-----------|-----------|---------------|
-| `on_gap` | `Callable[[int, int], None]` | A monotonic sequence gap is detected (`expected`, `received`) |
+| `on_gap` | `Callable[[int, int], Optional[bool]]` | Events are missing. Gets the number expected and the number received. Return `False` to skip the automatic resync |
 | `on_state_change` | `Callable[[str], None]` | Connection state changes |
-| `on_reconnect_paused` | `Callable[[ConnectErrorCode, Optional[str]], None]` | The reconnect loop stopped on a **terminal** connect rejection (e.g. `auth_required`, `agent_not_found`). Receives `(code, next_step)` so callers can surface the reason and drive re-auth / re-pair / re-configure. Not fired for transient failures — those keep backing off. |
+| `on_reconnect_paused` | `Callable[[ConnectErrorCode, Optional[str]], None]` | The client stopped trying because trying again cannot help, for example when the agent does not exist. Gets the reason and the suggested next step |
 
 **`send()` method:**
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `message` | `str \| Dict[str, Any]` | — | Message content. A raw string is wrapped in a `{"type": "message", "content": ...}` frame. |
-| `request_id` | `Optional[str]` | `None` | Idempotency key. When provided, the server dedups a resend of the same id so the turn runs exactly once. |
-| `queue` | `bool` | `False` | If `True`, a send issued while disconnected is queued and flushed on the next reconnect with the same `request_id` instead of raising `ConnectionError`. |
+| `request_id` | `Optional[str]` | `None` | Your own id for this message. If you send the same id again, the agent does not run twice |
+| `queue` | `bool` | `False` | If `True`, a message sent while disconnected waits and is sent after the next connect, instead of raising `ConnectionError` |
 
 **Returns:** `Optional[str]` — the `request_id` used (auto-generated when needed), or `None` when no idempotency key was involved.
 
 ---
 
-## Protocol Version Negotiation
+## Protocol Version
 
-The client and server negotiate a protocol version during the `join` handshake.
+The client and the gateway agree on a protocol version when they connect. Today there is only version 1.
 
-- Constants in `protocols.py`: `PROTOCOL_VERSION = 1`, `MIN_PROTOCOL_VERSION = 1`, `MAX_PROTOCOL_VERSION = 1`.
-- Client sends `min_version` and `max_version` in the `join` message.
-- Server replies in `joined` with `protocol_version`, `server_min_version`, `server_max_version`.
-
-```mermaid
-graph LR
-    subgraph "Version Negotiation"
-        C[Client] -->|min=1, max=1| S[Server]
-        S -->|protocol_version=1| C
-        S -->|version_unsupported| Err[ValueError raised]
-        S -->|invalid_protocol_hello| Err2[ConnectionError raised]
-    end
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class C input
-    class S process
-    class Err,Err2 agent
-```
-
-<Warning>
-`version_unsupported` is a **permanent error**. When the server returns `{"type": "error", "code": "version_unsupported"}`, `GatewayClient.connect()` raises `ValueError` and **does not retry**. Wrap your `connect()` call in a `try/except ValueError` and do not loop on this error.
-</Warning>
-
-Invalid `min_version`/`max_version` fields (non-integer, or `min > max`) produce `code: "invalid_protocol_hello"` and raise `ConnectionError`.
+If they have no version in common, the client stops trying: `events()` ends, and the log says `Protocol version unsupported`. `connect()` itself does not raise an error, and `on_reconnect_paused` is not called in this case. Update the older side.
 
 ---
 
 ## Terminal vs Transient Connect Errors
 
-Not every connect failure should be retried. The client uses a single classifier — `is_recoverable(code)` from `praisonaiagents.gateway.protocols` — to decide whether to back off and try again, or stop the reconnect loop and surface the failure through `on_reconnect_paused`.
+Some connect errors go away by themselves, and the client tries again. Others need you to change something, so the client stops and calls `on_reconnect_paused`.
 
-```mermaid
-graph LR
-    Reject[🚫 Connect Rejected] --> Classify{is_recoverable code?}
-    Classify -->|Transient<br/>rate_limited / unknown| Backoff[⏱ Backoff + Jitter]
-    Backoff --> Retry[🔄 Reconnect]
-    Classify -->|Terminal<br/>auth / pairing / agent_not_found| Stop[🛑 Stop Loop]
-    Stop --> Callback[📣 on_reconnect_paused code, next_step]
-
-    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
-
-    class Reject input
-    class Classify,Backoff process
-    class Retry output
-    class Stop,Callback tool
-```
-
-| `ConnectErrorCode` | Classification | Client behaviour |
-|--------------------|----------------|------------------|
-| `rate_limited` | **Transient** | Back off (honouring `retry_after_seconds` as a lower bound), then reconnect |
-| `auth_required` | **Terminal** | Stop loop, fire `on_reconnect_paused(code, next_step="reauthenticate")` |
-| `auth_unauthorized` | **Terminal** | Stop loop, fire `on_reconnect_paused(code, next_step="reauthenticate")` |
-| `pairing_required` | **Terminal** | Stop loop, fire `on_reconnect_paused(code, next_step="repair")` |
-| `protocol_unsupported` | **Terminal** | Stop loop, fire `on_reconnect_paused(code, next_step="upgrade_client"` or `"downgrade_client")` |
-| `agent_not_found` | **Terminal** | Stop loop, fire `on_reconnect_paused(code, next_step="do_not_retry")` |
-| `origin_not_allowed` | **Terminal** | Stop loop, fire `on_reconnect_paused(code, next_step="do_not_retry")` |
-| `configuration_error` | **Terminal** | Stop loop, fire `on_reconnect_paused(code, next_step="do_not_retry")` |
-| *(unknown/future code)* | **Transient (fail-open)** | Back off and retry — better to retry a new code than silently strand |
-
-<Note>
-`agent_not_found` is terminal because the gateway emits it with a `do_not_retry` recovery step — the agent id in your `hello` frame does not exist on the server, so retrying will not help until a human fixes the id or registers the agent. The client used to loop forever on this code; it now pauses immediately.
-</Note>
-
-Surface a terminal reason and drive re-pairing without silently looping:
-
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-from praisonaiagents.gateway.protocols import ConnectErrorCode
-
-async def main():
-    client = GatewayClient(url="ws://localhost:8765", agent_id="assistant")
-
-    def on_reconnect_paused(code: ConnectErrorCode, next_step):
-        if code in (ConnectErrorCode.AUTH_REQUIRED, ConnectErrorCode.AUTH_UNAUTHORIZED):
-            alert_ops(f"Re-authenticate required ({code}): {next_step}")
-        elif code == ConnectErrorCode.PAIRING_REQUIRED:
-            trigger_pairing_flow()
-        elif code == ConnectErrorCode.AGENT_NOT_FOUND:
-            alert_ops(f"agent_id not registered on gateway (next_step={next_step})")
-        else:
-            alert_ops(f"Terminal connect failure: {code} → {next_step}")
-
-    client.on_reconnect_paused = on_reconnect_paused
-    await client.connect()
-
-asyncio.run(main())
-```
+| `ConnectErrorCode` | Kind | Suggested `next_step` |
+|--------------------|------|-------------------------|
+| `rate_limited` | **Transient** | `wait_then_retry` |
+| `auth_required`, `auth_unauthorized` | **Terminal** | `reauthenticate` |
+| `pairing_required` | **Terminal** | `repair` |
+| `protocol_unsupported` | **Terminal** | `upgrade_client` or `downgrade_client`. See [Protocol Version](#protocol-version) |
+| `agent_not_found` | **Terminal** | `do_not_retry` |
+| `origin_not_allowed` | **Terminal** | `do_not_retry` |
+| `configuration_error` | **Terminal** | `do_not_retry` |
+| *(any other code)* | **Transient** | |
 
 <Warning>
-Once `on_reconnect_paused` fires, `client.connect()` has already set `_running = False`. To resume connecting after the operator fixes the underlying condition (re-auth, re-pair, correct `agent_id`), call `await client.connect()` again — it will start a fresh loop with a cleared backoff floor.
+**Wrong or missing token.** The gateway closes such a connection at once, before the client can read the reason. The client then usually keeps trying, and `on_reconnect_paused` is not called. If the state never becomes `connected` and the log says `Authentication required`, check `GATEWAY_AUTH_TOKEN`.
 </Warning>
 
----
+React to the reason, and notice a connection that never comes up:
 
-<Note>
-**Turn-level failures** are different: connect errors use `is_recoverable(code)` and close the socket, while a failed turn arrives as `outcome.error` on the final response frame, the socket stays open, and your code decides whether to resend. See [Gateway Turn Error Codes](/features/gateway-turn-error-codes).
-</Note>
-
----
-
-## Gap Detection
-
-Every event carries a monotonic `sequence` field; the client tracks `_expected_sequence` and fires `on_gap` when there's a mismatch.
-
-```python
-from praisonaiagents import GatewayEvent
-
-# Events from the server carry sequence numbers:
-# event.sequence = 1, 2, 3, ...
-# If the client receives sequence=5 when expecting 4, on_gap(4, 5) fires.
-```
-
-<Warning>
-`on_gap` is a **synchronous** `Callable[[int, int], None]`. You cannot `await` inside it. To call `client.resync()` from within the callback, schedule it as a task:
-
-```python
-def on_gap(expected: int, received: int):
-    asyncio.create_task(client.resync())
-
-client.on_gap = on_gap
-```
-</Warning>
-
-`client.resync()` resets the cursor to 0 and reconnects, triggering a full state reload from the server. The next handshake still carries `session_id`, so the gateway resumes the same session from cursor 0 instead of starting a new one.
-
-On a modern `hello` resume, `hello_ok` may carry a `sequence` anchor:
-
-- **Present** (caught-up or contiguous replay) — the client seeds `_expected_sequence` from it, so the first replayed event does not trigger a spurious `on_gap`.
-- **Absent** (expired or incomplete replay) — behaviour is unchanged: the non-contiguous replay still fires `on_gap`.
-
-See the `HelloResult` table in [Gateway Handshake Protocol](/features/gateway-handshake-protocol) for the field.
-
----
-
-## Projected State (De-duplicated View)
-
-`client.project()` folds the raw event stream into a correct, resumable session view — no manual de-dup, gap-healing or bounded retention.
-
-```python
-# Before: raw events() loop with a manual seen-set
-seen = set()
-async for event in client.events():
-    if event.data.get("message_id") in seen:
-        continue
-    seen.add(event.data.get("message_id"))
-    ui.render(event)
-
-# After: the projection handles it
-async for state in client.project():
-    ui.render(state)   # de-duped, gap-aware, memory-bounded
-```
-
-`project(snapshot=None, *, max_tracked_runs=200)` seeds from an optional snapshot, then yields a `SessionProjectionState` after every event. See [Session Projection](/features/gateway-session-projection) for the full behaviour, config options, and de-dup semantics.
-
-When the server pushes a `snapshot` frame mid-stream (for example after it has trimmed older events), `project()` applies it via `apply_snapshot` and re-anchors the client's replay cursor and sequence watermark automatically. You do not need to pass a stored `snapshot=` just to survive a history trim — pass one only when you want the view warm **before** the first server frame.
-
----
-
-## Resume Snapshot
-
-When reconnecting with a stored `session_id` and `since=cursor`, the server replies with a single `joined` payload that restores full client state in one round trip.
-
-The `joined` payload includes:
-
-| Field | Description |
-|-------|-------------|
-| `session_id` | Session identifier |
-| `cursor` | Current event cursor position |
-| `resumed` | `True` if this is a reconnection |
-| `sequence` | Current sequence number (aligned with replay) |
-| `protocol_version` | Negotiated protocol version |
-| `server_min_version` | Server's minimum supported version |
-| `server_max_version` | Server's maximum supported version |
-| `presence` | List of presence dicts for all connected clients |
-| `health` | Gateway health dict |
-
-This means a reconnecting client learns current presence and health **without extra requests** — one round trip restores all state.
-
-Two snapshot flows exist. The `joined` payload above restores state in one round trip **at reconnect time**. Separately, a server that has trimmed older events sends a `snapshot` frame (with `messages`, `event_cursor` and `sequence`) — the bundled client absorbs it automatically, and `project()` reprojects without any caller code. Older gateways that omit `sequence` from the snapshot are also supported; the next live sequenced event then sets the gap-detection watermark.
-
-<Note>
-For the same session, the client never resumes ahead of the server: it keeps `min(requested since, server cursor)`. If the reply also carries `resync_required: true`, the client keeps its requested cursor until the promised snapshot re-anchors it. A reply for a different session adopts the server's cursor as-is.
-</Note>
-
----
-
-## Common Patterns
-
-<Tabs>
-
-<Tab title="Basic Reconnecting Consumer">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="consumer",
-        reconnect=True,
-    )
-
-    await client.connect()
-
-    async for event in client.events():
-        print(f"{event.type}: {event.data}")
-
-asyncio.run(main())
-```
-</Tab>
-
-<Tab title="Gap Handler with Resync">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-THRESHOLD = 5  # Force resync if more than 5 events are missed
-
-async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="consumer",
-        reconnect=True,
-    )
-
-    def on_gap(expected: int, received: int):
-        missed = received - expected
-        if missed > THRESHOLD:
-            print(f"Large gap ({missed} events), forcing resync")
-            asyncio.create_task(client.resync())
-        else:
-            print(f"Small gap ({missed} events), continuing")
-
-    client.on_gap = on_gap
-
-    await client.connect()
-
-    async for event in client.events():
-        print(f"{event.type}: {event.data}")
-
-asyncio.run(main())
-```
-</Tab>
-
-<Tab title="Capped Retries">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="batch-job",
-        reconnect=True,
-        max_reconnect_attempts=5,
-    )
-
-    try:
-        await client.connect()
-        async for event in client.events():
-            print(f"{event.type}: {event.data}")
-    except Exception as e:
-        print(f"Connection failed after 5 attempts: {e}")
-    finally:
-        await client.disconnect()
-
-asyncio.run(main())
-```
-</Tab>
-
-<Tab title="Authenticated">
 ```python
 import asyncio
 import os
@@ -541,365 +250,170 @@ from praisonai.gateway import GatewayClient
 
 async def main():
     client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="secure-agent",
-        token=os.environ["GATEWAY_TOKEN"],
-        reconnect=True,
+        url="ws://localhost:8765/ws",
+        agent_id="assistant",
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
     )
+    done = asyncio.Event()
+
+    def on_state_change(state):
+        if state == "connected":
+            print("Connected")
+            done.set()
+
+    def on_reconnect_paused(code, next_step):
+        print(f"Cannot connect: {code.value}, next step: {next_step}")
+        done.set()
+
+    client.on_state_change = on_state_change
+    client.on_reconnect_paused = on_reconnect_paused
 
     await client.connect()
-
-    async for event in client.events():
-        print(f"{event.type}: {event.data}")
-
-asyncio.run(main())
-```
-</Tab>
-
-<Tab title="Branch on Streaming Events">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="ui-client",
-        capabilities=["streaming"],
-    )
-
-    await client.connect()
-
-    # Gate optional rendering on the negotiated event set — legacy
-    # gateways return True so mixed fleets keep working.
-    if client.supports_event("reasoning_stream"):
-        # render live reasoning bubble
-        pass
-    if client.supports_event("tool_progress_stream"):
-        # render tool progress indicator
-        pass
-
-    async for event in client.events():
-        print(f"{event.type}: {event.data}")
+    try:
+        await asyncio.wait_for(done.wait(), timeout=30)
+    except asyncio.TimeoutError:
+        print("Not connected. Check the address and GATEWAY_AUTH_TOKEN.")
+    await client.disconnect()
 
 asyncio.run(main())
 ```
 
-See [Gateway Stream Events](/features/gateway-stream-events) for every streaming event and the `accepted` vs `final` response frame.
-</Tab>
+After you fixed the cause, call `await client.connect()` again.
 
-</Tabs>
+<Note>
+A failed **answer** is something else. The connection stays open, and the `final` response has an `outcome.error`. See [Gateway Turn Error Codes](/features/gateway-turn-error-codes).
+</Note>
 
 ---
 
-## Network Blip: What Users See
+## Gap Detection
 
-When a network blip occurs, the client handles reconnection silently — users see no errors and events resume from the cursor automatically.
+Events are numbered, so the client notices when some are missing. It then reconnects and asks for the missing events. You do not have to do anything.
 
-```mermaid
-graph LR
-    subgraph "Network Blip Recovery"
-        U[👤 User] -->|sends message| Bot[🤖 Bot]
-        Bot --> GW[🗼 Gateway]
-        GW -->|event seq=42| C[🔌 Client]
-        GW -.- x[ ] -.->|network drops| C
-        C -->|backoff 1s| Retry[🔄 Reconnect]
-        Retry -->|join since=42| GW
-        GW -->|replay seq 43..N| C
-        C --> Bot
-        Bot -->|response| U
-    end
+Set `on_gap` to be told about it. Return `False` to skip the automatic resync:
 
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+```python
+def on_gap(expected, received):
+    print(f"Missing events: expected {expected}, got {received}")
 
-    class U input
-    class Bot,C process
-    class GW output
-    class Retry agent
+client.on_gap = on_gap
 ```
 
-The bot keeps responding because:
-1. Events are buffered until the cursor is confirmed
-2. The `since=cursor` on reconnect replays any events delivered while offline — `42` is the last event the client consumed, not the cursor from the previous handshake
-3. Users see continuous responses with no error messages
+Call `await client.resync()` to load the whole session again from the start. Automatic resync needs `reconnect=True`.
 
-The diagram above covers the **inbound** side — events the client *receives* during a blip. The next section covers the **outbound** side — a message the user *sends* during a blip.
+---
+
+## Projected State
+
+`client.project()` turns the events into one up-to-date view of the session, without duplicates. Use it instead of `events()` when you draw a chat screen:
+
+```python
+async for state in client.project():
+    print(state)
+```
+
+See [Session Projection](/features/gateway-session-projection) for what is in the state.
+
+---
+
+## Common Patterns
+
+<Tabs>
+
+<Tab title="Faster reconnect on a local network">
+
+```python
+import os
+from praisonai.gateway import GatewayClient, BackoffConfig
+
+client = GatewayClient(
+    url="ws://localhost:8765/ws",
+    agent_id="assistant",
+    token=os.environ["GATEWAY_AUTH_TOKEN"],
+    backoff=BackoffConfig(initial=0.1, max=5.0),
+)
+```
+</Tab>
+
+<Tab title="Live progress">
+
+See [Gateway Stream Events](/features/gateway-stream-events) to show text, tools and plans while the agent works.
+</Tab>
+
+</Tabs>
 
 ---
 
 ## Exactly-Once Send (Queue and Flush)
 
-One flag makes an outbound message survive a reconnect and run exactly once.
+With a `request_id`, the agent runs once for a message, even if you send the message twice in the same session.
 
 ```python
+import asyncio
+import os
 from praisonai.gateway import GatewayClient
 
-client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="assistant")
-await client.connect()
+async def main():
+    client = GatewayClient(
+        url="ws://localhost:8765/ws",
+        agent_id="assistant",
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
+    )
+    await client.connect()
+    await client.send("Summarise today's meeting notes", request_id="notes-7", queue=True)
 
-# One line makes the send exactly-once across reconnects.
-await client.send("Summarise today's meeting notes", queue=True)
+    async for event in client.events():
+        if event.type == "response" and event.data.get("request_id") == "notes-7":
+            if event.data["status"] == "final":
+                print(event.data["content"])
+                break
+
+    await client.disconnect()
+
+asyncio.run(main())
 ```
 
-Without a `request_id`, an in-flight `send()` is either lost on a socket drop (at-most-once) or double-runs the turn if you resend (at-least-once). Attaching a stable `request_id` lets the server dedup a resend, so a queued-and-flushed message runs **exactly once**.
-
-```mermaid
-graph TB
-    subgraph "Without request_id (legacy)"
-        A1[send] -->|drop| A2[at-most-once<br/>lost]
-        A1 -->|resend| A3[duplicate turn<br/>runs twice]
-    end
-    subgraph "With request_id + queue=True"
-        B1[send queue=True] -->|drop| B2[queued]
-        B2 -->|reconnect| B3[flush same request_id]
-        B3 -->|server dedup| B4[exactly-once]
-    end
-
-    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef queued fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class A1,B1,B3 process
-    class A2,A3 bad
-    class B2 queued
-    class B4 good
-```
-
-### What the user experiences
-
-A user chatting through the bot sends a message during a Wi-Fi blip; with `queue=True` the message is held, flushed on reconnect, and the agent runs the turn once.
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Client as GatewayClient
-    participant GW as Gateway
-
-    User->>Client: send("...", queue=True)
-    Note over Client: disconnected — queue frame<br/>with stable request_id
-    Client--xGW: (offline)
-    Note over Client: reconnect + flush outbox
-    Client->>GW: message (request_id=r-1)
-    GW->>GW: reserve op:{session}:r-1 → run turn
-    GW-->>Client: accepted (request_id=r-1)
-    Note over Client,GW: a resend of r-1 is deduped
-    GW-->>Client: final response (request_id=r-1)
-    Client-->>User: reply (turn ran once)
-```
-
-### How it works
-
-| Step | What happens |
+| Call | What happens |
 |------|--------------|
-| `send(msg)` | Legacy raise-on-disconnect (back-compat). |
-| `send(msg, queue=True)` | Queues on disconnect with an auto-generated stable `request_id`; flushes on next connect. |
-| `send(msg, request_id="r-1")` | Attaches the caller-supplied id; the server dedups a resend of the same id. |
-| Server first delivery | Reserves the request, runs the turn, records it on success, and releases it if the turn never ran (agent unavailable, `/stop`, `/cancel`, exception before enqueue). |
-| Server duplicate delivery | Never re-runs the turn; answers with one of the [resend outcomes](#resend-outcomes) below. |
-| `accepted` ack and `final` reply | Both echo `request_id` when supplied so the client can correlate. |
+| `send(msg)` | Sends now. Raises `ConnectionError` when not connected |
+| `send(msg, queue=True)` | Sends now, or waits for the next connect. The client makes an id for you and returns it |
+| `send(msg, request_id="r-1")` | Uses your id. Good when your message already has an id in your database |
 
-### Choose your mode
-
-```mermaid
-graph TB
-    Q1{Chat / operator client<br/>that must survive Wi-Fi blips?}
-    Q1 -->|Yes| Q2{Need your own correlation id?}
-    Q2 -->|No| M1[send msg, queue=True<br/>server generates a stable id]
-    Q2 -->|Yes| M2[send msg, request_id=..., queue=True]
-    Q1 -->|No, tolerate loss| M3[send msg — default,<br/>raise-on-disconnect]
-
-    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef mode fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef legacy fill:#F59E0B,stroke:#7C90A0,color:#fff
-
-    class Q1,Q2 question
-    class M1,M2 mode
-    class M3 legacy
-```
-
-### Correlated finals
-
-A resend after the turn finished gets the same answer back, labelled `replayed: true`, instead of a bare duplicate ack.
-
-```python
-from praisonai.gateway import GatewayClient
-
-client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="assistant")
-await client.connect()
-
-await client.send("Summarise today's meeting notes", request_id="notes-7", queue=True)
-
-async for event in client.events():
-    if event.type == "response" and event.data.get("request_id") == "notes-7":
-        if event.data["status"] == "final":
-            # replayed=True when this answer is a replay of an earlier final
-            print(event.data["content"], event.data.get("replayed", False))
-            break
-```
+<Note>
+`queue=True` keeps messages in memory while you are **disconnected**. If the connection breaks just after a message was sent, the client does not send it again by itself. If you get no answer, send it again with the same `request_id`.
+</Note>
 
 ```mermaid
 sequenceDiagram
     participant Client as GatewayClient
     participant GW as Gateway
 
-    Client->>GW: message (request_id=r-1)
-    GW-->>Client: accepted (request_id=r-1)
-    GW-->>Client: final (request_id=r-1)
-    Note over Client: disconnect before the final is processed
-    Client->>GW: reconnect + resend (request_id=r-1)
-    GW-->>Client: final (request_id=r-1, replayed=true)
-    Note over GW: turn not re-run, replay not re-recorded
+    Note over Client: not connected, message waits
+    Client->>GW: connect, then send (request_id r-1)
+    GW-->>Client: accepted (r-1)
+    GW-->>Client: final (r-1)
+    Client->>GW: same message again (r-1)
+    GW-->>Client: final (r-1, replayed: true)
+    Note over GW: the agent did not run again
 ```
 
 ### Resend outcomes
 
-A resend of a known `request_id` never runs the turn again; the reply depends on the turn's state and who is asking.
-
-```mermaid
-graph TB
-    R[Resend with known request_id] --> A{Can the client see it?<br/>READ scope or same principal}
-    A -->|No| D1[duplicate ack]
-    A -->|Yes| C{Same content?}
-    C -->|No| E[error: request-conflict]
-    C -->|Yes| F{READ scope and<br/>final still retained?}
-    F -->|Yes| P[replayed final]
-    F -->|No — in flight, aged out,<br/>or owner without READ| D2[duplicate ack]
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef err fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class R input
-    class A,C,F check
-    class P,D1,D2 ok
-    class E err
-```
+A resend with a known `request_id` never runs the agent again. The reply depends on the first message:
 
 | Situation | Reply |
 |-----------|-------|
 | Turn still running | `{"status": "duplicate", "request_id": ...}` |
-| Turn finished, final still in the replay buffer | The original final with `"replayed": true` (no `cursor` / `seq`) |
-| Turn finished, final aged out of the replay buffer | `{"status": "duplicate", "request_id": ...}` |
+| Turn finished | The first answer again, with `"replayed": true` |
+| Turn finished, but the answer is no longer kept | `{"status": "duplicate", "request_id": ...}` |
 | Same id, different content | `{"status": "error", "reason": "request-conflict", "request_id": ...}` |
 | Bad `request_id` (not a string, or over 256 chars) | `{"type": "error", "code": "invalid_request_id"}` — the turn is rejected |
 
-<AccordionGroup>
-<Accordion title="Who sees a replay or a conflict">
-Content is only disclosed to clients allowed to see it; everyone else gets the minimal duplicate ack, so nothing leaks.
-
-| Client | Replayed final | `request-conflict` reason |
-|--------|----------------|---------------------------|
-| Holds `OperatorScope.READ` | ✅ | ✅ |
-| Same principal that sent the original, without READ | ❌ duplicate ack | ✅ |
-| Write-only, different principal | ❌ duplicate ack | ❌ duplicate ack |
-</Accordion>
-</AccordionGroup>
-
-### Request conflicts
-
-Reusing a `request_id` with different content is a client bug; the server refuses it instead of silently returning the wrong answer.
-
-```python
-from praisonai.gateway import GatewayClient
-
-client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="assistant")
-await client.connect()
-
-await client.send("Book the 3pm meeting", request_id="book-1")
-await client.send("Cancel the 3pm meeting", request_id="book-1")  # same id, new content
-
-async for event in client.events():
-    if event.type == "response" and event.data.get("reason") == "request-conflict":
-        print(f"request_id {event.data['request_id']} was reused with different content")
-        break
-```
-
-### `request_id` constraints
-
-`request_id` must be a string of up to 256 characters. Anything else is rejected before the turn runs:
-
-```json
-{"type": "error", "code": "invalid_request_id", "message": "request_id must be a string of up to 256 characters"}
-```
+If your token has no `read` [operator scope](/features/gateway-operator-scopes), you get `duplicate` instead of the first answer.
 
 ### What survives a restart
 
-Each session remembers up to 128 recent request receipts (oldest dropped first), and they are saved with the session snapshot, so dedup and conflict detection hold across a gateway restart. The final answer itself lives in the normal event replay buffer — if it has aged out, a resend gets the minimal duplicate ack.
-
-### Return value and correlation
-
-`send()` returns `Optional[str]` — the `request_id` actually used (auto-generated when needed), or `None` when no idempotency key was involved. Persist it to correlate the `accepted` ack and match the eventual `final` response.
-
-```python
-rid = await client.send("Book the 3pm meeting", queue=True)
-# rid is the stable id attached to the frame — store it, then match it
-# against the `request_id` echoed on the `accepted` ack and the `final` reply.
-```
-
-<Note>
-**Semantic guarantees** (pinned by the request-idempotency test suite):
-
-1. Same `request_id` → the server dedups (the turn runs once); a later resend may get the replayed final.
-2. Distinct `request_id`s → both turns run.
-3. Missing `request_id` → legacy behaviour (no dedup — keeps existing clients working).
-4. If the turn never actually ran (agent unavailable, `/stop`, `/cancel`, or the enqueue itself raised), the reservation is released so a later retry with the same id gets a real chance.
-</Note>
-
-### Common patterns
-
-<Tabs>
-
-<Tab title="Queue while disconnected">
-```python
-from praisonai.gateway import GatewayClient
-
-client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="assistant")
-await client.connect()
-
-# Even if the socket is down right now, this is queued and flushed
-# on the next reconnect with the same request_id.
-rid = await client.send("Summarise today's meeting notes", queue=True)
-print(f"queued as {rid}")
-```
-</Tab>
-
-<Tab title="Caller-supplied stable id">
-```python
-from praisonai.gateway import GatewayClient
-
-client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="assistant")
-await client.connect()
-
-# A bot that persists messages in its own DB can reuse the row id as the
-# request_id so a resend of that row dedups server-side.
-db_row_id = "msg-42"
-await client.send("Reply to Alice", request_id=db_row_id, queue=True)
-```
-</Tab>
-
-<Tab title="Legacy fire-and-forget">
-```python
-from praisonai.gateway import GatewayClient
-
-client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="assistant")
-await client.connect()
-
-# No request_id, no queue — existing code keeps working exactly as before:
-# raises ConnectionError if the socket is down, no dedup.
-await client.send("Hello")
-```
-</Tab>
-
-</Tabs>
-
-<Tip>
-This is **not** a breaking change. `queue` defaults to `False` and a missing `request_id` keeps the legacy raise-on-disconnect, no-dedup behaviour — existing callers keep working unchanged.
-</Tip>
+The gateway remembers the last 128 request ids of each session, also after a restart. If a turn never ran, for example because the user stopped it, its id is free again and you can retry with it.
 
 ---
 
@@ -907,62 +421,16 @@ This is **not** a breaking change. `queue` defaults to `False` and a missing `re
 
 <AccordionGroup>
 
-<Accordion title="Pick a backoff that matches your network">
-The defaults (`initial=1.0`, `max=30.0`, `multiplier=2.0`) suit residential and cellular networks. For LAN-only deployments with fast recovery, tighten `initial` to `0.1` and `max` to `5.0`.
-
-```python
-from praisonai.gateway import BackoffConfig
-
-lan_backoff = BackoffConfig(initial=0.1, max=5.0, multiplier=2.0, jitter=0.1)
-```
+<Accordion title="Always set on_reconnect_paused">
+Together with your own time limit, it tells you when a connection cannot work. Without it, you only see the reason in the log.
 </Accordion>
 
-<Accordion title="Handle terminal failures with on_reconnect_paused">
-The reconnect loop stops on terminal codes (`auth_*`, `pairing_required`, `protocol_unsupported`, `agent_not_found`, `origin_not_allowed`, `configuration_error`). Without a callback you have no way to know it stopped — logs are the only signal. Always set `on_reconnect_paused` before `connect()` and route the code to re-auth, re-pair, or an ops alert. See [Terminal vs Transient Connect Errors](#terminal-vs-transient-connect-errors) for the full classification.
-
-```python
-client.on_reconnect_paused = lambda code, step: alert_ops(f"Connect abandoned: {code} → {step}")
-await client.connect()
-```
+<Accordion title="Wait for the final response">
+`accepted` only means that the gateway got the message. The answer is in the `response` event with `status: "final"`.
 </Accordion>
 
-<Accordion title="Treat version_unsupported as a permanent failure">
-`connect()` raises `ValueError` on `version_unsupported` and stops retrying. Wrap it and alert your ops team — this means the server and client are incompatible and need a coordinated upgrade. This is the protocol-negotiation counterpart to the other terminal codes covered in [Terminal vs Transient Connect Errors](#terminal-vs-transient-connect-errors).
-
-```python
-try:
-    await client.connect()
-except ValueError as e:
-    # Permanent — do not loop, alert immediately
-    alert_ops(f"Protocol mismatch: {e}")
-    raise
-```
-</Accordion>
-
-<Accordion title="Wire on_gap to your replay or snapshot path">
-If your app already has its own snapshot mechanism, prefer it over `resync()`. A targeted snapshot is faster than a full cursor reset.
-
-```python
-def on_gap(expected: int, received: int):
-    if received - expected > 100:
-        # Large gap — use app-level snapshot
-        asyncio.create_task(app.load_snapshot())
-    else:
-        # Small gap — let cursor replay handle it
-        pass
-```
-</Accordion>
-
-<Accordion title="Pin max_reconnect_attempts in batch jobs">
-Long-running batch jobs should not retry forever on a dead gateway. Set `max_reconnect_attempts` so the job fails fast and can be requeued.
-
-```python
-client = GatewayClient(
-    url="ws://localhost:8765",
-    agent_id="batch-processor",
-    max_reconnect_attempts=3,
-)
-```
+<Accordion title="Give each message its own request_id">
+The same id with different text is refused with `request-conflict`.
 </Accordion>
 
 </AccordionGroup>
@@ -972,7 +440,7 @@ client = GatewayClient(
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Gateway" icon="tower-broadcast" href="/features/gateway">
+  <Card title="Gateway" icon="tower-broadcast" href="/gateway">
     WebSocket control plane for multi-agent coordination
   </Card>
   <Card title="Gateway Overview" icon="map" href="/features/gateway-overview">

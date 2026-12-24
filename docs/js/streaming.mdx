@@ -129,6 +129,11 @@ await agent.chat('What is the weather in Paris?');
 Iterate `agent.stream()` to observe the pre-tool text in a non-console caller — each `chunk` is a token string.
 
 ```typescript
+import { Agent } from 'praisonai';
+
+const getWeather = (city: string) => `Weather in ${city}: 22°C`;
+const agent = new Agent({ instructions: 'You report the weather', tools: [getWeather] });
+
 for await (const chunk of agent.stream('What is the weather in Paris?')) {
   process.stdout.write(chunk);
 }
@@ -163,14 +168,18 @@ for await (const chunk of agent.stream('Write a very long essay')) {
   if (++tokens === 50) break;  // Auto-aborts the underlying request
 }
 
-console.log(agent.lastStopReason);  // 'cancelled'
 ```
+
+`agent.lastStopReason` becomes `'cancelled'` a moment after the loop ends.
 
 For a UI Stop button, pass an `AbortSignal`:
 
 ```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant' });
 const controller = new AbortController();
-document.getElementById('stop')!.onclick = () => controller.abort();
+// In your Stop button: controller.abort();
 
 try {
   for await (const chunk of agent.stream('Write a long essay', { signal: controller.signal })) {
@@ -194,6 +203,10 @@ try {
 Break out of the loop to stop the stream cleanly — no more tokens are queued and the in-flight provider request is aborted.
 
 ```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant' });
+
 let received = '';
 for await (const token of agent.stream('Write a very long essay')) {
   received += token;
@@ -204,10 +217,12 @@ for await (const token of agent.stream('Write a very long essay')) {
 You can also pass an `AbortSignal` to cancel a turn from outside the loop.
 
 ```typescript
-const controller = new AbortController();
-setTimeout(() => controller.abort(), 2000);  // stop after 2s
+import { Agent } from 'praisonai';
 
-for await (const token of agent.stream('Long essay', { signal: controller.signal })) {
+const agent = new Agent({ instructions: 'You are a helpful assistant' });
+
+// Stops after 2 seconds. Use the signal of an AbortController for a Stop button.
+for await (const token of agent.stream('Long essay', { signal: AbortSignal.timeout(2000) })) {
   process.stdout.write(token);
 }
 ```
@@ -297,22 +312,27 @@ Two knobs bound the run when the model chains many tools.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `maxIterations` | `number` | `20` | Maximum tool-call round-trips before the run aborts. |
-| `maxToolCallsPerTurn` | `number` | `10` | Maximum tool calls executed in a single round; extras in one round are dropped with a warning. |
+| `maxIterations` | `number` | `20` | Rounds of tool calls. Then the model answers once more, without tools. |
+| `maxToolCallsPerTurn` | `number` | `10` | Tool calls in one round. The model is told which ones did not run. |
 
 ```typescript
+import { Agent } from 'praisonai';
+
+const search = (query: string) => `Top result for ${query}`;
+const fetchUrl = (url: string) => `Contents of ${url}`;
+
 const agent = new Agent({
   instructions: 'Research assistant',
   stream: true,
-  tools: [search, fetchUrl, summarise],
+  tools: [search, fetchUrl],
   maxIterations: 30,          // more room for long research chains
-  maxToolCallsPerTurn: 5,     // but at most 5 parallel tools per turn
+  maxToolCallsPerTurn: 5,     // but at most 5 tool calls per round
 });
 ```
 
-<Warning>
-If the loop still needs another tool round-trip after `maxIterations`, `chat()` throws and `agent.lastStopReason === 'max_steps'`. Wrap in `try/catch` and either raise `maxIterations` or narrow the task.
-</Warning>
+<Note>
+When `maxIterations` is reached, you get the best answer the model can give, and `agent.lastStopReason === 'max_steps'`. Raise `maxIterations` or narrow the task when that happens often.
+</Note>
 
 ---
 
@@ -354,27 +374,57 @@ graph TB
 `opts.signal` is **turn-scoped** and independent of the agent-level `SimpleAgentConfig.signal`. Aborting one turn does not disable the agent; the next `stream()` call runs normally.
 </Note>
 
-### Tell a Stop from a real error
+### How a run ended
 
-`agent.lastStopReason` reports why the last run ended:
+A cut answer is never reported as a complete one. `chat()`, `start()`, `stream()` and `streamEvents()` tell you the same way, for every provider:
 
-| Value | Meaning |
-|-------|---------|
-| `'completed'` | Ran to the end |
-| `'cancelled'` | User-initiated abort (Stop button, `break`, or `opts.signal`) |
-| `'error'` | Genuine failure (network, provider error, thrown tool) |
-| `'max_steps'` | Hit the tool-loop step cap |
-| `null` | Hasn't run yet |
+| What happened | What you get | `agent.lastStopReason` |
+|---------------|--------------|------------------------|
+| The model finished | The answer | `'completed'` |
+| The token limit cut the answer | The text so far | `'length_truncated'` |
+| The token limit came before any text | An error with code `TOKEN_LIMIT` | `'error'` |
+| The provider's content filter stopped the answer | The text so far | `'content_filtered'` |
+| The connection ended in the middle of a streamed answer | An error with code `INCOMPLETE` | `'error'` |
+| You cancelled with a signal | An error with code `CANCELLED` | `'cancelled'` |
+| You left the `for await` loop with `break` | No error | `'cancelled'`, a moment later |
+| The provider reported an error | That error | `'error'` |
+| The run reached `maxIterations` | An error | `'max_steps'` |
+| The agent has not run yet | | `null` |
+
+`streamEvents()` does not throw. Its last event is `error` instead of `finish`.
+
+Errors with the codes above are `ModelAnswerError` objects. The text that had arrived is in `partialText`:
 
 ```typescript
+import { Agent, ModelAnswerError } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant', verbose: false });
+
 try {
-  for await (const chunk of agent.stream('...', { signal })) { /* ... */ }
-} catch (err) {
-  if (agent.lastStopReason === 'cancelled') {
-    // Silent — user asked for it
+  const answer = await agent.chat('Write a long essay about rivers');
+  if (agent.lastStopReason === 'length_truncated') console.log('Cut short: raise maxTokens.');
+  console.log(answer);
+} catch (error) {
+  if (error instanceof ModelAnswerError) {
+    console.log(error.code, 'after', error.partialText.length, 'characters');
   } else {
-    reportError(err);  // Real failure
+    throw error;
   }
+}
+```
+
+### Tell a Stop from a real error
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant' });
+const controller = new AbortController();
+
+try {
+  for await (const chunk of agent.stream('Hello', { signal: controller.signal })) process.stdout.write(chunk);
+} catch (err) {
+  if (agent.lastStopReason !== 'cancelled') console.error(err); // a real failure, not a Stop
 }
 ```
 
@@ -386,14 +436,15 @@ try {
 
 | Event | Fields | When |
 |-------|--------|------|
-| `text` | `{ type: 'text'; delta: string }` | Each incremental token |
+| `text` | `{ type: 'text'; delta: string; provisional?: true }` | Each incremental token |
+| `retry` | `{ type: 'retry'; reason: string; text: string }` | The answer is written again: show `text` instead of what you have |
 | `tool_call` | `{ type: 'tool_call'; callId: string; name: string; args: Record<string, unknown> }` | A tool is about to run |
 | `tool_result` | `{ type: 'tool_result'; callId: string; name: string; ok: boolean; output: string }` | A tool finished (`ok` signals success) |
 | `finish` | `{ type: 'finish'; text: string }` | Once, at the end of a successful run — carries the full response |
 | `error` | `{ type: 'error'; error: Error }` | Once, if the run threw |
 
 <Note>
-Match a `tool_result` to its `tool_call` by `callId` — it is the only reliable pairing key. `plain stream()` skips tool events and yields text only.
+Match a `tool_result` to its `tool_call` by `callId` — it is the only reliable pairing key. Plain `stream()` skips tool events and yields text only.
 </Note>
 
 ## AgentStreamOptions Reference
@@ -414,14 +465,14 @@ The `stream` config option controls the terminal default and whether token delta
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `stream` | `boolean` | `true` | Enable streaming responses |
-| `verbose` | `boolean` | `false` | Show formatted output while streaming |
+| `verbose` | `boolean` | `true` | Print the answer and progress to the terminal. `false` prints nothing |
 | `tools` | `Function[]` | `undefined` | Tools available during streaming; text and tool calls interleave |
 | `maxIterations` | `number` | `20` | Cap tool-call round-trips in a streaming+tools run |
-| `maxToolCallsPerTurn` | `number` | `10` | Cap tool calls executed in a single round |
+| `maxToolCallsPerTurn` | `number` | `10` | Tool calls in one round. The model is told which ones did not run. |
 | `agent.stream(prompt, { signal })` | `AbortSignal` | `undefined` | Turn-scoped abort signal for the streaming call; aborting it stops the underlying provider request |
 
 <Note>
-When the run does not stream tokens (`stream: false`, tools in use, or a structured `outputSchema`), `stream()` still yields the full response as a single token — callers never silently receive nothing. This includes the automatic fallback used when an OpenAI organisation is not verified for streaming — see [Best Practices](#best-practices).
+When the run does not stream tokens (`stream: false`, a structured `outputSchema`, `reflection`, or guardrails with `maxGuardrailRetries`), `stream()` still yields the full response as a single token — callers never silently receive nothing. This includes the automatic fallback used when an OpenAI organisation is not verified for streaming — see [Best Practices](#best-practices).
 </Note>
 
 ---
@@ -434,13 +485,16 @@ When the run does not stream tokens (`stream: false`, tools in use, or a structu
 import { Agent } from 'praisonai';
 import express from 'express';
 
-const agent = new Agent({ instructions: 'You are helpful' });
 const app = express();
 
 app.get('/chat', async (req, res) => {
+  // One agent per request: an Agent remembers its conversation,
+  // so a shared one would mix up your visitors.
+  const agent = new Agent({ instructions: 'You are helpful', verbose: false });
+
   res.setHeader('Content-Type', 'text/event-stream');
   for await (const token of agent.stream(String(req.query.q))) {
-    res.write(`data: ${token}\n\n`);
+    res.write(`data: ${JSON.stringify(token)}\n\n`);
   }
   res.end();
 });
@@ -521,7 +575,11 @@ If your UI needs to render tool calls and their results — not just the streame
   </Accordion>
 
   <Accordion title="Keep the CLI default alone">
-    Omitting the token sink (i.e. calling `start()` or `chat()`) still writes to `process.stdout`, so existing CLI scripts don't change.
+    `start()` and `chat()` write the answer to `process.stdout`, so command-line scripts need no extra code. In a server, set `verbose: false`: then nothing is written.
+  </Accordion>
+
+  <Accordion title="Remember that an Agent remembers">
+    `start()`, `chat()`, `stream()` and `streamEvents()` on one Agent continue one conversation, so each request also sends the earlier messages. For an unrelated question or another person, create a new Agent.
   </Accordion>
 </AccordionGroup>
 

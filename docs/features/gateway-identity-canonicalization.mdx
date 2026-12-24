@@ -5,14 +5,14 @@ description: "Reconcile alternate platform address forms to one stable identity"
 icon: "id-card"
 ---
 
-Some platforms address the same person with two interchangeable ids — WhatsApp uses both `<lid>@lid` and `<phone>@s.whatsapp.net`. Identity canonicalization maps every alternate form to one stable id **before** the gateway keys the session, memory, allowlist, and pairing on it, so one person is never split into two principals.
+Some platforms use two different ids for the same person. WhatsApp, for example, uses both `<lid>@lid` and `<phone>@s.whatsapp.net`. Identity canonicalization turns every form into one stable id, so the bot always treats that person as one user.
 
 ```mermaid
 graph LR
     subgraph "Identity resolution"
         Raw["📨 raw address\n(LID or phone)"] --> Canon["🪪 canonicalize"]
         Canon --> Id["🧍 one stable id"]
-        Id --> Keys["🔑 session · memory\nallowlist · pairing"]
+        Id --> Keys["🔑 session · memory"]
     end
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -28,7 +28,7 @@ graph LR
 
 <Steps>
 <Step title="WhatsApp: nothing to configure">
-`WhatsAppBot` wires `WhatsAppIdentityCanonicalizer` on the web-mode message path automatically. LID and phone forms of the same person resolve to one identity — no flags, no config.
+In web mode the WhatsApp bot does this automatically. Both forms of the same person become one identity.
 
 ```bash
 praisonai bot whatsapp --mode web
@@ -36,7 +36,7 @@ praisonai bot whatsapp --mode web
 </Step>
 
 <Step title="Implement it for another platform">
-The extension point is a dependency-free, runtime-checkable `Protocol`. Implement `canonicalize` and return the stable id — or the raw id unchanged when you don't know it.
+Write a class with a `canonicalize` method. Return the stable id, or the raw id unchanged when you don't know it.
 
 ```python
 from praisonaiagents.gateway import IdentityCanonicalizerProtocol
@@ -47,17 +47,17 @@ class MyPlatformCanonicalizer:
         self._map: dict[str, str] = {}
 
     def canonicalize(self, platform: str, raw_user_id: str) -> str:
-        # Return the stable canonical id, or raw_user_id when unknown (fail-open).
+        # Return the stable canonical id, or raw_user_id when unknown.
         return self._map.get(raw_user_id, raw_user_id)
 
 
-# Runtime-checkable — no base class to inherit
+# No base class to inherit
 assert isinstance(MyPlatformCanonicalizer(), IdentityCanonicalizerProtocol)
 ```
 </Step>
 
 <Step title="Wire it into the session for any platform">
-Canonicalization runs at the **general** session-key path (`BotSessionManager._storage_key()`), so every platform benefits — not just WhatsApp. Inject a canonicalizer at runtime through `GatewayRuntimeSeams`.
+Attach your class to the bot's session manager. This works for any platform.
 
 ```python
 from praisonaiagents.bots import GatewayRuntimeSeams
@@ -71,25 +71,36 @@ session.attach_gateway_runtime(
 </Step>
 
 <Step title="Use the adapter as its own canonicalizer">
-`BasePlatformAdapter` now ships a default `canonicalize()` (identity function), so any adapter structurally **is** an `IdentityCanonicalizerProtocol`. Override it to reconcile alias formats, then hand the adapter itself to `identity_canonicalizer=`.
+If you write your own platform adapter, it can do the job itself. `BasePlatformAdapter` already has a `canonicalize()` that returns the id unchanged, so you only override it.
 
 ```python
-from praisonaiagents.bots import BasePlatformAdapter
+from praisonaiagents.bots import BasePlatformAdapter, SendResult
 from praisonaiagents.gateway import IdentityCanonicalizerProtocol
 from praisonai_bot.bots._session import BotSessionManager
 
 
 class MyPlatformAdapter(BasePlatformAdapter):
+    aliases = {"alt-123": "user-123"}
+
     def canonicalize(self, platform: str, raw_user_id: str) -> str:
-        # override to reconcile alias formats; default is identity
-        return self._alias_map.get(raw_user_id, raw_user_id)
+        return self.aliases.get(raw_user_id, raw_user_id)
+
+    # Every adapter must also define these four methods
+    async def connect(self, *, is_reconnect=False) -> bool:
+        return True
+
+    async def disconnect(self) -> None: ...
+
+    async def send(self, chat_id, content, *, reply_to=None, metadata=None) -> SendResult:
+        return SendResult(success=True)
+
+    async def get_chat_info(self, chat_id) -> dict:
+        return {"id": chat_id}
 
 
-# A vanilla BasePlatformAdapter subclass is already a valid canonicalizer.
 adapter = MyPlatformAdapter()
 assert isinstance(adapter, IdentityCanonicalizerProtocol)
 
-# Pass the adapter itself where the protocol is accepted.
 session = BotSessionManager(
     platform="myplatform",
     identity_canonicalizer=adapter,
@@ -99,112 +110,65 @@ session = BotSessionManager(
 </Steps>
 
 <Note>
-When no `identity_canonicalizer` is wired, behaviour is byte-for-byte unchanged — the raw platform id keys the session exactly as before.
+Without a canonicalizer, the raw platform id is used as it is.
 </Note>
 
 ---
 
 ## How It Works
 
-Canonicalization is the **first** step of identity resolution. Every downstream key — session, memory, allowlist, pairing — is derived from the reconciled id, so alternate address forms of the same person collapse to one principal.
+Canonicalization runs first, and the session uses its result.
+
+<Warning>
+Only the WhatsApp bot also uses the canonical id for its allowlist and pairing. On your own platform, call `canonicalize()` in your adapter before you check who may talk to the bot.
+</Warning>
+
+With an [identity resolver](/features/cross-platform-mirror) set, the resolver gets the canonical id, and long-term memory belongs to the person it returns. Without a resolver, memory stays the agent's own. See [Gateway-Linked Memory](/features/gateway-linked-memory).
 
 ```mermaid
 sequenceDiagram
     participant Wire as Platform wire
     participant Canon as Canonicalizer
-    participant Keys as Session / memory / allowlist / pairing
+    participant Keys as Session and memory
 
     Wire->>Canon: canonicalize(platform, raw_user_id)
     alt mapping known
         Canon-->>Keys: stable canonical id
-    else unknown (fail-open)
+    else unknown
         Canon-->>Keys: raw_user_id unchanged
     end
 ```
 
-The contract is deliberately small and safe:
-
-- **Deterministic.** The same input always maps to the same output.
-- **Fail-open.** An unknown address returns unchanged, so a missing mapping is never worse than passing the raw id through. With no canonicalizer registered, resolution is unchanged.
-- **First in line.** It runs before any key is derived, so the allowlist and session see the reconciled id — not the raw one.
-
-### Order of operations in `_storage_key()`
-
-The session-key path stabilises the id first, then resolves it:
-
-1. `canonical_user_id = self._canonical_user_id(user_id)` — runs first, fail-open on error/empty.
-2. `base = identity_resolver.resolve(platform, canonical_user_id)` — runs on the stabilised id.
-3. `base` becomes the session key.
-
-```mermaid
-sequenceDiagram
-    participant Wire as Platform wire
-    participant Canon as identity_canonicalizer
-    participant Resolver as identity_resolver
-    participant Key as _storage_key
-
-    Wire->>Canon: canonicalize(platform, raw_user_id)
-    Canon-->>Resolver: canonical_user_id (fail-open on error)
-    Resolver-->>Key: unified session id
-```
-
 ### WhatsApp implementation
 
-`WhatsAppIdentityCanonicalizer` learns the LID↔phone mapping from whatsmeow's `SenderAlt` alternate-JID field and reconciles the sender toward the phone form. It only accepts an exact `@lid` ↔ `@s.whatsapp.net` pairing — a group `@g.us`, an unexpected domain, or an LID-to-LID pair is rejected, so a malformed or hostile alternate JID never stores a bogus identity.
+The bot learns which LID belongs to which phone number from the messages WhatsApp sends, and uses the phone form. It only accepts an exact `@lid` and `@s.whatsapp.net` pair, so a group id or an unexpected domain is never taken for a person.
 
 | Behaviour | Result |
 |-----------|--------|
 | LID form of an allowlisted phone number arrives | Matches the allowlist (reconciled to phone form) |
-| LID-form and phone-form turns from one person | One session and memory bucket |
+| One person writes in both forms | One session |
 | Already-paired user arrives in the other form | No re-pairing prompt |
-| LID-addressed self-chat | Still detected as self-chat, not dropped as outgoing |
-| Unknown or malformed alternate JID | Returned unchanged (fail-open) |
+| LID-addressed self-chat | Still detected as self-chat |
+| Unknown or malformed alternate id | Returned unchanged |
 
-See [WhatsApp Bot → Identity: LID vs phone JID](/features/whatsapp-bot#identity-lid-vs-phone-jid).
+See [WhatsApp Bot: LID vs phone JID](/features/whatsapp-bot#identity-lid-vs-phone-jid).
 
 ---
 
 ## Protocol Reference
 
-Import from the gateway package:
-
-```python
-from praisonaiagents.gateway import IdentityCanonicalizerProtocol
-```
-
 | Method | Signature | Contract |
 |--------|-----------|----------|
-| `canonicalize` | `canonicalize(platform: str, raw_user_id: str) -> str` | Deterministic; MUST return `raw_user_id` unchanged when no reconciliation is known (fail-open). |
+| `canonicalize` | `canonicalize(platform: str, raw_user_id: str) -> str` | Same input, same output. Returns `raw_user_id` unchanged when it is not known. |
 
-`IdentityCanonicalizerProtocol` is a `@runtime_checkable` `Protocol`, so any object with a matching `canonicalize` method satisfies `isinstance(...)` without subclassing.
+There are two ways to attach a canonicalizer to a `BotSessionManager`:
 
-`BasePlatformAdapter` now provides a default `canonicalize()` that returns the raw id unchanged (identity function). Any subclass therefore satisfies the protocol without an override — override only to add real reconciliation.
+| Way | Call |
+|-------------|------|
+| When you create it | `BotSessionManager(platform="...", identity_canonicalizer=...)` |
+| Later | `session.attach_gateway_runtime(GatewayRuntimeSeams(identity_canonicalizer=...))` |
 
----
-
-## Wiring
-
-Two entry points on `BotSessionManager` inject a canonicalizer.
-
-| Entry point | Call | When |
-|-------------|------|------|
-| Constructor arg | `BotSessionManager(..., identity_canonicalizer=...)` | Wire at build time. |
-| Runtime injection | `mgr.attach_gateway_runtime(GatewayRuntimeSeams(identity_canonicalizer=...))` | Wire (or replace) at runtime. |
-
-When both a canonicalizer and an `identity_resolver` are wired, the canonicalizer **always runs first** — the resolver sees the stabilised id.
-
-**Fail-open contract:** any exception or empty result (`""`, `None`, or a non-string) falls back to the raw id. The failure is logged at `warning` level and never breaks session keying.
-
-```python
-from praisonaiagents.bots import GatewayRuntimeSeams
-from praisonai_bot.bots._session import BotSessionManager
-
-# Constructor
-session = BotSessionManager(platform="myplatform", identity_canonicalizer=canon)
-
-# Runtime
-session.attach_gateway_runtime(GatewayRuntimeSeams(identity_canonicalizer=canon))
-```
+If `canonicalize` raises an error or returns nothing, the raw id is used and a warning is logged.
 
 ---
 
@@ -231,13 +195,13 @@ canon = AliasCanonicalizer()
 canon.learn("alt-123", "user-123")
 
 assert canon.canonicalize("myplatform", "alt-123") == "user-123"
-assert canon.canonicalize("myplatform", "unknown") == "unknown"   # fail-open
+assert canon.canonicalize("myplatform", "unknown") == "unknown"
 assert isinstance(canon, IdentityCanonicalizerProtocol)
 ```
 
 ### Guard against wrong-shape addresses
 
-Only reconcile pairs you positively recognise; return the raw id for anything else so a hostile or malformed address can't hijack another user's identity.
+Only map addresses you recognise, and return the raw id for anything else. Otherwise a malformed address could be taken for another user.
 
 ```python
 class StrictCanonicalizer:
@@ -255,24 +219,16 @@ class StrictCanonicalizer:
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Always fail open">
-Return `raw_user_id` unchanged whenever you can't map it. A missing mapping must never corrupt identity — it should be exactly today's behaviour.
+<Accordion title="Return the raw id when unsure">
+Return `raw_user_id` unchanged whenever you can't map it. Never guess.
 </Accordion>
 
-<Accordion title="Canonicalize before every key">
-Reconcile the id first, then derive session, memory, allowlist, and pairing keys from the result. Canonicalizing after a key is derived reintroduces the split.
+<Accordion title="Accept only exact, known pairs">
+Check the shape of both addresses before you store a mapping. Reject group ids and unexpected domains.
 </Accordion>
 
-<Accordion title="Accept only exact, known pairings">
-Validate the shape of both addresses before storing a mapping. Reject group, cross-type, or unexpected-domain pairs so a hostile alternate id can't map onto a real user.
-</Accordion>
-
-<Accordion title="Keep canonicalize deterministic">
-The same raw id must always map to the same canonical id within a process. Non-deterministic output splits sessions and breaks allowlist matches.
-</Accordion>
-
-<Accordion title="The adapter is a canonicalizer by default">
-Because `BasePlatformAdapter.canonicalize()` exists, hand the adapter itself to `identity_canonicalizer=` instead of writing a separate class — do this when the alias mapping already lives on the adapter.
+<Accordion title="Keep canonicalize stable">
+The same raw id must always give the same result. Otherwise the person's session splits and allowlist matches fail.
 </Accordion>
 </AccordionGroup>
 
@@ -286,5 +242,8 @@ Because `BasePlatformAdapter.canonicalize()` exists, hand the adapter itself to 
   </Card>
   <Card title="Bot Routing" icon="route" href="/features/bot-routing">
     How reconciled identities flow through channel routing
+  </Card>
+  <Card title="Gateway-Linked Memory" icon="link" href="/features/gateway-linked-memory">
+    Long-term memory that follows the resolved identity
   </Card>
 </CardGroup>
