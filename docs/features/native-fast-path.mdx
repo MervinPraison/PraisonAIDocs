@@ -44,12 +44,16 @@ from praisonaiagents import Agent
 agent = Agent(
     name="Assistant",
     instructions="You are a helpful assistant.",
-    model="gpt-4o-mini",  # no base_url — Responses API route
+    model="gpt-4o-mini",  # no OPENAI_BASE_URL — Responses API route
 )
 agent.start("What is the capital of France?")
 ```
 </Tab>
-<Tab title="Custom base_url (Chat Completions)">
+<Tab title="Custom endpoint (Chat Completions)">
+```bash
+export OPENAI_BASE_URL=http://localhost:8000/v1
+```
+
 ```python
 from praisonaiagents import Agent
 
@@ -57,7 +61,6 @@ agent = Agent(
     name="Assistant",
     instructions="You are a helpful assistant.",
     model="gpt-4o-mini",
-    base_url="https://api.openai.com/v1",  # Chat Completions route
 )
 agent.start("What is the capital of France?")
 ```
@@ -81,8 +84,12 @@ No `Fast LLM path not used: ...` line means the call went through the fast trans
 </Steps>
 
 <Note>
-The fast path covers both **Chat Completions** and the **[Responses API](/models/openai#transparent-responses-api-routing)**. The default OpenAI route (`/v1/responses`, no `base_url`) is accelerated too — set `PRAISONAI_NATIVE=1` and no code change is needed. Streaming on either endpoint still uses the `openai` SDK.
+The fast path covers both **Chat Completions** and the **[Responses API](/models/openai#transparent-responses-api-routing)**. The default OpenAI route (`/v1/responses`, no `OPENAI_BASE_URL`) is accelerated too — set `PRAISONAI_NATIVE=1` and no code change is needed. Streaming on either endpoint still uses the `openai` SDK.
 </Note>
+
+<Warning>
+Set a custom endpoint with `OPENAI_BASE_URL`, not `Agent(base_url=...)`. When `litellm` is installed, `base_url=` sends the agent through LiteLLM and the fast path is not used. The same goes for `provider/model` names such as `ollama/llama3.2`.
+</Warning>
 
 ---
 
@@ -223,11 +230,11 @@ Measured in [PraisonAI PR #7991](https://github.com/MervinPraison/PraisonAI/pull
 
 ## Faster First Sync Call
 
-With the flag on, a plain synchronous `agent.start()` no longer loads `aiohttp`. This covers any `base_url`: local or remote, `http` or `https`, and calls through an HTTP proxy.
+With the flag on, a plain synchronous `agent.start()` no longer loads `aiohttp`. This covers any `OPENAI_BASE_URL`: local or remote, `http` or `https`, and calls through an HTTP proxy.
 
 The first call is about 60 ms faster on a `localhost` URL — see [Benchmark Results](#benchmark-results).
 
-Non-streaming Responses calls on the default OpenAI route (`/v1/responses`, no `base_url`) use the same sync transport. Async calls (`agent.astart()`) still use `aiohttp`, and so does Windows for now.
+Non-streaming Responses calls on the default OpenAI route (`/v1/responses`, no `OPENAI_BASE_URL`) use the same sync transport. Async calls (`agent.astart()`) still use `aiohttp`, and so does Windows for now.
 
 <Warning>
 When one of these calls is cancelled or interrupted (for example by Ctrl+C), its connection closes at once and the request is never resent. A `start(timeout=...)` limit is different: it is checked between steps, so a request already in flight runs until the reply arrives or the transport's own timeout fires. Either way, a request that already reached the server may still be processed and billed by the provider.
@@ -235,31 +242,20 @@ When one of these calls is cancelled or interrupted (for example by Ctrl+C), its
 
 ### Refused endpoints fail fast
 
-If nothing is listening at the model address — a local server you forgot to start, a dead port, a stale `base_url` — the fast path fails in about 2 seconds instead of retrying for the full retry budget. This matches the behaviour with the flag off, so turning `PRAISONAI_NATIVE=1` on adds no waiting time when your endpoint is down.
+If nothing is listening at `OPENAI_BASE_URL`, the call fails in about 2 seconds, with the flag on or off ([PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005)). `agent.start()` then returns `None` and keeps the error on `agent._last_error`. Other network faults (DNS failures, timeouts, resets) are still retried.
 
-```mermaid
-graph LR
-    R[📝 Request] --> C{🔌 Connect}
-    C -->|Refused| F[⚡ Fail fast<br/>~2s]
-    C -->|Timed out / DNS / reset| T[🔄 Retry]
-    C -->|OK| OK[✅ Response]
+---
 
-    classDef req fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef path fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+## Pydantic Loads Only When Needed
 
-    class R req
-    class C check
-    class F,T path
-    class OK ok
-```
+With the flag on, a script that imports only `Agent` and uses no tools never imports `pydantic` for a plain-text answer. Structured output, tools that return `BaseModel` objects, and importing `Task` or `AgentTeam` still load it.
 
-Other network faults (DNS failures, timeouts, resets, hosts that are unreachable rather than refused) are still retried as before.
+| First answer, flag on | Before | After |
+|---|---|---|
+| Script that imports only `Agent` | 351 ms | **241 ms** |
+| Script that also imports `Task` or `AgentTeam` | 374 ms | 370 ms |
 
-<Note>
-See [PraisonAI PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005). Applies on Python 3.11+ on Linux and macOS; Windows and Python 3.10 already behaved this way.
-</Note>
+Measured in [PraisonAI PR #8007](https://github.com/MervinPraison/PraisonAI/pull/8007) (mock server, 15 fresh processes, medians). With the flag off, nothing changes.
 
 ---
 
@@ -272,7 +268,7 @@ See [PraisonAI PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005). 
 - Errors, retry waits and printed responses still come from the installed `openai` SDK (imported only when an error happens).
 - A proxy that answers `CONNECT` with a malformed reply is retried like any connection error, then raises `openai.APIConnectionError`. Its socket is closed each time. This applies to direct sync calls and `agent.start()`.
 - On the sync-bridge route each warm call pays one `asyncio.to_thread` handoff: about +0.2 to +0.5 ms per later call, against a first call that is about 60 ms faster.
-- A **refused connection** (nothing listening at `base_url`) fails in about 2 seconds, matching the SDK path. Previously the fast path retried for the full budget (~50 s).
+- A **refused connection** (nothing listening at `OPENAI_BASE_URL`) fails in about 2 seconds, as on the SDK path.
 
 ---
 
@@ -322,6 +318,11 @@ Traced or mocked requests go through the SDK, so they lose the speed-up. Calls w
 
 ### Local model server
 
+```bash
+export OPENAI_BASE_URL=http://localhost:11434/v1
+export OPENAI_API_KEY=not-needed
+```
+
 ```python
 from praisonaiagents import Agent
 
@@ -329,7 +330,6 @@ agent = Agent(
     name="Local",
     instructions="Answer briefly.",
     model="llama3.2",
-    base_url="http://localhost:11434/v1",
 )
 agent.start("Name three primary colours.")
 ```
@@ -346,7 +346,6 @@ agent = Agent(
     name="Assistant",
     instructions="Answer briefly.",
     model="gpt-4o-mini",
-    base_url="https://api.openai.com/v1",
 )
 
 print(asyncio.run(agent.astart("What is 2 + 2?")))
@@ -376,7 +375,7 @@ Code that checks `isinstance(resp, ChatCompletion)` or `isinstance(resp, Respons
 </Accordion>
 
 <Accordion title="Set retry policy with the usual env vars">
-`OPENAI_MAX_RETRIES` and `OPENAI_TIMEOUT` apply on both routes, so retry behaviour stays the same with the flag on or off. This includes refused connections: from [PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005) a dead endpoint fails in about 2 seconds on both routes instead of retrying for the full budget.
+`OPENAI_MAX_RETRIES` and `OPENAI_TIMEOUT` apply on both routes, so retry behaviour stays the same with the flag on or off.
 </Accordion>
 
 <Accordion title="Update request audits">
