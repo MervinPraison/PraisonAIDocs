@@ -31,9 +31,18 @@ graph LR
 | `name` | `Option&lt;String&gt;` | - |
 | `instructions` | `Option&lt;String&gt;` | - |
 | `llm_config` | `LlmConfig` | - |
-| `tools` | `Vec&lt;Box&lt;dyn Tool&gt;&gt;` | - |
+| `provider` | `Option&lt;Arc&lt;dyn LlmProvider&gt;&gt;` | - |
+| `memory` | `Option&lt;Memory&gt;` | - |
+| `tools` | `Vec&lt;Arc&lt;dyn Tool&gt;&gt;` | - |
 | `memory_config` | `MemoryConfig` | - |
 | `config` | `AgentConfig` | - |
+| `limits` | `ToolLimits` | - |
+| `controls` | `Controls` | - |
+| `policies` | `Vec&lt;Arc&lt;PolicyEngine&gt;&gt;` | - |
+| `context` | `Option&lt;ContextConfig&gt;` | - |
+| `session_id` | `Option&lt;String&gt;` | - |
+| `skills` | `Option&lt;String&gt;` | - |
+| `output_schema` | `Option&lt;OutputSchema&gt;` | - |
 
 ## Methods
 
@@ -100,6 +109,48 @@ Alias for model() - matches Python SDK
 | Name | Type |
 |------|------|
 | `model` | `impl Into&lt;String&gt;` |
+
+### `llm_config`
+
+```rust
+fn llm_config(mut self, config: LlmConfig) -> Self
+```
+
+Set all model and transport settings at once: timeouts, retries, sampling. Replaces what `model`, `api_key` and the like set before; calls after it change single settings.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `config` | `LlmConfig` |
+
+### `llm_provider`
+
+```rust
+fn llm_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self
+```
+
+Use this LLM provider instead of the built-in OpenAI-compatible one. The provider brings its own model and connection settings, so `model`, `api_key`, `base_url` and the sampling options are not used.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `provider` | `Arc&lt;dyn LlmProvider&gt;` |
+
+### `with_memory`
+
+```rust
+fn with_memory(mut self, memory: Memory) -> Self
+```
+
+Use this memory instead of the built-in in-process one.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `memory` | `Memory` |
 
 ### `api_key`
 
@@ -233,7 +284,7 @@ Set memory configuration
 fn max_iterations(mut self, max: usize) -> Self
 ```
 
-Set max iterations for tool calling
+Set the most model calls one run may make (default 10, at least 1). A run that needs more fails with `Error::MaxIterations`.
 
 **Parameters:**
 
@@ -241,13 +292,196 @@ Set max iterations for tool calling
 |------|------|
 | `max` | `usize` |
 
+### `max_parallel_tools`
+
+```rust
+fn max_parallel_tools(mut self, max: usize) -> Self
+```
+
+Set how many tool calls of one model reply may run at the same time (default 5). Use 1 to run them one after another, in the order given.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `max` | `usize` |
+
+### `tool_timeout`
+
+```rust
+fn tool_timeout(mut self, limit: Duration) -> Self
+```
+
+Limit how long one tool call may take (default: no limit). The model is told about the timeout and the run goes on. The tool is stopped at its next `.await`; one that blocks its thread cannot be stopped, and on a single-thread runtime also delays the timeout.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `limit` | `Duration` |
+
+### `tool_output_limit`
+
+```rust
+fn tool_output_limit(mut self, max_chars: usize) -> Self
+```
+
+Limit how many characters of one tool result the model is shown (default 16,000, as in the Python SDK). The middle of a longer result is left out. `RunOutput` and `AgentEvent` still carry the whole result.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `max_chars` | `usize` |
+
+### `hooks`
+
+```rust
+fn hooks(mut self, hooks: Arc<HookRegistry>) -> Self
+```
+
+Run these hooks around prompts, model calls and tool calls. | Event | When | A denial | |---|---|---| | `BeforeAgent` | once, on the prompt | ends the run | | `BeforeLlm` | before each model call | ends the run | | `AfterLlm` | on the text of each reply | ends the run | | `BeforeTool` | before each tool call | is told to the model | | `AfterTool` | after each tool that ran | withholds the result | | `AfterAgent` | once, on the accepted answer | ends the run | | `OnError` | when the run failed | has no effect | Changes to the prompt, the answer, and a tool's arguments and result are what is used and stored. Changes to the messages of `BeforeLlm` apply to that one call and never to the history. The `additional_context` of the tool events is added to what the model reads as the result; elsewhere it is ignored, like `suppress_output`. The other events are not fired. Call this again to add more hooks. They run in the order added.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `hooks` | `Arc&lt;HookRegistry&gt;` |
+
+### `policy`
+
+```rust
+fn policy(mut self, policy: Arc<PolicyEngine>) -> Self
+```
+
+Check prompts, tool names and arguments, tool results and model replies against this policy, after all hooks have run. Redactions are stored, too. The instructions and the history that was there before are not checked.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `policy` | `Arc&lt;PolicyEngine&gt;` |
+
+### `input_guardrails`
+
+```rust
+fn input_guardrails(mut self, guardrails: GuardrailChain) -> Self
+```
+
+Check each prompt before the run. Whatever is not accepted never reaches the model or the history: `Fallback` answers with its text, and `Stop` and `Retry` fail the run, as a prompt cannot be produced again.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `guardrails` | `GuardrailChain` |
+
+### `output_guardrails`
+
+```rust
+fn output_guardrails(mut self, guardrails: GuardrailChain) -> Self
+```
+
+Check each final answer. `Retry` tells the model what was wrong and asks again, within the guardrail's `max_retries` and `max_iterations`; a rejection fails the run and stores nothing. Rejected answers are not stored. See [`RunOutput::guardrail_failures`](super::RunOutput). Text that a model writes beside tool calls is not an answer: it is not checked, and not reported either.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `guardrails` | `GuardrailChain` |
+
+### `output_schema`
+
+```rust
+fn output_schema(mut self, schema: OutputSchema) -> Self
+```
+
+Demand answers that are JSON of this schema, from every run. For one run, and to get a Rust value, see [`Agent::execute_structured`](super::Agent::execute_structured). The content of such a run is the JSON text. It is asked for through the model's API if that can enforce a schema, else in the instructions of the request, and checked here in both cases. A wrong answer is sent back with what is wrong, up to `max_retries` of the [output guardrails](Self::output_guardrails) (3 without any; both share them) and within `max_iterations`. Then, or if the answer is cut off, the run fails with [`Error::InvalidOutput`] and stores nothing. Output guardrails and `AfterAgent` hooks see only answers that match. If one of them changes the answer, it is checked again, and the run fails if it no longer matches: that includes a guardrail's fallback text. `build` refuses a schema with [unsupported keywords](OutputSchema).
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `schema` | `OutputSchema` |
+
+### `require_approval`
+
+```rust
+fn require_approval(mut self, tool: impl Into<String>, risk: RiskLevel) -> Self
+```
+
+Ask for approval before each call of this tool. Without an [`approver`](Self::approver) the callback set with [`register_approval_callback`](crate::display::register_approval_callback) decides, and without that the call is denied. The name must match exactly; it may belong to a tool that is added later.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `tool` | `impl Into&lt;String&gt;` |
+| `risk` | `RiskLevel` |
+
+### `approver`
+
+```rust
+fn approver(mut self, approver: impl Approver + 'static) -> Self
+```
+
+Who decides about tools that need approval and about hooks and policies that ask. May be asked about several calls at once; use `max_parallel_tools(1)` to avoid that.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `approver` | `impl Approver + 'static` |
+
+### `context_config`
+
+```rust
+fn context_config(mut self, config: ContextConfig) -> Self
+```
+
+Trim what is sent so that it fits the model's context window. Off by default. The history is not changed. The window is `max_tokens`, or that of the agent's model if it is 0. `build` fails if that model is not known. The config's own `model` is not used.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `config` | `ContextConfig` |
+
+### `session_id`
+
+```rust
+fn session_id(mut self, id: impl Into<String>) -> Self
+```
+
+The session ID that hooks and approvers see. Default: the agent's ID. This does not store anything. To keep a conversation, see [`Session::restore_into`](crate::session::Session::restore_into) and [`Session::sync_history`](crate::session::Session::sync_history).
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `id` | `impl Into&lt;String&gt;` |
+
+### `skills`
+
+```rust
+fn skills(mut self, skills: &[SkillProperties]) -> Self
+```
+
+Append these skills to the instructions, each with its description and, if loaded, its own instructions.
+
+**Parameters:**
+
+| Name | Type |
+|------|------|
+| `skills` | `&[SkillProperties]` |
+
 ### `verbose`
 
 ```rust
 fn verbose(mut self, enabled: bool) -> Self
 ```
 
-Enable verbose output
+Has no effect on a single agent. See [`AgentConfig::verbose`].
 
 **Parameters:**
 
@@ -261,7 +495,7 @@ Enable verbose output
 fn stream(mut self, enabled: bool) -> Self
 ```
 
-Enable/disable streaming
+Enable/disable provider streaming. See [`AgentConfig::stream`].
 
 **Parameters:**
 
@@ -272,10 +506,10 @@ Enable/disable streaming
 ### `build`
 
 ```rust
-fn build(self) -> Result<Agent>
+fn build(mut self) -> Result<Agent>
 ```
 
-Build the agent
+Build the agent # Errors `Error::Config` for settings that cannot work, such as a blank model, a temperature outside 0 to 2, a limit of zero, two tools of one name, an invalid policy rule, or an output schema that cannot be checked; `Error::Unsupported` for memory or context settings that have no implementation.
 
 ## Usage
 
@@ -290,8 +524,8 @@ let agent = Agent::new()
 
 ## Source
 
-<Card title="View on GitHub" icon="github" href="https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/praisonai/src/agent/builder.rs#L47">
-  `praisonai/src/agent/builder.rs` at line 47
+<Card title="View on GitHub" icon="github" href="https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-rust/praisonai/src/agent/builder.rs#L62">
+  `praisonai/src/agent/builder.rs` at line 62
 </Card>
 
 
