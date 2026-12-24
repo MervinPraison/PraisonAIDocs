@@ -35,22 +35,31 @@ The policy is enforced on **all** handoff paths — `Handoff` sync and async, th
 from praisonaiagents import Agent, handoff, tool
 
 @tool
-def search_tool(query: str) -> str:
-    """Search the knowledge base."""
-    return f"Results for: {query}"
+def read_file(path: str) -> str:
+    """Read a file."""
+    return open(path).read()
 
-gatekeeper = Agent(name="Gatekeeper", tools=[search_tool])
-automation = Agent(name="Automation", tools=[search_tool])
+@tool
+def write_file(path: str, content: str) -> str:
+    """Write a file."""
+    open(path, "w").write(content)
+    return "written"
 
-triage = Agent(
-    name="Triage",
+automation = Agent(name="Automation", approval=True, tools=[read_file, write_file])
+
+gatekeeper = Agent(
+    name="Gatekeeper",
+    approval="read_only",
+    tools=[read_file, write_file],
     handoffs=[handoff(automation)],
 )
 
-triage.start("Find policy docs and hand off to automation")
+gatekeeper.start("Triage this ticket and hand off if a write is needed")
+# automation receives only [read_file] during the handoff —
+# write_file is forbidden on the source, so it does not travel.
 ```
 
-The user asks the triage agent; tool policy limits what the target can run during handoff.
+The user asks the gatekeeper; tool policy limits what the target can run during handoff — the target only gets tools the source holds **and is allowed to use**.
 
 ```mermaid
 graph LR
@@ -186,6 +195,7 @@ sequenceDiagram
 
     Source->>Policy: handoff invoked
     Policy->>Policy: intersect source ∩ target tools
+    Policy->>Policy: drop tools the source may not use (permissions, preset, plan/dont_ask)
     Policy->>Policy: strip blocked_tools
     Policy->>Target: effective tool set
     Target->>Target: invoke only allowed tools
@@ -218,13 +228,13 @@ Before PraisonAI [#5772](https://github.com/MervinPraison/PraisonAI/pull/5772), 
 
 | Mode | Default? | Target tool set | Use when |
 |------|----------|-----------------|----------|
-| `intersect` | ✅ Yes | Tools **both** agents have, minus `blocked_tools` | Multi-agent systems with mixed trust levels (recommended) |
+| `intersect` | ✅ Yes | Tools **both** agents have, minus what the **source agent's own rules forbid**, minus `blocked_tools` | Multi-agent systems with mixed trust levels (recommended) |
 | `passthrough` | No (opt-in) | Target's own tools minus `blocked_tools` | Legacy code, or intentional capability delegation |
 
 ```mermaid
 flowchart TD
     START["Need handoff tool policy?"] --> TRUST{"Source and target<br/>same trust level?"}
-    TRUST -->|No| INTERSECT["Use intersect (default)"]
+    TRUST -->|No| INTERSECT["Use intersect (default)<br/>source tools + source permissions"]
     TRUST -->|Yes, intentional delegation| LEGACY{"Migrating legacy code?"}
     LEGACY -->|Yes| PASS["Use passthrough + blocked_tools"]
     LEGACY -->|No| INTERSECT
@@ -236,6 +246,71 @@ flowchart TD
     class START,TRUST,LEGACY agent
     class INTERSECT,PASS,BLOCK tool
 ```
+
+## Source rules narrow the intersection
+
+In `intersect` mode, a tool the source agent is configured not to use is not shared with the target — even if both agents hold it.
+
+```python
+from praisonaiagents import Agent, handoff
+
+automation = Agent(name="Automation", approval=True, tools=[read_file, write_file])
+
+gatekeeper = Agent(
+    name="Gatekeeper",
+    approval="read_only",            # named preset on the source
+    tools=[read_file, write_file],
+    handoffs=[handoff(automation)],
+)
+# During handoff, automation gets only [read_file]
+```
+
+What counts on the source:
+
+- `permissions` rules (allow / deny)
+- Named presets, e.g. `approval="read_only"`
+- `PermissionMode.PLAN` — a plan-mode source shares only read-only tools
+- `PermissionMode.DONT_ASK` — shares no tool that would prompt
+
+What does **not** count:
+
+- The process-wide default deny set (`PRAISONAI_TOOL_SAFETY`). Every agent, the target included, already applies it for itself, so a target that was approved for `execute_command` keeps it when an ordinary agent hands off to it.
+
+Rules are matched by tool name. Argument rules such as `bash:rm *` stay on the source — give the target its own rule where it needs one.
+
+<Note>
+Working out the shared tool set does not use up a one-time approval or a one-time denial. The source agent's `PermissionManager` is read inside a [`preview()`](/features/permissions#previewing-permission-decisions) block, so the handoff checks what the source may do without spending a decision the user granted earlier.
+</Note>
+
+## MCP and dict tools
+
+Schema-dict tools and the tools inside an MCP handle are matched by name, just like functions.
+
+- Schema dicts (`{"type": "function", "function": {"name": ...}}`) obey `blocked_tools` and source rules by name.
+- An MCP handle can be **partially** shared: the target gets only the allowed members.
+
+```python
+from praisonaiagents import Agent, handoff
+from praisonaiagents.mcp import MCP
+
+files = MCP("npx -y @modelcontextprotocol/server-filesystem /tmp").with_tool_prefix("srv")
+
+target = Agent(name="Target", tools=[files])
+source = Agent(
+    name="Source",
+    tools=[files],
+    handoffs=[handoff(target, blocked_tools=["srv_write_file"])],
+    # Equivalent: blocked_tools=["write_file"]
+)
+```
+
+Under a server prefix, the tool has two names — the prefixed one (`srv_write_file`) and the server's own (`write_file`):
+
+| Where | Prefixed name (`srv_write_file`) | Server's own name (`write_file`) |
+|---|---|---|
+| `blocked_tools` (stdio and remote) | ✅ | ✅ |
+| Source permission rules (stdio) | ✅ | ❌ |
+| Source permission rules (remote: SSE / HTTP / WebSocket) | ✅ | ✅ |
 
 ## Configuration Options
 
@@ -272,6 +347,23 @@ gatekeeper = Agent(name="Gatekeeper", tools=[search_tool])
 automation = Agent(name="Automation", tools=[search_tool, execute_code])
 
 router = Agent(name="Router", handoffs=[handoff(automation)])
+```
+
+### Read-only triage → write-capable automation
+
+A read-only source keeps the automation agent to read-only tools during the handoff.
+
+```python
+from praisonaiagents import Agent, handoff
+
+automation = Agent(name="Automation", approval=True, tools=[read_file, write_file])
+
+triage = Agent(
+    name="Triage",
+    approval="read_only",
+    tools=[read_file, write_file],
+    handoffs=[handoff(automation)],  # automation gets [read_file] only
+)
 ```
 
 ### Always block destructive tools
@@ -352,10 +444,18 @@ Verify that a gatekeeper handoff cannot invoke tools the source agent does not h
 </Accordion>
 </AccordionGroup>
 
+## Known limits
+
+- Rules on arguments (e.g. `bash:rm *`) stay on the source agent — give the target its own rule where it needs one.
+- MCP was tested with in-memory tools, not a live server.
+- If two remote servers expose the same tool name, a call under either prefix goes to the first server (unchanged from `main`; the fix belongs in tool dispatch).
+
 ## Migration Note
 
 <Warning>
 **Behaviour change (non-breaking API).** Before PR #1848, handoffs passed the target agent's full tool set. After PR #1848, the default is intersection. Existing code runs without changes, but the effective tool set during handoff is narrower. Restore legacy behaviour with one line: `tool_policy_mode="passthrough"`.
+
+**Further tightening** ([PR #8115](https://github.com/MervinPraison/PraisonAI/pull/8115)): `intersect` now also drops tools the source is configured not to use (permissions, named preset, plan / dont_ask mode). Most code keeps working; the restore path is still `tool_policy_mode="passthrough"`, which removes only `blocked_tools`.
 </Warning>
 
 ## Related
@@ -369,5 +469,8 @@ Verify that a gatekeeper handoff cannot invoke tools the source agent does not h
 </Card>
 <Card title="Handoff Configuration" icon="handshake" href="/configuration/handoff-config">
   Full HandoffConfig reference
+</Card>
+<Card title="Permissions" icon="lock" href="/features/permissions">
+  Allow / deny rules that narrow the intersection
 </Card>
 </CardGroup>
