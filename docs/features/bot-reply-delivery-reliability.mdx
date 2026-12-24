@@ -5,7 +5,7 @@ description: "How agent replies are chunked and measured so Telegram, Slack, and
 icon: "paper-plane"
 ---
 
-Every agent reply on Telegram, Slack, and Discord is split at paragraph boundaries, keeps its code fences intact, and is measured in the length unit each platform actually enforces.
+Every agent reply on Telegram, Slack, and Discord is split at paragraph boundaries, keeps its code fences intact, splits an over-size code block into several complete code blocks rather than rejecting the reply, and is measured in the length unit each platform actually enforces.
 
 ```python
 from praisonaiagents import Agent
@@ -43,7 +43,10 @@ graph LR
 Chunking runs automatically on every adapter. A reply that fits the platform cap is sent as-is; a longer one is split at paragraph boundaries before sending. This applies to **streamed replies** too: the placeholder is edited with chunk 1 and the rest arrive as follow-on messages — `streaming: true` is all you need ([PR #6081](https://github.com/MervinPraison/PraisonAI/pull/6081)).
 </Step>
 <Step title="Code fences stay intact">
-A fenced code block is kept whole rather than split mid-block, so users always see complete, copyable code.
+A fenced code block — blank lines included — is kept whole when the reply is split, so users always see complete, copyable code.
+</Step>
+<Step title="Oversized code is split into valid code blocks">
+If a single code block is longer than the platform cap, it is split at line ends and each piece is a complete ```` ``` ```` block with the same language hint, so syntax highlighting and copy-paste still work.
 </Step>
 <Step title="Telegram measures in UTF-16">
 Telegram counts its 4096-character cap in UTF-16 code units. PraisonAI counts in the same unit, so emoji- and CJK-heavy replies are chunked at the point Telegram actually enforces.
@@ -62,17 +65,20 @@ sequenceDiagram
 
     A->>C: reply text
     Note over C: split on paragraph boundaries (\n\n)
-    Note over C: keep code fences whole
+    Note over C: keep code fences whole, blank lines and all
     Note over C: measure each piece in length_unit
     C->>P: chunk 1
     C->>P: chunk 2
     P-->>A: accepted (each ≤ cap)
 ```
 
+If a single fenced block exceeds `max_length`, `chunk_message` returns it whole; `enforce_hard_cap(chunks, max_length, length_unit)` then splits it into valid-markdown pieces. Every adapter does both steps automatically.
+
 `chunk_message(text, max_length, preserve_fences, length_unit)` returns a list of chunks, each within the platform cap:
 
 ```python
-from praisonai.bots._chunk import chunk_message
+# Internal helpers — adapters already call these for you
+from praisonai_bot.bots._chunk import chunk_message, enforce_hard_cap
 
 # Telegram: 4096 cap, measured in UTF-16 code units
 chunks = chunk_message(
@@ -81,6 +87,7 @@ chunks = chunk_message(
     preserve_fences=True,
     length_unit="utf16",
 )
+chunks = enforce_hard_cap(chunks, 4096, "utf16")
 for chunk in chunks:
     await adapter.send_message(channel_id, chunk)
 ```
@@ -90,6 +97,90 @@ The adapter reads `length_unit` from its own `platform_capabilities` property, s
 <Note>
 Before [PraisonAI PR #7009](https://github.com/MervinPraison/PraisonAI/pull/7009), Telegram with `streaming.mode: off` did not actually chunk in UTF-16 units — it fell back to `codepoints`, so emoji- or CJK-heavy replies near the 4096 cap could be rejected as *"message too long"*. Upgrade `praisonai-bot` to the release containing #7009.
 </Note>
+
+<Note>
+Before [PraisonAI PR #8039](https://github.com/MervinPraison/PraisonAI/pull/8039), an over-cap code fence was sometimes rejected by the platform (*"message too long"*) and the whole reply was lost. The unified delivery path, every chat adapter, and the standalone scheduler sender now all apply the same final length check (`enforce_hard_cap`), so delivery succeeds on every path. Upgrade `praisonai-bot` to a release containing #8039.
+</Note>
+
+## Oversized Code Blocks
+
+A code block larger than the platform cap is split at line ends, and every piece is a complete code block with the same language hint.
+
+```python
+from praisonaiagents import Agent
+from praisonai.bots import Bot
+
+agent = Agent(
+    name="assistant",
+    instructions="Answer with long, code-heavy Python replies.",
+)
+Bot("telegram", agent=agent).run()
+```
+
+A 10 000-character Python block arrives on Telegram as several complete ```` ```python … ``` ```` pieces, each under the 4096 cap. Nothing in the agent needs to change.
+
+```mermaid
+graph TB
+    Chunk[✂️ chunk_message<br/>preserve_fences] --> Big[⚠️ One over-cap fence block]
+    Big --> Cap[📏 enforce_hard_cap]
+    Cap --> Pure{Pure code block?}
+    Pure -->|yes| Split[✂️ Split at line ends]
+    Split --> Wrap[🧩 Wrap each piece in a fence<br/>with the same language hint]
+    Pure -->|no| Para[✂️ Split as text]
+    Wrap --> Done[✅ Several pieces, each ≤ cap]
+    Para --> Done
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Chunk input
+    class Cap,Split,Wrap,Para process
+    class Big,Pure warn
+    class Done result
+```
+
+What happens when a reply is longer than the cap:
+
+```mermaid
+graph TB
+    Q[📝 Reply longer than the cap] --> A[Prose only]
+    Q --> B[Prose + small code block]
+    Q --> C[Prose + oversized code block]
+    Q --> D[Oversized code block only]
+    A --> RA[✅ Split at paragraphs, then sentences, then hard-split]
+    B --> RB[✅ Split at paragraphs; code block stays whole]
+    C --> RC[✅ Split at paragraphs; code block split at line ends into several code blocks]
+    D --> RD[✅ Each piece is a complete code block]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef option fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q input
+    class A,B,C,D option
+    class RA,RB,RC,RD result
+```
+
+## Code in a List Item
+
+When a code block sits inside a Markdown list, every piece after the first drops the list's indentation, so the code can be copied and run from any piece.
+
+````markdown
+Here are the steps:
+
+- First, run:
+  ```python
+  def step_0():
+      return 0
+
+  def step_1():
+      return 1
+  ```
+````
+
+If this block is split, later pieces start at column 0 (no `  ` list margin), so each one pastes straight into a Python file. A fence line indented more than three spaces past the list item's content is treated as code, not as a closing fence, and tabs after a list marker are measured in columns, as in CommonMark.
 
 ## Platform Caps
 
@@ -129,7 +220,15 @@ If you build a custom adapter for a platform that counts UTF-16 (like Telegram),
 <Accordion title="Keep preserve_fences on">
 Leaving `preserve_fences=True` keeps code blocks whole. Turn it off only when you specifically want a fenced block hard-split by character count.
 </Accordion>
+<Accordion title="Let oversized code blocks split themselves">
+Don't pre-truncate code in the agent. The delivery layer splits an over-cap block into several valid ```` ``` ```` pieces; manual truncation usually loses the language hint and breaks copy-paste.
+</Accordion>
 </AccordionGroup>
+
+## Known Limits
+
+- Blank lines stay with the line that follows them. If that line nearly fills the cap, it is cut mid-line. In a run of blank lines longer than the cap, some are dropped, so no empty code block is sent.
+- The standalone Telegram scheduler sender counts code points, not UTF-16 units.
 
 ## Related
 
