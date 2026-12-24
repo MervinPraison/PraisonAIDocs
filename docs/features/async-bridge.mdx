@@ -1,30 +1,19 @@
 ---
 title: "Async Bridge"
 sidebarTitle: "Async Bridge"
-description: "Safely call async code from sync, and sync code from async, without deadlocking the event loop."
+description: "Call async code from normal functions, and slow normal functions from async code"
 icon: "arrows-left-right"
 ---
 
-The async bridge lets your tools and callbacks move between sync and async without crashing the event loop.
-
-```python
-from praisonaiagents import Agent
-
-agent = Agent(name="fetcher", instructions="Fetch URLs safely from sync or async tools.")
-agent.start("Summarise https://example.com")
-```
-
-The user calls a sync tool that needs async I/O; the bridge runs the coroutine safely whether or not an event loop is already running.
+Use the async bridge when a normal (sync) function has to call an async one, or the other way round. It works in scripts, in Jupyter and inside web servers.
 
 ```mermaid
 graph LR
-    subgraph "Async Bridge"
-        A[📋 Sync Caller] --> B{🔍 Loop Check}
-        B -->|No Loop| C[🚀 asyncio.run + wait_for]
-        B -->|Loop Running| W[🧵 Worker thread<br/>copies contextvars<br/>own loop]
-        C --> E[✅ Result]
-        W --> E
-    end
+    A[📋 Sync function] --> B{🔍 Event loop<br/>already running?}
+    B -->|No| C[🚀 Run it here]
+    B -->|Yes| W[🧵 Run it in<br/>another thread]
+    C --> E[✅ Result]
+    W --> E
 
     classDef caller fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef bridge fill:#189AB4,stroke:#7C90A0,color:#fff
@@ -35,161 +24,64 @@ graph LR
     class E result
 ```
 
-An async guardrail on a plain `Agent`, reached from a FastAPI route, runs on a worker thread with the caller's contextvars — the timeout is enforced inside that worker's loop.
-
-```python
-from fastapi import FastAPI
-from praisonaiagents import Agent, TaskOutput
-
-async def content_check(output: TaskOutput):
-    # async because it hits a moderation API
-    ok = await moderation_service.is_safe(output.raw)
-    return (ok, output if ok else "flagged by moderation")
-
-agent = Agent(
-    name="writer",
-    instructions="Write a short reply.",
-    guardrails=content_check,   # async guardrail
-)
-
-app = FastAPI()
-
-@app.post("/reply")
-async def reply(prompt: str):
-    # Before PR #5377 this raised "Agent guardrail validation error".
-    # Now the async guardrail runs on a worker thread with the caller's
-    # contextvars and returns its real result.
-    return {"answer": agent.start(prompt)}
-```
-
-The user posts a prompt from a FastAPI route; the agent's async guardrail runs on a worker thread with the caller's contextvars, and the timeout is enforced inside that worker's loop.
+<Note>
+For tools you often need no bridge. An `async def` function works in `tools=[...]` as it is, with `start()` and with `astart()`.
+</Note>
 
 ## Quick Start
 
 <Steps>
-<Step title="From a sync tool">
-Use `run_coroutine_from_any_context` to call async code from a sync tool:
-
+<Step title="Call async code from a normal function">
 ```python
+import httpx
 from praisonaiagents import Agent
 from praisonaiagents.utils.async_bridge import run_coroutine_from_any_context
-import httpx
 
 async def _fetch(url: str) -> str:
     async with httpx.AsyncClient() as client:
         return (await client.get(url)).text[:500]
 
-def fetch_sync(url: str) -> str:
-    """Sync tool that safely reuses an async HTTP client."""
-    return run_coroutine_from_any_context(_fetch(url))
+def fetch(url: str) -> str:
+    """Fetch the start of a web page."""
+    return run_coroutine_from_any_context(_fetch(url), timeout=30)
 
 agent = Agent(
     name="Researcher",
     instructions="Fetch and summarise web pages",
-    tools=[fetch_sync],
+    tools=[fetch],
 )
 agent.start("Summarise https://example.com")
 ```
-
-The user runs sync code that needs async I/O; the bridge executes coroutines without nested event loops.
 </Step>
 
-<Step title="From an async tool">
-Use `run_sync_in_executor` to call blocking code from an async tool without blocking the event loop:
+<Step title="Call slow normal code from an async function">
+`run_sync_in_executor` runs the slow function in another thread, so other async work keeps going.
 
 ```python
-from praisonaiagents import Agent
-from praisonaiagents.utils.async_bridge import run_sync_in_executor
 import time
+from praisonaiagents.utils.async_bridge import run_sync_in_executor
 
-def blocking_task(duration: int) -> str:
-    time.sleep(duration)
-    return f"Completed after {duration} seconds"
+def slow_report(name: str) -> str:
+    time.sleep(3)
+    return f"Report for {name}"
 
-async def async_tool(duration: int) -> str:
-    """Async tool that offloads blocking work."""
-    return await run_sync_in_executor(blocking_task, duration)
-
-agent = Agent(
-    name="Worker",
-    instructions="Handle blocking tasks efficiently",
-    tools=[async_tool],
-)
-```
-</Step>
-
-<Step title="Detecting the context">
-Use `is_async_context` to create dual-mode helpers:
-
-```python
-from praisonaiagents.utils.async_bridge import is_async_context, run_coroutine_from_any_context
-import httpx
-
-async def _async_fetch(url: str) -> str:
-    async with httpx.AsyncClient() as client:
-        return (await client.get(url)).text
-
-def smart_fetch(url: str) -> str:
-    """Context-aware fetch that works in both sync and async."""
-    if is_async_context():
-        raise RuntimeError("Use await smart_fetch_async(url) in async context")
-    return run_coroutine_from_any_context(_async_fetch(url))
-
-async def smart_fetch_async(url: str) -> str:
-    """Async version for use in async contexts."""
-    return await _async_fetch(url)
+async def report(name: str) -> str:
+    """Create a report."""
+    return await run_sync_in_executor(slow_report, name)
 ```
 </Step>
 </Steps>
 
 ---
 
-## How It Works
-
-```mermaid
-sequenceDiagram
-    participant Caller
-    participant Bridge
-    participant Worker as Worker Thread
-    participant Coro as Coroutine
-
-    Caller->>Bridge: run_coroutine_from_any_context(coro)
-    Bridge->>Bridge: asyncio.get_running_loop() ?
-
-    alt No running loop
-        Bridge->>Coro: asyncio.run(wait_for(coro, timeout))
-        Coro-->>Bridge: Result
-    else Running loop
-        Bridge->>Bridge: contextvars.copy_context()
-        Bridge->>Worker: submit(ctx.run, asyncio.run, wait_for(coro, timeout))
-        Worker->>Coro: run on own loop with copied context
-        Coro-->>Worker: Result
-        Worker-->>Bridge: Result (future.result(timeout))
-    end
-
-    Bridge-->>Caller: Result
-
-    Note over Bridge,Worker: TimeoutError enforced inside the worker loop AND on the caller's future — a stuck worker cannot pin the caller past timeout.
-```
-
-The bridge probes for a running event loop. If no loop exists, it drives the coroutine directly on the caller's thread via `asyncio.run` (wrapped in `asyncio.wait_for` when a timeout is set). If a loop is already running (FastAPI, Jupyter, a bot handler calling `agent.chat()` from inside `async def`), it offloads onto a dedicated worker thread with its own loop — never a deadlock, never a `RuntimeError`. The caller's `contextvars` are copied into the worker thread with `contextvars.copy_context()`, so trace, session, and approval context set by the caller stays visible inside the coroutine.
-
-<Note>
-**Clean stderr across sync bridge turns ([PR #5859](https://github.com/MervinPraison/PraisonAI/pull/5859)).** The per-loop cached `AsyncOpenAI` is built with `openai.DefaultAsyncHttpxClient()` instead of openai's internal wrapper, whose `__del__` scheduled `aclose()` on a different loop than the stale transport's. That produced `RuntimeError: Event loop is closed` and `Task exception was never retrieved` ERROR lines; the replacement has identical defaults without the cross-loop finaliser.
-</Note>
-
----
-
-## Which helper do I call?
-
-Pick between `await`, `run_coroutine_from_any_context`, and the wrapper-layer `run_sync`:
+## Which One Do I Call?
 
 ```mermaid
 graph TB
-    Q1{Am I inside<br/>async def?} -->|Yes| A1[await the coroutine directly]
-    Q1 -->|No — plain sync| Q2{Which layer?}
-    Q2 -->|"praisonaiagents.*<br/>(guardrail, task callback,<br/>agent tool)"| A2[run_coroutine_from_any_context]
-    Q2 -->|"praisonai.*<br/>(CLI, gateway, scheduler)"| A3[praisonai._async_bridge.run_sync]
+    Q1{Is your function<br/>async def?} -->|Yes| Q2{What do you call?}
+    Q1 -->|No| A1[run_coroutine_from_any_context]
+    Q2 -->|An async function| A2[await it]
+    Q2 -->|A slow normal function| A3[await run_sync_in_executor]
 
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
@@ -198,690 +90,128 @@ graph TB
     class A1,A2,A3 answer
 ```
 
----
-
-## Async guardrails, callbacks, and approvals inside a running loop (PR #5377)
-
-Prior to [PR #5377](https://github.com/MervinPraison/PraisonAI/pull/5377), `run_coroutine_from_any_context` raised `RuntimeError` when reached from inside a running event loop (FastAPI async route, Jupyter cell, Discord/Slack bot handler, any `async def` calling `agent.start()`, `task.execute_callback_sync()`, or an approval callback). That surfaced as a spurious "Agent guardrail validation error" and burned LLM retries on a valid async guardrail. It also masked real summariser errors as an "event loop already running" fallback to naive truncation. From that PR onwards:
-
-- **Async guardrails on `Agent(...)` and `Task(...)`** return their real result inside a running loop.
-- **Async task callbacks reached via `Task.execute_callback_sync`** run to completion instead of raising.
-- **Async `ApprovalCallback(approve_fn=<async fn>)`** works from FastAPI / Textual / Jupyter without the caller having to opt in.
-- **`ContextVar`s set by the caller** (trace ids, session ids, approval context) are visible inside the coroutine.
-- **The timeout is enforced.** A coroutine that ignores cancellation (e.g. a blocking C call) can no longer pin the caller past `timeout` — the worker is abandoned (`shutdown(wait=False)`).
-- **`LLM_SUMMARIZE` context compaction** runs the real async summariser under a running loop instead of silently falling back to naive truncation, and provider errors from the summariser now surface instead of being masked.
-
-The five previously-broken sync→async call sites (`Agent._process_guardrail`, `Task._process_guardrail`, `Task.execute_callback_sync`, `planning/approval.py`, `bus/bus.py`) all keep their existing code and now work correctly. The sync tool-calling helper `run_async_in_sync_context` is a thin delegate to `run_coroutine_from_any_context(coro, timeout=None)`.
-
----
-
-## Internal sync surfaces now routed through the shared bridge (PR #5589)
-
-[PR #5589](https://github.com/MervinPraison/PraisonAI/pull/5589) routes ~11 internal sync→async call sites that used to hand-roll their own `asyncio.run` + `ThreadPoolExecutor` dance through the shared `run_coroutine_from_any_context` helper. The hand-rolled copies had two defects the shared helper does not:
-
-- Their `try/except RuntimeError` wrapped the worker's `future.result()`, so a provider `RuntimeError` was replaced by a misleading `"asyncio.run() cannot be called from a running event loop"`. Fixed.
-- They never copied `contextvars.copy_context()`, so trace / session / approval context set by the caller was invisible inside the coroutine. Fixed — the shared helper copies the context.
-
-If you call `agent.start(...)` from a FastAPI route and your async guardrail, backend, aggregator, or tool used to lose trace context or report an opaque loop error, PR #5589 fixes that. The converted user-reachable surfaces:
-
-| Surface | What it is for you |
-|---------|--------------------|
-| `OpenAIAdapter.chat_completion` | Sync OpenAI adapter call inside a running loop |
-| `Agent._execute_backend_sync` | Sync agent delegating to an async backend |
-| `call_executor._resolve_value` | Sync tool returning an awaitable |
-| `agents._resolve_coroutine_sync` | `async def` sync-marked task handler on `astart` |
-| `SharedCompute._run_sync` | Shared compute from sync code |
-| `ContextAggregator.aggregate_sync` | Aggregating context from inside a loop |
-| `compactor` (no-loop path) | Context compaction sync path (in-loop naive fallback preserved) |
-| `approval.run_coroutine_safely` | Approval callback helper |
-| `eval.run_trials` | Trials engine sync entry point |
-| `parallel_executor.execute_sync` / `execute_turn_sync` | Fast parallel tool executor sync path |
-| `lsp_tools._run_lsp` | LSP tool runner |
-| `session.title.generate_title` | Session auto-title from sync code inside a loop ([PR #6239](https://github.com/MervinPraison/PraisonAI/pull/6239)) |
-| `tools.crawl4ai_tools.crawl4ai_sync` / `crawl4ai_extract_sync` | Crawl4AI sync tools inside a loop ([PR #6239](https://github.com/MervinPraison/PraisonAI/pull/6239)) |
-
-PR #6239 (Issue [#6238](https://github.com/MervinPraison/PraisonAI/issues/6238)) removed three more hand-rolled sync-over-async copies in favour of the shared bridge.
-
-Three sites are intentionally **not** converted because they have distinct semantics: `hooks/runner.py` (raises on an in-loop call), `tools/edit_tools.py` (defers to a fallback), and `tools/messaging_tools.py` (routes via `run_coroutine_threadsafe` to a registered gateway loop).
-
-<Note>
-A regression test (`tests/unit/test_async_bridge_invariants.py::test_no_handrolled_async_bridges_outside_helper`) AST-scans the SDK and fails if any module under `praisonaiagents/` other than `utils/async_bridge.py` re-implements the bridge. New hand-rolled copies cannot creep back in.
-</Note>
-
----
-
-## Configuration Options
-
-`run_coroutine_from_any_context` (the `praisonaiagents.utils.async_bridge` helper) takes two arguments:
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `coro` | `Awaitable[T]` | — | The coroutine to run to completion. |
-| `timeout` | `float \| None` | `300` (5 minutes) | Maximum seconds to wait for the coroutine. `None` disables the timeout entirely — used by the sync tool-calling path (`run_async_in_sync_context`) so a tool's own timeout policy governs the wait. On expiry, raises `TimeoutError`. |
-
-<Note>
-This is a literal `300` default baked into `run_coroutine_from_any_context` — it does **not** read `PRAISONAI_RUN_SYNC_TIMEOUT`. That env var applies to the wrapper-layer `praisonai._async_bridge` helpers documented [below](#timeout-resolution-omitted-vs-none-vs-number).
-</Note>
-
----
-
-## Timeout resolution: omitted vs `None` vs number
-
-The `timeout` argument on the **wrapper-layer** helpers — `run_sync`, `run_sync_or_offload`, `arun_sync_or_offload`, and `AsyncBridge.run_sync` — uses a private `_UNSET` sentinel as its default, so the bridge can tell "argument omitted" apart from an explicit `timeout=None`.
-
-| Caller passes | Effective timeout |
+| Helper in `praisonaiagents.utils.async_bridge` | What it does |
 |---|---|
-| Nothing (argument omitted) | `_default_timeout()` — reads `PRAISONAI_RUN_SYNC_TIMEOUT`, default `300.0` |
-| `timeout=None` explicitly | **Unbounded** wait (opt-in) |
-| `timeout=<number>` | That value verbatim |
+| `run_coroutine_from_any_context(coro, timeout=300)` | Runs a coroutine and returns its result. Raises `TimeoutError` after `timeout` seconds. `None` means no limit |
+| `run_sync_in_executor(func, *args, **kwargs)` | Runs a normal function in another thread. `await` it |
+| `is_async_context()` | `True` if an event loop is running in this thread |
+| `close_with_loop(close)` | Runs your `async def close()` when the current event loop ends |
 
-The sync-scheduler bridges (`praisonai/integration/bridges/schedules_runner.py`, `praisonai/cli/commands/schedule.py`) pass `timeout=None` so a long-running claimed job is never cancelled after 300 s.
-
-<Note>
-`_default_timeout()` reads and parses `PRAISONAI_RUN_SYNC_TIMEOUT` **per call**, not at import. A malformed value (e.g. `notanumber`) falls back to `300.0` instead of crashing `import praisonai`, and a late-set value (dotenv loaded after import, per-request reconfig) takes effect on the next call.
-</Note>
+If an event loop is already running, `run_coroutine_from_any_context` still works, but that loop waits until the result is there. Inside `async def`, `await` is the better choice.
 
 ---
 
-## Common Patterns
+<a id="async-guardrails-callbacks-and-approvals-inside-a-running-loop-pr-5377"></a>
 
-### Reusing async SDKs from sync tools
+## Async Guardrails, Callbacks and Approvals
+
+Async guardrails, task callbacks and approval functions work with `start()` and `astart()`, also inside a web server or Jupyter. Context variables you set, such as a request ID, can be read inside them.
 
 ```python
-from praisonaiagents import Agent
-from praisonaiagents.utils.async_bridge import run_coroutine_from_any_context
-import aiofiles
+from fastapi import FastAPI
+from praisonaiagents import Agent, TaskOutput
 
-async def _read_file_async(path: str) -> str:
-    async with aiofiles.open(path) as f:
-        return await f.read()
+async def is_safe(text: str) -> bool:
+    return "password" not in text.lower()  # call your moderation service here
 
-def read_file(path: str) -> str:
-    """Sync wrapper for async file operations."""
-    return run_coroutine_from_any_context(_read_file_async(path))
+async def content_check(output: TaskOutput):
+    ok = await is_safe(output.raw)
+    return (ok, output if ok else "The reply was not safe")
 
 agent = Agent(
-    name="FileReader",
-    instructions="Process files efficiently",
-    tools=[read_file],
+    name="writer",
+    instructions="Write a short reply.",
+    guardrails=content_check,
 )
-```
 
-### Offloading blocking calls from async tools
+app = FastAPI()
 
-```python
-import subprocess
-from praisonaiagents.utils.async_bridge import run_sync_in_executor
-
-async def run_command(cmd: str) -> str:
-    """Run shell command without blocking the event loop."""
-    def _run():
-        return subprocess.check_output(cmd, shell=True, text=True)
-    
-    return await run_sync_in_executor(_run)
-```
-
-### Context-aware dual-mode helper
-
-```python
-from praisonaiagents.utils.async_bridge import is_async_context, run_coroutine_from_any_context
-
-def universal_helper(data):
-    """Works in both sync and async contexts."""
-    if is_async_context():
-        raise RuntimeError("Use await universal_helper_async(data) in async context")
-    
-    async def _process():
-        # async processing logic
-        await asyncio.sleep(0.1)
-        return f"Processed: {data}"
-    
-    return run_coroutine_from_any_context(_process())
-```
-
----
-
-## Best Practices
-
-<AccordionGroup>
-<Accordion title="Prefer await when you're already async">
-Calling `run_coroutine_from_any_context` inside `async def` now works — it offloads to a worker thread rather than raising. But `await` is still the right choice from an existing coroutine: it keeps the work on the caller's loop and avoids the worker-thread and context-copy overhead the bridge takes on to stay safe.
-
-```python
-# Good — no bridge overhead, work stays on the caller's loop
-async def my_async_tool():
-    result = await my_coroutine()
-
-# Works, but takes a worker thread — reserve for sync callers
-async def my_async_tool():
-    result = run_coroutine_from_any_context(my_coroutine())
-```
-</Accordion>
-
-<Accordion title="Don't wrap everything">
-Only wrap at the true sync/async boundary. Avoid creating unnecessary bridge calls in the middle of your call stack:
-
-```python
-# Good - bridge at the boundary
-def sync_tool():
-    return run_coroutine_from_any_context(async_logic())
-
-# Bad - unnecessary nesting
-def sync_tool():
-    def inner():
-        return run_coroutine_from_any_context(async_logic())
-    return inner()
-```
-</Accordion>
-
-<Accordion title="Set a sensible timeout">
-The default 300 seconds is large for most use cases. Tighten for latency-critical tools:
-
-```python
-# Good for quick operations
-result = run_coroutine_from_any_context(quick_api_call(), timeout=10)
-
-# Good for long operations
-result = run_coroutine_from_any_context(model_training(), timeout=3600)
-```
-</Accordion>
-
-<Accordion title="Check is_async_context() for dual-mode helpers">
-When building utilities that work in both sync and async contexts, check the context first:
-
-```python
-def smart_helper():
-    if is_async_context():
-        raise RuntimeError("Use await smart_helper_async() in async context")
-    return run_coroutine_from_any_context(async_implementation())
-
-async def smart_helper_async():
-    return await async_implementation()
-```
-</Accordion>
-</AccordionGroup>
-
----
-
-## Used by
-
-The following synchronous APIs route through `run_sync()` and therefore honour `PRAISONAI_RUN_SYNC_TIMEOUT` consistently:
-
-- `praisonai.bots.WebhookApproval.request_approval_sync()`
-- `praisonai.bots.HTTPApproval.request_approval_sync()`
-- `praisonai.integrations.get_available_integrations()`
-- `praisonai._run_praisonai` (added PR #1681) — boots the InteractiveRuntime on the persistent background loop. If you call `PraisonAI.run()` from inside a running event loop, you now get a clear `RuntimeError` instead of a silent deadlock.
-- All ~77 wrapper-side `run_sync` call sites (gateway, a2u, mcp_server, scheduler) — see PR #1583 for the full list.
-- `praisonai.auto.BaseAutoGenerator._structured_completion` / `_run_coro_sync` runner threads (added in the fix for [#3340](https://github.com/MervinPraison/PraisonAI/issues/3340)) — inherit the caller's `scoped_bridge()` via `contextvars.copy_context()`.
-- `praisonai_code.cli.features.agent_tools._run_sync` (added via PR [#3361](https://github.com/MervinPraison/PraisonAI/pull/3361)) — a **separate**, module-local bridge in the Tier-2 `praisonai-code` package that ACP/LSP agent-centric tools route through. Does **not** import `praisonai._async_bridge` (C7 gate), but reads the **same** `PRAISONAI_RUN_SYNC_TIMEOUT` env var and enforces the same 300 s default. Safe under a running loop (offloads to a `ThreadPoolExecutor`), and returns promptly on timeout without waiting for the abandoned worker.
-- Ten CLI subcommand leaves route through the public [`run_cli_coro()`](#run_cli_coro-the-cli-leaf-entry-point) helper (PR [#5322](https://github.com/MervinPraison/PraisonAI/pull/5322)) — `background {list, status, cancel, clear}`, `managed {list-check, stop}`, `standardise`, `sandbox {execute, shell}`, `chat` REPL `/tasks {list, cancel, status}`, and the `direct_prompt` external-agent pass-through — so per-loop connection pools survive across invocations instead of a fresh `asyncio.run(...)` per call.
-
-<Warning>
-These sync wrappers now raise `RuntimeError("run_sync() cannot be called from a running event loop; await the coroutine directly instead.")` when called from inside an active asyncio loop. Previously they would silently spawn a worker thread. **If you call any of these from async code, switch to `await request_approval(...)` (or the equivalent async method) directly.** This is a deliberate fail-fast change — the silent thread spawn was masking architectural bugs in multi-agent setups.
-
-**PR #1692 — cancellation on timeout (May 2026).** When a `run_sync()` call hits its timeout (default 300 s, or whatever `PRAISONAI_RUN_SYNC_TIMEOUT` is set to), the underlying coroutine is now actively cancelled on the background loop. The bridge waits up to 1 s for cancellation to propagate before re-raising `TimeoutError`. This means slow DB queries (SurrealDB, async MySQL), HTTP calls, and subprocess waits now **release their connection / socket / pipe** instead of leaking. Cancellation also fires on `KeyboardInterrupt`, `SystemExit`, and `GeneratorExit`.
-</Warning>
-
-<Note>
-The wrapper-layer bridge (`praisonai._async_bridge`) creates its
-background loop lazily on the first `run_sync()` call. Pure imports
-do not allocate a loop or thread. Calling the module-level `shutdown()` before any
-`run_sync()` is a safe no-op — it only affects the shared default bridge, not any `AsyncBridge()` instances you create yourself.
-
-The shared default's `atexit` teardown hook is also registered lazily, on the first real use of the shared default bridge (inside `AsyncBridge._spawn_locked()`, guarded by `self is globals().get("_BG")`). A bare `import praisonai` no longer installs a process-wide `atexit` hook, so Django/Airflow/Streamlit embedders are unaffected until they actually call `run_sync`.
-</Note>
-
----
-
-## Troubleshooting
-
-### RuntimeError: run_coroutine_from_any_context() cannot be called from async context
-
-This specific `RuntimeError` no longer exists. [PR #5377](https://github.com/MervinPraison/PraisonAI/pull/5377) removed it — previously-broken async guardrails, callbacks, and approvals now succeed inside a running loop by offloading to a worker thread. If you still see this message, you are on an older release; upgrade to the version that ships PR #5377.
-
-### My async guardrail / callback / approval now works but I'd rather await it directly
-
-You can. Inside `async def` code, `await` the coroutine yourself instead of routing through the bridge. The bridge is there for the sync-only surfaces (`Agent.start`, `Task.execute_callback_sync`, sync tool functions) that cannot `await`.
-
-### asyncio.run() cannot be called from a running event loop
-
-This error used to leak from SDK internals before the async bridge was implemented. If you see this on current versions, upgrade to the latest release.
-
-| Symptom | Cause | Resolution |
-|---------|-------|-----------|
-| `TimeoutError` raised but you also see your coroutine's `finally:` block run after the exception | Expected: cancellation propagated, cleanup ran. | No action needed; this is the new PR #1692 behaviour. |
-
-**Test reference:** `praisonai/tests/unit/test_async_bridge.py::TestBridgeIntegration::test_timeout_cancels_coroutine_and_runs_finally` — quote this in the page so users can verify the behaviour locally.
-
-### TimeoutError: run_sync_or_offload() worker did not complete within {N}s
-
-This timeout branch is only reachable when the caller is inside a running loop **and** has opted into `PRAISONAI_ALLOW_LOOP_BLOCKING=true` (the offload path). A plain-sync caller still hits the same `TimeoutError` via `run_sync`. The offloaded coroutine did not finish inside `timeout + 1s` — check for blocking I/O or a missing `await`, or raise `PRAISONAI_RUN_SYNC_TIMEOUT` if the work is legitimately long-running. Prefer migrating to `await arun_sync_or_offload(...)` / `await praisonai.arun(...)` so the loop is never blocked.
-
-### PermissionError in approval system
-
-The approval system now fails fast in async contexts. Configure a non-console backend:
-
-```python
-from praisonaiagents.approval import get_approval_registry, WebhookBackend
-
-# Configure for async compatibility
-get_approval_registry().set_backend(WebhookBackend(url="http://localhost:8080/approve"))
-```
-
----
-
-## Wrapper Bridge (`praisonai._async_bridge`)
-
-The wrapper layer provides a module-level `run_sync()` for CLI scripts and single-tenant servers, plus a public `AsyncBridge` class when you need an isolated loop per tenant or service.
-
-<Tabs>
-<Tab title="Module-level (default)">
-
-```python
-from praisonai._async_bridge import run_sync, shutdown
-
-async def async_helper(data: str) -> str:
-    await asyncio.sleep(0.1)
-    return f"Processed: {data}"
-
-def sync_entry_point(data: str) -> str:
-    return run_sync(async_helper(data), timeout=60)
-
-import atexit
-atexit.register(shutdown)  # shuts down ONLY the shared default bridge
-```
-
-</Tab>
-
-<Tab title="Per-instance AsyncBridge">
-
-```python
-from praisonai._async_bridge import AsyncBridge
-
-bridge = AsyncBridge()  # per-tenant / per-service instance
-
-async def fetch(url: str) -> str:
-    ...
-
-result = bridge.run_sync(fetch("https://example.com"), timeout=10)
-bridge.shutdown()  # only this bridge — not the shared default
-```
-
-</Tab>
-</Tabs>
-
-```mermaid
-graph LR
-    subgraph "Per-Instance AsyncBridge"
-        TA[👤 Tenant A] --> BA[🌉 AsyncBridge A]
-        TB[👤 Tenant B] --> BB[🌉 AsyncBridge B]
-        BA --> LA[🔁 Loop A]
-        BB --> LB[🔁 Loop B]
-    end
-
-    subgraph "Shared default"
-        S[📋 run_sync module-level] --> SD[🌉 _default_bridge]
-        SD --> SL[🔁 Default Loop]
-    end
-
-    classDef tenant fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef bridge fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef loop fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class TA,TB,S tenant
-    class BA,BB,SD bridge
-    class LA,LB,SL loop
-```
-
-### When to use a per-instance bridge
-
-| Situation | Module-level `run_sync()` | Your own `AsyncBridge()` |
-|-----------|:-------------------------:|:------------------------:|
-| CLI script / one-shot job | ✅ | — |
-| Single-tenant server | ✅ | — |
-| Multi-tenant gateway (loop scoped to tenant lifecycle) | — | ✅ |
-| Embedding PraisonAI inside another async framework | — | ✅ |
-| Tests needing clean shutdown without affecting others | — | ✅ |
-
-**API Reference:**
-
-| Class / Function | Signature | Description |
-|------------------|-----------|-------------|
-| `AsyncBridge` | `class AsyncBridge` | Per-instance async runner; create one per tenant or service. |
-| `AsyncBridge.run_sync` | `(self, coro, *, timeout=_UNSET) -> T` | Run a coroutine on this bridge's background loop. Omitted → `PRAISONAI_RUN_SYNC_TIMEOUT` (300 s); `None` → unbounded; number → verbatim. See [Timeout resolution](#timeout-resolution-omitted-vs-none-vs-number). |
-| `AsyncBridge.shutdown` | `(self, timeout=5.0, *, permanent=False) -> None` | Cancel pending tasks and stop this bridge's loop. With `permanent=True`, the bridge cannot be reused; later `run_sync`/`submit` raise `RuntimeError`. `scoped_bridge()` uses `permanent=True` for scope-owned bridges. **Since [PR #5774](https://github.com/MervinPraison/PraisonAI/pull/5774):** a task that ignores `CancelledError` no longer makes `shutdown()` raise — it logs a warning (`"AsyncBridge: tasks ignored cancellation for {timeout}s during shutdown"`), signals the loop to stop, and if the loop thread does not exit it is **left alive** rather than calling `loop.close()` on a still-running loop (which would raise `RuntimeError: Cannot close a running loop` and, because `shutdown()` runs inside `scoped_bridge.__exit__`, mask the caller's real exception). A leaked daemon loop thread is the deliberate trade-off. PR #2122: releases the bridge lock before awaiting cancellation. |
-| `AsyncBridge.submit` | `(self, coro) -> concurrent.futures.Future` | Submit without waiting; returns a `concurrent.futures.Future`. |
-| `AsyncBridge.get` | `(self) -> asyncio.AbstractEventLoop` | Get (lazily spawn) the bridge's event loop. |
-| `run_sync` (module-level) | `(coro, *, timeout=_UNSET) -> T` | Routes through the shared default `AsyncBridge`. Omitted → `PRAISONAI_RUN_SYNC_TIMEOUT` (300 s); `None` → unbounded; number → verbatim. See [Timeout resolution](#timeout-resolution-omitted-vs-none-vs-number). |
-| `run_cli_coro` (module-level) | `(coro, *, timeout=None) -> Any` | CLI-leaf replacement for bare `asyncio.run(...)`. Routes to `run_sync` on the shared loop from a sync context; raises `RuntimeError` inside a running loop. **Default `timeout=None` (unbounded)** — CLI commands own their runtime. See [`run_cli_coro()`](#run_cli_coro-the-cli-leaf-entry-point). |
-| `shutdown` (module-level) | `() -> None` | Shuts down **only** the shared default bridge. User-owned instances are untouched. |
-| `DispatchKind` | `class DispatchKind(str, enum.Enum)` — values `READ`, `WRITE` | Explicit "how a sync caller consumes the result of a (possibly async) store op" — makes read-vs-write intent visible at the call site instead of relying on a name-string allow-list. `READ` = caller consumes the returned value (never fire-and-forget); `WRITE` = caller only cares that it eventually completes. |
-| `dispatch_maybe_awaitable` | `(value: Any, *, kind: DispatchKind, tracker: weakref.WeakSet \| None = None, tracker_lock: threading.Lock \| None = None, op_name: str = "op") -> Any` | Single owner of the submit / track / done-callback policy used by db-adapter dispatch sites. **Not awaitable** → returned as-is; **no running loop** → block on the shared bridge via `run_sync`; **running loop + `READ`** → route through `run_sync_or_offload` (returns the value on a sync path, fails loudly inside a loop instead of corrupting a read-modify-write with a silent `None`); **running loop + `WRITE`** → submit to the active bridge as tracked fire-and-forget (a warning done-callback logs failures), returns `None`. |
-
-**Environment:** 
-- `PRAISONAI_RUN_SYNC_TIMEOUT`: Default timeout in seconds (300). **Resolved per call** (not at import) via `_default_timeout()`; a malformed value falls back to `300.0`, and late-set env vars (dotenv loaded after import, per-request reconfig) are honoured. An explicit `timeout=None` opts into an **unbounded** wait (used by the sync-scheduler bridges for long-lived jobs). Read by **both** `praisonai._async_bridge` (this page) and `praisonai_code.cli.features.agent_tools._run_sync` (see [Agent-Centric Tools → Timeouts & Cancellation](/cli/agent-tools#timeouts-cancellation)).
-
-<Warning>
-Do **not** call `run_sync` from inside `async def` — use `await` instead. The function raises `RuntimeError` if called from within a running event loop to prevent deadlocks.
-
-The module-level `shutdown()` only stops the shared default bridge. Per-instance `AsyncBridge` objects must be shut down via `bridge.shutdown()` on each instance.
-</Warning>
-
-**Used by:**
-- CLI approval protocol (ACP/LSP tools)
-- Interactive runtime start/stop operations 
-- Deployment scheduler
-- Gateway operations
-
-See also: [Approval Protocol](/features/approval-protocol) and [Gateway](/features/gateway).
-
----
-
-## `run_cli_coro()` — the CLI-leaf entry point
-
-`run_cli_coro()` is the public helper a **synchronous CLI leaf** should call instead of a bare `asyncio.run(coro)`. It routes the coroutine onto the shared background loop so per-loop connection pools survive across invocations, any embedder-installed `scoped_bridge()` binding is honoured, and no fresh loop is spawned on every call ([PR #5322](https://github.com/MervinPraison/PraisonAI/pull/5322)).
-
-```python
-from praisonai._async_bridge import run_cli_coro
-
-def handle_list() -> None:
-    tasks = run_cli_coro(handler.list_tasks())
-    for t in tasks:
-        print(t)
-```
-
-| Signature | Description |
-|-----------|-------------|
-| `run_cli_coro(coro, *, timeout: float \| None = None) -> Any` | Run `coro` from a sync CLI leaf on the shared background loop. **Sync context** → routes to `run_sync` on the shared loop. **Running loop** → raises `RuntimeError` (the caller must `await coro` directly) — never spawns a nested loop. |
-
-<Note>
-**The timeout default is unbounded (`None`)** — deliberately different from `run_sync`'s configurable 300 s default. A CLI leaf owns its runtime: an interactive `sandbox shell`, a multi-artifact `standardise` run, or a long background job must not be aborted mid-flight. A caller that wants a deadline passes an explicit `timeout=`.
-</Note>
-
-### Migration from `asyncio.run()`
-
-Replace the bare `asyncio.run(...)` at a CLI leaf with `run_cli_coro(...)` — the coroutine now shares the background loop instead of tearing down a fresh one on every invocation.
-
-```python
-# Before
-import asyncio
-asyncio.run(handler.list_tasks())
-
-# After
-from praisonai._async_bridge import run_cli_coro
-run_cli_coro(handler.list_tasks())
-```
-
-```mermaid
-sequenceDiagram
-    participant CLI as praisonai CLI leaf
-    participant RCC as run_cli_coro()
-    participant Bridge as shared AsyncBridge
-    participant ExecLoop as background loop
-
-    CLI->>RCC: run_cli_coro(handler.list_tasks())
-    RCC->>RCC: get_running_loop()? → RuntimeError → sync
-    RCC->>Bridge: run_sync(coro, timeout=None)
-    Bridge->>ExecLoop: schedule on shared loop
-    ExecLoop-->>Bridge: result
-    Bridge-->>RCC: result
-    RCC-->>CLI: result
-    Note over ExecLoop: pool + httpx.AsyncClient stay alive<br/>for the next invocation
-```
-
-### Migrated CLI sites
-
-Ten CLI subcommand leaves now dispatch through `run_cli_coro()` so repeated invocations reuse the background loop:
-
-| Command | Module |
-|---------|--------|
-| `praisonai background {list, status, cancel, clear}` | `cli/features/background.py` |
-| `praisonai managed {list-check, stop}` | `cli/commands/managed.py` |
-| `praisonai standardise` | `cli/commands/standardise.py` |
-| `praisonai sandbox {execute, shell}` | `cli/features/sandbox_cli.py` |
-| `praisonai chat` REPL `/tasks {list, cancel, status}` | `cli/legacy/interactive_legacy.py` |
-| External-agent pass-through in `direct_prompt` | `cli/legacy/direct_prompt.py` |
-
-<Note>
-`praisonai sandbox shell` keeps its blocking `input()` on the main thread so `Ctrl-C` / SIGINT is still delivered correctly — only the async sandbox operations dispatch through `run_cli_coro()`.
-</Note>
-
-<Warning>
-`integrations/compute_managed_agent.py` intentionally keeps `asyncio.run()` — it is an integration process that owns its own top-level runtime for the life of the process, not a CLI leaf.
-</Warning>
-
-<Note>
-The ACP server (`praisonai serve acp`, `praisonai acp`) also runs through `run_cli_coro()`, so it honours an embedder-installed `scoped_bridge()`. See [ACP CLI](/cli/acp).
-</Note>
-
----
-
-## `dispatch_maybe_awaitable` — one helper for sync-hook dispatch
-
-`dispatch_maybe_awaitable()` is the single owner of the "a sync call may return a coroutine; run it correctly" policy. It picks one of four branches from the running-loop state and an explicit `DispatchKind`.
-
-```mermaid
-graph TB
-    A[value from store method] --> B{isawaitable?}
-    B -->|No| R1[✅ Return value as-is]
-    B -->|Yes| C{Running loop?}
-    C -->|No| R2[✅ run_sync — block on bridge]
-    C -->|Yes| D{DispatchKind?}
-    D -->|READ| R3[⚡ run_sync_or_offload<br/>strict inside a loop]
-    D -->|WRITE| R4[🚀 submit → tracked<br/>fire-and-forget, return None]
-
-    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef warn fill:#189AB4,stroke:#7C90A0,color:#fff
-
-    class B,C,D question
-    class R1,R2 ok
-    class R3,R4 warn
-```
-
-`DispatchKind` makes read-vs-write intent explicit at the call site instead of depending on a name-string allow-list. The four branches:
-
-| Situation | Behaviour |
-|-----------|-----------|
-| Not awaitable | Returned as-is. |
-| No running loop | Block on the shared bridge via `run_sync`. |
-| Running loop + `READ` | Route through `run_sync_or_offload` — returns the value on a sync path, fails loudly inside a loop instead of corrupting a read-modify-write with a silent `None`. |
-| Running loop + `WRITE` | Submit to the active bridge as tracked fire-and-forget; a warning done-callback logs failures; returns `None`. |
-
-This is the shared helper the `PraisonAIDB._call_store`, `_merge_and_set`, and `on_agent_end` paths route through — the split policy is no longer hand-rolled per call site ([PR #5038](https://github.com/MervinPraison/PraisonAI/pull/5038)). See [Async DB Hooks → Shared dispatch](/features/async-db-hooks#shared-dispatch-for-both-entry-points) for the db-adapter view.
-
-<Note>
-`dispatch_maybe_awaitable` is a wrapper internal used by the db adapter — end users do not call it directly. The `READ` strict-inside-a-loop behaviour ([PR #4821](https://github.com/MervinPraison/PraisonAI/pull/4821)) and the completion-hook persistence guarantee ([PR #4948](https://github.com/MervinPraison/PraisonAI/pull/4948)) are pre-existing behaviours the helper now enforces in one place; PR #5038 is DRY consolidation with no user-visible behaviour change.
-</Note>
-
-The contract tests in `praisonai/tests/unit/test_async_bridge.py::TestDispatchMaybeAwaitable` pin the four branches:
-
-- `test_non_awaitable_passthrough` — a plain value is returned unchanged.
-- `test_no_loop_read_blocks_and_returns_value` — no running loop + `READ` blocks and returns the value.
-- `test_no_loop_write_blocks_and_returns_value` — no running loop + `WRITE` runs to completion (fire-and-forget is a running-loop concern).
-- `test_running_loop_write_is_tracked_fire_and_forget` — running loop + `WRITE` submits, tracks, and returns `None` while the write still completes.
-- `test_running_loop_failed_write_logs_and_does_not_raise` — a failed deferred `WRITE` is swallowed (logged) via the done-callback, never surfacing to the sync caller.
-
----
-
-## `run_sync_or_offload` — strict inside a running loop
-
-Use `run_sync_or_offload()` on a code path that can be reached from a plain script **or** from inside a running event loop (FastAPI, Jupyter, async tests). On a plain-sync caller it dispatches to `run_sync`. Inside a running loop it now **raises `RuntimeError` by default** ([PR #4261](https://github.com/MervinPraison/PraisonAI/pull/4261)) and steers you to the awaitable siblings — it never silently pins the loop.
-
-```mermaid
-graph LR
-    A{🔍 Running loop?} -->|No| B[✅ run_sync — shared bridge]
-    A -->|Yes| C{🔧 PRAISONAI_ALLOW_LOOP_BLOCKING=true?}
-    C -->|No — default| D[❌ RuntimeError<br/>use arun / arun_sync_or_offload]
-    C -->|Yes — opt-in| E[⚠️ offload + join<br/>blocks loop up to timeout+1s]
-
-    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef error fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef warn fill:#6366F1,stroke:#7C90A0,color:#fff
-
-    class A,C decision
-    class B ok
-    class D error
-    class E warn
-```
-
-<Steps>
-<Step title="Plain sync caller — works">
-```python
-from praisonai._async_bridge import run_sync_or_offload
-
-async def fetch(): return 42
-
-value = run_sync_or_offload(fetch())  # no running loop → run_sync
-```
-</Step>
-
-<Step title="Inside a FastAPI handler — await instead">
-A sync call inside a running loop now raises `RuntimeError`. Make the handler `async` and `await` the coroutine directly:
-
-```python
-@app.post("/run")
-async def run(prompt: str):
+@app.post("/reply")
+async def reply(prompt: str):
     return {"answer": await agent.astart(prompt)}
 ```
 
-For an existing sync entry point you cannot convert to `async def`, `await` the awaitable sibling:
-
-```python
-from praisonai._async_bridge import arun_sync_or_offload
-
-@app.post("/run")
-async def run(prompt: str):
-    return {"answer": await arun_sync_or_offload(agent.astart(prompt))}
-    # or: await praisonai.arun(...)
-```
-</Step>
-</Steps>
-
-### Configuration Options
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `coro` | `Awaitable[T]` | — | The coroutine to run. Refused inside a loop (strict mode) — it is `.close()`'d so it does not leak as a "coroutine was never awaited" warning. |
-| `timeout` | `float \| None` | `PRAISONAI_RUN_SYNC_TIMEOUT` (300s) | Same env var as `run_sync`. Omitted → resolved per call; `None` → **unbounded**; number → verbatim. See [Timeout resolution](#timeout-resolution-omitted-vs-none-vs-number). |
-| `thread_name` | `str` | `"praisonai-sync-offload"` | Name of the offload worker thread (only used under the `PRAISONAI_ALLOW_LOOP_BLOCKING` opt-in). |
-
-Called from a plain sync caller, it dispatches to the active `AsyncBridge` via `run_sync`, sharing its background loop and connection pools. Called from inside a running loop **with `PRAISONAI_ALLOW_LOOP_BLOCKING=true`**, it copies the caller's ContextVars onto a worker thread that hands the coroutine to the **same** bridge — never a fresh `asyncio.new_event_loop()` — so a caller-installed `scoped_bridge()` binding still wins and LiteLLM/HTTPX per-loop connection pools are preserved. Exceptions re-raise on the caller thread.
-
-### The strict `RuntimeError`
-
-In the default (strict) mode, a call from inside a running loop raises with this message — grep for it in a traceback:
-
-```text
-run_sync_or_offload() would block the running event loop for up to 300s. From an async context, await one of:
-  - praisonai.arun(...)
-  - adapter.arun(...)
-  - praisonai._async_bridge.arun_sync_or_offload(coro)
-Set PRAISONAI_ALLOW_LOOP_BLOCKING=true to opt into the legacy blocking behaviour.
-```
-
-### How it differs from `run_sync`
-
-| Helper | Plain sync caller | Inside a running loop (default) | Inside a running loop (`PRAISONAI_ALLOW_LOOP_BLOCKING=true`) |
-|--------|-------------------|---------------------------------|--------------------------------------------------------------|
-| `run_sync` | ✅ works | ❌ `RuntimeError` | ❌ `RuntimeError` |
-| `run_sync_or_offload` | ✅ works | ❌ `RuntimeError` (points at awaitable siblings) | ⚠️ offloads onto a worker thread + joins (blocks the loop for up to `timeout+1s`) |
-| `arun_sync_or_offload` | — (must be awaited) | ✅ **non-blocking** await; the loop stays responsive | ✅ **non-blocking** await |
-
-<Note>
-Under the `PRAISONAI_ALLOW_LOOP_BLOCKING` opt-in, `run_sync_or_offload()` bounds `thread.join()` at `timeout + 1.0s`. If the worker is still alive it cancels the in-flight future and raises `TimeoutError("run_sync_or_offload() worker did not complete within {timeout}s")`. The extra second covers thread hand-off/teardown so the join does not spuriously time out before the worker records its own error.
-</Note>
-
-### Migration
-
-Any caller that today relies on offload-inside-a-loop must either (a) migrate to the awaitable sibling (`await praisonai.arun(...)`, `await adapter.arun(...)`, or `await arun_sync_or_offload(...)`), or (b) set `PRAISONAI_ALLOW_LOOP_BLOCKING=true` as an interim measure. See [PR #4261](https://github.com/MervinPraison/PraisonAI/pull/4261).
-
-### Best Practices
-
-<AccordionGroup>
-<Accordion title="Prefer arun / arun_sync_or_offload inside a loop">
-Inside a running loop, `await` the awaitable sibling so the loop stays responsive. The sync helper now raises `RuntimeError` by design rather than parking the loop.
-
-```python
-# Good — loop stays responsive
-answer = await arun_sync_or_offload(agent.astart(prompt))
-
-# Raises RuntimeError inside a running loop (strict default)
-answer = run_sync_or_offload(agent.astart(prompt))
-```
-</Accordion>
-
-<Accordion title="Keep run_sync_or_offload for plain-sync surfaces">
-On a CLI or plain-script entry point there is no running loop, so `run_sync_or_offload` dispatches to `run_sync` and reuses the shared bridge and its connection pools.
-
-```python
-from praisonai._async_bridge import run_sync_or_offload
-
-def surface_entry(prompt: str) -> str:
-    return run_sync_or_offload(agent.astart(prompt))
-```
-</Accordion>
-
-<Accordion title="Set PRAISONAI_ALLOW_LOOP_BLOCKING=true only for controlled migration windows">
-The opt-in restores the pre-#4261 offload-and-join behaviour, which blocks the caller's event loop for up to `timeout + 1s`. Use it only as a bounded interim measure while migrating a known-safe path to the awaitable sibling — never as a long-term default.
-</Accordion>
-</AccordionGroup>
-
-This helper landed in [PraisonAI #3492](https://github.com/MervinPraison/PraisonAI/pull/3492); the strict-inside-a-loop default landed in [PR #4261](https://github.com/MervinPraison/PraisonAI/pull/4261). Its callers (`praisonai.auto`, `persistence.orchestrator`, `api.agent_invoke`) are migrated onto it.
-
-### Related
-
-<CardGroup cols={2}>
-<Card title="run_sync" icon="arrows-left-right" href="/features/async-bridge#wrapper-bridge-praisonai-_async_bridge">
-Module-level runner for sync-only paths.
-</Card>
-<Card title="scoped_bridge" icon="lock" href="/features/async-bridge#per-session-scoped-bridge">
-Per-session bridge preserved across the offload hop when `PRAISONAI_ALLOW_LOOP_BLOCKING=true`.
-</Card>
-<Card title="Agent-Centric Tools" icon="wrench" href="/cli/agent-tools#timeouts-cancellation">
-The Tier-2 `_run_sync` (PR #3361) mirrors the same design.
-</Card>
-</CardGroup>
+In an `async def` route use `await agent.astart(...)`. `agent.start(...)` also gives an answer there, but all other requests wait until it is done.
 
 ---
 
-## `arun_sync_or_offload` — await from an async context
+## Close Something When the Loop Ends
 
-Use `arun_sync_or_offload()` from async callers (FastAPI/Starlette handlers, Jupyter cells, async tests) — `await` it instead of parking the loop thread with the sync helper.
-
-```mermaid
-graph LR
-    subgraph "arun_sync_or_offload"
-        A[⚡ Async caller] --> B[🌉 Shared bridge]
-        B --> C[🔁 Background loop]
-        C --> D[✅ await result]
-    end
-
-    classDef caller fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class A caller
-    class B,C process
-    class D result
-```
-
-<Steps>
-<Step title="Import and await">
 ```python
-from praisonai._async_bridge import arun_sync_or_offload
+import asyncio
+from praisonaiagents.utils.async_bridge import close_with_loop
 
-async def fetch(): return 42
+keep = []  # keep the returned object, or close() is skipped
 
-async def handler():
-    value = await arun_sync_or_offload(fetch())
-    return value
+async def main():
+    async def close():
+        print("closed with the loop")
+    keep.append(close_with_loop(close))
+
+asyncio.run(main())  # prints "closed with the loop"
 ```
-</Step>
 
-<Step title="Inside a FastAPI handler">
-`await`, don't park — the loop stays responsive while the agent runs:
+---
+
+<a id="wrapper-bridge-praisonai-_async_bridge"></a>
+
+## Bridge for Servers and Command Line Tools
+
+The `praisonai` package has a second bridge, `praisonai._async_bridge`. It runs all coroutines on one background event loop, so connections stay open between calls. Use it if you build a server or a command line tool on top of `praisonai`.
+
+```python
+import asyncio
+from praisonai._async_bridge import run_sync
+
+async def process(data: str) -> str:
+    await asyncio.sleep(0.1)
+    return f"Processed: {data}"
+
+print(run_sync(process("hello"), timeout=60))
+```
+
+The background loop starts at the first call and stops when your program exits.
+
+| Helper | From normal code | Inside `async def` |
+|---|---|---|
+| `run_sync(coro)` | Runs it | Raises `RuntimeError` |
+| `run_cli_coro(coro)` | Runs it, no time limit by default | Raises `RuntimeError` |
+| `run_sync_or_offload(coro)` | Runs it | Raises `RuntimeError` that names what to await |
+| `await arun_sync_or_offload(coro)` | Not possible | Runs it, other requests continue |
+
+### Timeout resolution: omitted vs `None` vs number
+
+This applies to the helpers in the table, except `run_cli_coro`, whose default is no limit.
+
+| You pass | Time limit |
+|---|---|
+| Nothing | `PRAISONAI_RUN_SYNC_TIMEOUT`, or 300 seconds if it is not set |
+| `timeout=None` | No limit |
+| `timeout=60` | 60 seconds |
+
+When the time is up, the coroutine is cancelled, its `finally:` blocks run, and you get a `TimeoutError`.
+
+<a id="run_cli_coro-the-cli-leaf-entry-point"></a>
+
+### In a command line tool
+
+Call `run_cli_coro` instead of `asyncio.run`. Connections are then reused from one call to the next.
+
+```python
+from praisonai._async_bridge import run_cli_coro
+
+async def list_tasks():
+    return ["one", "two"]
+
+for task in run_cli_coro(list_tasks()):
+    print(task)
+```
+
+<a id="run-sync-or-offload-strict-inside-a-running-loop"></a>
+
+### In an async web server
+
+`run_sync` and `run_sync_or_offload` refuse to run inside a running event loop, because they would stop every other request. Await `arun_sync_or_offload` instead:
 
 ```python
 from fastapi import FastAPI
@@ -893,250 +223,35 @@ agent = Agent(name="Analyst", instructions="Answer briefly")
 
 @app.post("/ask")
 async def ask(q: str):
-    answer = await arun_sync_or_offload(agent.astart(q))
-    return {"answer": answer}
+    return {"answer": await arun_sync_or_offload(agent.astart(q), timeout=60)}
 ```
-</Step>
-</Steps>
 
-The user calls an async endpoint; the agent's coroutine runs on the shared background bridge while the request loop stays free to serve other traffic.
-
-### Configuration Options
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `coro` | `Awaitable[T]` | — | The coroutine to await. |
-| `timeout` | `float \| None` | `PRAISONAI_RUN_SYNC_TIMEOUT` (300 s) | Same env var as `run_sync`. Omitted → resolved per call; `None` → **unbounded**; number → verbatim (see [Timeout resolution](#timeout-resolution-omitted-vs-none-vs-number)). On expiry the in-flight future is cancelled (`fut.cancel()`) and `asyncio.TimeoutError` re-raises. |
-
-Unlike `run_sync_or_offload`, this variant does **not** park the running loop thread. It submits `coro` to the active `AsyncBridge` and awaits the result, so the loop keeps serving other work. The coroutine runs on the shared background bridge loop — never a fresh `asyncio.new_event_loop()` — so a caller-installed `scoped_bridge()` binding still wins and per-loop LiteLLM/HTTPX connection pools are preserved. On timeout or cancellation, the in-flight future is cancelled before the exception re-raises.
-
-### Best Practices
-
-<AccordionGroup>
-<Accordion title="Await it from async handlers, not run_sync_or_offload">
-Inside a running loop, `run_sync_or_offload` raises `RuntimeError` by default (and only offloads-and-blocks under `PRAISONAI_ALLOW_LOOP_BLOCKING=true`). `arun_sync_or_offload` awaits instead, so the loop keeps serving other requests.
-
-```python
-# Good — loop stays responsive
-answer = await arun_sync_or_offload(agent.astart(q))
-
-# Raises RuntimeError inside a running loop (strict default)
-answer = run_sync_or_offload(agent.astart(q))
-```
-</Accordion>
-
-<Accordion title="Keep the sync helper for sync-only paths">
-Plain scripts and CLI entry points can't `await`. Use `run_sync_or_offload` (or `run_sync`) there and reserve `arun_sync_or_offload` for code already inside a coroutine.
-</Accordion>
-</AccordionGroup>
-
-### Related
-
-<CardGroup cols={2}>
-<Card title="run_sync_or_offload" icon="arrows-left-right" href="/features/async-bridge#run-sync-or-offload-strict-inside-a-running-loop">
-Sync sibling for non-async callers.
-</Card>
-<Card title="scoped_bridge" icon="lock" href="/features/async-bridge#per-session-scoped-bridge">
-Per-session bridge preserved across the await.
-</Card>
-</CardGroup>
+<Note>
+Setting `PRAISONAI_ALLOW_LOOP_BLOCKING=true` lets `run_sync_or_offload` run inside a loop and block it. Use it only for a short time while you move old code to `await`.
+</Note>
 
 ---
 
 ## Per-Session Scoped Bridge
 
-Servers and gateways that handle multiple concurrent sessions need each session to run on its own loop+thread binding. `current_bridge()` and `scoped_bridge()` provide `ContextVar`-backed per-session isolation so sessions never share a bridge accidentally.
+By default all calls share one background loop. Give each session or tenant its own, so that a stuck task in one cannot delay the others.
 
-```mermaid
-graph LR
-    subgraph "Scoped Bridge Per Session"
-        S1[👤 Session A] --> SB1[🌉 scoped_bridge A]
-        S2[👤 Session B] --> SB2[🌉 scoped_bridge B]
-        SB1 --> L1[🔁 Loop A]
-        SB2 --> L2[🔁 Loop B]
-    end
-
-    classDef session fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef bridge fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef loop fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class S1,S2 session
-    class SB1,SB2 bridge
-    class L1,L2 loop
-```
-
-<Note>
-A single `PraisonAIDB` (or any adapter that inherits from it, e.g. `NeonDB`) is safe to share across multiple `scoped_bridge()` loops. Its async init/close no longer caches an event-loop-bound `asyncio.Lock` on the instance — sync serialisation happens off-loop via `asyncio.to_thread` under a `threading.Lock`, so per-session loops can each call `on_run_end` / `aclose` against the shared adapter without `RuntimeError: <lock> is bound to a different event loop`.
-</Note>
-
-### When to use scoped bridges
-
-Use `scoped_bridge()` inside any request handler that may run concurrently with other handlers — for example a FastAPI endpoint, a Starlette WebSocket handler, or a custom bot session dispatcher.
-
-The isolation now extends into sync-completion runner threads used by `AutoGenerator.generate()` — a `scoped_bridge()` set on the caller is honoured inside the worker thread via `contextvars.copy_context()`.
-
-- Multi-tenant sync embedders no longer need a manual `scoped_bridge()` around `praisonai workflow run` (or a `process: workflow` YAML dispatched through `generate_crew_and_kickoff()`) — `_run_yaml_workflow` wraps `workflow.start(...)` in its own `scoped_bridge()`.
+In normal code, use `scoped_bridge`:
 
 ```python
-from praisonai._async_bridge import AsyncBridge, scoped_bridge, current_bridge
+from praisonai._async_bridge import run_sync, scoped_bridge
 
-async def handle_request(session_id: str, message: str) -> str:
-    """Each concurrent request gets its own isolated bridge."""
-    bridge = AsyncBridge()
+async def load(session_id: str) -> str:
+    return f"data for {session_id}"
 
-    async with scoped_bridge(bridge):
-        # All code in this block sees `current_bridge()` as `bridge`
-        result = bridge.run_sync(process_message(session_id, message))
-        return result
+def handle_session(session_id: str) -> str:
+    with scoped_bridge():
+        return run_sync(load(session_id))  # uses this session's own loop
 ```
 
-### `scoped_bridge()` context manager
+<a id="async-scoped-bridge-async-safe-context-manager"></a>
 
-```python
-from praisonai._async_bridge import scoped_bridge, AsyncBridge
-
-bridge = AsyncBridge()
-
-async with scoped_bridge(bridge):
-    # current_bridge() returns `bridge` inside this block
-    ...
-
-# Outside: current_bridge() returns None (or the enclosing scope's bridge)
-```
-
-The context manager uses a `ContextVar` so nested scopes work correctly in async tasks and threads — each concurrent task sees only its own bridge.
-
-<Warning>
-When `scoped_bridge()` creates the bridge for you (no argument), it shuts down with `permanent=True` on exit. If code tries to call `run_sync` or `submit` on that bridge afterward, you get:
-
-`RuntimeError: AsyncBridge has been shut down and cannot be reused; this usually means a context outlived its scoped_bridge() block`
-
-That guard stops an orphaned loop and thread from outliving the scope that owned them. The shared default bridge always shuts down with `permanent=False`.
-</Warning>
-
-
-### Scope-owned bridge (preferred)
-
-```python
-from praisonaiagents import Agent
-from praisonai._async_bridge import scoped_bridge, run_sync
-
-def handle_session(session_id: str, prompt: str) -> str:
-    with scoped_bridge() as bridge:
-        data = run_sync(fetch_session_data(session_id))
-        agent = Agent(name="Assistant", instructions=f"Context: {data}")
-        return agent.start(prompt)
-    # bridge.shutdown(permanent=True) ran automatically — do not reuse `bridge` here
-```
-
-With no argument, `scoped_bridge()` creates a fresh bridge and tears it down with `permanent=True` when the `with` block ends. Internal code that calls module-level `run_sync()` inside the block uses the scoped bridge via `contextvars` — no import changes required.
-
-
-### `current_bridge()` for introspection
-
-`current_bridge()` returns the bridge bound to the current async task, or `None` when no scope is active. Use it to inspect which bridge is in use without passing it explicitly through call stacks.
-
-```python
-from praisonai._async_bridge import current_bridge
-
-def my_util():
-    bridge = current_bridge()
-    if bridge is None:
-        raise RuntimeError("No scoped bridge active — wrap with scoped_bridge()")
-    return bridge.run_sync(some_coroutine())
-```
-
-### Multi-session server example
-
-```python
-import asyncio
-from praisonaiagents import Agent
-from praisonai._async_bridge import AsyncBridge, scoped_bridge
-
-agent = Agent(name="server-agent", instructions="Respond to requests.")
-
-async def handle_session(session_id: str, user_message: str) -> str:
-    bridge = AsyncBridge()
-    async with scoped_bridge(bridge):
-        result = bridge.run_sync(agent.achat(user_message))
-        bridge.shutdown()
-    return result
-
-async def main():
-    sessions = [
-        handle_session("user-1", "Hello from session 1"),
-        handle_session("user-2", "Hello from session 2"),
-    ]
-    results = await asyncio.gather(*sessions)
-    for r in results:
-        print(r)
-
-asyncio.run(main())
-```
-
-### API Reference
-
-| Symbol | Signature | Description |
-|--------|-----------|-------------|
-| `scoped_bridge` | `(bridge: Optional[AsyncBridge] = None) -> Iterator[AsyncBridge]` | Context manager. Binds a per-scope bridge via `ContextVar`. With `None`, creates and owns a fresh bridge (shut down with `permanent=True` on exit). With a caller-provided bridge, the caller retains lifecycle ownership. |
-| `current_bridge` | `() -> AsyncBridge` | Returns the bridge bound by an enclosing `scoped_bridge()` block, else the shared default. |
-
----
-
-## `async_scoped_bridge()` — async-safe context manager
-
-`async_scoped_bridge()` is the async-safe sibling of `scoped_bridge()` for `async def` callers — same binding semantics, but the scope-owned bridge is torn down off-loop so scope exit never parks the caller's event loop.
-
-Wrap your async handler in one line — a stuck coroutine in one tenant's request can no longer freeze the loop for every other tenant:
-
-```python
-from praisonai._async_bridge import async_scoped_bridge
-
-async def handle(...):
-    async with async_scoped_bridge():
-        ...
-```
-
-```mermaid
-graph LR
-    subgraph "N async requests, N scoped bridges"
-        R1[👤 Request A] --> B1[🌉 scoped_bridge A]
-        R2[👤 Request B] --> B2[🌉 scoped_bridge B]
-        B1 --> W1[🧵 teardown → worker thread]
-        B2 --> W2[🧵 teardown → worker thread]
-    end
-
-    classDef request fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef bridge fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef worker fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class R1,R2 request
-    class B1,B2 bridge
-    class W1,W2 worker
-```
-
-### When to use it
-
-Pick the context manager that matches your caller.
-
-```mermaid
-graph TB
-    Q{Inside an<br/>async def?} -->|No — CLI, sync handler| Sync[🔒 scoped_bridge]
-    Q -->|Yes — FastAPI, async gateway| Async[⚡ async_scoped_bridge]
-
-    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef sync fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef async fill:#6366F1,stroke:#7C90A0,color:#fff
-
-    class Q decision
-    class Sync sync
-    class Async async
-```
-
-- `scoped_bridge()` — sync callers (CLI, `generate_crew_and_kickoff`, sync request handlers).
-- `async_scoped_bridge()` — inside `async def` (FastAPI handlers, `agenerate_crew_and_kickoff`, custom async gateways). Preferred over the sync sibling for any `async def`, because scope exit on the sync context manager parks the loop thread for up to ~10s while `shutdown()` waits for cancellation and joins the background thread.
-
-### FastAPI multi-tenant handler
+In async code, use `async_scoped_bridge`:
 
 ```python
 from fastapi import FastAPI
@@ -1147,105 +262,59 @@ app = FastAPI()
 
 @app.post("/tenants/{tenant_id}/ask")
 async def ask(tenant_id: str, prompt: str):
-    # Per-request isolated bridge — a stuck coroutine here cannot
-    # park the loop for other tenants.
     async with async_scoped_bridge():
         agent = Agent(name=f"agent-{tenant_id}", instructions="Answer briefly")
         return {"answer": await agent.astart(prompt)}
 ```
 
-<Warning>
-Do **not** use the sync `scoped_bridge()` from inside `async def`. Its teardown runs on the caller thread and will park the loop for up to ~10s while `AsyncBridge.shutdown()` cancels in-flight tasks and joins the background thread — the exact "one stuck tenant stalls every other tenant" pathology `async_scoped_bridge()` exists to prevent.
-</Warning>
+Both create a new bridge and shut it down at the end of the block. You cannot use that bridge afterwards.
 
-### Teardown internals
+<a id="generate_crew_and_kickoff-auto-scoping-sync-and-async"></a>
+<a id="per-run-auto-scoping-sequential-hierarchical-workflow"></a>
 
-A scope-owned bridge (no argument) is torn down via `asyncio.to_thread(bridge.shutdown, permanent=True)` under `asyncio.shield`, so the blocking cancel-and-join runs on a worker thread instead of the event loop. `asyncio.shield` keeps that teardown running to completion even when the surrounding scope is being cancelled, so the loop+thread is neither leaked nor blocked. A caller-provided bridge is left untouched — the caller owns its lifecycle.
+### Runs from a YAML file
 
-<Note>
-**Hardened in PraisonAI [PR #5774](https://github.com/MervinPraison/PraisonAI/pull/5774) ([issue #5773](https://github.com/MervinPraison/PraisonAI/issues/5773)).** `AsyncBridge.shutdown()` runs from `scoped_bridge.__exit__` / `async_scoped_bridge.__aexit__`, so any exception it raises **masks the caller's original exception**. Before #5774, a task that caught and ignored `CancelledError` made the `.result(timeout=5)` wait raise `TimeoutError` from the `finally`, which then triggered `loop.close()` on a **still-running** loop and raised `RuntimeError: Cannot close a running loop` — the user saw that `RuntimeError` **instead of their actual error**. #5774 catches the timeout, logs a warning, and leaves the loop open when the thread is still alive — a leaked daemon loop thread is strictly preferable to corrupting the caller's error signal.
-</Note>
-
-### Behavioural contract
-
-| Guarantee | What it means |
-|-----------|---------------|
-| Binds its own bridge | Inside the scope, `current_bridge()` resolves to the bridge this block owns. |
-| Teardown never blocks the loop | A slow `shutdown()` (~0.3s) does not park the loop; concurrent tasks keep advancing. |
-| Owned bridge is poisoned on exit | A scope-owned bridge is `permanent=True` after exit; a leaked context cannot resurrect it. |
-| Caller-provided bridge untouched | A bridge passed in as an argument is never shut down — the caller retains ownership. |
-
-### API Reference
-
-| Symbol | Signature | Description |
-|--------|-----------|-------------|
-| `async_scoped_bridge` | `(bridge: Optional[AsyncBridge] = None) -> AsyncContextManager[AsyncBridge]` | Async-safe context manager. Same binding semantics as `scoped_bridge()`. A scope-owned bridge (no argument) is torn down via `asyncio.to_thread(bridge.shutdown, permanent=True)` under `asyncio.shield`, so scope exit — normal, error, or cancellation — never parks the caller's event loop. A caller-provided bridge is left untouched (caller owns lifecycle). |
+`generate_crew_and_kickoff()` and `agenerate_crew_and_kickoff()` already give each run its own bridge, for every `process:` type. You do not need to add one.
 
 ---
 
-## Per-run auto-scoping (sequential, hierarchical, workflow)
+## API Reference
 
-Both `generate_crew_and_kickoff()` (sync) and `agenerate_crew_and_kickoff()` (async) now auto-wrap each run in a per-run scoped bridge — the sync path uses `scoped_bridge()`, the async path uses `async_scoped_bridge()`. Every run isolates its `run_sync`-driven work onto its own loop+thread, so a stuck coroutine in one agent/tenant can no longer park the shared default loop for the rest.
+All of these are in `praisonai._async_bridge`.
 
-Each entry point has two arms — a sequential/hierarchical arm and a YAML-workflow arm — so there are **four** corners in total. All four are now symmetric.
-
-The same per-run scoping now covers `process: workflow` on the sync path. `_run_yaml_workflow` (invoked by `praisonai workflow run ...` and `AgentsGenerator.generate_crew_and_kickoff()` when the YAML's `process:` is `workflow`) wraps `workflow.start(...)` in `scoped_bridge()`. The async workflow path (`_arun_yaml_workflow`) already runs on the caller's loop and remains unchanged.
-
-```mermaid
-graph TB
-    subgraph "Sync — scoped_bridge()"
-        SeqA[👤 sequential / hierarchical<br/>generate_crew_and_kickoff] --> SBA[🌉 scoped_bridge]
-        WfA[👤 YAML workflow<br/>_run_yaml_workflow — new #5360] --> SBB[🌉 scoped_bridge]
-        SBA --> LA[🔁 own loop]
-        SBB --> LB[🔁 own loop]
-    end
-
-    subgraph "Async — async_scoped_bridge()"
-        SeqC[👤 sequential / hierarchical<br/>agenerate_crew_and_kickoff] --> ASBC[🌉 async_scoped_bridge]
-        WfC[👤 YAML workflow<br/>agenerate_crew_and_kickoff] --> ASBD[🌉 async_scoped_bridge]
-        ASBC --> LC[🔁 own loop]
-        ASBD --> LD[🔁 own loop]
-    end
-
-    classDef run fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef bridge fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef loop fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class SeqA,WfA,SeqC,WfC run
-    class SBA,SBB,ASBC,ASBD bridge
-    class LA,LB,LC,LD loop
-```
-
-PR [#5360](https://github.com/MervinPraison/PraisonAI/pull/5360) closes the last asymmetry: the sync YAML workflow arm now wraps its `_run_yaml_workflow(config)` call in `scoped_bridge()`, matching the other three corners so a stuck coroutine in one tenant's YAML workflow can no longer park the shared default loop for the rest.
-
-Callers doing multi-tenant runs no longer need to add their own `scoped_bridge()` around either entry point — with this PR that is now true for **all four corners** — a stuck coroutine in one run cannot affect another. On the async path this closes a live multi-tenancy regression: `praisonai serve`, the gateway, and FastAPI-embed deployments no longer let a stuck coroutine in one tenant park the shared default loop+thread for the others. The earlier reasoning that async callers await `arun` directly did not hold in practice — adapter internals, user tools, the sync `DeliveryRouter._finalize_delivery`, and `BlueprintAgent.start()` (via `run_sync(...)`) all reach back into the sync bridge, which previously resolved to the process-default bridge under the async path.
-
-See [Wrapper → Lifecycle / cleanup](/developers/wrapper#lifecycle-cleanup) for the embedder view.
-
----
-
-## CLI leaves
-
-Every CLI leaf in `praisonai` that owns a top-level coroutine routes it through `run_cli_coro()` instead of a bare `asyncio.run(...)`. This keeps the AsyncBridge contract (per-loop pools, embedder `scoped_bridge()`) honored end to end.
-
-| CLI | Routes through `run_cli_coro`? |
+| Name | Description |
 |---|---|
-| `praisonai app` (AgentOS serve) | ✅ |
-| `praisonai serve acp`, `praisonai acp` | ✅ |
-| `praisonai sandbox …` | ✅ |
-| `praisonai background …` | ✅ |
+| `run_sync(coro, *, timeout)` | Run a coroutine on the current bridge |
+| `run_cli_coro(coro, *, timeout=None)` | Same, with no time limit by default |
+| `run_sync_or_offload(coro, *, timeout)` | Same as `run_sync`, with a more helpful error inside a loop |
+| `arun_sync_or_offload(coro, *, timeout)` | Await a coroutine on the current bridge |
+| `scoped_bridge(bridge=None)` | `with` block that has its own bridge |
+| `async_scoped_bridge(bridge=None)` | `async with` block that has its own bridge |
+| `current_bridge()` | The bridge in use: the one from the enclosing block, or the shared one |
+| `AsyncBridge()` | A bridge you manage yourself, with `run_sync(coro)`, `submit(coro)`, `get()` and `shutdown()` |
 
-Adding a new CLI entry point that owns a top-level coroutine? Use `from praisonai._async_bridge import run_cli_coro` and avoid `asyncio.run` at the leaf — a `grep -rn "asyncio.run(" src/praisonai/praisonai/` outside `_async_bridge.py` must stay at zero.
+If you pass your own `AsyncBridge` to `scoped_bridge` or `async_scoped_bridge`, it stays open after the block. Call `bridge.shutdown()` when you no longer need it.
+
+---
+
+## Troubleshooting
+
+| Error | What to do |
+|---|---|
+| `run_sync() cannot be called from a running event loop` | You are inside `async def`. `await` the coroutine, or use `await arun_sync_or_offload(...)` |
+| `run_sync_or_offload() would block the running event loop` | Same |
+| `AsyncBridge has been shut down and cannot be reused` | The code still uses a bridge after its `scoped_bridge()` block ended. Move the call into the block |
+| `TimeoutError` | The work took longer than the limit. Pass a larger `timeout`, or look for blocking code in the coroutine |
 
 ---
 
 ## Related
 
 <CardGroup cols={2}>
-<Card icon="clock" href="/features/async">
-Async Agents Guide
+<Card title="Async Agents" icon="clock" href="/features/async">
+Run agents with astart and achat
 </Card>
-<Card icon="lock" href="/features/thread-safety">
-Thread Safety & Concurrency
+<Card title="Thread Safety" icon="lock" href="/features/thread-safety">
+Use one agent from several threads or tasks
 </Card>
 </CardGroup>

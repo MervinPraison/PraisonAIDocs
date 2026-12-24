@@ -95,22 +95,27 @@ sequenceDiagram
 
     User->>CLI: praisonai run "task"
     CLI->>Resolver: resolve_config()
-    Resolver->>Project: walk-up cwd → git root OR $HOME
+    Resolver->>Project: walk up from cwd
     Project-->>Resolver: .praisonai/config.yaml
     Resolver-->>CLI: merged ResolvedConfig
     CLI->>Agent: agent.model, temperature, tools
     Agent-->>User: response
 ```
 
-Layers are **deep-merged**. Lists are concatenated. Scalars are overridden by higher layers.
+Layers are **deep-merged**. Lists are joined together. For other values, the higher layer wins.
 
 | Layer | Source | Precedence |
 |-------|--------|------------|
 | 1 | Built-in defaults | Lowest |
-| 2 | Global `~/.praisonai/config.yaml` (+ legacy paths) | |
-| 3 | Project config (walk-up to git root or `$HOME`, whichever comes first) | |
-| 4 | Environment variables | |
-| 5 | CLI flags | Highest |
+| 2 | Managed defaults, if your organisation provides them | |
+| 3 | Global `~/.praisonai/config.yaml` | |
+| 4 | Project config (the nearest one at or above the current directory) | |
+| 5 | Environment variables | |
+| 6 | CLI flags | Highest |
+
+A managed source can also enforce `permissions` and `model_allowlist`. Those rules apply on top of every layer.
+
+`PRAISONAI_CONFIG_CONTENT` or `PRAISONAI_CONFIG` replaces layers 3 and 4: no global or project file is read.
 
 ---
 
@@ -120,23 +125,19 @@ Layers are **deep-merged**. Lists are concatenated. Scalars are overridden by hi
 |----------|-------|-----------------|
 | `~/.praisonai/config.yaml` | All projects on this machine | No |
 | `./.praisonai/config.yaml` | This project (and subdirectories) | Yes |
-| `./praisonai.yaml` / `./praisonai.yml` | Canonical project config | Yes |
-| `./praison.yaml` / `./praison.yml` | Legacy fallback (backward compat, still discovered) | Yes |
-| `./.praison/config.toml` | Legacy TOML (backward compat) | Optional † |
+| `./praisonai.yaml` / `./praisonai.yml` | This project (and subdirectories) | Yes |
+| `./praison.yaml` / `./praison.yml` | Older names, still read | Yes |
 
-† When placed directly at `$HOME`, `.praison/config.toml` is loaded once as `global:` (never as `project:`).
-
-<Note>
-**Canonical name ([PR #3422](https://github.com/MervinPraison/PraisonAI/pull/3422)):** `praisonai.yaml` is the canonical project-root config name — it matches `praisonaiagents/config/loader.py`, `praisonai-code/.../diag.py`, and the TS CLI. The `praison.yaml` / `praison.yml` legacy names are still discovered by the resolver for backward compatibility. When both `praisonai.yaml` and `praison.yaml` exist in the same directory, the **canonical name wins** (asserted by the regression tests).
-</Note>
-
-Walk-up discovery searches, at each directory from `cwd` up to **the git root or `$HOME` (whichever comes first)**. At `$HOME` the legacy `.praison/config.toml` name is skipped — that file is owned by the global loader:
+The CLI starts in the current directory and moves up, one directory at a time. In each directory it looks for these names, in this order, and it uses the **first file that it finds**:
 
 1. `.praisonai/config.yaml`
 2. `.praisonai/config.yml`
-3. `praisonai.yaml` / `praisonai.yml` (canonical project-root config, added in PR #3422)
-4. `praison.yaml` / `praison.yml` (legacy fallback, discovered for backward compat)
-5. `.praison/config.toml` (legacy)
+3. `praisonai.yaml`
+4. `praisonai.yml`
+5. `praison.yaml`
+6. `praison.yml`
+
+Only one project file is used. Files further up are not merged in. Some keys are ignored in a project file, see [Project-File Trust](/features/project-file-trust).
 
 ```yaml
 # .praisonai/config.yaml — commit this to your repo
@@ -159,14 +160,14 @@ praisonai run "Find recent benchmarks for retrieval-augmented generation"
 
 ## Walk-up Boundaries
 
-Walk-up stops at the nearer of two boundaries: a `.git`-marked directory or `$HOME`.
+The search for a project file stops at the git root or just below your home directory, whichever comes first.
 
 ```mermaid
 graph TB
-    subgraph "Walk-up boundaries (first match wins)"
-        CWD["📁 cwd"] --> P["📁 parent"]
-        P --> GIT["📁 .git boundary 🛑"]
-        P --> HOME["🏠 $HOME boundary 🛑"]
+    subgraph "Where the search stops"
+        CWD["📁 current directory"] --> P["📁 parent"]
+        P --> GIT["📁 git root<br/>searched, then stop 🛑"]
+        P --> HOME["🏠 home directory<br/>not searched 🛑"]
     end
 
     classDef dir fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -175,16 +176,9 @@ graph TB
     class GIT,HOME stop
 ```
 
-- The walk stops at the nearer of a `.git`-marked directory or `$HOME`.
-- `$HOME` itself is still searched for project configs, so `~/.praisonai/config.yaml` and `~/praisonai.yaml` remain discoverable.
-- The legacy `.praison/config.toml` name is skipped only at `$HOME` — that file belongs to the global loader and is loaded exactly once as `global:`.
-- A config placed *above* `$HOME` (e.g. `/Users/praisonai.yaml` in a shared-parent layout) no longer wins, because `$HOME` is now a hard boundary.
-- If `$HOME` is unresolvable (`Path.home()` raises), the walk falls back to filesystem root.
-- The CLI home root (sessions, traces, logs, cache, model-recency) is now the canonical `~/.praisonai/` — the same directory `praisonai setup` and the SDK use — unless `PRAISONAI_HOME` overrides it. A legacy `~/.praison/` is read-only when it is the sole directory present.
-
-<Note>
-`praisonai config sources` shows `~/.praison/config.toml` exactly once, with the `global:` label — never duplicated as `project:`, even when the CLI runs from `$HOME` or a subdirectory beneath it.
-</Note>
+- The git root itself is searched.
+- Your home directory is never treated as a project. `~/praisonai.yaml` is not read, and `~/.praisonai/config.yaml` is only read as the global config.
+- A project outside your home directory and outside git is searched up to the top of the disk.
 
 ---
 
@@ -208,16 +202,16 @@ graph TB
 
 ## CLI Home Root
 
-The CLI writes everything under one directory — `~/.praisonai/` by default, or wherever `PRAISONAI_HOME` points. Config, sessions, traces, logs, cache, credentials, `.env`, and durable state all live together there.
+Sessions, traces, cache and other user data live under one directory: `~/.praisonai/` by default, or the directory that `PRAISONAI_HOME` names.
 
 ```mermaid
 graph TB
     Q{Where does the CLI put my data?}
     Q --> E1{PRAISONAI_HOME set?}
-    E1 -->|Yes| ENV["🌱 $PRAISONAI_HOME/<br/>config, sessions, traces, logs, cache"]
+    E1 -->|Yes| ENV["🌱 $PRAISONAI_HOME/<br/>sessions, traces, logs, cache"]
     E1 -->|No| E2{~/.praisonai/ exists?}
     E2 -->|Yes| CANON["🏠 ~/.praisonai/<br/>canonical default"]
-    E2 -->|"No, but ~/.praison/ exists"| LEG["📁 ~/.praison/ legacy — read-only<br/>first write migrates forward"]
+    E2 -->|"No, but ~/.praison/ exists"| LEG["📁 ~/.praison/<br/>older installs"]
     E2 -->|Neither| NEW["🆕 ~/.praisonai/ created on first write"]
 
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -231,76 +225,55 @@ graph TB
     class LEG legacy
 ```
 
-Every user-scoped artefact resolves under the same home root:
-
 | Path | Contents |
 |------|----------|
-| `<home>/config.toml` | User CLI config (written by `praisonai config set`) |
-| `<home>/config.yaml` | User CLI YAML config (written by `praisonai setup` / `praisonai init --global`) |
-| `<home>/.env` | API keys (`0600`) |
-| `<home>/credentials.json` | Unified credential store (`0600`) |
 | `<home>/sessions/` | Session state (JSON) |
 | `<home>/traces/` | Execution traces |
 | `<home>/logs/` | Log files |
-| `<home>/cache/` | Disposable caches (model catalogue, etc.) |
-| `<home>/state/` | Durable state (model recency, DLQs, journals, approvals, update-check) |
-| `<home>/skills/` | User-scope skills (see [Skill Manage](/features/skill-manage)) |
+| `<home>/cache/` | Caches that are safe to delete |
+| `<home>/skills/` | Your own skills (see [Skill Manage](/features/skill-manage)) |
+
+On a new install that has no home directory yet, logs go to `~/.local/state/praisonai/logs/` (or `$XDG_STATE_HOME/praisonai/logs/`).
 
 ### Override with `PRAISONAI_HOME`
 
-Set `PRAISONAI_HOME` to re-root every artefact together — config and sessions and traces and logs and cache all move as one.
+Set `PRAISONAI_HOME` to move this data somewhere else:
 
 ```bash
 export PRAISONAI_HOME=/var/lib/praisonai
-praisonai config set agent.model gpt-4o-mini
-# → writes /var/lib/praisonai/config.toml
-# → sessions, traces, logs, cache all now live under /var/lib/praisonai/
+praisonai paths   # sessions, traces, logs and cache are now under /var/lib/praisonai/
 ```
+
+<Warning>
+`PRAISONAI_HOME` does not move the CLI config file. `praisonai run` and `praisonai config` always use `~/.praisonai/config.yaml` as the global config. To load a config file from another place, set `PRAISONAI_CONFIG` (see [Env Config Injection](/features/env-config-injection)).
+</Warning>
 
 Tilde is expanded, so `PRAISONAI_HOME=~/mycustom` resolves the same as `PRAISONAI_HOME=$HOME/mycustom`.
 
 ```python
 from praisonaiagents.paths import get_data_dir
 
-# Both the SDK and the CLI resolve the same home root
 print(get_data_dir())  # /var/lib/praisonai (or ~/.praisonai by default)
 ```
 
-### Legacy `~/.praison/` — read-only fallback
+### Older `~/.praison/` installs
 
-If an older install still has `~/.praison/config.toml`, the CLI keeps reading it until the first write. Any `praisonai config set` / `praisonai config reset` seeds from whatever currently resolves, then writes the merged result to `~/.praisonai/config.toml` — migrating legacy values forward without ever mutating the legacy file. The SDK honours the legacy directory the same way (with a deprecation warning); `praisonai migrate-data` moves everything to the canonical root.
+If only `~/.praison/` exists, it is used as the home directory, with a deprecation warning. To move to the new location, rename it to `~/.praisonai/` and copy the settings from its `config.toml` into `~/.praisonai/config.yaml`.
 
 ---
 
 ## Project data directory (`.praisonai/`)
 
-Project-local CLI state lives in `./.praisonai/` — the same directory the runtime (`praisonaiagents.paths`) reads from. Everything below goes through a single pair of helpers in `cli/configuration/paths.py`, derived from the one constant `PROJECT_DATA_DIRNAME` (itself `praisonaiagents.paths.DEFAULT_DIR_NAME`), so a new site cannot drift:
+Data that the CLI saves for one project lives in `./.praisonai/`. Files saved earlier in `./.praison/` are still read, but new files are always written to `./.praisonai/`.
 
-- `get_project_data_path(...)` — the canonical **write** path (`<cwd>/.praisonai/<file>`).
-- `resolve_project_data_path(...)` — the **read** path: returns the canonical file if it exists, else an existing legacy `<cwd>/.praison/<file>`, else the canonical path.
-
-<Warning>
-**Why this matters (PraisonAI PR #4946).** `.praison` is the *first* project marker the config loader checks. Before this fix, any feature that created `./.praison/` in a project whose config lived in `./.praisonai/` made the loader silently flip and stop reading the project's own `.praisonai/config.toml` — the same silent-drift class of bug as the hooks path in [#4927](https://github.com/MervinPraison/PraisonAI/pull/4927). The migration is **one-way**: writes always land on the canonical `.praisonai/`, and the very first write (or a `praisonai doctor --deep`) moves you off the legacy path.
-</Warning>
-
-### Files written under `./.praisonai/`
-
-These nine (plus one) project-data sites migrated from `./.praison/` (or `~/.praison/`) to the canonical `./.praisonai/` in PR #4946. A read-only fallback to `.praison/` is preserved so nothing saved earlier is orphaned:
-
-| File / directory | Feature |
+| File or directory | Contents |
 |------------------|---------|
-| `thinking.json` | Thinking level (`praisonai thinking`) |
-| `compaction.json` | Conversation compaction state |
-| `output.json` | Output-style (`praisonai output-style`) |
-| file-history | Interactive input history |
-| `queue.db` | Background queue database |
-| `knowledge/<collection>` | Knowledge vector-store path (config loader, unified schema, and three `retrieval.py` sites) |
-| skills check | `praisonai doctor` skills check |
-| memory check | `praisonai doctor` memory check |
-
-<Note>
-**Left on `.praison` deliberately** (documented read-only fallbacks or home-level sites, **not** changed by PR #4946): the `config.toml` helpers in `cli/configuration/paths.py` and `credentials.py`; the `~/.praison` todo workspace (`features/todo.py`); `features/logs.py`; `features/package.py`; `llm/catalogue.py`; `resolver.py`; interactive history files; `doctor`'s `mcp_checks` (already canonical-first), `permissions_checks`, and `config_checks`; and `job_workflow.py` (a read-only path that never creates the directory). Where docs mention these, only the project-data sites above have migrated — home-level sites and read-only reads still use `.praison`.
-</Note>
+| `config.yaml` | Project config |
+| `thinking.json` | Thinking level |
+| `compaction.json` | Conversation compaction settings |
+| `output.json` | Output style |
+| `queue.db` | Background queue |
+| `knowledge/<collection>` | Knowledge vector store |
 
 ---
 
@@ -318,7 +291,7 @@ These nine (plus one) project-data sites migrated from `./.praison/` (or `~/.pra
 | `agent.default_agent` | `str` | `None` | Default agent slug |
 | `agent.memory` | `bool` or `dict` | `None` | Enable memory or config dict |
 | `agent.stream` | `bool` | `True` | Stream responses |
-| `agent.temperature` | `float` | `0.7` | LLM temperature. Forwarded to every LLM call (PraisonAI PR #4245) |
+| `agent.temperature` | `float` | `0.7` | LLM temperature. Sent with every LLM call |
 | `agent.max_tokens` | `int` | `16000` | LLM token budget |
 
 <Note>
@@ -485,23 +458,23 @@ praisonai config show --sources
 # Shows sources: defaults, project:/path/to/repo/.praisonai/config.yaml, ...
 ```
 
+If your config uses YAML aliases (`&a` / `*a`), `config show` prints each value in full.
+
 ---
 
 ## Backward Compatibility
 
 <AccordionGroup>
-<Accordion title="Legacy ~/.praison/config.toml">
-Loaded once as a `global:` source by the global loader. RAG and model keys are migrated to the new `agent.*` / `rag.*` schema automatically. Project walk-up never re-discovers it at `$HOME`, so `praisonai config sources` shows it exactly once with the `global:` label.
-
-The legacy file is **read-only**. `praisonai config set` / `praisonai config reset` always write to the canonical `~/.praisonai/config.toml`, seeding from whatever currently resolves — so a first write migrates any legacy values forward and the legacy file is never mutated after that. The same applies to the whole legacy directory: sessions, traces, logs, and cache now live under the canonical home too.
+<Accordion title="Older ~/.praison/config.toml">
+Read as the global config only when `~/.praisonai/config.yaml` does not exist. `praisonai config set` never changes it and does not copy its values: it creates `~/.praisonai/config.yaml`, and from then on the older file is ignored. Copy the settings that you want to keep into the new file first.
 </Accordion>
 
-<Accordion title="Legacy ~/.praisonai/.env">
-Model and provider keys from `.env` are merged into the resolved config when no YAML is present.
+<Accordion title="model and provider in ~/.praisonai/.env">
+Lines such as `model=gpt-4o-mini` or `provider=openai` in `~/.praisonai/.env` are read as part of the global config, and win over the same key in `config.yaml`.
 </Accordion>
 
 <Accordion title="Project .praison/config.toml">
-Walk-up discovery still finds legacy TOML project configs in subdirectories (e.g. `<subdir>/.praison/config.toml`) and migrates them on read. The exception is the file at `$HOME` itself, which is only ever loaded as `global:` (see above).
+No longer read as a project config. Move the settings to `.praisonai/config.yaml`.
 </Accordion>
 </AccordionGroup>
 
