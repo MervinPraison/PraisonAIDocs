@@ -28,7 +28,7 @@ graph LR
     class Ans output
 ```
 
-`max_steps` is the unified outer-loop step budget honoured identically by both tool-execution loops (OpenAI-native and LiteLLM). On the final permitted step the model is asked to wrap up, so you get a coherent answer instead of a hard cut.
+`max_steps` is the unified outer-loop step budget honoured by both tool-execution loops (OpenAI-native and LiteLLM). When the budget runs out, both loops make one tool-free request so you get a real answer instead of a hard cut.
 
 ## Quick Start
 
@@ -89,17 +89,34 @@ sequenceDiagram
     LLM->>Tools: tool calls
     Tools-->>Agent: results
     Note over Agent,LLM: Steps 2…N-1 repeat
-    Agent->>LLM: Step N (inject wrap-up instruction)
-    LLM-->>Agent: Coherent final summary
+    Agent->>LLM: Step N
+    LLM->>Tools: tool calls
+    Tools-->>Agent: results
+    Agent->>LLM: One extra request, no tools
+    LLM-->>Agent: Final answer from tool results
     Agent-->>User: Answer + last_stop_reason == "max_steps"
     User->>Agent: Inspect property, decide to re-invoke
 ```
 
-On the final permitted step both loops inject an internal user-role message so the model produces a coherent final answer:
+When the last permitted step ends on a tool call, both loops make **one more request** with `tool_choice="none"` so the model answers from the tool results it has collected. Either way, `agent.last_stop_reason` stays `"max_steps"` and the caller's history is not changed.
+
+| | LiteLLM route | Native OpenAI route (`gpt-*`) |
+|---|---|---|
+| Extra request | Exactly one | Exactly one |
+| `tool_choice="none"` | Yes | Yes |
+| `tools` removed from the request | Yes | No — only `tool_choice` changes |
+| Wrap-up prompt added | Yes (below) | No |
+| If the extra request fails | Last-turn text, then `"Reached the step limit before finishing this task."` | The turn ends as an error, like any other failed request |
+
+The LiteLLM route adds this wrap-up prompt to a local copy of the conversation:
 
 > "You are approaching the maximum number of tool-use steps for this task. Stop calling tools now and provide your best final answer, summarising the work completed so far and clearly noting anything left incomplete."
 
-The wrap-up message works on a local copy of the conversation, so it never leaks into the caller's history.
+A cut-short run therefore makes **one request more than `max_iter`**. `max_iter=1` is covered too: the first request may run tools, and the extra request gives the answer. A run that answers on its own on the last step needs no extra request and stays `"completed"`.
+
+<Accordion title="Edge case: the server ignores tool_choice none">
+On the native OpenAI route, if the server returns another tool call on the extra request, that tool is **not** run. The turn ends without an answer and `last_stop_reason == "max_steps"`.
+</Accordion>
 
 | `last_stop_reason` | Meaning |
 |---|---|
@@ -216,6 +233,8 @@ Two helpers resolve the effective values:
 
 <Note>
 Safe to read on any agent, including LiteLLM-only ones — reading `agent.last_stop_reason` never lazily creates the OpenAI client. Returns `"completed"` by default when no run has finished yet. A terminal LLM failure sets `last_stop_reason = "error"` and `chat()` returns `None` — the attribute is the only observable signal when the raised exception is swallowed by the display helper. Hitting `max_tool_calls_per_turn` sets `last_stop_reason = "max_steps"` in the sync, async and Responses-API tool loops, and — as of PraisonAI [PR #7817](https://github.com/MervinPraison/PraisonAI/pull/7817) — in the native (Chat Completions) OpenAI tool loop too (before PraisonAI [PR #6203](https://github.com/MervinPraison/PraisonAI/pull/6203) the sync Responses-API branch did not apply the cap at all).
+
+As of PraisonAI [PR #8109](https://github.com/MervinPraison/PraisonAI/pull/8109), a native OpenAI (Chat Completions) run whose last permitted step is a tool call returns a real answer built from the tool results, instead of `''` or a raw `[tool_calls: …]` placeholder.
 </Note>
 
 ---
