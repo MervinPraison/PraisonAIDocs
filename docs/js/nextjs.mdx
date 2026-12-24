@@ -16,9 +16,6 @@ graph LR
 
     class Agent agent
     class User,Next tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
-
 ```
 
 ## Quick Start
@@ -29,7 +26,7 @@ graph LR
 
 ```typescript
 // app/api/chat/route.ts
-import { Agent, createRouteHandler } from 'praisonai-ts';
+import { Agent, createRouteHandler } from 'praisonai';
 
 const agent = new Agent({
   name: 'ChatAgent',
@@ -37,13 +34,14 @@ const agent = new Agent({
 });
 
 export const POST = createRouteHandler({ agent });
+// POST { "message": "Hi" } → { "text": "...", "response": "..." }
 ```
 
 </Step>
 
-<Step title="With Configuration">
+<Step title="Add a page">
 
-```typescript
+```tsx
 // app/chat/page.tsx
 'use client';
 
@@ -81,13 +79,116 @@ export default function ChatPage() {
 
 </Steps>
 
+Next.js 15 and 16 build this without extra settings.
+
+## Chat Page with useChat
+
+The [`useChat`](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot) hook of the AI SDK keeps the messages and shows the answer while it arrives. Set `streaming: 'ui-message'` on the route:
+
+```typescript
+// app/api/chat/route.ts
+import { Agent, createRouteHandler } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant.' });
+
+export const POST = createRouteHandler({ agent, streaming: 'ui-message' });
+```
+
+```bash
+npm install ai @ai-sdk/react
+```
+
+```tsx
+// app/chat/page.tsx
+'use client';
+
+import { useState } from 'react';
+import { useChat } from '@ai-sdk/react';
+
+export default function Chat() {
+  const { messages, sendMessage, status, stop, error } = useChat(); // calls /api/chat
+  const [input, setInput] = useState('');
+
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); sendMessage({ text: input }); setInput(''); }}>
+      {messages.map((message) => (
+        <p key={message.id}>
+          <b>{message.role}: </b>
+          {message.parts.map((part, i) => (part.type === 'text' ? <span key={i}>{part.text}</span> : null))}
+        </p>
+      ))}
+      {error && <p>Something went wrong.</p>}
+      <input value={input} onChange={(e) => setInput(e.target.value)} />
+      {status === 'streaming' ? <button type="button" onClick={stop}>Stop</button> : <button>Send</button>}
+    </form>
+  );
+}
+```
+
+`useChat` of AI SDK 5, 6 and 7 can read the route. It sends the whole conversation each time, so the agent knows what was said before. Tool calls arrive as parts of the message too.
+
+In a route of your own, send any agent stream in this format:
+
+```typescript
+// app/api/ask/route.ts
+import { Agent, toUIMessageStreamResponse } from 'praisonai';
+
+export async function POST(req: Request) {
+  const { question } = (await req.json()) as { question: string };
+  const agent = new Agent({ instructions: 'You are a helpful assistant.', verbose: false });
+
+  return toUIMessageStreamResponse(agent.streamEvents(question, { signal: req.signal }), {
+    onError: () => 'Please try again later.', // default: "An error occurred."
+  });
+}
+```
+
+## What the Route Accepts and Returns
+
+| Request body | Meaning |
+|--------------|---------|
+| `{ "message": "Hi" }` | One question |
+| `{ "messages": [...] }` | A conversation, ending with a user message |
+| Anything else | Answered with status 400 |
+
+Every request is a conversation of its own, so visitors never see each other's messages. The route does not remember earlier requests. To continue a conversation, send all of it in `messages`:
+
+```json
+{
+  "messages": [
+    { "role": "user", "content": "My name is Ada." },
+    { "role": "assistant", "content": "Hello Ada!" },
+    { "role": "user", "content": "What is my name?" }
+  ]
+}
+```
+
+Only `user` and `assistant` messages are used. A visitor cannot send new instructions as a `system` message.
+
+### Use Your Own Agent Object
+
+`agent` can be any object with `chat()`. It gets the earlier messages in the prompt. If the object remembers conversations itself, pass a function that makes a new one for each request:
+
+```typescript
+// app/api/chat/route.ts
+import { createRouteHandler } from 'praisonai';
+
+class MyAgent {
+  async chat(prompt: string) {
+    return `You said: ${prompt}`;
+  }
+}
+
+export const POST = createRouteHandler({ agent: () => new MyAgent() });
+```
+
 ## Streaming Responses
 
 ### API Route with Streaming
 
 ```typescript
 // app/api/chat/route.ts
-import { Agent, createRouteHandler } from 'praisonai-ts';
+import { Agent, createRouteHandler } from 'praisonai';
 
 const agent = new Agent({
   name: 'StreamingAgent',
@@ -100,9 +201,19 @@ export const POST = createRouteHandler({
 });
 ```
 
+The answer arrives as events, one JSON object each:
+
+| Event | Meaning |
+|-------|---------|
+| `{ "type": "text", "content": "..." }` | The next piece of the answer |
+| `{ "type": "done" }` | The answer is complete |
+| `{ "type": "error", "error": "..." }` | It failed part of the way |
+
+When the visitor closes the page, the model request is cancelled at once.
+
 ### Client with Streaming
 
-```typescript
+```tsx
 'use client';
 
 import { useState } from 'react';
@@ -121,21 +232,21 @@ export default function StreamingChat() {
 
     const reader = res.body?.getReader();
     const decoder = new TextDecoder();
+    let buffer = '';
 
     while (reader) {
       const { done, value } = await reader.read();
       if (done) break;
-      
-      const chunk = decoder.decode(value);
-      const lines = chunk.split('\n');
-      
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const data = JSON.parse(line.slice(6));
-          if (data.type === 'text') {
-            setResponse(prev => prev + data.content);
-          }
-        }
+
+      // An event can arrive in two pieces: keep the unfinished one for the next round.
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split('\n\n');
+      buffer = events.pop() ?? '';
+
+      for (const event of events) {
+        const data = JSON.parse(event.slice('data: '.length));
+        if (data.type === 'text') setResponse(prev => prev + data.content);
+        if (data.type === 'error') setResponse(`Sorry, that failed: ${data.error}`);
       }
     }
   };
@@ -153,8 +264,7 @@ export default function StreamingChat() {
 
 ```typescript
 // pages/api/chat.ts
-import type { NextApiRequest, NextApiResponse } from 'next';
-import { Agent, createPagesHandler } from 'praisonai-ts';
+import { Agent, createPagesHandler } from 'praisonai';
 
 const agent = new Agent({
   name: 'PagesAgent',
@@ -166,16 +276,16 @@ export default createPagesHandler({ agent });
 
 ## Server Components
 
-```typescript
+```tsx
 // app/page.tsx
-import { Agent } from 'praisonai-ts';
-
-const agent = new Agent({
-  name: 'ServerAgent',
-  instructions: 'You are a helpful assistant.',
-});
+import { Agent } from 'praisonai';
 
 export default async function Page() {
+  // Created here, not outside: an Agent remembers its conversation, and every visitor gets this page.
+  const agent = new Agent({
+    name: 'ServerAgent',
+    instructions: 'You are a helpful assistant.',
+  });
   const response = await agent.chat('What is PraisonAI?');
   
   return (
@@ -191,18 +301,21 @@ export default async function Page() {
 
 ```typescript
 // app/api/chat/route.ts
-import { Agent, createRouteHandler } from 'praisonai-ts';
+import { Agent, createRouteHandler } from 'praisonai';
 
 const agent = new Agent({
   name: 'ToolAgent',
   instructions: 'You help with calculations and searches.',
   tools: [
     {
-      name: 'calculate',
-      description: 'Perform math calculations',
-      execute: async ({ expression }) => {
-        return { result: eval(expression) };
+      name: 'multiply',
+      description: 'Multiply two numbers',
+      parameters: {
+        type: 'object',
+        properties: { a: { type: 'number' }, b: { type: 'number' } },
+        required: ['a', 'b'],
       },
+      execute: async ({ a, b }: { a: number; b: number }) => ({ result: a * b }),
     },
   ],
 });
@@ -211,28 +324,6 @@ export const POST = createRouteHandler({
   agent,
   streaming: true,
 });
-```
-
-## UIMessage Protocol
-
-For compatibility with AI SDK's useChat:
-
-```typescript
-// app/api/chat/route.ts
-import { Agent, toUIMessageStreamResponse } from 'praisonai-ts';
-
-const agent = new Agent({
-  name: 'UIAgent',
-  instructions: 'You are a helpful assistant.',
-});
-
-export async function POST(req: Request) {
-  const { messages } = await req.json();
-  
-  const stream = await agent.streamChat(messages[messages.length - 1].content);
-  
-  return toUIMessageStreamResponse(stream);
-}
 ```
 
 ## Environment Variables
@@ -244,40 +335,44 @@ OPENAI_API_KEY=sk-...
 ## Configuration
 
 ```typescript
+import { Agent, createRouteHandler } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant.' });
+
 export const POST = createRouteHandler({
   agent,
-  
-  // Streaming
-  streaming: true,
-  
-  // CORS (for external access)
+
+  // true: events of its own. 'ui-message': the format useChat reads. Default for an agent: false
+  streaming: 'ui-message',
+
+  // Let pages on another site call this route
   cors: {
     origin: ['https://example.com'],
     methods: ['POST'],
   },
-  
-  // Rate limiting
-  rateLimit: {
-    windowMs: 60000,
-    max: 100,
-  },
 });
 ```
+
+`createRouteHandler` has no rate limit of its own. Add one in front of it, for example in your hosting platform's settings or in Next.js middleware.
 
 ## Best Practices
 
 
 <AccordionGroup>
-  <Accordion title="Guidelines">
-
-1. **Use streaming** - Better UX for long responses
-2. **Handle errors** - Show user-friendly error messages
-3. **Add loading states** - Indicate when AI is thinking
-4. **Secure API routes** - Add authentication
-5. **Cache responses** - For repeated queries
-
+  <Accordion title="Protect the route">
+    Add authentication and a rate limit. Every call costs model tokens.
+  </Accordion>
+  <Accordion title="Keep visitors' memories apart">
+    A memory file or your own memory store is shared by everyone who uses the route. Set `memory: true` on the agent to keep visitors apart.
+  </Accordion>
+  <Accordion title="Stream long answers">
+    The visitor sees the first words at once, and leaving the page stops the model.
+  </Accordion>
+  <Accordion title="Show errors in your own words">
+    Visitors never see the provider's message. Show a text and a way to try again.
   </Accordion>
 </AccordionGroup>
+
 ## Related
 
 <CardGroup cols={2}>

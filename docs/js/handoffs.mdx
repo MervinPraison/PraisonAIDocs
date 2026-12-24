@@ -51,7 +51,14 @@ await mainAgent.chat("I have a question about my invoice");
 
 <Step title="With Configuration">
 ```typescript
+import { Agent, handoff } from 'praisonai';
+
+const billingAgent = new Agent({ name: 'Billing', instructions: 'You handle billing questions' });
+const supportAgent = new Agent({ name: 'Support', instructions: 'You solve technical issues' });
+
 const mainAgent = new Agent({
+  name: 'Assistant',
+  instructions: 'You are a helpful assistant',
   handoffs: [
     handoff({
       agent: billingAgent,
@@ -89,26 +96,35 @@ sequenceDiagram
 ## Configuration Levels
 
 ```typescript
-// Level 1: Array - Simple agent list
-const agent = new Agent({
-  handoffs: [billingAgent, supportAgent]
+import { Agent, handoff, handoffFilters } from 'praisonai';
+
+const billingAgent = new Agent({ name: 'Billing', instructions: 'You handle billing questions' });
+
+// Level 1: a list of agents
+const simple = new Agent({
+  instructions: 'You are a helpful assistant',
+  handoffs: [billingAgent]
 });
 
-// Level 2: Dict - With descriptions
-const agent = new Agent({
-  handoffs: [
-    { agent: billingAgent, description: 'For billing questions' }
-  ]
-});
-
-// Level 3: Instance - Full control with conditions
-import { handoff, handoffFilters } from 'praisonai';
-
-const agent = new Agent({
+// Level 2: handoff() - your own description, context, tools and limits
+const configured = new Agent({
+  instructions: 'You are a helpful assistant',
   handoffs: [
     handoff({
       agent: billingAgent,
-      description: 'For billing',
+      description: 'For billing questions',
+      contextPolicy: 'last_n',
+      timeoutSeconds: 60
+    })
+  ]
+});
+
+// Level 3: a condition - refuse handoffs that are not about these topics
+const conditional = new Agent({
+  instructions: 'You are a helpful assistant',
+  handoffs: [
+    handoff({
+      agent: billingAgent,
       condition: handoffFilters.topic(['invoice', 'payment', 'refund'])
     })
   ]
@@ -163,6 +179,8 @@ The Python SDK uses the same algorithm, so the same agent name gives the same `t
 The tool's description is what the model reads to decide when to hand off. When you don't pass a `description:`, the SDK builds one from the target agent's `name`, `role`, and `goal`.
 
 ```typescript
+import { Agent } from 'praisonai';
+
 // No role/goal → sparse description
 const plain = new Agent({ name: 'Support Bot' });
 // Handoff description: "Transfer task to Support Bot"
@@ -193,20 +211,73 @@ Define `role` and `goal` on handoff targets and the main agent routes more accur
 
 ## Safety Features
 
-Handoffs include built-in protections, all controllable per handoff:
+Handoffs include built-in protections, all controllable per handoff. When the model asked for the handoff, a failure does not throw out of `chat()`: the main agent's model gets it as the tool result, for example `Error: Handoff to Billing timed out after 30s`, and answers from there. `new Handoff(...).execute()` throws the errors named below.
 
 - **Cycle detection**: Prevents A → B → A loops. Toggle via `detectCycles`; enabled by default. Raises `HandoffCycleError` before touching the target.
 - **Depth limits**: Maximum 10 handoffs in a chain by default; override with `maxDepth`. Raises `HandoffDepthError` before touching the target.
-- **Timeouts**: Handoffs time out after 5 minutes by default; override with `timeoutSeconds` (in seconds; `<= 0` disables). Raises `HandoffTimeoutError` (always retryable).
+- **Timeouts**: Handoffs time out after 5 minutes by default; override with `timeoutSeconds` (in seconds; `<= 0` disables). The target's request is cancelled. Raises `HandoffTimeoutError` (always retryable).
 - **Concurrency**: Each `Handoff` instance has its own concurrency semaphore (default 5); override with `maxConcurrent`. Not process-wide.
 
 The cycle check runs before the depth check, and both run before anything is pushed onto the chain — a rejected handoff never consumes a chain slot.
 
 ---
 
+## Which tools the target may use
+
+When the model hands off, the target agent keeps all of its own tools. Set `toolPolicy` to limit them.
+
+| You want | `toolPolicy` |
+|---|---|
+| The target keeps its own tools | leave it out |
+| Only tools that both agents have | `{ mode: 'intersect' }` |
+| The target's tools, minus a few | `{ mode: 'passthrough', blockedTools: ['refund'] }` |
+
+```typescript
+import { Agent, handoff, createTool } from 'praisonai';
+
+const lookup = createTool({
+  name: 'lookup',
+  description: 'Look up an invoice',
+  parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  run: ({ id }: { id: string }) => `Invoice ${id}: 20 EUR`
+});
+const refund = createTool({
+  name: 'refund',
+  description: 'Refund an invoice',
+  parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  run: ({ id }: { id: string }) => `Refunded ${id}`
+});
+
+const billing = new Agent({
+  name: 'Billing',
+  instructions: 'You handle billing questions',
+  tools: [lookup, refund]
+});
+
+const mainAgent = new Agent({
+  instructions: 'You are a helpful assistant',
+  handoffs: [
+    // Billing can look things up, but not refund, when it is reached from here.
+    handoff({ agent: billing, toolPolicy: { mode: 'passthrough', blockedTools: ['refund'] } })
+  ]
+});
+
+await mainAgent.chat('How much is invoice 42?');
+```
+
+<Warning>
+A `toolPolicy` without a `mode` uses `'intersect'`. So `{ blockedTools: ['refund'] }` alone also removes every tool that the source agent does not have. Add `mode: 'passthrough'` to block only the tools you name.
+</Warning>
+
+<Note>
+`parallelHandoffs()` and `new Handoff(...).execute()` with a `sourceAgent` use `'intersect'` when no policy is set. Pass `toolPolicy: { mode: 'passthrough' }` there if the target needs its own tools. In Python, `intersect` is the default for handoffs made by the model too.
+</Note>
+
+---
+
 ## Controlling context, safety, and concurrency
 
-`handoff()` accepts eight settings that steer what the target sees and how the transfer behaves. Add them one at a time.
+`handoff()` accepts eight settings that steer what the target sees and how the transfer behaves. Add them one at a time. The later steps use the `handoff` import and the `billing` agent of the first one.
 
 <Steps>
 
@@ -304,7 +375,7 @@ graph TB
 
 ## Inside a handoff
 
-`execute()` runs a safety check, selects the context, seeds it onto the target, runs the target, then restores the target's original history.
+Every handoff is a conversation of its own. The target gets the context you chose and the current question. It does not see its own earlier chats, and nothing is added to them, so many handoffs to one agent can run at the same time.
 
 ```mermaid
 sequenceDiagram
@@ -317,9 +388,9 @@ sequenceDiagram
     Source->>Handoff: execute(context)
     Handoff->>Handoff: checkSafety (detectCycles, maxDepth)
     Handoff->>Handoff: selectHandoffMessages (contextPolicy, tokens, system)
-    Handoff->>Target: withSeededHistory(...)
+    Handoff->>Handoff: apply toolPolicy
+    Handoff->>Target: new conversation with that context
     Target-->>Handoff: response
-    Handoff->>Handoff: restore target's original history
     Handoff-->>Source: HandoffResult (context.handoffChain updated)
     Source-->>User: Answer
 ```
@@ -332,6 +403,8 @@ Every option lives on the `HandoffConfig` object passed to `handoff()` (or `new 
 
 | Option | Type | Default | Description |
 |---|---|---|---|
+| `toolPolicy` | `{ mode?, blockedTools? }` | target keeps its tools | See [Which tools the target may use](#which-tools-the-target-may-use). |
+| `inputType` | zod or JSON Schema | — | Typed details the model fills in. They are added to the target's prompt. |
 | `contextPolicy` | `'none' \| 'last_n' \| 'summary' \| 'full'` | `'summary'` | What the target sees. `none` = nothing; `last_n` = last `maxContextMessages`; `summary` = last 3 messages (hard-coded); `full` = everything. |
 | `maxContextMessages` | `number` | `10` | Slice size for `last_n` only. `<= 0` keeps everything. Ignored by other policies. |
 | `maxContextTokens` | `number` | `4000` | Token ceiling applied last; drops oldest first. `<= 0` disables. TypeScript honours this beyond Python, which declares but never reads the field. |
@@ -398,7 +471,7 @@ The handoff module exposes helpers for advanced flows: `currentHandoffChain()` r
 
 ## Tool-Boundary Policy & Parallel Handoffs
 
-The TypeScript handoff stack matches the Python surface: a `HandoffToolPolicy` controls which tools survive a transfer, and `parallel_handoffs` fans a source agent's work out across several specialists at once.
+A `HandoffToolPolicy` controls which tools the target may use, and `parallel_handoffs` (also exported as `parallelHandoffs`) fans a source agent's work out across several specialists at once.
 
 ```typescript
 import { Agent, parallel_handoffs } from 'praisonai';
@@ -423,7 +496,7 @@ for (const r of results) {
 
 <AccordionGroup>
 <Accordion title="HandoffToolPolicy modes">
-`resolveHandoffToolPolicy` and `HandoffToolPolicyMode` enforce the tool boundary during a transfer — decide whether the target keeps the source's tools, only its own, or a filtered set. `DEFAULT_HANDOFF_TOOL_POLICY` is applied when you don't pass one.
+`intersect` keeps only the target's tools that the source agent also has. `passthrough` keeps all of the target's tools. `blockedTools` are removed in both modes. The target never gets a tool that it does not have itself. See [Which tools the target may use](#which-tools-the-target-may-use) for the defaults.
 </Accordion>
 <Accordion title="HandoffTimeoutError is always retryable">
 A `HandoffTimeoutError` sets `isRetryable === true` unconditionally — a timeout may succeed on a second attempt. Cycle and depth failures raise `HandoffCycleError` (carrying `context.cycle_path`) and `HandoffDepthError` (carrying `context.max_depth` / `context.current_depth`).

@@ -6,6 +6,10 @@ icon: "desktop"
 
 Build agents that can interact with browsers and desktop applications through screenshots, clicks, and keyboard input.
 
+<Warning>
+You connect the screen yourself. Until you pass functions in `tools`, an approved action only logs a warning and does nothing. The [Playwright example](#with-playwright-browser) shows how to connect a browser.
+</Warning>
+
 
 ```mermaid
 graph LR
@@ -29,27 +33,29 @@ graph LR
 
 <Step title="Simple Usage">
 ```typescript
-import { createComputerUse, Agent } from 'praisonai-ts';
+import { createComputerUse, createCLIApprovalPrompt, Agent } from 'praisonai';
 
 const computer = createComputerUse({ requireApproval: true });
+computer.onApproval(createCLIApprovalPrompt()); // asks y/n in the terminal
+
 const agent = new Agent({
   name: 'ComputerAgent',
   instructions: 'You help users automate computer tasks.',
-  tools: computer.getTools(),
+  tools: Object.values(computer.getTools()),
 });
 
 await agent.chat('Take a screenshot of the current screen');
 ```
 </Step>
 
-<Step title="With Configuration">
+<Step title="Decide in Code">
 ```typescript
-const computer = createComputerUse({
-  requireApproval: true,
-  browser: true,
-  desktop: false,
-  timeout: 30000,
-});
+import { createComputerUse } from 'praisonai';
+
+const computer = createComputerUse({ requireApproval: true });
+
+// Decide in code: allow screenshots, refuse everything else
+computer.onApproval(async (action) => action.type === 'screenshot');
 ```
 </Step>
 
@@ -58,43 +64,41 @@ const computer = createComputerUse({
 ## Configuration
 
 ```typescript
-import { createComputerUse } from 'praisonai-ts';
+import { createComputerUse } from 'praisonai';
 
 const computer = createComputerUse({
-  // Safety
-  requireApproval: true,    // Require human approval (default: true)
-  
-  // Capabilities
-  browser: true,            // Enable browser control
-  desktop: true,            // Enable desktop control
-  
-  // Settings
-  screenshotDir: './screenshots',
-  timeout: 30000,           // Action timeout in ms
+  requireApproval: true,    // Every action needs approval (default: true)
+  tools: {                  // Your functions that control the screen
+    screenshot: async () => ({ base64: '', width: 1280, height: 720 }),
+    click: async (x, y) => { /* click there */ },
+  },
 });
 ```
+
+`browser`, `desktop`, `screenshotDir` and `timeout` are also accepted, but have no effect yet. To offer fewer actions, pass the agent only the tools you want from `getTools()`.
 
 ## Available Tools
 
 The computer use module provides these tools:
 
-| Tool | Description |
-|------|-------------|
-| `screenshot` | Take a screenshot |
-| `click` | Click at coordinates |
-| `doubleClick` | Double-click at coordinates |
-| `type` | Type text |
-| `key` | Press a key or combination |
-| `moveMouse` | Move mouse to coordinates |
-| `scroll` | Scroll in a direction |
-| `wait` | Wait for a duration |
-| `execute` | Execute shell command |
+| Tool the agent gets | Your function in `tools` | Description |
+|------|------|-------------|
+| `computer_screenshot` | `screenshot` | Take a screenshot |
+| `computer_click` | `click` | Click at coordinates |
+| `computer_type` | `type` | Type text |
+| `computer_key` | `key` | Press a key or combination |
+| `computer_scroll` | `scroll` | Scroll in a direction |
+| `computer_execute` | `execute` | Execute shell command |
+
+<Note>
+`computer_screenshot` tells the model the size of the screenshot and whether there is an image. It does not send the image itself, so the model cannot see the page. Give the agent another tool that returns the page as text, as in the [agent example](#agent-example).
+</Note>
 
 ## With Playwright (Browser)
 
 ```typescript
 import { chromium } from 'playwright';
-import { createComputerUse } from 'praisonai-ts';
+import { createComputerUse } from 'praisonai';
 
 const browser = await chromium.launch({ headless: false });
 const page = await browser.newPage();
@@ -123,10 +127,10 @@ const computer = createComputerUse({
 
 ## Human Approval
 
-By default, all actions require human approval:
+By default, every action needs approval. Set who gives it with `onApproval`. Without it, every action is refused:
 
 ```typescript
-import { createComputerUse, createCLIApprovalPrompt } from 'praisonai-ts';
+import { createComputerUse, createCLIApprovalPrompt } from 'praisonai';
 
 const computer = createComputerUse({
   requireApproval: true,
@@ -135,7 +139,7 @@ const computer = createComputerUse({
 // CLI approval prompt
 const approvalHandler = createCLIApprovalPrompt();
 
-computer.onApprovalRequest(async (action) => {
+computer.onApproval(async (action) => {
   console.log(`Action requested: ${action.type}`);
   console.log(`Parameters:`, action.params);
   return await approvalHandler(action);
@@ -174,40 +178,74 @@ const computer = createComputerUse({
 
 ## Agent Example
 
-```typescript
-import { Agent, createComputerUse } from 'praisonai-ts';
+The agent reads the page through its own `read_page` tool, and every click and key press is approved in the terminal:
 
-const computer = createComputerUse({ requireApproval: true });
+```typescript
+import { chromium } from 'playwright';
+import { Agent, createComputerUse, createCLIApprovalPrompt, createTool } from 'praisonai';
+
+const browser = await chromium.launch({ headless: false });
+const page = await browser.newPage();
+await page.goto('https://example.com');
+
+const computer = createComputerUse({
+  requireApproval: true,
+  tools: {
+    click: async (x, y) => {
+      await page.mouse.click(x, y);
+      await page.waitForTimeout(500); // let a new page start to load
+    },
+    type: async (text) => { await page.keyboard.type(text); },
+    key: async (key) => { await page.keyboard.press(key); },
+  },
+});
+computer.onApproval(createCLIApprovalPrompt());
+
+const readPage = createTool({
+  name: 'read_page',
+  description: 'Read the page: its text, and each link, button and field with its position',
+  parameters: { type: 'object', properties: {} },
+  run: async () => {
+    const controls = [];
+    for (const el of await page.locator('a, button, input, textarea').all()) {
+      const box = await el.boundingBox();
+      if (!box) continue;
+      const label = (await el.textContent())?.trim() || (await el.getAttribute('aria-label')) || '';
+      controls.push({ label, x: box.x + box.width / 2, y: box.y + box.height / 2 });
+    }
+    return JSON.stringify({ url: page.url(), text: await page.locator('body').innerText(), controls });
+  },
+});
+
+const { computer_click, computer_type, computer_key } = computer.getTools();
 
 const agent = new Agent({
   name: 'WebAutomator',
-  instructions: `You automate web tasks. Always:
-1. Take a screenshot first to understand the current state
-2. Describe what you see
-3. Plan your actions
-4. Execute actions one at a time
-5. Verify results with another screenshot`,
-  tools: computer.getTools(),
-  model: 'claude-3.5-sonnet', // Vision-capable model
+  instructions: `You automate web tasks.
+1. Read the page first
+2. Do one action at a time
+3. Read the page again to check the result`,
+  tools: [readPage, computer_click, computer_type, computer_key],
 });
 
-const response = await agent.chat('Go to google.com and search for "PraisonAI"');
+console.log(await agent.chat('Open the link on this page and tell me where it leads'));
+await browser.close();
 ```
 
 ## Safety Best Practices
 
-1. **Always require approval** - Enable `requireApproval: true`
-2. **Limit capabilities** - Only enable needed features
+1. **Always require approval** - Keep `requireApproval: true` and set `onApproval`
+2. **Limit capabilities** - Give the agent only the tools it needs
 3. **Sandbox execution** - Run in isolated environments
 4. **Log all actions** - Track what the agent does
-5. **Set timeouts** - Prevent runaway actions
+5. **Set timeouts** - Limit the time inside your own `tools` functions
 
 ## Environment Variables
 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `OPENAI_API_KEY` | Yes | For the agent |
-| `ANTHROPIC_API_KEY` | For Claude | Claude vision |
+| `ANTHROPIC_API_KEY` | For Claude | When the agent uses a Claude model |
 
 ## Related
 
