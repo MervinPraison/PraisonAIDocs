@@ -165,8 +165,8 @@ Provider key → default model, checked top to bottom:
 | `ANTHROPIC_API_KEY` | `anthropic/claude-sonnet-5-5` |
 | `GEMINI_API_KEY` | `gemini/gemini-3.8-flash` |
 | `GOOGLE_API_KEY` | `google/gemini-3.8-flash` |
-| `GROQ_API_KEY` | `groq/llama-3.3-70b-versatile` |
-| `COHERE_API_KEY` | `cohere/command-r` |
+| `GROQ_API_KEY` | `groq/openai/gpt-oss-120b` |
+| `COHERE_API_KEY` | `cohere/command-a-03-2025` |
 | `OLLAMA_HOST` | `ollama/llama3.2` |
 
 Groq and Cohere models also need their package: `npm install ai @ai-sdk/groq` or `npm install ai @ai-sdk/cohere`.
@@ -227,7 +227,7 @@ await agent.chat('My name is Alice');
 await agent.chat("What's my name?"); // the model sees the first turn
 ```
 
-On Node versions older than 22.5 this uses the optional `better-sqlite3` package, which npm installs for you where it can.
+This uses the SQLite built into Node 22.13 and later. On older versions run `npm install better-sqlite3`.
 
 ### Database URL Formats
 
@@ -251,12 +251,13 @@ Only `sqlite:` and `memory:` are wired to the Agent's session store. `db("postgr
 | `instructions` | `string` | — | What the agent is for. |
 | `name` | `string` | auto | Agent name. |
 | `role`, `goal`, `backstory` | `string` | see [below](#advanced-mode-role-goal-backstory) | A more structured way to describe the agent. |
-| `llm` / `model` | `string` | see [Default model](#default-model) | The model. `llm` also takes `{ model, temperature, maxTokens, apiKey, baseURL }`. |
+| `llm` / `model` | `string` or object | see [Default model](#default-model) | The model: a name, `{ model, temperature, maxTokens, apiKey, baseURL }`, or a [model object](/js/ai-sdk#pass-a-model-object). |
 | `apiKey`, `baseURL`, `fetch` | — | env vars | Credentials and endpoint for this agent. |
 | `tools` | `array` | — | Functions and tools the agent may call. |
-| `maxIterations` | `number` | `20` | Tool round-trips before the run stops. |
+| `maxIterations` | `number` | `20` | Rounds of tool calls before the agent must answer. |
 | `maxToolCallsPerTurn` | `number` | `10` | Tool calls in one round. |
-| `outputSchema` | `object` | — | JSON Schema for structured output. |
+| `outputSchema` | `object` | — | JSON Schema or zod schema of the answer. |
+| `context` | `boolean \| object` | — | Keep long conversations within the window of the model. See [Context Manager](/js/context-manager). |
 | `db`, `sessionId` | — | — | Save and reload conversations. |
 | `handoffs` | `Agent[]` | — | Agents this one may pass the conversation to. See [Handoffs](/js/handoffs). |
 | `stream` | `boolean` | `true` | Stream the answer. |
@@ -276,14 +277,15 @@ See [Model Routing](/js/model-routing) for how bare names resolve and the `baseU
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `outputSchema` | `Record<string, any>` | `undefined` | JSON Schema for structured output. Works on every provider — OpenAI uses native `response_format: json_schema`, other providers route through the AI SDK backend's `generateObject({ schema })` |
+| `outputSchema` | `Record<string, any>` | `undefined` | JSON Schema or zod schema. The answer is checked against it, on every provider. |
+| `maxGuardrailRetries` | `number` | `0` | How often an answer that does not fit goes back to the model. Then the call fails with the code `INVALID_OUTPUT`. |
 | `outputSchemaName` | `string` | `'response'` | Name used for the JSON schema in `response_format.json_schema.name`. |
 
 See [Structured Output](/js/structured-output) for the full guide.
 
 ### Tool-Call Loop
 
-When an agent has `tools`, it loops between the model and your tool functions until the model produces a final answer. Two knobs bound the loop.
+When an agent has `tools`, it loops between the model and your tool functions until the model gives a final answer. Tools asked for in one reply [run together](/js/tool-config#tools-that-run-together), up to five at a time.
 
 ```typescript
 import { Agent } from 'praisonai';
@@ -304,19 +306,22 @@ await agent.chat("Summarise today's top AI story.");
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `maxIterations` | `number` | `20` | Maximum tool-call round-trips before the loop aborts. |
-| `maxToolCallsPerTurn` | `number` | `10` | Maximum tool calls executed in a single round. Extras in one round are dropped with a warning; the assistant message sent back to the model lists only the executed calls, so `tool_call_id` pairing with tool results stays consistent. |
+| `maxIterations` | `number` | `20` | Rounds of tool calls. Then the model is asked once more, without tools, for its best answer. |
+| `maxToolCallsPerTurn` | `number` | `10` | Tool calls in one round. The model is told which ones did not run. |
 
-<Warning>
-If the loop still needs another tool round-trip after `maxIterations`, `chat()` **throws** and `agent.lastStopReason === 'max_steps'`:
+Check `agent.lastStopReason` to see whether the limit was reached:
 
+```typescript
+import { Agent } from 'praisonai';
+
+const search = (query: string) => `Top result for ${query}`;
+const agent = new Agent({ instructions: 'Research the topic', tools: [search], maxIterations: 5 });
+
+const answer = await agent.chat('Compare five electric bikes');
+if (agent.lastStopReason === 'max_steps') console.log('Best answer after 5 rounds:', answer);
 ```
-Agent <name>: reached maximum tool-call iterations (<n>) without a final answer.
-Increase maxIterations in the agent config if the task legitimately needs more tool round-trips.
-```
 
-Previous versions used `maxIterations = 5` and silently returned `""` on exhaustion. Both defaults and behaviour changed — wrap `chat()` in `try/catch` and raise `maxIterations` if you see this error.
-</Warning>
+`chat()` throws only when there is no text at all. The same call with the same result is stopped at the 8th time.
 
 ```mermaid
 graph LR
@@ -324,7 +329,7 @@ graph LR
     A --> M{Model wants a tool?}
     M -- yes --> T[🔧 Run tool] --> A
     M -- no --> R[✅ Final answer]
-    A -. iterations >= maxIterations .-> E[❌ Throw]
+    A -. maxIterations reached .-> E[✅ Best answer, max_steps]
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -472,7 +477,7 @@ console.log(agent.getRunId());     // a generated id
 
 ### chat(prompt, previousResult?, signal?, options?)
 
-Send a message and get a response. The third argument is an `AbortSignal` that stops the call — see [Cancellation](/js/cancellation):
+Send a message and get a response. The prompt is text, or a list with [text and pictures](/js/multimodal-agent). The third argument is an `AbortSignal` that stops the call — see [Cancellation](/js/cancellation):
 
 ```typescript
 import { Agent } from 'praisonai';
@@ -602,6 +607,8 @@ Recording covers every entry point — `start()`, `chat()`, `execute()`, `stream
 
 ## History (save & restore a chat)
 
+An agent remembers everything said to it, and the tool calls and results of earlier turns. Set [`context: true`](/js/context-manager) when conversations get long.
+
 Persist a conversation and reopen it later. The next `chat()` picks up where the previous run left off — the model regains its memory of the conversation, tool calls included.
 
 ```typescript
@@ -619,7 +626,7 @@ await restored.chat('What is my name?');           // the model sees the first t
 
 ### `getHistory(): AgentMessage[]`
 
-Returns a **copy** of the full conversation, including `tool_calls` / `tool_call_id`. Persisting this output is the intended way to save a chat.
+Returns a **copy** of the full conversation, including tool calls (`tool_calls`) and their results (role `tool`). Persisting this output is the intended way to save a chat.
 
 ### `setHistory(messages: readonly AgentMessage[]): void`
 
@@ -637,20 +644,16 @@ import { Agent } from 'praisonai';
 const search = (query: string) => `Top result for ${query}`;
 const agent = new Agent({ instructions: 'You are helpful', tools: [search] });
 
-try {
-  await agent.chat('Do a hard task');
-} catch (error) {
-  console.log('Stopped early:', error);
-}
-console.log(agent.lastStopReason); // 'completed', 'max_steps' or 'error'
+await agent.chat('Do a hard task');
+console.log(agent.lastStopReason); // 'completed', or 'max_steps' when maxIterations was reached
 ```
 
 | Value | Meaning |
 |-------|---------|
 | `'completed'` | The run finished normally with a final answer. |
-| `'max_steps'` | The tool loop was aborted because `maxIterations` was reached. Paired with a thrown error. |
+| `'max_steps'` | `maxIterations` was reached. The answer is the best the model could give by then. |
 | `'cancelled'` | The run was cancelled by the caller. |
-| `'error'` | The run threw an error other than `max_steps` exhaustion. |
+| `'error'` | The run threw an error. |
 | `'length_truncated'` | The token limit cut the answer. You still get the text written so far. |
 | `'content_filtered'` | The provider held back all or part of the answer. |
 | `null` | The agent has not been run yet. |
@@ -664,6 +667,20 @@ import type { StopReason } from 'praisonai';
 
 This mirrors Python's `Agent.last_stop_reason`, so a run's terminal state is the same story across both SDKs.
 </Note>
+
+### `costSummary` and `totalCost`
+
+Tokens, model calls and USD of this agent so far. See [Read the Cost](/js/budget#read-the-cost).
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are helpful' });
+await agent.chat('Hello');
+
+console.log(agent.costSummary); // { tokensIn, tokensOut, cost, llmCalls }
+console.log(agent.totalCost);
+```
 
 ### stream(prompt: string, opts?: AgentStreamOptions)
 
@@ -681,7 +698,7 @@ for await (const token of agent.stream('Tell me a story')) {
 
 ### streamEvents(prompt: string, opts?: AgentStreamOptions)
 
-Return an `AsyncIterable<AgentEvent>` of structured events (`text`, `tool_call`, `tool_result`, `finish`, `error`) — use when you need finish/error/tool semantics. See [Streaming](/js/streaming).
+Return an `AsyncIterable<AgentEvent>` of structured events (`text`, `retry`, `tool_call`, `tool_result`, `finish`, `error`) — use when you need finish/error/tool semantics. See [Streaming](/js/streaming).
 
 ```typescript
 import { Agent } from 'praisonai';
@@ -859,6 +876,7 @@ const a15 = new Agent({ instructions: 'Run code', sandbox: true });
 | `taskDescription` | `string` | As `taskName`. |
 | `taskId` | `string` | As `taskName`. |
 | `config` | `Record<string, unknown>` | Forwarded verbatim to a managed backend's `execute()`. |
+| `skipRetrieval` | `boolean` | Leave memories and knowledge out of this call. |
 | `errorsAsNull` | `boolean` | `chat()` only. Resolve with `null` instead of rejecting. Cancellation, `ToolExecutionError`, and `BudgetExceededError` still reject. Widens the return to `Promise<string \| null>`. |
 
 ```typescript
@@ -927,7 +945,7 @@ Error: Agent NAME: no sandbox configured. Either name a place on the call -- age
 ```
 </Warning>
 
-Other typed inputs throw their own tested messages: `toolsets: ['unknown-name']`, `reflection: 'exhaustive'`, `templates: { greeting: 'hi' }`, an invalid `messageSteering`, and an invalid `runtime` type.
+A value in `tools` that is not a tool, such as a number or `null`, throws. Other typed inputs throw their own tested messages: `toolsets: ['unknown-name']`, `reflection: 'exhaustive'`, `templates: { greeting: 'hi' }`, an invalid `messageSteering`, and an invalid `runtime` type.
 
 ## More methods and fields
 
@@ -961,6 +979,7 @@ console.log(result.stdout); // 4
 
 | Member | Returns |
 |---|---|
+| `agent.costSummary`, `agent.totalCost` | Tokens, calls and USD so far. |
 | `agent.getTaskContext()` | `TaskContext \| undefined` — the last turn's `taskName` / `taskDescription` / `taskId`. |
 | `agent.getLearnManager()` | The lazily-built learn manager, or `undefined`. |
 | `agent.getManagedBackend()` | The resolved `backend` / `runOn` target, or `undefined`. |
