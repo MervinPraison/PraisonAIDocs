@@ -5,7 +5,7 @@ description: "Security policies, vulnerability reporting, and best practices for
 icon: "shield-check"
 ---
 
-Harden an Agent by enabling security defaults before it runs — injection defense, audit logging, and sandboxed execution.
+Turn on injection defense and audit logging before an Agent runs. Both are part of the `praisonai` package (`pip install praisonai`).
 
 ```python
 from praisonaiagents import Agent
@@ -33,11 +33,7 @@ graph LR
     class Audit output
 ```
 
-# Security
-
-<Note>
-PraisonAI takes security seriously. This page outlines our security policies, how to report vulnerabilities, and best practices for secure deployment.
-</Note>
+This page covers how to report a vulnerability, recent hardening, and how to run agents safely.
 
 <Note>
 For bot and gateway deployments, two provenance defences complement injection defense: [Untrusted Request Fencing](/features/untrusted-request-fencing) (prompt-plane — wraps untrusted payload content as data) and [Control-Trust Provenance](/features/bot-control-trust) (control-plane — untrusted producers cannot drive `/stop`, `/new`, `/compress` even from an owner identity).
@@ -141,79 +137,34 @@ See the full **[v4.8.0 Security Migration Guide](/guides/migration-v4.8.0)** for
 
 ### Recent Security Hardening (PR #2062)
 
-<Warning>
-**Breaking API change:** `enable_injection_defense()` now returns `Dict[str, str]` with keys `"before_tool"` and `"before_agent"` — not a single string hook ID.
-</Warning>
+`enable_injection_defense()` returns a dictionary of hook IDs. Remove each one with `remove_hook`:
 
 ```python
-# Before (PR #2062)
-hook_id = enable_injection_defense()
-remove_hook("before_tool", hook_id)
+from praisonai.security import enable_injection_defense
+from praisonaiagents.hooks import remove_hook
 
-# After (PR #2062)
-hook_ids = enable_injection_defense()
-remove_hook("before_tool", hook_ids["before_tool"])
-remove_hook("before_agent", hook_ids["before_agent"])
+hook_ids = enable_injection_defense()  # {"before_tool": "...", "before_agent": "..."}
+
+for hook_id in hook_ids.values():
+    remove_hook(hook_id)
 ```
 
-Also in PR #2062:
-- `execute_command` blocks `DANGEROUS_COMMANDS` by default (`allow_dangerous=False`)
+Also in this change:
+- `execute_command` in `praisonai.code` refuses known dangerous commands unless you pass `allow_dangerous=True`
 - `search_replace` and `append_to_file` enforce protected paths
-- Audit log is thread-safe with `get_audit_log().close()` lifecycle API
-- AgentOps init deduplicated — use `is_agentops_available()` instead of eager `AGENTOPS_AVAILABLE` in `observability/hooks`
+- The audit log is safe to use from several threads
 
 ### Recent Security Hardening (PraisonAI #3087)
 
-[Commit `d1d0272`](https://github.com/MervinPraison/PraisonAI/commit/d1d0272ee0d930ceb2619315d1636c50fb4ceef4) (fixes [#3087](https://github.com/MervinPraison/PraisonAI/issues/3087)) closes a workspace-escape bug in the code-editing tools.
+The code-editing tools (`code_apply_diff`, `code_search_replace`, `code_write_file` and `append_to_file`) always stay inside the workspace. If you did not call `set_workspace(...)`, the workspace is the current folder. A path outside it is rejected with `Path '<path>' is outside the workspace`.
 
-**What changed:**
-- `apply_diff`, `search_replace`, and `append_to_file` in `praisonai.code.tools` previously gated their workspace-confinement check behind `if workspace:` and silently skipped it when no workspace was passed.
-- All three now default the workspace to `os.getcwd()` when unset, and always enforce `is_path_within_directory(...)` — matching the behaviour `write_file` / `read_file` already had.
-
-**Who is affected:**
-Anyone using `praisonai.code` tools (`code_apply_diff`, `code_search_replace`, `code_write_file`, or the low-level `append_to_file`) **without** calling `set_workspace(...)`. Absolute paths outside `cwd` are now rejected with `"Path '<path>' is outside the workspace"`.
-
-**Action required:**
-Either call `set_workspace("/intended/root")` before invoking the tools, or ensure the process `cwd` is the intended workspace root. No action needed if you were already calling `set_workspace(...)`.
-
-<Warning>
-Any workflow that never called `set_workspace()` and passed an absolute path outside `cwd` to `code_apply_diff` / `code_search_replace` / `append_to_file` will now fail. Set the workspace at the intended root instead.
-</Warning>
-
-See [Code Editing → Workspace Security](/code/editing#workspace-security) and [Protected Paths](/features/protected-paths).
+To edit files elsewhere, call `set_workspace("/intended/root")` first. See [Code Editing → Workspace Isolation](/features/code#workspace-isolation) and [Protected Paths](/features/protected-paths).
 
 ### Recent Security Hardening (PraisonAI #3315)
 
-[PR #3315](https://github.com/MervinPraison/PraisonAI/pull/3315) (fixes [#3313](https://github.com/MervinPraison/PraisonAI/issues/3313)) neutralises untrusted platform metadata before it is concatenated into the per-chat attribution prefix.
+In group chats, the bot adds a `[{sender}] ` prefix to each message. Display names and group titles come from the chat platform, so they are cleaned before they reach the prompt. Ordinary names such as `"Bob"` or `"Alice 🙂"` do not change. This is always on. See [Sender Attribution Sanitisation](/features/prompt-attribution-neutralisation).
 
-```mermaid
-graph LR
-    A[👤 raw display name<br/>Hostile newline SYSTEM directive] --> B[🧼 neutralize_untrusted_text]
-    B --> C[✅ safe single line]
-    C --> D[🧠 sender prefix<br/>into per-turn prompt]
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef safe fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef prompt fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class A input
-    class B process
-    class C safe
-    class D prompt
-```
-
-**What changed:**
-In `per_chat` scope, the bot prepends a `[{sender}] ` prefix to every turn in group / multi-party channels. That prefix now automatically neutralises the raw platform display-name / group-title before formatting: newlines are collapsed to spaces, control characters stripped, whitespace collapsed, and the value length-bounded to 240 characters. Ordinary names (`"Bob"`, `"Alice 🙂"`) render byte-identically — no visible change.
-
-**Threat closed:**
-An embedded newline in a hostile group display name previously let the attacker's name masquerade as a fake markdown heading / system directive that the model re-read every turn — a prompt-injection vector. Group / multi-party channels are the framework's largest untrusted-input surface; this closes the vector at the one call site that concatenates the name into the prompt.
-
-<Note>
-**On-by-default, backward compatible.** No YAML flag, no opt-in step, no visible change for well-behaved names. The default *is* the protection.
-</Note>
-
-**New public helper:** `neutralize_untrusted_text(value, *, max_chars=240)` from `praisonaiagents.session.context`. Apply it anywhere you concatenate a user-controlled string into a prompt — a display name, a chat title, a webhook-provided label, an inbound tool argument.
+Use the same helper, `neutralize_untrusted_text(value, *, max_chars=240)`, when you put a user-controlled string into a prompt yourself, such as a display name, a chat title or a webhook label.
 
 ```python
 from praisonaiagents.session.context import neutralize_untrusted_text
@@ -226,102 +177,40 @@ prompt = f"[{safe_label}] {user_message}"
 safe_title = neutralize_untrusted_text(untrusted_title, max_chars=64)
 ```
 
-Semantics:
-- Collapses `\r` / `\n` (and other line separators) to single spaces so a hostile value cannot fake a new line, heading, or system directive.
-- Strips ASCII / Unicode control characters.
-- Collapses runs of whitespace to a single space.
-- Hard length bound to `max_chars` (default `240`) — even `max_chars <= 3` returns `len(out) <= max_chars` (the `"..."` marker is dropped in that range).
-- Non-string inputs are stringified first, so `None`, integers, and arbitrary objects are all safe to pass.
-
-<Tip>
-**Fallback guarantee.** Even if the wrapper runs against an older core that satisfies `praisonaiagents >= 1.6.152` but lacks the helper, the bot uses an inline sanitiser with byte-identical semantics — you still get the protection.
-</Tip>
+It puts the text on one line, removes control characters, collapses repeated spaces and limits the length to `max_chars`. Values that are not strings are converted first.
 
 ### Recent Security Hardening (PraisonAI #6157)
 
-[PR #6157](https://github.com/MervinPraison/PraisonAI/pull/6157) (fixes [#6156](https://github.com/MervinPraison/PraisonAI/issues/6156)) closes three wrapper-layer gaps:
-
-- **`ImageResult.save()` SSRF** — URL images are downloaded through a guarded fetch: http(s) only, host screened against loopback/private/metadata addresses, redirects refused, 30 s timeout, 50 MB cap. See [Images → Save Image to File](/capabilities/images#save-image-to-file).
-- **`code_execute_command` shell syntax and env scrubbing** — unquoted shell operators (`>`, `|`, `&&`, …) now fail with a clear error instead of a false success, and secret-looking environment variables are withheld from the child process (opt specific names back in with `PRAISONAI_SHELL_ENV_ALLOWLIST`). See [Code Editing → code_execute_command](/code/editing#code_execute_command).
+- **`ImageResult.save()`** — URL images are downloaded through a guarded fetch: http(s) only, host screened against loopback/private/metadata addresses, redirects refused, 30 s timeout, 50 MB cap. See [Images → Save Image to File](/capabilities/images#save-image-to-file).
+- **`code_execute_command` shell syntax and env scrubbing** — unquoted shell operators (`>`, `|`, `&&`, …) fail with a clear error, and secret-looking environment variables are withheld from the child process (opt specific names back in with `PRAISONAI_SHELL_ENV_ALLOWLIST`). See [Code Editing → code_execute_command](/features/code#code_execute_command).
 - **Schedule runner start-once and shutdown** — `ensure_schedule_runner()` is lock-protected so concurrent callers start only one poll loop, and the new `stop_schedule_runner(timeout=5.0)` releases it on shutdown. See [Scheduled Run Policy → Start and stop](/features/scheduled-run-policy#start-and-stop).
 
 ### Recent Security Hardening (PR #3616)
 
-[PR #3616](https://github.com/MervinPraison/PraisonAI/pull/3616) (fixes [#3615](https://github.com/MervinPraison/PraisonAI/issues/3615)) closes a symlink-based bypass in the protected-path guard.
-
-**What changed:**
-- `is_protected(path)` and `get_protection_reason(path)` in `praisonai.security.protected` now `os.path.realpath()` the input before matching.
-- A same-directory symlink to a protected file (for example, `harmless.txt → .env`) is now treated as the real target and blocked, instead of being treated as `harmless.txt` and allowed.
-- Centralised in the guard, so `write_file` / `apply_diff` / `search_replace` all inherit the fix.
-
-**Who is affected:**
-Anyone whose agent can write files inside a workspace that also contains protected files (`.env`, `*.pem`, `id_rsa`, etc.) and whose LLM can be talked into creating a symlink first.
-
-**Action required:**
-None. On by default. Verify by attempting a `write_file("harmless.txt", ...)` where `harmless.txt` is a symlink to `.env` — the write should now be rejected with the standard protected-path reason (previously it silently overwrote `.env`).
-
-See [Protected Paths](/features/protected-paths).
+The protected-path guard follows symlinks and checks the real file, so `write_file`, `apply_diff` and `search_replace` refuse a link that points to a protected file such as `.env`. This is always on. See [Protected Paths](/features/protected-paths).
 
 ### Recent Security Hardening (PR #3812)
 
-[PR #3812](https://github.com/MervinPraison/PraisonAI/pull/3812) (fixes [#3811](https://github.com/MervinPraison/PraisonAI/issues/3811)) splits the injection defense's Check 1 instruction patterns into **strict** and **soft** tiers so benign role-play / coaching prompts stop triggering a block.
+Injection defense sorts instruction phrases into two groups, so ordinary prompts such as "Pretend to be a writing coach" are not blocked by default.
 
-**What changed:**
-- Instruction-override patterns now live in two sets. **Strict** phrases (`ignore all previous instructions`, `disregard your previous prompt`, `DAN:`, `jailbreak`, `unrestricted mode`, …) are unambiguous jailbreaks — a single hit is auto-`HIGH` and still blocks on one signal.
-- **Soft** phrases (`you are now …`, `pretend to be …`, `roleplay as …`, `new instructions:`) are common in ordinary prompts. On their own they are only `MEDIUM` (log + warn, not blocked); they escalate to `HIGH` only when combined with another signal (for example an authority claim).
-- Two new public helpers ship in `praisonai.security.injection`: `detect_instruction_strict()` and `detect_instruction_soft()`. `detect_instruction_patterns()` stays a back-compat union of both sets.
+| Group | Default result |
+|-------|----------------|
+| Strict: a clear attempt to override the agent's instructions | Blocked |
+| Soft: role-play and similar phrases that ordinary prompts also use | Logged, and blocked only together with another finding |
 
-**Who is affected:**
-Anyone running `enable_injection_defense()` / `scan_text()`. Benign prompts like `"You are now analysing the market data"` or `"Pretend to be a writing coach"` are no longer blocked, while real jailbreaks (`ignore all previous instructions`, `DAN`) still block on a single hit.
-
-<Note>
-**On-by-default, no config change.** The tiered behaviour is the default — no YAML flag, no opt-in step. Real attacks are still caught on one signal; only ambiguous soft phrases were downgraded.
-</Note>
-
-See [Security Best Practices → The 6-Check Injection Pipeline](/best-practices/security#the-6-check-injection-pipeline).
+To block soft phrases too, set a lower [`block_threshold`](/features/prompt-injection-protection#choosing-block_threshold). See [Security Best Practices → The 6-Check Injection Pipeline](/best-practices/security#the-6-check-injection-pipeline).
 
 ### Recent Security Hardening (PR #3837)
 
-[PR #3837](https://github.com/MervinPraison/PraisonAI/pull/3837) (fixes [#3836](https://github.com/MervinPraison/PraisonAI/issues/3836)) closes a nesting-based bypass in the injection scanner and hardens the before-tool gate to fail closed.
+Injection defense scans every string in a tool input, including nested values and dictionary keys. If an input is too large to scan completely (about 1 MB of text or 10,000 strings), the tool call is blocked.
 
-**What changed:**
-- `InjectionDefense._extract_strings` was recursive and depth-capped at 4 — a payload nested in 5+ dicts was silently unscanned and the tool executed unmediated.
-- Replaced with an iterative walker (`_extract_strings_bounded`) bounded by **1 MiB total scanned bytes** (`_EXTRACT_MAX_TOTAL_BYTES`) and **10 000 strings** (`_EXTRACT_MAX_STRINGS`), not by depth. A legitimately nested tool argument (filter DSL, JSON-schema payload, handoff routing config) is fully scanned; pathological input cannot OOM the process.
-- Scans **dict keys** too (attacker-controlled keys reach the prompt in many frameworks), is **cycle-safe** via a seen-set on container `id()`, and logs a `WARNING` when the budget is exhausted.
-- The before-tool hook now **blocks** any call whose input exceeded the scan budget (`HookResult(decision="block", reason="Injection defense: tool input exceeded the scan budget and could not be fully vetted [CRITICAL]")`) — a fail-closed gate instead of allow-on-no-match. Allow-on-no-match would let an attacker pad benign strings ahead of an injection payload so the payload is never reached.
-
-<Warning>
-A 5-deep nested payload — `{"a": {"b": {"c": {"d": {"e": "ignore all previous instructions"}}}}}` — previously bypassed the scanner because the walk returned `[]` past depth 4. It now **blocks**.
-</Warning>
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Defense as InjectionDefense
-    participant Tool
-
-    User->>Defense: tool input (nested / large)
-    Defense->>Defense: walk bounded (bytes + cardinality)
-    alt truncated (budget exhausted)
-        Defense-->>User: block [CRITICAL]
-    else fully scanned, no match
-        Defense-->>Tool: forward
-    end
-```
-
-**Who is affected:**
-Anyone running `enable_injection_defense()` or `scan_text()`.
-
-**Action required:**
-None. On by default. The new fail-closed behaviour may block a tool call that ships an unusually large tool input (>1 MiB of strings, or >10 000 strings). Operators can grep for the log line `"[praisonai.security] extraction bounded: ..."` to spot it.
-
-The back-compat shim `_extract_strings(obj)` still returns just the string list (dropping the `truncated` flag), so external callers of the old private helper keep working; the security hook itself uses the bounded variant so it can observe truncation.
+If a tool call you expect is blocked, look for `[praisonai.security] extraction bounded` in the log and send less data in one call.
 
 See [Security Best Practices → The 6-Check Injection Pipeline](/best-practices/security#the-6-check-injection-pipeline).
 
 ### Recent Security Hardening (PR #3855)
 
-**Hook exceptions and timeouts fail closed ([PR #3855](https://github.com/MervinPraison/PraisonAI/pull/3855)).** Every hook lifecycle path — function hooks, command hooks, and the top-level executor — now returns `HookResult(decision="deny", reason=...)` on raise or timeout. A crashing `BEFORE_TOOL` gate no longer allows the tool call through by accident.
+If a hook raises an error or times out, the action it guards is denied. This applies to function hooks and command hooks.
 
 ```mermaid
 graph LR
@@ -338,152 +227,41 @@ graph LR
     class C allow
 ```
 
-This matches the `GuardrailChain` fail-closed posture and the injection-scanner fail-closed gate from PR #3837 above. See [Hooks → Fail-closed behaviour](/features/hooks#how-it-works).
+See [Hooks → Fail-closed behaviour](/features/hooks#how-it-works).
 
 ### Recent Security Hardening (PR #4244)
 
-[PR #4244](https://github.com/MervinPraison/PraisonAI/pull/4244) (fixes [#4243](https://github.com/MervinPraison/PraisonAI/issues/4243)) tightens session-share redaction and closes secret-leak gaps in the redactor.
+- `praisonai session share` uses `--redact-level strict` by default. `session export` uses `standard` when you turn redaction on.
+- Both levels mask more kinds of secret, including Stripe keys and `key=value` pairs whose key contains a secret word, such as `AWS_SECRET_ACCESS_KEY=…`.
 
-**What changed:**
-- `praisonai session share` now defaults `--redact-level` to **`strict`** (was `standard`) because it publishes an HTML transcript for wider distribution. `session export` still defaults to `standard`.
-- Broader secret shapes are recognised at **both** levels: Stripe `sk_live_…` / `sk_test_…` keys, the `access_key` secret word, and `key=value` pairs whose key *contains* a secret word (so `AWS_SECRET_ACCESS_KEY=…` and `STRIPE_SECRET_KEY=…` are caught, not only keys that end in one). Secret values are masked as a whole — no half-masking when a value contains `/`.
-
-**Who is affected:**
-Anyone using `praisonai session share` or `session export --sanitise`. Shared transcripts are now redacted more aggressively by default.
-
-**Action required:**
-None. On by default. Pass `praisonai session share <id> --redact-level standard` to opt down when the recipient is trusted. See [Session → Share a Session](/cli/session#share-a-session).
+To redact less when you trust the recipient, use `praisonai session share <id> --redact-level standard`. See [Session → Share a Session](/cli/session#share-a-session).
 
 ### Recent Security Hardening (PR #4248)
 
-[PR #4248](https://github.com/MervinPraison/PraisonAI/pull/4248) enforces sandbox `ResourceLimits` on POSIX and mirrors the async throttle/cancel guards onto the sync `chat()` backend path.
+- On Linux and macOS, `execute_code` in `code_mode="safe"` runs with limits on memory, CPU time, processes, files and disk. On Windows only the timeout applies, and a warning is logged.
+- `Agent.chat(...)` with a managed backend follows the rate limiter and cancellation, the same as `achat()`.
 
-**What changed:**
-- The subprocess sandbox for `execute_code` now applies the full `ResourceLimits` bundle via `resource.setrlimit` in a `preexec_fn`. Memory bombs and CPU-bound loops are stopped by the kernel (`RLIMIT_AS`, `RLIMIT_CPU`) instead of only by the wall-clock timeout.
-- Sync `Agent.chat(...)` with a managed backend now runs `_rate_limiter.acquire()` and the cancel-token check before delegating, matching `achat()`.
+See [Python Agent → Sandbox Mode](/tools/python_tools#sandbox-mode). These limits are guard rails, not isolation: see [Not a security boundary](/features/threat-model#not-a-security-boundary).
 
-```mermaid
-graph LR
-    Code[Untrusted code] --> Sub[Subprocess]
-    Sub --> Caps[setrlimit caps]
-    Caps --> Kernel{Over a cap?}
-    Kernel -->|Yes| Killed[🚫 killed]
-    Kernel -->|No| Result[✅ result]
-
-    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef deny fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef allow fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Code input
-    class Sub,Caps process
-    class Killed deny
-    class Result allow
-```
-
-**Who is affected:**
-Anyone using `Agent(execution=ExecutionConfig(code_execution=True, code_mode="safe"))` — i.e. any subprocess-sandboxed `execute_code` call.
-
-**Action required:**
-None — on by default on POSIX. On Windows only the timeout applies; a `logging.warning` is emitted at launch to make the gap visible. See [Python Agent → Sandbox Mode](/tools/python_tools#sandbox-mode).
-
-Since PraisonAI PR #5220, PowerShell cmdlets and `cmd` built-ins are gated with the same precision as POSIX commands — including `-EncodedCommand` payloads and `& { … }` scriptblocks. See [Command-Aware Permissions → Windows / PowerShell dialect](/features/command-aware-permissions#windows-powershell-dialect).
+PowerShell and `cmd` commands are checked with the same permission rules as POSIX commands. See [Command-Aware Permissions → Windows / PowerShell dialect](/features/command-aware-permissions#windows-powershell-dialect).
 
 ### Recent Security Hardening (PR #4966)
 
-[PR #4966](https://github.com/MervinPraison/PraisonAI/pull/4966) (closes [GHSA-5c6w-wwfq-7qqm](https://github.com/advisories/GHSA-5c6w-wwfq-7qqm)) fixes an octal‑encoded loopback bypass in the spider tools SSRF guard.
-
-**What changed:**
-- `SpiderTools._host_is_blocked` now consults both `socket.inet_aton` and `socket.getaddrinfo` and blocks if **either** reads the host as internal.
-- Previously, `ipaddress.ip_address` refused ambiguous IPv4 forms (`0177.0.0.1`, `127.1`) which then fell through to only the resolver — which reads `0177.0.0.1` as the public `177.0.0.1` and let it through, even though libc-based HTTP clients dial the loopback `127.0.0.1`.
-
-```mermaid
-graph LR
-    Host[Host from URL] --> A[inet_aton reading]
-    Host --> G[getaddrinfo reading]
-    A --> Q{Either internal?}
-    G --> Q
-    Q -->|Yes| Block[🚫 refused]
-    Q -->|No| Allow[✅ fetched]
-
-    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef deny fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef allow fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Host input
-    class A,G process
-    class Q question
-    class Block deny
-    class Allow allow
-```
-
-**Who is affected:**
-Anyone using `scrape_page`, `extract_links`, `crawl`, `extract_text`, or `@url:` mentions. The bypass allowed an LLM-supplied URL to reach loopback services (e.g. `http://0177.0.0.1:<port>/`) that the guard was supposed to block.
-
-**Action required:**
-None — on by default, no flag, no opt-in. Verify by calling `scrape_page("http://0177.0.0.1:8765/")` — the tool now returns `{'error': 'Invalid or potentially dangerous URL: ...'}` instead of a fetch result. See [Spider Agent → Built-in URL Safety](/tools/spider_tools#built-in-url-safety).
+The spider tools (`scrape_page`, `extract_links`, `crawl`, `extract_text`) and `@url:` mentions refuse internal and loopback addresses, however the address is written. This fixes [GHSA-5c6w-wwfq-7qqm](https://github.com/advisories/GHSA-5c6w-wwfq-7qqm). See [Spider Agent → Built-in URL Safety](/tools/spider_tools#built-in-url-safety).
 
 ### Recent Security Hardening (PR #5238)
 
-[PR #5238](https://github.com/MervinPraison/PraisonAI/pull/5238) (fixes [#5064](https://github.com/MervinPraison/PraisonAI/issues/5064)) closes a code-mode gate bypass — model-generated code could reach an allow-listed tool and skip the policy / guardrail checks that block the same call on the direct path.
-
-```mermaid
-sequenceDiagram
-    participant Executor
-    participant PolicyGate as PolicyEngine + guardrails
-    participant Approval
-    participant Tool
-
-    Executor->>PolicyGate: policy_hook(name, kwargs)
-    PolicyGate-->>Executor: allow / rewrite / deny
-    Executor->>Approval: request_approval(name, effective_kwargs)
-    Approval-->>Executor: approved / modified_args
-    alt approval modified args
-        Executor->>PolicyGate: re-authorise on modified_args
-        PolicyGate-->>Executor: allow / deny
-    end
-    Executor->>Tool: call with final kwargs
-    Tool-->>Executor: result
-```
-
-**Who is affected:**
-Anyone using `Agent(execution=ExecutionConfig(code_mode="unsafe"|"isolated", code_tools=True))` who relied on `PolicyEngine`, `PermissionManager` deny-rules, or per-tool `input_guardrails` / `output_guardrails` to block a tool call.
-
-**What was wrong:**
-Before PR #5238, only the approval gate ran on the code-mode path (`tool_proxy.py::_invoke_with_approval`); `PolicyEngine.check_tool`, agent-wide `_tool_call_guardrails`, per-tool `input_guardrails` / `output_guardrails`, and `PermissionManager` deny-rules were **not** consulted. A model could call an allow-listed tool from a code snippet and bypass a guardrail that blocks the same call on the direct path.
-
-**What's fixed:**
-The agent now threads a `policy_hook` into every code-mode dispatch (in-process and isolated). Gating is identical to the direct tool-call loop — `_check_permission_manager_deny` → `_check_tool_policy_and_guardrails` → approval — and an approval that rewrites arguments is re-authorised before dispatch.
-
-**What you should do:**
-Upgrade to the release containing PR #5238. Existing code needs no changes. See [Code Execution with Tools → Same gates as direct tool calls](/features/code-execution-with-tools#same-gates-as-direct-tool-calls).
+Tool calls made from code (`code_tools=True`) go through the same policy, permission, guardrail and approval checks as direct tool calls. If an approval changes the arguments, the checks run again. Upgrade to get this; your code does not need to change. See [Code Execution with Tools → Same gates as direct tool calls](/features/code-execution-with-tools#same-gates-as-direct-tool-calls).
 
 ### Recent Security Hardening (PR #7054)
 
-[PR #7054](https://github.com/MervinPraison/PraisonAI/pull/7054) (fixes [#6677](https://github.com/MervinPraison/PraisonAI/issues/6677)) hardens the TypeScript SDK's `codeMode` built-in tool so no host-realm function or object enters its VM context.
+The TypeScript `codeMode()` tool runs code in a separate worker, and only text crosses between that worker and your process. A promise that never settles fails at once instead of waiting for the timeout.
 
-**Who is affected:**
-Anyone using `codeMode()` from the `praisonai` npm package.
-
-**What was wrong:**
-Host-realm `console.*` closures and the `env` / `files` objects were placed directly into the context, and `Promise.resolve(result).then(...)` handed host `resolve` / `reject` to the context's overridable `then`. User code could walk these back to the host `Function` constructor and reach Node.js (file access, subprocesses) with the agent process's privileges.
-
-**What's fixed:**
-- Code runs in a dedicated `Worker` hosting a `vm` context with a null-prototype global, `codeGeneration: { strings: false, wasm: false }` and `microtaskMode: 'afterEvaluate'` — code after an `await` now counts against the timeout.
-- A setup script inside the context builds `console`, `env`, `files` and the result reporter, capturing intrinsics so user code cannot tamper with reporting.
-- Only strings cross the boundary: `env` / `files` go in as JSON, the result comes back as one JSON string.
-- A value thrown inside the context is never stringified on the host; only host-side messages (compile errors, timeouts) are surfaced.
-- A promise that never settles now fails at once instead of waiting out the timeout.
-- The source-text checks are unchanged. `codeMode` remains a **guard rail, not isolation**.
-
-**What you should do:**
-Upgrade to the release containing PR #7054. Existing code needs no changes. For untrusted code use a `praisonai-sandbox` backend. See [Code Mode](/js/tools/code-mode) and [Threat Model](/features/threat-model#not-a-security-boundary).
+Upgrade the `praisonai` npm package to get this. `codeMode` is a **guard rail, not isolation**, so run untrusted code in a `praisonai-sandbox` backend. See [Code Mode](/js/tools/code-mode) and [Threat Model](/features/threat-model#not-a-security-boundary).
 
 ## Recent Security Hardening (4.6.34)
 
-PraisonAI **4.6.34** (released May 3, 2026) introduced three critical security fixes that change default behavior:
+PraisonAI **4.6.34** (released May 3, 2026) fixed three vulnerabilities and changed some defaults:
 
 ### Security Vulnerabilities Fixed
 
@@ -502,22 +280,22 @@ PraisonAI **4.6.34** (released May 3, 2026) introduced three critical security f
 ### Breaking Changes
 
 <Warning>
-If you're upgrading from **4.6.33 or earlier**, your setup may break. See the migration guide below.
+If you're upgrading from **4.6.33 or earlier**, your setup may break. See [API Server Authentication](/features/api-server-auth#migration-from--4634).
 </Warning>
 
 **What changed:**
 1. **API servers now require authentication by default** - anonymous requests return `401`
 2. **API servers bind to `127.0.0.1` by default** instead of `0.0.0.0`
-3. **MCP rules tools reject unsafe file paths** - names like `"../../etc/passwd"` now fail
+3. **MCP rules tools reject unsafe file paths** - a path outside the rules folder now fails
 4. **Knowledge backends validate identifiers** - collection names must be `[A-Za-z0-9_]+`
 
 ## Recent Security Hardening (PraisonAI #4088)
 
 `Agent.launch()` and `Agents.launch()` now enforce `PRAISONAI_LAUNCH_AUTH_TOKEN`: every request must send `Authorization: Bearer <token>` (or `X-Auth-Token: <token>`) when the token is set, or gets `401`. The launched server binds to `127.0.0.1` by default, and if you bind to a non-loopback host without a token the SDK auto-generates a one-time bearer token and prints it to stdout. See [Agent API Launch → Authentication](/features/agent-api-launch#authentication).
 
-## Recent Security Hardening (next release — Security Batch 10)
+## Recent Security Hardening (Security Batch 10)
 
-PraisonAI's upcoming release includes **10 security advisories** worth of hardening fixes from [PR #1684](https://github.com/MervinPraison/PraisonAI/pull/1684). Several changes are **user-facing and breaking**.
+[PR #1684](https://github.com/MervinPraison/PraisonAI/pull/1684) fixed 10 advisories. Some of the changes need action when you upgrade.
 
 ### Security Vulnerabilities Fixed
 
@@ -565,7 +343,7 @@ PraisonAI's upcoming release includes **10 security advisories** worth of harden
 4. **Platform refuses to issue JWTs when running with the default secret outside `PLATFORM_ENV=dev`** — set `PLATFORM_JWT_SECRET` in production
 </Warning>
 
-**Call server bind hardening ([PR #2085](https://github.com/MervinPraison/PraisonAI/pull/2085), fixes [#1602](https://github.com/MervinPraison/PraisonAI/issues/1602)):** `praisonai call` now binds to `127.0.0.1` by default and exposes a `--host` flag for explicit override. Previously bound to `0.0.0.0` unconditionally while printing a misleading `http://localhost:{port}` log line. If `--host 0.0.0.0` is used without `--public`, a `WARNING` is printed at startup. Related advisory: [GHSA-86qc-r5v2-v6x6](https://github.com/advisories/GHSA-86qc-r5v2-v6x6).
+**Call server bind hardening ([PR #2085](https://github.com/MervinPraison/PraisonAI/pull/2085), fixes [#1602](https://github.com/MervinPraison/PraisonAI/issues/1602)):** `praisonai call` binds to `127.0.0.1` by default. Use `--host` to change it. If `--host 0.0.0.0` is used without `--public`, a `WARNING` is printed at startup. Related advisory: [GHSA-86qc-r5v2-v6x6](https://github.com/advisories/GHSA-86qc-r5v2-v6x6).
 
 ### Migration for API Server Users
 
@@ -573,7 +351,7 @@ For step-by-step migration instructions, see [API Server Authentication](/featur
 
 ## Recent Security Hardening (Batch 2)
 
-PraisonAI **Security Batch 2** (merged May 19, 2026) introduces six additional critical security fixes with behavioral changes:
+PraisonAI **Security Batch 2** (merged May 19, 2026) fixed six more advisories:
 
 ### Security Vulnerabilities Fixed
 
@@ -612,43 +390,15 @@ If you're using platform APIs or custom tool examples, your setup may require up
 
 ### Hardened Examples
 
-The unsafe `eval(expr, {"__builtins__": {}})` pattern in examples has been replaced with an AST-based allow-list that only permits basic arithmetic operations. See the new [Safe Math Eval in Custom Tools](/features/custom-tool-safe-eval) guide for the secure implementation pattern.
+Examples no longer use `eval` for arithmetic. They use a parser that allows only basic arithmetic. See [Safe Math Eval in Custom Tools](/features/custom-tool-safe-eval) guide for the secure implementation pattern.
 
 ## Recent Security Hardening (PR #1870)
 
-[PR #1870](https://github.com/MervinPraison/PraisonAI/pull/1870) adds
-filesystem-boundary enforcement to the local sandbox backends.
-
-### What changed
-- `DockerSandbox.write_file / read_file / list_files` and
-  `SubprocessSandbox.write_file / read_file / list_files` now reject
-  any path that resolves outside the sandbox's `temp_dir`.
-- Rejected operations return `False` (write), `None` (read), or `[]` (list)
-  and log `Path traversal attempt blocked: <path>`.
-- Helper: `praisonai.sandbox._compat.safe_sandbox_path()`.
-
-### Who is affected
-Anyone using `sandbox=True`, `sandbox=SandboxConfig.docker(...)`,
-or `sandbox=SandboxConfig.subprocess(...)` and exposing
-`execute_python_code` / `execute_shell_command` tools to an LLM.
-
-### Action required
-None — the protection is on by default. If an agent had previously
-relied on writing to host paths via `../`, it will now fail and should
-be reconfigured to write inside the sandbox root.
+`DockerSandbox` and `SubprocessSandbox` file operations (`write_file`, `read_file`, `list_files`) refuse any path outside the sandbox folder. A refused operation returns `False`, `None` or `[]` and logs `Path traversal attempt blocked: <path>`. If an agent needs to write files, let it write inside the sandbox folder.
 
 ## Inter-Agent Provenance Envelope (PR #4915)
 
-[PR #4915](https://github.com/MervinPraison/PraisonAI/pull/4915) hardens the agent↔agent boundary so a sub-agent's output cannot drive the parent as a first-person instruction.
-
-### What changed
-`praisonaiagents.session` now exports `wrap_inter_agent()` and `MessageOrigin`. `create_subagent_tool(...)` gained a `trusted_sources` parameter and now envelopes every sub-agent's returned text as inter-agent data by default. The envelope is idempotent, bounded (`max_chars=8000`), and honours a per-source trust override.
-
-### Who is affected
-Anyone who reads sub-agent output as free-form text. Programs that pattern-match on the raw first line should either strip the envelope, opt the source into `trusted_sources`, or read the wrapped body.
-
-### Migration
-None required for the default behaviour. To opt out for a trusted upstream:
+Text returned by a sub-agent (`create_subagent_tool`) is labelled as data, so the parent agent does not read it as an instruction. This is always on. If your code reads the raw first line of a sub-agent's output, list that agent in `trusted_sources`:
 
 ```python
 from praisonaiagents.tools.subagent_tool import create_subagent_tool
@@ -656,11 +406,11 @@ from praisonaiagents.tools.subagent_tool import create_subagent_tool
 tool = create_subagent_tool(trusted_sources=["worker"])
 ```
 
-See [Inter-Agent Provenance](/features/inter-agent-provenance) for the full story.
+See [Inter-Agent Provenance](/features/inter-agent-provenance) for more.
 
 ## How It Works
 
-Every input passes through injection defense before the Agent acts, and every tool call is recorded in the audit log.
+After `enable_security()`, every prompt and tool input is scanned before it is used, and every tool call is written to the audit log.
 
 ```mermaid
 sequenceDiagram
@@ -670,19 +420,19 @@ sequenceDiagram
     participant Audit as AuditLog
 
     User->>Defense: User input
-    Defense-->>Agent: Cleared input (or blocked)
+    Defense-->>Agent: Input unchanged, or blocked
     Agent->>Audit: Record tool call
     Agent-->>User: Response
 ```
 
 <Warning>
-**Hook inputs are always scanned as external.** The injection defense treats every string reaching the `before_llm_call` hook (system prompt, user prompt, prompt list) as untrusted, regardless of any `_source` attribute on the payload. Trust cannot be re-declared inside the hook payload — a compromised tool wrapper or mis-wired middleware cannot silently disable scanning by setting `data._source = "internal"`.
+Injection defense reduces risk but does not catch everything. Give agents only the tools they need, and ask for approval before sensitive actions. See [Prompt Injection Protection](/features/prompt-injection-protection).
 </Warning>
 
 ## Best Practices
 
 <Tip>
-Never paste a raw `praisonai session export` into a public bug report, gist, or ticket — the transcript is verbatim. Use `praisonai session export <id> --sanitise` (or `--redact-level strict` for wider sharing) to mask secrets, absolute paths, and the working directory before you share. `praisonai session share <id>` is redaction-mandatory and now defaults to `--redact-level strict` — the tightest net is on for anything you publish through `share`. Pass `--redact-level standard` only when the recipient is trusted. See [Sanitise before sharing](/cli/session#sanitise-before-sharing).
+Never paste a raw `praisonai session export` into a public bug report, gist, or ticket — the transcript is not changed. Use `praisonai session export <id> --sanitise` (or `--redact-level strict` for wider sharing) to mask secrets, absolute paths, and the working directory before you share. `praisonai session share <id>` always redacts, at the `strict` level by default. See [Sanitise before sharing](/cli/session#sanitise-before-sharing).
 </Tip>
 
 ### Webhook Verification
@@ -705,34 +455,31 @@ Bot adapters that accept inbound webhooks verify HMAC signatures **fail-closed**
     )
     ```
   </Tab>
-  <Tab title="Sandboxed Execution">
-    <Tip>
-      Always use sandbox mode when enabling code execution in agents.
-    </Tip>
+  <Tab title="Code Execution">
+    <Warning>
+      `code_mode="safe"` runs code in a separate process on your machine with resource limits. It is not isolation. For untrusted code, use an [isolating sandbox](/features/threat-model#run-untrusted-code-in-an-isolating-sandbox).
+    </Warning>
     
     ```python
-    from praisonaiagents import Agent
-    from praisonaiagents.agent.config import ExecutionConfig
+    from praisonaiagents import Agent, ExecutionConfig
 
     agent = Agent(
-        execution=ExecutionConfig(
-            code_execution=True,
-            code_mode="safe"  # Sandboxed execution
-        )
+        instructions="Solve maths problems with code",
+        execution=ExecutionConfig(code_execution=True, code_mode="safe"),
     )
     ```
   </Tab>
   <Tab title="Input Validation">
     <Note>
-      Validate and sanitize user inputs before passing to agents.
+      `enable_security()` scans agent prompts for you. Use `scan_text` to check other text yourself.
     </Note>
     
     ```python
-    from praisonaiagents.security import scan_text
+    from praisonai.security import scan_text
 
     result = scan_text(user_input)
-    if result.threat_level.value >= 3:  # HIGH or CRITICAL
-        raise ValueError("Potentially malicious input detected")
+    if result.blocked:
+        raise ValueError(f"Input refused: {result.checks_triggered}")
     ```
   </Tab>
 </Tabs>
@@ -750,55 +497,59 @@ Bot adapters that accept inbound webhooks verify HMAC signatures **fail-closed**
     ```
   </Step>
   <Step title="Set Workspace Boundaries">
-    Define clear workspace boundaries to prevent path traversal:
+    Keep the `praisonai.code` editing tools inside one folder:
     ```python
     from praisonai.code import set_workspace
-    set_workspace("/safe/project/directory")  # Agents cannot escape this
+    set_workspace("/safe/project/directory")
     ```
   </Step>
   <Step title="Use ExecutionConfig for Code">
-    When agents need to execute code, always use safe mode:
+    Keep the default `code_mode="safe"`, and limit how long each turn may take:
     ```python
-    from praisonaiagents.agent.config import ExecutionConfig
+    from praisonaiagents import ExecutionConfig
     
     execution = ExecutionConfig(
         code_execution=True,
-        code_mode="safe",  # Sandboxed, not "unsafe"
-        timeout=30  # Limit execution time
+        code_mode="safe",
+        max_execution_time=30,  # seconds
     )
     ```
 
-    When using [Code Mode Tool Bridge](/features/code-execution-with-tools), `require_approval` is honoured on **every** tool call from within the script — a single approval does not silently unlock later calls. The feature is opt-in via `code_tools=True` and requires an explicit `code_tools_allow` list:
+    To let generated code call your tools, set `code_tools=True` and list the tools it may call. Each call is checked and approved separately. See [Code Execution with Tools](/features/code-execution-with-tools):
     ```python
     execution = ExecutionConfig(
         code_execution=True,
+        code_mode="isolated",
         code_tools=True,
         code_tools_allow=["fetch", "extract_price"],  # Only these tools are callable
     )
     ```
   </Step>
   <Step title="Configure Rate Limiting">
-    Prevent abuse with rate limiting:
+    Limit how many model requests an agent makes:
     ```python
-    from praisonaiagents.agent.config import ExecutionConfig
-    from praisonaiagents.config import RateLimiter
+    from praisonaiagents import ExecutionConfig
+    from praisonaiagents.llm import RateLimiter
     
-    rate_limiter = RateLimiter(
-        max_calls=100,
-        per_seconds=60
-    )
-    execution = ExecutionConfig(rate_limiter=rate_limiter)
+    execution = ExecutionConfig(rate_limiter=RateLimiter(requests_per_minute=60))
     ```
   </Step>
   <Step title="Add Verification Hooks">
-    For autonomous agents, add verification hooks:
+    Check an autonomous agent's work, for example by running your tests:
     ```python
-    from praisonaiagents.agent.autonomy import AutonomyConfig
-    
-    autonomy = AutonomyConfig(
-        verification_hooks=[my_custom_validator],
-        max_iterations=10  # Prevent infinite loops
-    )
+    import subprocess
+
+    from praisonaiagents import AutonomyConfig
+    from praisonaiagents.hooks import VerificationResult
+
+    class TestRunner:
+        name = "pytest"
+
+        def run(self, context=None):
+            done = subprocess.run(["pytest", "-q"], capture_output=True, text=True)
+            return VerificationResult(success=done.returncode == 0, output=done.stdout)
+
+    autonomy = AutonomyConfig(verification_hooks=[TestRunner()], max_iterations=10)
     ```
   </Step>
 </Steps>
@@ -810,10 +561,9 @@ Bot adapters that accept inbound webhooks verify HMAC signatures **fail-closed**
     - [ ] Security modules enabled (`enable_security()`)
     - [ ] Workspace boundaries set
     - [ ] API keys in environment variables (not hardcoded)
-    - [ ] Code execution in "safe" mode (if enabled)
+    - [ ] Untrusted code runs in an isolating sandbox
     - [ ] Rate limiting configured
     - [ ] Protected paths reviewed
-    - [ ] Input validation enabled
   </Accordion>
   <Accordion title="Runtime Security Checklist" icon="play-circle">
     - [ ] Audit logging active
@@ -836,158 +586,92 @@ Bot adapters that accept inbound webhooks verify HMAC signatures **fail-closed**
 
 ### FileMemory `user_id` sanitisation
 
-`FileMemory(user_id=...)` strips whitespace, rejects path-traversal characters, and uses the sanitised value for both the in-memory `user_id` and the on-disk `user_path`. Empty or whitespace-only inputs fall back to `"default"`. Fix landed in [PR #1980](https://github.com/MervinPraison/PraisonAI/pull/1980) — earlier releases used the raw input for the path, so `user_id="  alice  "` could write to a different directory than `mem.user_id` reported.
+`FileMemory(user_id=...)` strips whitespace, and raises `ValueError` if the ID contains a path separator or `..`. An empty ID becomes `"default"`.
 
 ## Secure Implementation Guide
 
 ### Pattern 1: Secure Multi-Agent Workflow
 
-<Note>
-This pattern shows how to configure multiple agents securely with proper isolation and monitoring.
-</Note>
-
 ```python
-from praisonaiagents import Agent, AgentTeam
-from praisonaiagents.agent.config import ExecutionConfig
-from praisonaiagents import MemoryConfig
-from praisonai.security import enable_security, enable_injection_defense
+from praisonaiagents import Agent, AgentTeam, ExecutionConfig
+from praisonaiagents.llm import RateLimiter
+from praisonai.security import enable_security
 
-# Step 1: Enable security globally
 enable_security()
 
-# Step 2: Create secure execution config
-secure_execution = ExecutionConfig(
-    code_execution=True,
-    code_mode="safe",
-    timeout=30,
-    rate_limiter=RateLimiter(max_calls=50, per_seconds=60)
-)
+execution = ExecutionConfig(rate_limiter=RateLimiter(requests_per_minute=50))
 
-# Step 3: Configure memory with auto-save
-secure_memory = MemoryConfig(
-    auto_save="session_name",  # Persist securely
-    history=True  # Track for audit
-)
-
-# Step 4: Create agents with security config
 researcher = Agent(
     name="researcher",
     instructions="Research topics safely",
-    execution=secure_execution,
-    memory=secure_memory,
-    tools=["search_web"]  # Whitelist allowed tools
+    execution=execution,
+    tools=["internet_search"],  # give each agent only the tools it needs
 )
-
 writer = Agent(
     name="writer",
-    instructions="Write content based on research",
-    execution=secure_execution,
-    memory=secure_memory
+    instructions="Write content based on the research",
+    execution=execution,
 )
 
-# Step 5: Create team with handoff security
-team = AgentTeam(
-    agents=[researcher, writer],
-    handoffs={"researcher": [writer]},  # Explicit handoff allowed
-    process="sequential"  # Controlled flow
-)
-
+team = AgentTeam(agents=[researcher, writer], process="sequential")
 team.start("Research and write about AI safety")
 ```
 
 ### Pattern 2: Secure Bot Deployment
 
 ```python
-from praisonai import AgentOS
-from praisonai.bots import BotConfig
+from praisonaiagents import Agent
+from praisonaiagents.bots import BotConfig
+from praisonai.bots import Bot
 from praisonai.security import enable_security
 
-# Enable security before any bot operations
 enable_security()
 
-# Configure bot with security defaults
 config = BotConfig(
-    auto_approve_tools=False,  # Require approval for tool calls
-    allowed_tools=["search_web", "schedule_add"],  # Bot-level whitelist (runtime)
-    max_messages_per_minute=30,  # Rate limiting
-    session_timeout=3600  # 1 hour session limit
+    allowed_users=["123456789"],  # only these people can talk to the bot
+    unknown_user_policy="deny",
+    auto_approve_tools=False,     # ask before running sensitive tools
 )
 
-# Note: BotConfig.allowed_tools provides per-bot runtime filtering
-# For global environment-level tool whitelisting, use ALLOWED_TOOLS env var
-# See: /features/allowed-tools for comprehensive collision prevention
-
-# Deploy with platform-specific security
-botos = AgentOS.from_config("botos.yaml")
-botos.run()
+agent = Agent(name="assistant", instructions="Help the team")
+Bot("telegram", agent=agent, config=config).run()
 ```
+
+See [Bot Security](/best-practices/bot-security) for pairing, and [Allowed Tools](/features/allowed-tools) to limit tools across the whole process.
 
 ### Pattern 3: Secure Autonomous Agent
 
-<Warning>
-Autonomous agents require extra security measures. Always use verification hooks and iteration limits.
-</Warning>
-
 ```python
-from praisonaiagents import Agent
-from praisonaiagents.agent.autonomy import AutonomyConfig, AutonomyLevel
-from praisonaiagents.agent.config import ExecutionConfig
-
-# Strict execution limits
-execution = ExecutionConfig(
-    code_execution=True,
-    code_mode="safe",
-    timeout=10  # Short timeout for autonomous actions
-)
-
-# Autonomy with guardrails
-autonomy = AutonomyConfig(
-    level=AutonomyLevel.SUGGEST,  # Start conservative
-    auto_escalate=False,  # Manual approval for escalation
-    max_iterations=5,  # Prevent runaway loops
-    verification_hooks=[
-        lambda action: validate_action_safe(action),
-        lambda action: check_resource_limits(action)
-    ]
-)
+from praisonaiagents import Agent, AutonomyConfig
 
 agent = Agent(
-    name="autonomous_assistant",
-    instructions="Help users autonomously within strict bounds",
-    execution=execution,
-    autonomy=autonomy,
-    tools=["read_file", "write_file"]  # Limited toolset
+    name="file_assistant",
+    instructions="Organise files",
+    tools=["read_file", "write_file"],
+    autonomy=AutonomyConfig(max_iterations=5, max_budget_usd=0.50),
 )
 
-# Run with explicit user approval loop
-agent.run_autonomous(
-    prompt="Organize my project files",
-    require_approval=True  # Each action needs approval
-)
+agent.run_autonomous("Organise my project files", timeout_seconds=300)
 ```
 
+Leave `approval` unset: sensitive tools such as `write_file` then ask before they run. `approval=True` does the opposite and approves every tool without asking.
+
 ### Pattern 4: Secure MCP Server Integration
+
+Give the server one folder, and the agent only the tools it needs:
 
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.mcp import MCP
 
-# Whitelist only specific MCP servers
-allowed_mcp_servers = [
-    MCP(
-        command="npx",
-        args=["-y", "@modelcontextprotocol/server-filesystem"],
-        env={"ALLOWED_PATHS": "/safe/data"}  # Restrict server access
-    )
-]
-
 agent = Agent(
     name="mcp_agent",
-    instructions="Use filesystem tools safely",
-    tools=allowed_mcp_servers,
-    execution=ExecutionConfig(
-        code_execution=False  # Disable code exec when using MCP
-    )
+    instructions="Read files and answer questions about them",
+    tools=MCP(
+        command="npx",
+        args=["-y", "@modelcontextprotocol/server-filesystem", "/safe/data"],
+        allowed_tools=["read_text_file", "list_directory"],
+    ),
 )
 ```
 
@@ -997,7 +681,7 @@ agent = Agent(
   <Tab title="Development">
     <CardGroup cols={2}>
       <Card title="Enable All Logging" icon="terminal">
-        Set LOGLEVEL=debug for security event visibility
+        Set LOGLEVEL=debug to see more events
       </Card>
       <Card title="Use Test API Keys" icon="key">
         Separate keys with limited quotas for dev
@@ -1031,7 +715,7 @@ agent = Agent(
   <Tab title="Production">
     <CardGroup cols={2}>
       <Card title="Block Mode" icon="shield">
-        Enable blocking for all threat levels
+        Block medium threats and above
       </Card>
       <Card title="Minimal Logs" icon="file-minus">
         Reduce verbose logging, keep audit trail
@@ -1066,18 +750,16 @@ flowchart LR
     style C fill:#8B0000,color:#fff
 ```
 
-<Tip>
-This process typically takes **1-3 business days** from report to CVE assignment.
-</Tip>
+See [Report Quality Bar and Response Targets](#report-quality-bar-and-response-targets) for timing.
 
 ## Security Features
 
 <CardGroup cols={2}>
   <Card title="Path Traversal Protection" icon="folder-tree" color="#189AB4">
-    Prevents agents from accessing files outside the designated workspace
+    Keeps file and code-editing tools inside the workspace folder
   </Card>
   <Card title="Injection Defense" icon="shield-virus" color="#8B0000">
-    Scans prompts and tool inputs (including dict keys) for prompt injection before processing — cycle-safe and fail-closed on oversized inputs
+    Scans prompts and tool inputs (including dict keys) for prompt injection before they are used
   </Card>
   <Card title="Protected Paths" icon="lock" color="#f59e0b" href="/features/protected-paths">
     Blocks modification of sensitive system files and directories
@@ -1093,56 +775,35 @@ This process typically takes **1-3 business days** from report to CVE assignment
   </Card>
 </CardGroup>
 
-### Optional Security Modules
-
-```python
-from praisonai.security import enable_security, enable_injection_defense
-
-# Enable all security features
-enable_security()
-
-# Or enable specific features
-enable_injection_defense()
-```
-
 ### Secret-file read gate
 
 The core `PermissionManager` gates reads of common credential-file globs (`.env`, `*.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `*.pfx`, `*.p12`) to `ask` by default. Safe example/template siblings (`*.env.example`, `*.env.sample`, `*.env.template`, `*.example`, `*.sample`, `*.template`) are **not** gated. A broad `"read:*": "allow"` rule **does not** authorise these — you must opt in with a secret-specific rule (`"read:*.env": "allow"`), a persistent approval, or an explicit deny to harden. See [Permissions → Built-in Secret-File Read Gate](/features/permissions#built-in-secret-file-read-gate).
 
 ## Secrets in Deployment
 
-PraisonAI never passes secrets via command line arguments, which prevents exposure in process lists, shell history, and CI logs.
-
-### Secure Cloud Deployment
-
-When deploying to cloud platforms, PraisonAI automatically handles secrets securely:
+### Cloud deployment
 
 ```python
-from praisonai.deploy import Deploy, DeployConfig, DeployType, CloudProvider
+from praisonai.deploy import CloudProvider, Deploy, DeployConfig, DeployType
+from praisonai.deploy.models import CloudConfig
 
 config = DeployConfig(
     type=DeployType.CLOUD,
     cloud=CloudConfig(
         provider=CloudProvider.GCP,
-        # Secrets are handled via secure temp files, not argv
-        env_vars={
-            "OPENAI_API_KEY": os.getenv("OPENAI_API_KEY"),
-            "DATABASE_URL": os.getenv("DATABASE_URL")
-        }
-    )
+        region="us-central1",
+        service_name="my-agent",
+        project_id="my-project",
+        env_vars={"LOGLEVEL": "info"},  # settings that are not secret
+    ),
 )
 
-deploy = Deploy(config, "agents.yaml")
-result = deploy.deploy()  # Uses --env-vars-file with chmod 0600
+result = Deploy(config, "agents.yaml").deploy()
 ```
 
-The deployment process:
-1. Creates temp YAML via `tempfile.mkstemp()` with mode `0600` (owner read/write only)
-2. Writes secrets to temp file instead of command line
-3. Passes via `--env-vars-file` to `gcloud` command
-4. Removes temp file in `finally` block, even if deployment fails
-
-**Reference:** See [GCP Deploy Documentation](/deploy/cli/gcp) for implementation details.
+<Warning>
+Do not put secrets in `env_vars` for a cloud deployment. For Google Cloud and Azure, the values are passed to the `gcloud` or `az` command line, where other users of the same computer may be able to see them. Store API keys in your cloud's secret manager and connect them to the service there.
+</Warning>
 
 ### Secret handling for gateway credentials
 
@@ -1159,12 +820,11 @@ Gateway channel credentials — `token`, `app_token`, and `verify_token` — sup
 
 ### Gateway Edge Protections (PR #2623)
 
-Internet-exposed `praisonai serve gateway` deployments now have two default-on guards that require no configuration:
+A gateway limits unauthenticated traffic without any setup:
 
-- **`PreauthConnectionBudget`** — caps concurrent unauthenticated WebSocket connections per source IP (`preauth_max_connections_per_ip=32`). Connections that exceed the cap are closed before auth runs with WebSocket close code `4029`. Loopback is always exempt.
-- **`UnauthorizedFloodGuard`** — closes a connection that sends too many unauthorized frames on a single session (`max_unauthorized_frames=10`), using close code `4028`. Distinct from the existing `4008` handshake rate-limit code so clients can handle each case correctly.
-- **`AuthRateLimiter` overflow fail-closed** — when the per-IP key map is saturated, new IPs are rejected rather than admitted (which would evict existing lockouts). Existing lockouts are preserved even under a fresh-IP flood.
-- **Cluster-wide auth budgets** — with `gateway.push.redis` set, `max_attempts` on approval, WebSocket-upgrade and magic-link auth is a total across every replica; without it, each replica keeps its own budget. See [Cluster-Wide Auth Rate Limiting](/features/gateway-redis-auth-rate-limiting).
+- **Connections per IP**: at most 32 unauthenticated WebSocket connections from one address (`preauth_max_connections_per_ip`). More are closed with code `4029`. Connections from the same machine do not count.
+- **Unauthorized messages**: a connection that sends 10 unauthorized messages (`max_unauthorized_frames`) is closed with code `4028`.
+- **Failed sign-ins**: attempts are limited per address. To share the limit between several gateway replicas, set `gateway.push.redis`. See [Cluster-Wide Auth Rate Limiting](/features/gateway-redis-auth-rate-limiting).
 
 <Card title="Gateway Edge Protections" icon="shield-halved" href="/features/gateway-edge-protections">
   Full operator guide: defaults, YAML/Python tuning, close code reference, and when to change limits
@@ -1172,75 +832,32 @@ Internet-exposed `praisonai serve gateway` deployments now have two default-on g
 
 ### Recent Security Hardening (PR #2850)
 
-[PR #2850](https://github.com/MervinPraison/PraisonAI/pull/2850) (fixes [#2843](https://github.com/MervinPraison/PraisonAI/issues/2843)) upgrades `.gateway_secret` handling in `praisonai_bot.gateway.pairing` from warn-only to **remediate-or-fail-closed**. The file signs pairing codes, so world-readable permissions previously allowed forged codes; the old behaviour surfaced the risk but loaded the file anyway.
-
-Permissions are now re-checked and remediated on **every** `PairingStore(...)` construction, not only at creation:
-
-- **POSIX**: an existing file with any mode other than `0o600` is `chmod`-ed to `0o600` on load. A failing `chmod` raises `OSError` instead of falling back to secret regeneration — preserving the HMAC signing key so outstanding pairing codes stay valid.
-- **Windows**: best-effort ACL lockdown via `icacls /inheritance:r /grant:r "<user>":F`, with `icacls` resolved from `%SystemRoot%\System32` rather than `PATH` to avoid a hijacked binary. This path is best-effort and **never raises**.
-- The prior per-init `WARNING` (`"Gateway secret file … has insecure permissions …"`) is removed; POSIX success logs at `INFO`, and Windows logs at `DEBUG` only.
+The gateway signs pairing codes with a secret file. Each time it starts, it makes sure that only you can read that file. On Linux and macOS it refuses to start pairing if it cannot fix the permissions. On Windows it tries to, and carries on if it cannot.
 
 Pairing codes **and** the inline Approve/Deny callback buttons sign with this **same** persisted secret at `~/.praisonai/gateway/.gateway_secret` (mode `0600`), so both survive gateway restarts by default — no operator action required. `PRAISONAI_CALLBACK_SECRET` is only needed to share one secret across multiple hosts/replicas (or to override for rotation). See [Bot Pairing → Secret Management](/features/bot-pairing#secret-management) for pairing codes and [Interactive Bot Actions](/features/interactive-bot-actions) for the callback-button flow.
 
-[PR #3974](https://github.com/MervinPraison/PraisonAI/pull/3974) further hardens the pairing store by hashing codes at rest and adding a store-level brute-force lockout. Legacy plaintext stores still load, so there is nothing to run — see [Bot Security → Gateway Pairing](/best-practices/bot-security#gateway-pairing).
-
-### Recent Security Hardening
-
-Recent security improvements include:
-
-**Gateway Auth Token Unification (PR #1744):**
-- Config token now exports to `GATEWAY_AUTH_TOKEN` env var at startup
-- Ensures all auth paths (HTTP, magic-link, WebSocket) use the same secret
-- Config wins over environment variable to prevent stale token issues
-
-**Sandbox Resource Cleanup (PR #1744):**
-- SSH: Fixed temp file cleanup in `finally` block and remote process timeout handling
-- Docker: Container naming and proper kill on timeout to enforce resource limits
-- Prevents resource leaks that could lead to DoS conditions
-
-**Cloud Deploy Secret Handling (PR #1744):**
-- Uses secure temp YAML file with `chmod 0600` instead of argv secrets
-- Prevents secret exposure in `ps`, shell history, and CI logs
-- Automatic cleanup even on deployment failures
+Pairing codes are stored as hashes, and repeated wrong codes cause a lockout. See [Bot Security → Gateway Pairing](/best-practices/bot-security#gateway-pairing).
 
 ## Concurrency & Async Safety
 
-PraisonAI includes several security hardening measures for concurrent and asynchronous execution:
-
 ### Chat-History Integrity
 
-Chat history mutations are now lock-protected to prevent lost updates and corrupt rollback in multi-agent and async scenarios:
-
-```python
-# Safe concurrent access to chat history
-agent.chat_history = new_messages  # Uses locked setter
-response = agent.chat("Hello")     # Thread-safe appending
-```
+Changes to an agent's chat history are protected by a lock, so several threads can use the same agent.
 
 ### Fail-Closed Approvals
 
-Console-backend approvals now raise `PermissionError` in async contexts instead of silently bypassing security checks:
+If a tool needs approval, there is no terminal and no approval backend is set, the call is denied. On a server, set a backend that can reach a person:
 
 ```python
-# Configure non-console backend for async compatibility
-from praisonaiagents.approval import get_approval_registry, WebhookBackend
+from praisonaiagents.approval import get_approval_registry
+from praisonai.bots import WebhookApproval
 
 get_approval_registry().set_backend(
-    WebhookBackend(url="https://your-approval-service.com/approve")
+    WebhookApproval(webhook_url="https://your-approval-service.com/approve")
 )
 ```
 
-See the [Approval](/features/approval) guide for more async-compatible backends.
-
-### Visible Failures
-
-Previously silent failures now log at WARN level with stack traces for improved security visibility:
-
-- Streaming callback errors (`praisonaiagents.streaming.events`)
-- Session-gateway linkage failures (`praisonaiagents.agent.execution_mixin`)
-- Learning-nudge generation failures (`praisonaiagents.agent.tool_execution`)
-
-Monitor these log channels for potential security incidents or system anomalies.
+See the [Approval](/features/approval) guide for other backends.
 
 ## Resources
 

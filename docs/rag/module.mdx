@@ -15,17 +15,24 @@ The RAG module provides a thin orchestration layer over Knowledge for retrieval-
 The main pipeline class that orchestrates retrieval and generation.
 
 ```python
+from praisonaiagents import Knowledge
 from praisonaiagents.rag import RAG, RAGConfig
+
+knowledge = Knowledge()
+knowledge.add("documents/", user_id="alice")
 
 rag = RAG(
     knowledge=knowledge,           # Required: Knowledge instance
     llm=None,                      # Optional: LLM instance
     config=RAGConfig(),            # Optional: Configuration
     reranker=None,                 # Optional: Reranker instance
-    context_builder=None,          # Optional: Custom context builder
     citation_formatter=None,       # Optional: Custom citation formatter
 )
 ```
+
+<Warning>
+Pass a `user_id`, `agent_id` or `run_id` when you add documents, and the same one when you search. The built-in stores raise `ScopeRequiredError` on a search without one, and store nothing if it is missing when you add.
+</Warning>
 
 #### Methods
 
@@ -34,7 +41,7 @@ rag = RAG(
 Execute a RAG query and return result with citations.
 
 ```python
-result = rag.query("What is the main finding?")
+result = rag.query("What is the main finding?", user_id="alice")
 print(result.answer)
 print(result.citations)
 ```
@@ -44,100 +51,96 @@ print(result.citations)
 Async version of query.
 
 ```python
-result = await rag.aquery("What is the conclusion?")
+result = await rag.aquery("What is the conclusion?", user_id="alice")
 ```
 
-<Note>`aquery` runs retrieval and generation on a worker thread via `asyncio.to_thread`, so the event loop stays responsive and `contextvars` set on the awaiting task are visible inside the thread. `aretrieve` does the same for retrieval only. See [Async Safety](/features/async-safety).</Note>
+<Note>`aquery` and `aretrieve` run in a worker thread, so your event loop stays responsive. See [Async Safety](/features/async-safety).</Note>
 
 ##### `stream(question, **kwargs) -> Iterator[str]`
 
-Stream response tokens.
+Yield the answer in pieces.
 
 ```python
-for chunk in rag.stream("Summarize the document"):
+for chunk in rag.stream("Summarize the document", user_id="alice"):
     print(chunk, end="", flush=True)
 ```
+
+<Note>With the built-in LLM, the whole answer is generated first and then yielded word by word. To get words as the model writes them, pass an `llm` object that has a `stream(messages=...)` method, or `astream(messages=...)` for `astream()`.</Note>
 
 ##### `astream(question, **kwargs) -> AsyncIterator[str]`
 
 Async streaming.
 
 ```python
-async for chunk in rag.astream("Explain the methodology"):
+async for chunk in rag.astream("Explain the methodology", user_id="alice"):
     print(chunk, end="", flush=True)
 ```
 
-<Note>Retrieval and reranking are offloaded via `asyncio.to_thread`. When the LLM is sync-only (no `astream` method), the fallback generator is pumped from a worker thread and reuses the retrieved context — retrieval runs **exactly once** per `astream` call.</Note>
-
 ##### `retrieve(query, top_k=None, rerank=None, **kwargs) -> ContextPack`
 
-Retrieve context without generating an answer. `top_k` and `rerank` override the config for this call only.
+Retrieve context without generating an answer.
 
 ```python
-from praisonaiagents.rag import RAG, RAGConfig
-
-rag = RAG(knowledge=knowledge, config=RAGConfig(top_k=5, rerank=True))
-
-# One-off override — does not change rag.config
-pack = rag.retrieve("niche query", top_k=1, rerank=False)
-assert pack.metadata["top_k"] == 1          # effective value used
-assert rag.config.top_k == 5                # config unchanged
+pack = rag.retrieve("refund policy", user_id="alice")
+print(pack.context)
 ```
 
-<Note>
-Per-call overrides are scoped to the call. `rag.retrieve(top_k=…, rerank=…)` uses the override values and leaves `rag.config` unchanged, including under concurrent `aretrieve` calls. The effective values appear on `ContextPack.metadata["top_k"]` and `ContextPack.metadata["reranked"]`.
-</Note>
+##### Per-call overrides
 
-`query()`, `stream()`, `astream()` and `get_citations()` take the same per-call `top_k` and `rerank`:
+Every method above, and `get_citations()`, takes `top_k` and `rerank` for that call only. `rag.config` stays the same, also when calls run at the same time.
 
 ```python
-rag.query("Summarise all findings", top_k=40)
-rag.stream("Explain the method", rerank=True)
-rag.get_citations("Which sources mention X?", top_k=10, rerank=False)
+from praisonaiagents.rag import RAG, RAGConfig, SimpleReranker
+
+rag = RAG(
+    knowledge=knowledge,
+    config=RAGConfig(top_k=5, rerank_top_k=5),
+    reranker=SimpleReranker(),
+)
+
+pack = rag.retrieve("refund policy", top_k=5, rerank=True, user_id="alice")
+print(pack.metadata["top_k"])     # 5
+print(pack.metadata["reranked"])  # True
+
+result = rag.query("List every policy", top_k=40, user_id="alice")
 ```
 
-`top_k` is sent to the store as `limit`. When a reranker runs, `top_k * 4` candidates are fetched, reranked, then cut to `top_k`. Omitting `rerank` lets a backend reranker keep its own `default_rerank`. See [Per-call overrides](/features/rag#per-call-overrides).
+- `rerank=True` needs a `reranker`, or a store that has its own, such as mem0. Without one, `RAG` does not rerank and `metadata["reranked"]` is `False`.
+- A reranked call fetches `top_k * 4` chunks. The `reranker` you pass keeps the best `rerank_top_k` (default `3`), and never more than `top_k`. A store that reranks keeps the best `top_k`.
+- If you leave `rerank` out, `RAGConfig.rerank` decides for the `reranker` you pass. A store with its own reranker follows its `default_rerank` setting instead.
 
 ##### `get_citations(question, **kwargs) -> List[Citation]`
 
 Get citations without generating an answer.
 
 ```python
-citations = rag.get_citations("What sources mention X?")
+citations = rag.get_citations("What sources mention X?", user_id="alice")
 for c in citations:
     print(f"[{c.id}] {c.source}: {c.text[:100]}")
 ```
 
 ### RAGConfig
 
-Configuration for the RAG pipeline. `top_k` and `rerank` are defaults — passing them to `retrieve()` overrides only that call and never rewrites `RAGConfig`.
+Configuration for the RAG pipeline. `top_k` and `rerank` are defaults that you can [change for one call](#per-call-overrides).
 
 ```python
-from praisonaiagents.rag import RAGConfig, RetrievalStrategy
+from praisonaiagents.rag import RAGConfig
 
 config = RAGConfig(
     top_k=5,                                    # Chunks to retrieve
     min_score=0.0,                              # Minimum relevance score
     max_context_tokens=4000,                    # Context token limit
     include_citations=True,                     # Include citations
-    retrieval_strategy=RetrievalStrategy.BASIC, # Retrieval strategy
     rerank=False,                               # Enable reranking
     rerank_top_k=3,                             # Results after rerank
-    template="...",                             # Prompt template
+    model=None,                                 # LLM model; None uses the SDK default
     system_prompt=None,                         # System prompt
-    stream=False,                               # Stream by default
 )
 ```
 
-#### Retrieval Strategies
+Set `template` to use your own prompt. It must contain `{context}` and `{question}`.
 
-```python
-from praisonaiagents.rag import RetrievalStrategy
-
-RetrievalStrategy.BASIC   # Simple vector search
-RetrievalStrategy.FUSION  # Reciprocal rank fusion
-RetrievalStrategy.HYBRID  # Dense + sparse retrieval
-```
+`retrieval_strategy` and `stream` are accepted too, but do not change the search or the answer yet.
 
 ### RAGResult
 
@@ -177,45 +180,23 @@ class Citation:
 
 ## Protocols
 
-The RAG module uses protocols for extensibility.
-
-### ContextBuilderProtocol
-
-Custom context assembly logic.
-
-```python
-from typing import Any, Dict, List, Union
-from praisonaiagents.knowledge.models import SearchResultItem
-from praisonaiagents.rag.protocols import ContextBuilderProtocol
-
-ResultItem = Union[Dict[str, Any], SearchResultItem]
-
-class MyContextBuilder:
-    def build(
-        self,
-        results: List[ResultItem],
-        max_tokens: int = 4000,
-        deduplicate: bool = True,
-    ) -> str:
-        # Custom context building logic
-        return assembled_context
-```
+Write your own class to change how sources are listed.
 
 ### CitationFormatterProtocol
 
-Custom citation formatting.
+Pass an object with a `format()` method as `citation_formatter`. The built-in stores return `SearchResultItem` objects, which `SimpleReranker` turns into dicts.
 
 ```python
-from praisonaiagents.rag.protocols import CitationFormatterProtocol
+from praisonaiagents.rag import RAG, Citation
 
-class MyCitationFormatter:
-    def format(
-        self,
-        results: List[Dict[str, Any]],
-        start_id: int = 1,
-    ) -> List[Citation]:
-        # Custom citation formatting
-        return citations
+class FileNameCitations:
+    def format(self, results, start_id=1):
+        return [
+            Citation(id=str(i), source=item.metadata.get("filename", "unknown"), text=item.text)
+            for i, item in enumerate(results, start_id)
+        ]
+
+rag = RAG(knowledge=knowledge, citation_formatter=FileNameCitations())
 ```
 
 ## Context Utilities
@@ -296,11 +277,11 @@ from praisonaiagents.rag import RAG
 
 # Knowledge handles indexing
 knowledge = Knowledge()
-knowledge.add("documents/")
+knowledge.add("documents/", user_id="alice")
 
 # RAG handles answering
 rag = RAG(knowledge=knowledge)
-result = rag.query("What is discussed?")
+result = rag.query("What is discussed?", user_id="alice")
 ```
 
 ## Error Handling
@@ -311,12 +292,12 @@ from praisonaiagents.rag import RAG
 rag = RAG(knowledge=knowledge)
 
 try:
-    result = rag.query("Question")
+    result = rag.query("Question", user_id="alice")
 except Exception as e:
     print(f"RAG error: {e}")
 ```
 
-At the retriever layer, failures are non-raising by default: a broken vector store returns empty `chunks` instead of throwing. Check `RetrievalResult.retrieval_failed` and `.error` to tell a real failure from a genuine no-match — see [Detect Retrieval Failures](/features/smart-retrieval#detect-retrieval-failures).
+Not every failure raises. The default Chroma store logs a warning and returns no results, and a failed LLM call comes back as an `answer` that starts with `Error generating response`. With [`SmartRetriever`](/features/smart-retrieval), check `RetrievalResult.retrieval_failed` and `.error` to tell a real failure from a genuine no-match. See [Detect Retrieval Failures](/features/smart-retrieval#detect-retrieval-failures).
 
 ## Performance Tips
 

@@ -1,150 +1,99 @@
 ---
 title: "Gateway Drain Trigger"
 sidebarTitle: "Drain Trigger"
-description: "Port-less, restart-safe external drain signal for hosted / containerised gateway deployments"
+description: "Ask a running gateway to finish its work by writing a small file"
 icon: "power-off"
 ---
 
-<Note>
-The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` still works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
-</Note>
-
-
-```python
-from praisonaiagents import Agent
-
-agent = Agent(name="drain-agent", instructions="Drain the gateway queue gracefully.")
-agent.start("Drain all pending messages before shutting down the gateway.")
-```
-
-
-Ask a running gateway to finish in-flight turns and exit — without exposing any inbound port, and without a left-over signal wedging a restarted instance.
-
-
-The user drops a drain marker file; the gateway finishes in-flight turns and exits without exposing an inbound drain port.
+Write a small marker file, and a running gateway reports "not ready" while it finishes the turns that are already running. You need no open port and no signal.
 
 ```mermaid
 graph LR
-    subgraph "Port-less Drain Trigger"
-        OP[👤 Operator] --> MARK[📄 .drain_request.json<br/>epoch-stamped marker]
-        MARK --> WATCH[👁️ Marker watcher]
-        WATCH --> POL[🛡️ DrainMarkerPolicy]
-        POL --> STOP[🛑 gateway.stop drain_timeout]
-        STOP --> DONE[✅ Clean exit]
-    end
+    OP[👤 You] --> MARK[📄 Marker file]
+    MARK --> READY[🚦 /ready says draining]
+    READY --> WAIT[⏳ Running turns finish]
+    WAIT --> BACK[✅ Ready again]
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef policy fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
     class OP,MARK input
-    class WATCH process
-    class POL policy
-    class STOP,DONE result
-
+    class READY,WAIT process
+    class BACK result
 ```
+
+<Warning>
+The marker does **not** stop the gateway. When the running turns are done, or the time is up, the gateway is ready again and keeps serving. Use it to wait before a restart, then stop the process as usual, for example with `praisonai gateway stop`.
+</Warning>
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Import the policy and epoch function">
-
-```python
-from praisonaiagents.gateway import DrainMarkerPolicy, current_epoch
-```
-
-</Step>
-
-<Step title="Build the policy once at startup">
-
-```python
-policy = DrainMarkerPolicy()
-epoch = current_epoch()
-```
-
-</Step>
-
-<Step title="Run a watcher loop">
-
-```python
-import asyncio
-import json
-import os
-from time import monotonic
-from praisonaiagents.gateway import DrainMarkerPolicy, current_epoch
-
-policy = DrainMarkerPolicy()
-last_handled = None
-path = os.path.expanduser("~/.praisonai/gateway/.drain_request.json")
-
-async def watch(gateway):
-    global last_handled
-    while True:
-        if os.path.exists(path):
-            with open(path) as f:
-                marker = json.load(f)
-        else:
-            marker = None
-        if policy.drain_requested(
-            marker,
-            current_epoch(),
-            monotonic(),
-            last_handled_epoch=last_handled,
-        ):
-            last_handled = marker.get("epoch")
-            await gateway.stop(drain_timeout=30)
-            return
-        await asyncio.sleep(1)
-```
-
-<Note>
-The pattern above is for advanced Python embeddings. On the primary `WebSocketGateway` the watcher is built in — enable it with the `lifecycle:` block or `--drain-marker` flag below instead of writing your own loop.
-</Note>
-
-</Step>
-
-<Step title="Primary runtime — enable the built-in watcher via gateway.yaml">
-
-The primary `WebSocketGateway` (`praisonai gateway start`) ships a built-in marker watcher. Point it at a marker path with a `lifecycle:` block.
+<Step title="Turn on the watcher">
 
 ```yaml
 # gateway.yaml
+gateway:
+  drain_timeout: 30
+
 lifecycle:
   drain:
-    marker_path: "/data/gateway.drain"
+    marker_path: /data/gateway.drain
+
+agents:
+  assistant:
+    instructions: "Help users"
+
+channels:
+  telegram:
+    platform: telegram
+    token: "${TELEGRAM_BOT_TOKEN}"
 ```
 
 ```bash
 praisonai gateway start --config gateway.yaml
 ```
 
-The gateway polls the marker every 5 seconds and, on an epoch match, drains active sessions bounded by the gateway's `drain_timeout`.
-
-</Step>
-
-<Step title="Primary runtime — enable via CLI flag (no YAML)">
+Or set the path on the command line, which wins over the file:
 
 ```bash
-praisonai gateway start --drain-marker /data/gateway.drain
+praisonai gateway start --config gateway.yaml --drain-marker /data/gateway.drain
 ```
-
-The flag synthesizes the `lifecycle.drain` block, so CLI overrides win over `gateway.yaml`.
 
 </Step>
 
-<Step title="Trigger a drain from a deploy step">
+<Step title="Write the marker">
+
+Run this on the same machine, or in the same container, as the gateway:
 
 ```python
-import json, os
+import json
+import os
 from praisonaiagents.gateway import current_epoch
 
-marker = {"epoch": current_epoch(), "action": "drain"}
-tmp = "/data/gateway.drain.tmp"
-with open(tmp, "w") as f:
-    json.dump(marker, f)
-os.replace(tmp, "/data/gateway.drain")   # atomic write
+path = "/data/gateway.drain"
+with open(path + ".tmp", "w") as f:
+    json.dump({"epoch": current_epoch(), "action": "drain"}, f)
+os.replace(path + ".tmp", path)  # the gateway never sees a half-written file
+```
+
+</Step>
+
+<Step title="Wait, stop, then remove the marker">
+
+While turns are running, `/ready` answers `503` with `"draining"`:
+
+```bash
+curl -i http://localhost:8765/ready
+```
+
+When it answers `200` again, stop the gateway and delete the marker:
+
+```bash
+praisonai gateway stop
+rm /data/gateway.drain
 ```
 
 </Step>
@@ -155,133 +104,82 @@ os.replace(tmp, "/data/gateway.drain")   # atomic write
 
 ## How It Works
 
-### Restart-Safety Story
-
-The entire point of this feature: a marker stamped with `current_epoch()` is silently ignored by any *other* instance of the gateway — even if the marker file survives a reboot on a durable volume.
-
-```mermaid
-sequenceDiagram
-    participant OldInst as Gateway v1<br/>(epoch=E1)
-    participant Disk as Durable volume<br/>.drain_request.json
-    participant NewInst as Gateway v2<br/>(epoch=E2 after reboot)
-    participant Policy as DrainMarkerPolicy
-
-    OldInst->>Disk: write {epoch: E1, action: drain}
-    Note over OldInst: drains, exits
-    Note over Disk: marker survives reboot
-    NewInst->>Disk: read marker on startup
-    NewInst->>Policy: drain_requested(marker, E2)
-    Policy-->>NewInst: False (foreign epoch — ignored)
-    Note over NewInst: starts cleanly, no wedge
-```
-
-### Decision Tree — When Is a Marker Honoured?
-
-```mermaid
-graph TB
-    Q{"marker present?"}
-    Q -->|no / None| IGNORE1[Ignore]
-    Q -->|yes, dict| EP{"epoch matches<br/>current_epoch()?"}
-    EP -->|missing & require_epoch=True| IGNORE2[Ignore — fail-safe]
-    EP -->|missing & require_epoch=False| ACT1[Honour]
-    EP -->|foreign| IGNORE3[Ignore — stale]
-    EP -->|matches| DEDUP{"last_handled_epoch<br/>same as marker?"}
-    DEDUP -->|yes| IGNORE4[Ignore — already handled]
-    DEDUP -->|no| ACTION{"action in drain or empty<br/>and string-typed?"}
-    ACTION -->|no| IGNORE5[Ignore — malformed]
-    ACTION -->|yes| ACT2[Honour drain]
-
-    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ignore fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef act fill:#10B981,stroke:#7C90A0,color:#fff
-    class Q,EP,DEDUP,ACTION question
-    class IGNORE1,IGNORE2,IGNORE3,IGNORE4,IGNORE5 ignore
-    class ACT1,ACT2 act
-```
+- The gateway looks at the file every 5 seconds.
+- It waits for turns of WebSocket clients and of [inbound hooks](/features/gateway-hooks), up to `drain_timeout`. Without a `drain_timeout`, it waits up to 5 seconds.
+- If no such turn is running, there is nothing to wait for, and you see no change.
+- Replies in chat channels, such as Telegram or Slack, are not waited for.
+- WebSocket clients get no `gateway_draining` event from the marker. That event is sent when the gateway really stops. See [Graceful Drain](/features/gateway-graceful-drain#drain-notice-for-websocket-clients).
+- Each running gateway acts on the marker once. Writing the same marker again does nothing until the gateway is restarted.
 
 ---
 
-## The Drain Marker Contract
-
-Write this JSON to the marker path:
+## The Marker File
 
 ```json
 {
-  "epoch": "<output of current_epoch() at write time>",
+  "epoch": "550e8400-e29b-41d4-a716-446655440000:12345",
   "action": "drain"
 }
 ```
 
-- **Default marker path** (convention from PraisonAI #2390, not yet enforced in code): `~/.praisonai/gateway/.drain_request.json`
-- `action` defaults to `"drain"` if absent. Any other value (including a non-string) is ignored.
-- Missing / empty / non-string `epoch` is ignored unless `require_epoch=False` is passed to the policy.
+| Field | Meaning |
+|-------|---------|
+| `epoch` | Which start of the machine or container the marker is for. Take it from `current_epoch()`. Without it, the marker is ignored |
+| `action` | `"drain"`. You can leave it out. Any other value is ignored |
 
-The drain marker itself does not emit `gateway_draining`; the event follows only when the process is actually stopped. See [Gateway Graceful Drain](/features/gateway-graceful-drain#drain-notice-for-websocket-clients).
+`current_epoch()` changes when the machine reboots or the container is started again. So an old marker on a shared disk does not affect a new container.
+
+<Warning>
+- It does **not** change when only the gateway process restarts on the same machine. A marker that is still there is then used again, so delete it when you are done.
+- It works on Linux only. On macOS and Windows `current_epoch()` returns an empty text and every marker is ignored.
+</Warning>
 
 ---
 
-## Configuration Options
+## Stop the Gateway From Your Own Code
 
-### `DrainMarkerPolicy` constructor
-
-```python
-from praisonaiagents.gateway import DrainMarkerPolicy
-
-policy = DrainMarkerPolicy(require_epoch=True)
-```
-
-| Param | Type | Default | Description |
-|-------|------|---------|-------------|
-| `require_epoch` | `bool` | `True` | When `True`, a marker without a non-empty string `epoch` is ignored (fail-safe). Set `False` only when intentionally accepting hand-rolled or legacy markers. |
-
-### `DrainMarkerPolicy.drain_requested()` parameters
-
-| Param | Type | Default | Description |
-|-------|------|---------|-------------|
-| `marker` | `dict \| None` | — | Parsed marker contents, or `None` when no marker file is present. Non-dicts return `False`. |
-| `current_epoch` | `str` | — | The current instantiation epoch — pass the return value of `current_epoch()`. |
-| `now` | `float` | — | A monotonic timestamp. Unused by the default policy, but keeps the call site stable when subclasses add TTL/debounce. |
-| `last_handled_epoch` | `str \| None` | `None` (kwarg-only) | If equal to the marker's `epoch`, the request is treated as already handled and ignored — a polling watcher fires only once per instantiation. |
-
-### `current_epoch()` — what it returns
-
-| Signal | Source | Notes |
-|--------|--------|-------|
-| Kernel boot id | `/proc/sys/kernel/random/boot_id` | Changes on every reboot. |
-| PID-1 start time | Field 22 of `/proc/1/stat` | Changes on every boot / container (re)start. |
-| **Fail-closed default** | `""` (empty string) when either signal is unavailable | Mac / Windows / sandboxed containers without `/proc` return `""`. Every marker is foreign to an empty epoch unless `require_epoch=False`. |
+If you run the gateway from Python, you can watch the file yourself and stop the gateway for real:
 
 ```python
-from praisonaiagents.gateway import current_epoch
+import asyncio
+import json
+import os
+from time import monotonic
+from praisonaiagents.gateway import DrainMarkerPolicy, current_epoch
 
-epoch = current_epoch()
-# Linux: "550e8400-e29b-41d4-a716-446655440000:12345"
-# Mac / Windows / no /proc: ""
+policy = DrainMarkerPolicy()
+
+async def stop_on_marker(gateway, path):
+    while True:
+        marker = None
+        if os.path.exists(path):
+            with open(path) as f:
+                marker = json.load(f)
+        if policy.drain_requested(marker, current_epoch(), monotonic()):
+            os.remove(path)
+            await gateway.stop(drain_timeout=30)
+            return
+        await asyncio.sleep(1)
 ```
 
-### `lifecycle.drain:` YAML block (WebSocketGateway)
+`gateway` is your running `WebSocketGateway`. Start the function with `asyncio.create_task(stop_on_marker(gateway, "/data/gateway.drain"))`.
 
-The primary `WebSocketGateway` reads the built-in watcher from a `lifecycle:` block at the top level of `gateway.yaml` **or** nested under `gateway:`.
+### `DrainMarkerPolicy`
 
-```yaml
-lifecycle:
-  drain:
-    marker_path: "/data/gateway.drain"
+| Item | Default | Description |
+|------|---------|-------------|
+| `DrainMarkerPolicy(require_epoch=...)` | `True` | With `True`, a marker without an `epoch` is ignored. Keep it on |
+| `drain_requested(marker, current_epoch, now, *, last_handled_epoch=None)` | | Returns `True` when the marker is for this machine start and was not handled yet. `marker` is the parsed file, or `None` |
+
+---
+
+## Check That the Watcher Runs
+
+`/health` shows the watcher when you call it with your gateway token:
+
+```bash
+curl -H "Authorization: Bearer $GATEWAY_AUTH_TOKEN" http://localhost:8765/health
 ```
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `marker_path` | `str` | `None` | Path to the epoch-stamped marker file to watch. Setting it enables the built-in watcher. |
-
-The watcher polls every 5 seconds. On an epoch match it sets `_draining = True` and calls `_drain_active_sessions(reason="drain-marker", timeout=drain_timeout)`, so the gateway's existing `drain_timeout` bounds the marker-triggered drain.
-
-| Surface | Field / Flag | Description |
-|---------|--------------|-------------|
-| CLI | `--drain-marker <path>` | Overrides `lifecycle.drain.marker_path`. |
-
-### Observability
-
-When the built-in watcher runs, `health()` surfaces it under the `lifecycle` object:
 
 ```json
 {
@@ -294,119 +192,34 @@ When the built-in watcher runs, `health()` surfaces it under the `lifecycle` obj
 }
 ```
 
-`drain_marker_watch` is `true` while the watch loop is running. The `lifecycle` field appears only when a lifecycle feature is configured.
-
----
-
-## Common Patterns
-
-### 1. Operator-side: write the marker
-
-```python
-import json
-import os
-from praisonaiagents.gateway import current_epoch
-
-path = os.path.expanduser("~/.praisonai/gateway/.drain_request.json")
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path + ".tmp", "w") as f:
-    json.dump({"epoch": current_epoch(), "action": "drain"}, f)
-os.replace(path + ".tmp", path)
-```
-
-Writing to `<path>.tmp` then `os.replace()` makes the write atomic — a half-written JSON file is treated as malformed and ignored.
-
-### 2. Gateway-side: minimal watcher loop
-
-```python
-import asyncio
-import json
-import os
-from time import monotonic
-from praisonaiagents.gateway import DrainMarkerPolicy, current_epoch
-
-policy = DrainMarkerPolicy()
-last_handled = None
-path = os.path.expanduser("~/.praisonai/gateway/.drain_request.json")
-
-async def watch(gateway):
-    global last_handled
-    while True:
-        if os.path.exists(path):
-            with open(path) as f:
-                marker = json.load(f)
-        else:
-            marker = None
-        if policy.drain_requested(
-            marker,
-            current_epoch(),
-            monotonic(),
-            last_handled_epoch=last_handled,
-        ):
-            last_handled = marker.get("epoch")
-            await gateway.stop(drain_timeout=30)
-            return
-        await asyncio.sleep(1)
-```
-
-### 3. Accepting legacy markers without an epoch (advanced)
-
-```python
-from praisonaiagents.gateway import DrainMarkerPolicy
-
-policy = DrainMarkerPolicy(require_epoch=False)
-```
-
-Only do this if you own both ends and have a different staleness story.
-
 ---
 
 ## Best Practices
 
 <AccordionGroup>
 
-<Accordion title="Always stamp markers with current_epoch()">
-The whole restart-safety guarantee depends on it. Leave `require_epoch=True` (the default). An unstamped marker is silently ignored — this is intentional and protects newly started instances from stale files.
+<Accordion title="Protect the marker folder">
+Anyone who can write to that path can make the gateway report "not ready". Put it in a folder that only your deploy user can write to. Do not store secrets in the file.
 </Accordion>
 
-<Accordion title="Write the marker atomically">
-Write to `<path>.tmp` then `os.replace()` — a half-written JSON file is parsed as malformed and ignored, leaving the previous request still active. Atomic rename is the only safe pattern on most filesystems.
-</Accordion>
-
-<Accordion title="Pair with drain_timeout">
-`DrainMarkerPolicy` only decides *when* to drain; the actual bounded wait still goes through `gateway.stop(drain_timeout=...)` documented on the [Session Continuity](/features/gateway-session-continuity) page. Without a `drain_timeout`, shutdown cancels in-flight turns immediately.
-</Accordion>
-
-<Accordion title="Don't store secrets in the marker">
-The epoch is non-secret and opaque. Treat the marker file as world-readable convention metadata, not a control-plane secret. Anyone who can write to the marker path can trigger a drain.
+<Accordion title="Always replace the file in one step">
+Write to a second file, then use `os.replace()`, as shown above.
 </Accordion>
 
 </AccordionGroup>
 
 ---
 
-<Note>
-The built-in marker watcher now ships on the primary `WebSocketGateway` — enable it with `lifecycle.drain.marker_path` or `--drain-marker` ([PraisonAI #3021](https://github.com/MervinPraison/PraisonAI/issues/3021)). A dedicated `praisonai gateway drain` marker-*writer* CLI is a separate follow-up; until it lands, write the marker with the atomic-write snippet above.
-</Note>
-
----
-
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Scale to Zero" icon="moon" href="/features/gateway-scale-to-zero">
-    ScaleToZeroPolicy — sibling idle-policy predicate
+  <Card title="Graceful Drain" icon="circle-stop" href="/features/gateway-graceful-drain">
+    What a stop waits for, and how to set the time
   </Card>
   <Card title="Session Continuity" icon="shield-check" href="/features/gateway-session-continuity">
-    drain_timeout and in-process drain
+    What users keep after a restart
   </Card>
-  <Card title="Crash-Loop Guard" icon="shield-halved" href="/features/gateway-crash-loop-guard">
-    Sibling lifecycle policy — stop auto-resuming a crash-looping channel
-  </Card>
-  <Card title="Idle Compaction" icon="compress" href="/features/gateway-idle-compaction">
-    Sibling lifecycle policy — background compaction for idle sessions.
-  </Card>
-  <Card title="Gateway" icon="tower-broadcast" href="/features/gateway">
-    Gateway and Control Plane top-level page
+  <Card title="Scale to Zero" icon="moon" href="/features/gateway-scale-to-zero">
+    Stop the gateway when it is idle
   </Card>
 </CardGroup>

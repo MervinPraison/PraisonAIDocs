@@ -1,26 +1,18 @@
 ---
 title: "Compacted Session Resume"
 sidebarTitle: "Compacted Resume"
-description: "Cheap --continue / session resume via persistent compaction checkpoints"
+description: "Resume a long session from a saved summary instead of the full transcript"
 icon: "bookmark"
 ---
 
-When context compaction runs mid-conversation, the summary is now persisted so a later resume replays the compacted working history (summary + tail) instead of the full raw transcript.
-
-<Note>
-Persistence now works for both sync and async agents. Prior versions silently no-op'd for async agents (`astart` / `achat` / `arun`) and for any sync agent whose `AFTER_COMPACTION` hook read `result.summary` — the persister was fed an empty string. Both fixed in `1.6.152+` ([PR #3081](https://github.com/MervinPraison/PraisonAI/pull/3081)).
-</Note>
-
-<Note>
-Compaction checkpoints can also be written by the [gateway idle-compaction sweep](/features/gateway-idle-compaction), which compacts idle sessions in the background — not only at the end of a live turn. When the next user message arrives on that session, resume replays the same compacted working history — no first-message latency spike.
-</Note>
+A long session can save a summary of its older messages. When you come back later, the agent reads the summary and the newest messages instead of the full transcript.
 
 ```mermaid
 graph LR
-    subgraph "Cheap resume"
-        Raw[📝 Raw transcript] --> Compact[📊 In-run compaction]
-        Compact --> Anchor[🔖 Persisted checkpoint]
-        Anchor --> Resume[⚡ Cheap resume]
+    subgraph "Compacted resume"
+        Raw[📝 Long session] --> Compact[📊 Summarise older messages]
+        Compact --> Anchor[🔖 Save checkpoint]
+        Anchor --> Resume[⚡ Resume from summary]
     end
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -30,191 +22,119 @@ graph LR
     class Resume output
 ```
 
-```python
-from praisonaiagents import Agent, ExecutionConfig
-
-agent = Agent(
-    name="LongChat",
-    instructions="Help across many sessions.",
-    memory={"session_id": "user-42-chat"},
-    execution=ExecutionConfig(context_compaction=True),
-)
-agent.start("Continue from yesterday.")  # resumes from summary + tail
-```
-
 ## Quick Start
 
 <Steps>
-<Step title="Enable compaction on a session-bound agent">
-
-Bind a `session_id` and turn on context compaction. When the window fills, the summary is written to the session automatically — no extra code.
+<Step title="Turn on summaries for a session">
+Give the agent a `session_id` and a compaction policy that summarises.
 
 ```python
-from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents import Agent, ExecutionConfig, ContextCompactionPolicy
 
 agent = Agent(
     name="LongChat",
     instructions="Help across many sessions.",
     memory={"session_id": "user-42-chat"},
-    execution=ExecutionConfig(context_compaction=True),
+    execution=ExecutionConfig(
+        context_compaction=ContextCompactionPolicy(strategy="summarise"),
+    ),
 )
-agent.start("Let's keep chatting for hours.")
+agent.start("Let's plan the product launch.")
 ```
 
+When the conversation fills 90% of the space the model has for input, the older messages are summarised and the summary is saved with the session.
 </Step>
 
-<Step title="Resume later — cheaply">
-
-Recreate the agent with the same `session_id`. Resume replays the persisted summary plus any turns appended after compaction, instead of the whole raw log.
+<Step title="Resume later">
+Run the same code again with the same `session_id`. The agent continues from the summary and the messages after it.
 
 ```python
-from praisonaiagents import Agent, ExecutionConfig
-
-agent = Agent(
-    name="LongChat",
-    instructions="Help across many sessions.",
-    memory={"session_id": "user-42-chat"},
-    execution=ExecutionConfig(context_compaction=True),
-)
-agent.start("Pick up where we left off.")  # summary + tail, no window overflow
+agent.start("Pick up where we left off.")
 ```
-
 </Step>
 </Steps>
 
----
+<Warning>
+**`context_compaction=True` alone does not save a summary.** Its default policy removes old tool output without writing a summary, so a resumed session loads the full transcript. The `compaction_strategy` option does not save one either. Use `ContextCompactionPolicy(strategy="summarise")` as shown above.
+</Warning>
 
-## Async Agents
+This works the same with `agent.start()`, `agent.chat()` and their async versions `astart()` and `achat()`.
 
-`agent.astart(...)` / `agent.achat(...)` / `agent.arun(...)` now persist checkpoints identically to the sync path (`1.6.152+`). Use the same `execution=ExecutionConfig(context_compaction=True)` and `memory={"session_id": ...}` setup.
-
-```python
-import asyncio
-from praisonaiagents import Agent, ExecutionConfig
-
-async def main():
-    agent = Agent(
-        name="LongChat",
-        instructions="Help across many sessions.",
-        memory={"session_id": "user-42-chat"},
-        execution=ExecutionConfig(context_compaction=True),
-    )
-    # Prior versions silently skipped checkpoint persistence on this path.
-    # 1.6.152+ persists via asyncio.to_thread so the event loop keeps flowing.
-    await agent.astart("Let's keep chatting for hours.")
-
-asyncio.run(main())
-```
+The [gateway idle-compaction sweep](/features/gateway-idle-compaction) can also save these summaries in the background, for bot sessions that nobody is using.
 
 ---
 
 ## How It Works
 
-The compactor produces a summary during the run; the store anchors that summary to the current end of the transcript. On resume the store hands back the summary followed by the retained tail.
-
 ```mermaid
 sequenceDiagram
     participant User
     participant Agent
-    participant Compactor
-    participant ExecLoop as asyncio.to_thread
-    participant Store
+    participant Session
 
-    User->>Agent: start / astart (long chat)
-    Agent->>Compactor: Context near limit → compact
-    Compactor-->>Agent: (compacted, result) — result.summary populated
-    Agent->>ExecLoop: async path offloads persistence
-    ExecLoop->>Store: append_compaction_checkpoint(summary)
-    Store-->>ExecLoop: OK
-    User->>Agent: Later run — resume same session_id
-    Agent->>Store: get_working_history()
-    Store-->>Agent: [summary_message, *tail]
-    Agent-->>User: Continues cheaply, no window overflow
+    User->>Agent: Long chat
+    Agent->>Agent: Context nearly full: summarise older messages
+    Agent->>Session: Save summary
+    User->>Agent: Later: same session_id
+    Session-->>Agent: Summary + newer messages
+    Agent-->>User: Continues the conversation
 ```
 
-The sync path calls `append_compaction_checkpoint` directly; the async path routes it through `asyncio.to_thread` so the locked JSON write never stalls the event loop.
-
-The checkpoint records `message_index` — the length of the transcript at compaction time. Anything appended after that index is the **tail** that follows the summary on resume. If the head is later trimmed, the anchor shifts by the same amount so the tail stays aligned.
+The full transcript stays in the session. Only what the agent reads on resume gets shorter.
 
 ---
 
 ## What Gets Persisted
 
-A single checkpoint is stored on `SessionData.last_compaction`. It carries the summary plus the anchor and observability counters.
+Each session keeps its latest checkpoint in `SessionData.last_compaction`.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `summary` | `str` | *(required)* | The condensed history the compactor produced, read from [`CompactionResult.summary`](/features/context-compaction#new-compactionresult-fields) (previously `""` for all real runs; populated for summarising strategies in `1.6.152+`) |
-| `message_index` | `int` | `0` | Transcript length at compaction time; anything after this index is the tail |
-| `role` | `str` | `"system"` | Role used when replaying the summary as an LLM message |
-| `tokens_before` | `int` | `0` | Token count before compaction (observability) |
-| `tokens_after` | `int` | `0` | Token count after compaction (observability) |
+| `summary` | `str` | *(required)* | The summary of the older messages |
+| `message_index` | `int` | `0` | Position of the first message the summary does not cover |
+| `role` | `str` | `"system"` | Role the summary has when the agent reads it |
+| `tokens_before` | `int` | `0` | Token count before compaction |
+| `tokens_after` | `int` | `0` | Token count after compaction |
 | `timestamp` | `float` | `time.time()` | When the checkpoint was written |
-| `metadata` | `Dict[str, Any]` | `{}` | Free-form extension slot |
+| `metadata` | `Dict[str, Any]` | `{}` | Your own extra data |
 
-`SessionData` also gains two helpers:
-
-| Method | What it does |
-|---|---|
-| `trim_messages(max_messages)` | Trims the transcript head, shifting the checkpoint anchor so the tail stays aligned |
-| `get_working_history(max_messages=None)` | Reconstructs `[summary_message, *tail]`; falls back to `get_chat_history` when no checkpoint exists. The summary is always kept at the head — only the tail is truncated to `max_messages` |
-
-A restored summary loses its in-memory `_compacted` tag, but the compactor still recognises it by its text prefix, so later passes keep it even with `preserve_system=False`. See [System messages and `preserve_system`](/features/context-compaction#system-messages-and-preserve_system).
+The summary is kept in later compactions too, even with [`preserve_system=False`](/features/context-compaction#system-messages-and-preserve_system).
 
 ---
 
-## Advanced — Direct Store Access
+## Save a Summary Yourself
 
-Persist and read a checkpoint yourself via the store. `CompactionCheckpoint` is a top-level export.
+Write your own summary for a session and read back what the agent would see:
 
 ```python
-from praisonaiagents import CompactionCheckpoint
 from praisonaiagents.session import DefaultSessionStore
 
 store = DefaultSessionStore()
 store.append_compaction_checkpoint("chat-42", "Earlier: we discussed X, Y, Z.")
-history = store.get_working_history("chat-42")   # summary + tail
-
-# Render a checkpoint as an LLM-compatible message
-checkpoint = CompactionCheckpoint(summary="Earlier: we discussed X, Y, Z.")
-message = checkpoint.as_message()   # {"role": "system", "content": "Earlier: ..."}
+history = store.get_working_history("chat-42")   # summary + newer messages
 ```
 
-`append_compaction_checkpoint(session_id, summary, *, role="system", tokens_before=0, tokens_after=0, metadata=None)` returns `False` and is a no-op for a blank/whitespace summary, so an empty `{"role": "system", "content": ""}` is never replayed. See [Session Store](/features/session-store#compaction-checkpoints) for the full method reference.
-
----
-
-## Backward Compatibility
-
-Sessions without a checkpoint resume from their raw messages exactly as before — `get_working_history` falls back to `get_chat_history`. Third-party stores that implement only the old protocol keep working; the agent checks for `get_working_history` / `append_compaction_checkpoint` with `hasattr` before using them.
+Your summary covers all messages saved so far. An empty summary is not saved, and the call returns `False`. See [Session Store](/features/session-store#compaction-checkpoints) for all methods.
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Bind a session_id">
-The checkpoint is persisted to the bound session. Without a `session_id`, compaction still runs in-memory but nothing is saved for a cheap resume.
+<Accordion title="Always set a session_id">
+Without a `session_id`, the summary is not saved and there is nothing to resume.
 </Accordion>
 
-<Accordion title="Enable compaction on long-lived agents">
-Turn on `execution=ExecutionConfig(context_compaction=True)` for agents that run for hours or across many sessions — that's where checkpoint-backed resume pays off.
+<Accordion title="Summarise earlier or keep more messages">
+`ContextCompactionPolicy(strategy="summarise", trigger_at=0.8, preserve_last_n_turns=10)` summarises at 80% and leaves the last 10 messages as they are. See [Context Compaction Policy](/features/context-compaction-policy).
 </Accordion>
 
-<Accordion title="Don't hand-edit the checkpoint anchor">
-`message_index` is kept aligned by the store whenever the head is trimmed. Editing it by hand will misalign the retained tail on resume.
+<Accordion title="Keep important facts in memory">
+The summary is a short extract of the older messages, so details can get lost. Turn on the [pre-compaction memory flush](/features/pre-compaction-memory-flush) to save facts to long-term memory first. It needs a database backend such as `sqlite`.
 </Accordion>
 
-<Accordion title="set_chat_history intentionally invalidates the checkpoint">
-Replacing the whole transcript with `set_chat_history()` clears `last_compaction` — the old anchor no longer applies. `clear_session()` clears it too.
-</Accordion>
-
-<Accordion title="Which compaction strategies actually produce a summary?">
-Only summarising strategies (LLM iterative / naive summarise) populate `result.summary` and therefore persist a checkpoint. `TRUNCATE`, `SLIDING`, and `PRUNE` leave `result.summary` as `""` and — by design — persist nothing. See [Context Compaction](/features/context-compaction#new-compactionresult-fields).
-</Accordion>
-
-<Accordion title="Reusing a compactor across passes">
-When you reuse a single `ContextCompactor` across mixed strategies, the checkpoint reflects only the current pass — not the last summarising pass. A later `TRUNCATE`/`SLIDING`/`PRUNE` pass persists `""` (nothing) rather than leaking a stale summary that would drop intervening turns on resume.
+<Accordion title="Replacing the history removes the summary">
+`set_chat_history()` and `clear_session()` on the store also delete the saved summary.
 </Accordion>
 </AccordionGroup>
 

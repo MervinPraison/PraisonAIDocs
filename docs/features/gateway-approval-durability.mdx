@@ -1,207 +1,139 @@
 ---
 title: "Gateway Approval Durability"
 sidebarTitle: "Approval Durability"
-description: "Survive gateway restarts with persisted pending approvals using the secure approval backend"
+description: "Save the gateway's waiting approval requests to disk so a crash does not lose them"
 icon: "database"
 ---
 
-Use `--approval secure` so pending approvals survive a gateway restart — the SQLite-backed `PresentationApprovalBackend` persists every decision and rehydrates outstanding requests on startup.
+Set `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1` and the gateway saves every approval request, and its answer, to a SQLite file.
 
 ```mermaid
 graph LR
-    subgraph "Gateway Approval Durability"
-        Agent[🤖 Agent] --> Backend["🔒 PresentationApproval\nBackend"]
-        Backend --> Store[(💾 SQLite\nStore)]
-        Store --> Restart[🔄 Restart]
-        Restart --> Rehydrate["📥 rehydrate()"]
-        Rehydrate --> Resolve["✅ Same request\nresolvable"]
-    end
+    A[🤖 Agent wants a command] --> G[🚪 Gateway]
+    G --> S[(💾 SQLite file)]
+    O[👤 You approve or deny] --> G
+    G --> R[✅ Command runs if approved]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef storage fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class Agent agent
-    class Backend,Rehydrate process
-    class Store storage
-    class Restart,Resolve result
+    class A,O agent
+    class G process
+    class S store
+    class R result
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="Set required env vars (CLI only)">
-```bash
-export PRAISONAI_APPROVAL_ACTORS="your-user-id"
-export PRAISONAI_HOME=/var/lib/praisonai   # optional, overrides ~/.praisonai
-```
+<Step title="Ask before shell commands">
+Save this as `gateway.yaml`. Replace `12345` with your own Telegram user ID.
 
-`PRAISONAI_APPROVAL_ACTORS` is required when using `--approval secure` from the CLI. For the Python API, pass `allowed_actors=` directly to `PresentationApprovalBackend` (see next step).
-</Step>
+```yaml
+agents:
+  assistant:
+    instructions: Help with server tasks.
 
-<Step title="Agent-centric example">
-```python
-import os
-from praisonai.bots import ApprovalStore, PresentationApprovalBackend
-from praisonaiagents import Agent
-
-store = ApprovalStore(path=os.path.expanduser("~/.praisonai/state/approvals.sqlite"))
-backend = PresentationApprovalBackend(
-    store=store,
-    allowed_actors={"your-user-id"},
-)
-
-agent = Agent(
-    name="Ops",
-    instructions="You are a careful ops assistant. Ask before destructive commands.",
-    approval=backend,
-    tools=["execute_command"],
-)
-
-agent.start("Clean up /tmp/cache")
-# The gateway asks the human once. Restart the gateway — the pending request
-# is rehydrated from SQLite and the human can still Allow or Deny.
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["12345"]
+    allow_shell: true
+    auto_approve_shell: false
+    approval_mode: gateway     # you answer from the terminal
 ```
 </Step>
 
-<Step title="CLI usage">
+<Step title="Turn on saving and start">
 ```bash
-praisonai run --approval secure agent.py
+export OPENAI_API_KEY=your-openai-key
+export TELEGRAM_BOT_TOKEN=your-bot-token
+export PRAISONAI_GATEWAY_DURABLE_APPROVALS=1
+praisonai gateway start --config gateway.yaml
 ```
+</Step>
+
+<Step title="Answer a request">
+Ask your bot to run a command. Then, in a second terminal:
+
+```bash
+praisonai gateway approvals list
+praisonai gateway approvals approve <request-id> --reason "safe"
+praisonai gateway approvals deny <request-id> --reason "wrong server"
+```
+
+You have 2 minutes by default. After that the request is denied.
 </Step>
 </Steps>
 
 ---
 
-## How It Works
+## What Happens on Restart
 
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Backend as PresentationApprovalBackend
-    participant Store as SQLite Store (ApprovalStore)
-    participant Human
+| How the gateway ended | Waiting requests |
+|---|---|
+| Normal stop | Saved as `denied` with the reason `cancelled` |
+| Crash or forced kill | Listed again after the restart, until their original deadline |
 
-    Agent->>Backend: request_approval(request)
-    Backend->>Store: persist(approval_id, request, expires_at)
-    Backend->>Human: prompt for decision
-    Note over Backend,Store: gateway restarts
-    Backend->>Store: rehydrate() on startup
-    Store-->>Backend: outstanding pending approvals
-    Human->>Backend: Allow / Deny
-    Backend->>Store: resolve + audit trail write
-    Backend-->>Agent: ApprovalDecision
-```
+<Warning>
+The agent that asked is gone after a restart. Approving an old request only records your decision: **the command does not run**. Ask the agent again.
+</Warning>
 
-| Step | What happens |
-|------|-------------|
-| `persist` | Request is written to SQLite before the human is prompted |
-| `rehydrate()` | On startup, outstanding requests are restored with their **original expiry** |
-| `resolve` | Every decision (approved / denied / expired) is written to the audit trail |
-| actor check | Only actors listed in `PRAISONAI_APPROVAL_ACTORS` may approve |
+- A restart does not give a request more time.
+- Limits on who may review a request are kept. See [Per-request reviewer custody](/features/gateway-scoped-approvals#per-request-reviewer-custody).
+- If the file is damaged, the gateway logs an error and starts without the old requests.
+- Requests that timed out or were stopped with `/stop` are saved as `denied`. See [Timed-out and cancelled gateway approvals](/features/durable-approvals#timed-out-and-cancelled-gateway-approvals).
 
 ---
 
 ## Configuration
 
-| Setting | Value | Notes |
-|---------|-------|-------|
-| `PRAISONAI_APPROVAL_ACTORS` | Comma-separated actor IDs | **Required** for `--approval secure`. Approvers not on this list are rejected. |
-| `PRAISONAI_HOME` | Any path | Overrides the state root. Default: `~/.praisonai` |
+| Setting | Meaning |
+|---|---|
+| `PRAISONAI_GATEWAY_DURABLE_APPROVALS` | `1` saves requests to disk. Off by default |
+| `PRAISONAI_HOME` | Folder for saved data. Default `~/.praisonai` |
 
-### Default persistence paths
+Requests are saved in `~/.praisonai/state/approvals.sqlite`.
 
-| File | Contents |
-|------|----------|
-| `~/.praisonai/state/approvals.sqlite` | Pending approvals + audit trail (approved / denied / expired) |
+<Note>
+"Always allow" choices are saved with or without this setting, but in a different file for each. If you turn it on later, the gateway asks again for tools you had already allowed.
+</Note>
 
-Override the root with `PRAISONAI_HOME`:
+Saving works for `approval_mode: gateway`. With `approval_mode: channel`, where people answer in the chat, requests are not saved by this setting.
 
-```bash
-export PRAISONAI_HOME=/var/lib/praisonai
-# Store will be created under /var/lib/praisonai/state/approvals.sqlite
-```
+### In Python
 
----
-
-## Programmatic Override
+Use this for an agent that you give to your own `WebSocketGateway`. Set `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1` before you start the program.
 
 ```python
-from pathlib import Path
-from praisonai.bots import ApprovalStore, PresentationApprovalBackend
 from praisonaiagents import Agent
-from praisonaiagents.approval import ApprovalConfig
-
-store = ApprovalStore(path="/var/lib/praisonai/state/approvals.sqlite")
-backend = PresentationApprovalBackend(
-    store=store,
-    allowed_actors={"user-123", "ops-team"},
-    timeout=600,
-)
+from praisonai.gateway import GatewayApprovalBackend
 
 agent = Agent(
     name="Ops",
-    instructions="Ask before destructive commands.",
-    approval=ApprovalConfig(backend=backend, all_tools=True),
+    instructions="Help with server tasks.",
+    tools=["execute_command"],
+    approval=GatewayApprovalBackend(timeout=300),
 )
 ```
-
-`PresentationApprovalBackend` constructor parameters:
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `store` | `ApprovalStore \| None` | `None` | Durable SQLite store; `None` means in-memory only |
-| `allowed_actors` | `Iterable[str] \| None` | `None` | Actor IDs that may approve; `None` allows any actor (legacy) |
-| `channel_send_func` | `callable \| None` | `None` | Async function to send approval prompt to a channel |
-| `target` | `str \| None` | `None` | Default channel/chat ID |
-| `timeout` | `float` | `300.0` | Seconds to wait for a decision before failing closed |
-
----
-
-## What Happens on Restart
-
-<Note>
-**Opt-in flag:** saving pending gateway approvals requires `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1`. Without it, pending approvals stay in memory only. `allow_always` grants are saved either way.
-</Note>
-
-<Note>
-Rehydrated pending requests keep their **original expiry** — a restart does not reset the TTL clock. A request that had 30 seconds left still has 30 seconds after rehydration.
-</Note>
-
-- **No live awaiter**: the awaiting agent call was lost with the previous process. Rehydrated requests stay resolvable via the gateway UI or API. The audit trail records the terminal state.
-- **Expiry is preserved**: `rehydrate()` filters by stored `expires_at`, so a nearly-expired approval is not inadvertently extended.
-- **Custody survives restart**: `authorized_reviewers` on a pending request is persisted and rehydrated by the same SQLite store, so per-request reviewer bindings survive a gateway restart. See [Per-request reviewer custody](/features/gateway-scoped-approvals#per-request-reviewer-custody).
-- **Timed-out and cancelled requests stay settled**: they are stored as `denied` (`reason="timeout"` or `"cancelled"`) before the turn ends, so a restart has nothing to rehydrate for them. See [Durable Approvals](/features/durable-approvals#timed-out-and-cancelled-gateway-approvals).
-- **Fail-open startup**: a corrupted store logs the error and returns 0 — it never blocks gateway startup.
-
----
-
-## What Happens on `/stop` or Supersede
-
-Pending approvals bound to a superseded turn are cancelled fail-closed via `cancel_for_generation()` — the awaiting tool call unwinds promptly with `reason="cancelled"`. A resolution that arrives after the supersede is dropped and recorded with `reason="superseded"` in the audit trail, so a late reviewer decision never fires a stale tool or delivers a stale reply.
-
-This binding is a no-op for approvals that carry no `session_id`/`run_generation`. See [Approval Turn Liveness](/features/gateway-approval-turn-liveness).
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Enable in every production deployment">
-Use `--approval secure` on the CLI (or pass a `PresentationApprovalBackend` instance via `approval=` in Python) in your deployment environment. Without a durable store, a gateway restart drops all pending approvals — agents waiting for a human decision receive a `timeout`/`deny`. With a durable store, timed-out and cancelled approvals are already stored as denied, so a restart never resurrects them as pending.
+<Accordion title="Stop the gateway only when nothing is waiting">
+Run `praisonai gateway approvals list` first. A normal stop denies everything that is still waiting.
 </Accordion>
 
-<Accordion title="Always set PRAISONAI_APPROVAL_ACTORS">
-The secure backend requires at least one authorised actor. Omitting `PRAISONAI_APPROVAL_ACTORS` causes a startup error by design — it prevents a misconfigured deployment from silently accepting approvals from any actor.
+<Accordion title="Keep the file private and backed up">
+The file holds the full command text of each request. Keep it on a disk that survives a redeploy, and limit who can read it.
 </Accordion>
 
-<Accordion title="Rotate SQLite files with host rotation">
-Grants are stored per-host. When rotating to a new host, copy `~/.praisonai/state/*.sqlite` to preserve in-flight approvals — do not leave agents in a state where they re-prompt unnecessarily in production.
-</Accordion>
-
-<Accordion title="Combine with actor allow-lists for defence-in-depth">
-`PRAISONAI_APPROVAL_ACTORS` scopes who can approve. Pair this with network-level access controls on the gateway callback endpoint for defence-in-depth.
+<Accordion title="Use Telegram buttons in a Python bot">
+If you do not use the gateway, see [Telegram Durable Approval](/features/telegram-durable-approval).
 </Accordion>
 </AccordionGroup>
 
@@ -211,24 +143,15 @@ Grants are stored per-host. When rotating to a new host, copy `~/.praisonai/stat
 
 <CardGroup cols={2}>
 <Card title="Approvals CLI" icon="shield-check" href="/features/gateway-approvals-cli">
-  List, approve or deny parked approvals from the terminal
+  List, approve or deny from the terminal
 </Card>
-<Card title="Secure Approval Backend" icon="shield-check" href="/features/approval-secure-backend">
-  Full reference for the actor-authorised, durable approval backend
+<Card title="Durable Approvals" icon="database" href="/features/durable-approvals">
+  Saved approvals for bots without the gateway
 </Card>
-<Card title="Gateway" icon="network" href="/features/gateway">
-  Gateway deployment and configuration
-</Card>
-<Card title="Durable Approvals (Bots)" icon="database" href="/features/durable-approvals">
-  SQLite-backed approval storage for messaging bots
-</Card>
-<Card title="Durable Chat-Native Backends" icon="comments" href="/features/durable-approvals#durable-chat-native-backends">
-  Add `store=` to Slack, Telegram, Discord, Webhook, and HTTP approvals
-</Card>
-<Card title="Approval" icon="check-circle" href="/features/approval">
-  Default approval behaviour and backends
+<Card title="Gateway Scoped Approvals" icon="list-check" href="/features/gateway-scoped-approvals">
+  Allow once, for a session, or always
 </Card>
 <Card title="Approval Turn Liveness" icon="hourglass-end" href="/features/gateway-approval-turn-liveness">
-  Cancel pending approvals when a turn is `/stop`ped or superseded
+  What happens to requests of a stopped turn
 </Card>
 </CardGroup>

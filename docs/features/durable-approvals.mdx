@@ -1,321 +1,158 @@
 ---
 title: "Durable Approvals"
 sidebarTitle: "Durable Approvals"
-description: "Persist pending HITL approvals across bot restarts with SQLite-backed storage"
+description: "Save approval requests to a SQLite file so they are not lost when your bot restarts"
 icon: "database"
 ---
 
-Pending tool approvals normally live in process memory — a gateway restart loses in-flight decisions. A durable approval store persists them so a late Allow/Deny tap still resolves correctly.
-
-<Note>
-**Two durable stores, different jobs:**
-- **This page** — the bot **pending-approval queue** (`ApprovalStore` at `~/.praisonai/state/approvals.sqlite`) tracks in-flight tap prompts waiting for a decision.
-- **Sibling** — the gateway **allow-list store** ([Gateway Scoped Approvals](/features/gateway-scoped-approvals), `ScopedAllowlistStore` at `~/.praisonai/state/gateway/approvals.sqlite`) tracks "allow always" grants that skip future prompts.
-</Note>
-
-**Argument clipping is handled upstream.** The store keeps the raw `ApprovalRequest` with full arguments. The channel renderer decides whether to show Approve or downgrade to Deny-only based on `PresentationLimits.max_text_length` — see [Secure Approval Backend → Full-argument review, or Deny-only](/features/approval-secure-backend#full-argument-review-or-deny-only).
-
-<Note>
-**Under the hood:** approval decisions are journalled as `KIND_APPROVAL` events in the [Run-State Journal](/features/run-state-journal). Combined with `interrupted_runs()`, this is what enables durable **pause-for-approval** HITL: a run that stops for approval can be safely resumed later — the loop replays journalled decisions rather than re-invoking tools.
-</Note>
-
-<Note>
-**Transport wiring for Telegram** is auto-configured — see [Telegram Durable Approval](/features/telegram-durable-approval). This page covers the underlying store used by that path.
-</Note>
-
-```python
-from praisonai.bots import ApprovalStore, Bot
-from praisonaiagents import Agent
-
-agent = Agent(name="assistant", instructions="Be helpful")
-bot = Bot(
-    "telegram",
-    agent=agent,
-    approval_store=ApprovalStore(path="~/.praisonai/state/approvals.sqlite"),
-)
-bot.run()
-```
-
-The user taps Allow or Deny on a channel; the durable store resolves the pending approval even after a gateway restart.
-
+An approval store writes each approval request, and its answer, to a SQLite file, so you keep a record even if the bot restarts.
 
 ```mermaid
 graph LR
-    A[Agent tool call] --> B{Approval required?}
-    B -->|Yes| C[ApprovalStore persist]
-    C --> D[Channel prompt]
-    D -->|Allow/Deny| E[resolve + audit]
-    B -->|No| F[Execute tool]
+    A[🤖 Agent wants a risky tool] --> S[(💾 Save request)]
+    S --> P[👤 Ask a person]
+    P -->|Allow| R[✅ Run tool]
+    P -->|Deny or no answer| N[❌ Do not run]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class A agent
-    class B,C,D process
-    class E,F result
-
-    classDef tool fill:#189AB4,color:#fff
-
-    classDef agent fill:#8B0000,color:#fff
+    class A,N agent
+    class P process
+    class S store
+    class R result
 ```
 
-## Quick Start
+## Choose Your Setup
 
-<Steps>
-<Step title="Create a store">
-```python
-from praisonai.bots import ApprovalStore
+| You run | Use |
+|---|---|
+| A Telegram bot in Python | [Telegram Durable Approval](/features/telegram-durable-approval) |
+| `praisonai gateway start` | [Gateway Approval Durability](/features/gateway-approval-durability) |
+| An agent that asks on Slack, Telegram, Discord, a webhook or HTTP | [Add `store=`](#durable-chat-native-backends) (below) |
 
-store = ApprovalStore(
-    path="~/.praisonai/state/approvals.sqlite",
-    ttl_seconds=7 * 86400,  # evict resolved rows after 7 days
-)
-```
-</Step>
-
-<Step title="Pass it to your bot">
-```python
-from praisonai.bots import Bot
-from praisonaiagents import Agent
-
-agent = Agent(name="assistant", instructions="Be helpful")
-bot = Bot("telegram", agent=agent, approval_store=store)
-bot.run()
-```
-</Step>
-
-<Step title="Restart safely">
-On startup, outstanding pending approvals are re-hydrated. Users can tap Allow/Deny on messages sent before the restart.
-</Step>
-</Steps>
-
----
-
-## How It Works
-
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Handler as PresentationApproval
-    participant Store as ApprovalStore
-    participant User
-
-    Agent->>Handler: risky tool call
-    Handler->>Store: persist(approval_id, request)
-    Handler->>User: inline buttons / prompt
-    Note over Store: gateway restarts
-    Handler->>Store: list_pending() on startup
-    User->>Handler: late Allow tap
-    Handler->>Store: resolve(approval_id, decision)
-```
-
-Each `ApprovalRequest` carries a stable `approval_id` (UUID hex) used as the correlation key across restarts.
-
-<Note>
-Persisted approvals can be recorded as reusable command prefixes — see [Reusable Approval Scopes](/features/reusable-approval-scopes) for the `reusable_scope=True` opt-in.
-</Note>
+<Warning>
+After a restart, the agent that asked is gone. You can still see the request and record a decision, but **no tool runs**. Ask the agent again.
+</Warning>
 
 ---
 
 ## Durable Chat-Native Backends
 
-Every standalone chat backend — `SlackApproval`, `TelegramApproval`, `DiscordApproval`, `WebhookApproval`, and `HTTPApproval` — now accepts an optional `store=` for one-line restart safety.
+`SlackApproval`, `TelegramApproval`, `DiscordApproval`, `WebhookApproval` and `HTTPApproval` all accept `store=`.
 
-Pass a store to any backend and the pending approval is persisted before polling; recover in-flight approvals on startup with `rehydrate()`.
+<Steps>
+<Step title="Pass a store to the backend">
+This sample asks in a Slack channel. Set `SLACK_BOT_TOKEN` and `OPENAI_API_KEY` first.
 
 ```python
 from praisonaiagents import Agent
-from praisonai.bots import SlackApproval, ApprovalStore
+from praisonai.bots import ApprovalStore, SlackApproval
 
 store = ApprovalStore(path="~/.praisonai/state/approvals.sqlite")
 
 agent = Agent(
     name="ops",
-    instructions="Ask before destructive commands.",
-    approval=SlackApproval(channel="#approvals", store=store),  # durable
+    instructions="Help with server tasks.",
+    tools=["execute_command"],
+    approval=SlackApproval(channel="C0123456789", store=store),
 )
 
-agent.start("Clean up /tmp/cache")
+agent.start("Show the disk space")
 ```
+</Step>
 
-Recover outstanding approvals after a restart:
-
+<Step title="List requests left over from before a restart">
 ```python
-# On process startup, recover outstanding approvals from disk
-backend = SlackApproval(channel="#approvals", store=store)
-pending = await backend.rehydrate()
-print(f"Recovered {len(pending)} pending approvals")
+import asyncio
+from praisonai.bots import ApprovalStore, SlackApproval
+
+store = ApprovalStore(path="~/.praisonai/state/approvals.sqlite")
+backend = SlackApproval(channel="C0123456789", store=store)
+
+for approval_id, request in asyncio.run(backend.rehydrate()):
+    print(approval_id, request.tool_name, request.arguments)
 ```
 
-```mermaid
-graph LR
-    subgraph Transports
-        S[Slack]
-        T[Telegram]
-        D[Discord]
-        W[Webhook]
-        H[HTTP]
-    end
-    S --> M[DurableApprovalMixin]
-    T --> M
-    D --> M
-    W --> M
-    H --> M
-    M --> Store[(ApprovalStore SQLite)]
-    Store --> R[resolve + audit]
+This only lists them. An answer to the old message is not read.
+</Step>
+</Steps>
 
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef backend fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class S,T,D,W,H agent
-    class M backend
-    class Store store
-    class R result
-```
-
-The shared `DEFAULT_APPROVAL_TIMEOUT` (300 seconds) is the single source of truth for the human-in-the-loop wait window across all five backends. Omit `store=` and behaviour is unchanged — durability is fully opt-in and backward-compatible.
-
-<Note>
-`rehydrate()` and `store=` come from the shared `DurableApprovalMixin` in `praisonai_bot.bots._approval_base`, inherited by every chat backend. As of praisonaiagents `1.6.156+` / praisonai-bot `0.0.37+`, `rehydrate()` output is always accurate — send failures and early exits record a fallback denial, so no phantom `pending` rows survive a restart.
-</Note>
+Each request waits 300 seconds by default. Change it with `timeout=`.
 
 ### Timeout feedback on the card
 
-When a request expires unanswered, `SlackApproval`, `TelegramApproval`, and `DiscordApproval` edit the original card to **"⌛ Timed out — not run"** instead of **"❌ Denied"** (since [PR #5916](https://github.com/MervinPraison/PraisonAI/pull/5916)). The buttons are removed either way.
+When nobody answers in time, `SlackApproval`, `TelegramApproval` and `DiscordApproval` change the message and remove any buttons.
 
-| Outcome on the card | What happened | Tool ran? |
+| Text on the message | What happened | Tool ran? |
 |---|---|---|
-| ✅ Approved | Authorised reviewer tapped Allow | Yes |
-| ❌ Denied | Authorised reviewer tapped Deny | No |
-| ⌛ Timed out — not run | Nobody responded before the deadline | **No** (fail-closed) |
-
-Discord additionally colours the timed-out embed grey. The card picks the timeout text whenever the decision carries `metadata={"timeout": True}`, which these backends set when their wait window expires.
+| ✅ Approved | A person approved | Yes |
+| ❌ Denied | A person denied | No |
+| ⌛ Timed out — not run | Nobody answered in time | No |
 
 ---
 
-## ApprovalStore API
+## ApprovalStore
 
-| Method | Description |
-|---|---|
-| `persist(approval_id, request, *, expires_at)` | Store a pending approval; refuses to overwrite resolved rows |
-| `list_pending()` | Return outstanding un-expired approvals |
-| `resolve(approval_id, decision)` | Record final decision; returns `False` if already resolved |
-| `expire_overdue()` | Mark past-expiry pending rows as `expired` |
-| `get(approval_id)` | Inspect a row for audit/doctor |
-| `purge()` | Delete all entries |
+Create it with a file path. Finished requests are removed after `ttl_seconds` (7 days by default).
 
----
+```python
+from praisonai.bots import ApprovalStore
 
-## What Gets Stored
-
-```
-pending_approvals(
-    approval_id TEXT PRIMARY KEY,
-    ts REAL,
-    expires_at REAL,
-    request TEXT,        -- JSON ApprovalRequest
-    status TEXT,         -- pending | approved | denied | expired
-    decision TEXT,       -- JSON ApprovalDecision when resolved
-    approver TEXT,
-    resolved_at REAL
+store = ApprovalStore(
+    path="~/.praisonai/state/approvals.sqlite",
+    ttl_seconds=7 * 86400,
 )
+print(store.pending_count())
 ```
 
-<Note>
-Without a store, behaviour is unchanged — in-memory approvals remain the zero-dependency default. The core SDK defines `ApprovalStoreProtocol`; the SQLite implementation lives in `praisonai.bots`.
-</Note>
+| Method | What it does |
+|---|---|
+| `pending_count()` | How many requests are waiting |
+| `get(approval_id)` | One saved row, or `None` |
+| `purge()` | Delete everything |
+| `await list_pending()` | Requests that are still waiting and not expired |
+| `await resolve(approval_id, decision)` | Save the decision. Returns `False` if it was already answered |
+| `await expire_overdue()` | Mark waiting requests past their deadline as `expired` |
+
+Each row holds the full request, including the tool arguments, so treat the file as private.
+
+| Column | Content |
+|---|---|
+| `approval_id` | Unique ID of the request |
+| `ts`, `expires_at`, `resolved_at` | Times, in Unix seconds |
+| `request`, `decision` | JSON |
+| `status` | `pending`, `approved`, `denied` or `expired` |
+| `approver` | Who decided |
 
 ### Timed-out and cancelled gateway approvals
 
-With `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1`, a gateway approval that times out or whose turn is cancelled (for example `/stop` or a superseding message) is settled in the store as a denial — not left `pending`. A restart cannot bring it back.
+With `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1`, the gateway saves unanswered requests as `denied`, so a restart does not bring them back.
 
-| Why the request ended | `status` | `reason` (in `decision`) | `approver` |
-|---|---|---|---|
-| Approval timeout | `denied` | `"timeout"` | `gateway:timeout` |
-| Turn cancelled / stopped | `denied` | `"cancelled"` | `gateway:cancel` |
+| Why it ended | `status` | `reason` |
+|---|---|---|
+| Nobody answered in time | `denied` | `timeout` |
+| The turn was stopped, or the gateway was stopped | `denied` | `cancelled` |
 
-<Note>
-The gateway writes `status = denied` with `reason = "timeout"` for timed-out approvals — not `expired`. Only `expire_overdue()` writes `expired` rows.
-</Note>
-
-<Warning>
-**Known limits**
-- Stopping the gateway normally cancels its running turns, so their pending requests are stored as **denied**. Only requests left behind by a crash or kill come back as pending after a restart.
-- An approval reloaded after a restart has no waiting agent. Approving it only records the decision — no tool runs.
-</Warning>
-
-`PersistentApproval` entries in `approvals.json` carry a `derived: bool` field (default `False`). When `derived=True`, the pattern was auto-generated by the reusable command-prefix scope derivation — for example `bash:git status *` instead of the literal `bash:git status -s`. Derived patterns match the bare prefix too (`bash:git status` with no trailing args). Approvals from older `approvals.json` files default to `derived=False` and behave as before. See [Reusable Approval Scopes](/features/reusable-approval-scopes).
-
----
-
-## Secure, Actor-Authorised Approval Backend
-
-The `secure` (alias: `presentation`) backend wraps `PresentationApprovalHandler` and `ApprovalStore` together into a single `ApprovalProtocol` adapter — adding actor authorisation and fail-closed behaviour on top of the base durability layer.
-
-<Warning>
-`--approval secure` is **fail-closed**: if `PRAISONAI_APPROVAL_ACTORS` is empty or not set, the gateway refuses to start. This prevents an empty allow-list from silently permitting any actor to approve.
-</Warning>
-
-### Activate via CLI
-
-```bash
-export PRAISONAI_APPROVAL_ACTORS="telegram:12345,slack:U0123456"
-praisonai serve gateway --config gateway.yaml --approval secure
-```
-
-### Activate via Python
-
-```python
-from praisonaiagents import Agent
-from praisonai.bots import Bot
-
-agent = Agent(name="assistant", instructions="Be helpful")
-bot = Bot("telegram", agent=agent, approval="secure")
-bot.run()
-```
-
-### How it differs from the base ApprovalStore
-
-| Feature | `ApprovalStore` alone | `--approval secure` |
-|---------|----------------------|----------------------|
-| Persist to SQLite | ✅ | ✅ |
-| Rehydrate on restart | ✅ | ✅ |
-| Actor allow-list | ❌ | ✅ (`PRAISONAI_APPROVAL_ACTORS`) |
-| LLM classifier for Allow/Deny | Some backends | ❌ (never uses LLM) |
-| Fail-closed on empty allow-list | ❌ | ✅ |
-| Approval ID binding | ✅ | ✅ (unguessable UUID) |
-
-### Configuration
-
-| Setting | How to set | Required |
-|---------|-----------|----------|
-| Allow-list | `PRAISONAI_APPROVAL_ACTORS=telegram:123,slack:U456` | Yes (fail-closed) |
-| Store path | `PRAISONAI_HOME=/path/to/dir` (approvals stored in `<HOME>/state/approvals.sqlite`) | No (default: `~/.praisonai`) |
-
-### Rehydration guarantee
-
-Allow-list actors are stored alongside each pending approval. On restart, re-hydrated approvals carry the original allow-list — late Allow/Deny taps after a redeploy are still bound to the original requester.
-
-For gateway requests, `authorized_reviewers` is persisted and rehydrated by the same SQLite store, so per-request reviewer custody bindings survive a restart. See [Per-request reviewer custody](/features/gateway-scoped-approvals#per-request-reviewer-custody).
+Only a crash or a forced kill leaves a request `pending`. See [Gateway Approval Durability](/features/gateway-approval-durability).
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Use for long-running bots">
-Telegram, Slack, and Discord bots that restart for deploys benefit most — users won't lose half-resolved prompts.
+<Accordion title="Say who may approve">
+Set `allowed_approvers` on the Slack, Telegram or Discord backend, with platform user IDs, so that only these people can answer.
 </Accordion>
 
-<Accordion title="Set a sensible TTL">
-Default eviction is 7 days. Tune `ttl_seconds` to bound disk growth while keeping an audit trail.
+<Accordion title="You do not need a store to ask">
+Every backend works without a store. Add one when you want a record of who approved what, or a list of requests lost in a restart.
 </Accordion>
 
-<Accordion title="Optional, not required">
-Console and webhook backends work without a store. Add one only when restart-safety matters.
+<Accordion title="This is not the 'always allow' list">
+The gateway keeps "always allow" choices separately. See [Gateway Scoped Approvals](/features/gateway-scoped-approvals).
 </Accordion>
 </AccordionGroup>
 
@@ -324,13 +161,16 @@ Console and webhook backends work without a store. Add one only when restart-saf
 ## Related
 
 <CardGroup cols={2}>
+<Card title="Telegram Durable Approval" icon="shield-check" href="/features/telegram-durable-approval">
+  Allow / Deny buttons on a Telegram bot
+</Card>
+<Card title="Gateway Approval Durability" icon="plug" href="/features/gateway-approval-durability">
+  Save approvals in the gateway
+</Card>
 <Card title="Approval" icon="shield-check" href="/features/approval">
-  Default approval behaviour and backends
+  How approval works, and all backends
 </Card>
 <Card title="Approval Protocol" icon="plug" href="/features/approval-protocol">
-  ApprovalStoreProtocol and backend contracts
-</Card>
-<Card title="Messaging Bots" icon="robot" href="/features/messaging-bots">
-  Deploy agents to chat channels
+  Write your own backend
 </Card>
 </CardGroup>

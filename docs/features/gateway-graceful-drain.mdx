@@ -28,12 +28,14 @@ What is waited for depends on how you run your bots:
 | How you run it | What starts the drain | What it waits for |
 |----------------|-----------------------|-------------------|
 | `BotOS` in Python | `await bots.stop()` | Chat replies and scheduled jobs |
-| `praisonai gateway start` | SIGTERM or Ctrl+C | Turns of clients connected over WebSocket |
+| `praisonai gateway start` with a config file | SIGTERM or Ctrl+C | Turns of clients connected over WebSocket, and turns started by [inbound hooks](/features/gateway-hooks) |
 
 <Warning>
-Two cases are not drained today:
+These cases are not drained today:
 
 - Chat channels under `praisonai gateway start`, such as Telegram or Slack. Their running replies can be cut off when the gateway stops.
+- Scheduled jobs under `praisonai gateway start`. A running job can be cut off too.
+- `praisonai gateway start` without a config file, for example with `--agents`. It stops at once, even if you set `--drain-timeout`.
 - `BotOS.run()` on SIGTERM. The process ends at once. Call `bots.stop()` from a signal handler instead, as shown below.
 </Warning>
 
@@ -104,9 +106,50 @@ praisonai gateway start --config gateway.yaml --drain-timeout 30
 
 **BotOS.** `bots.stop()` waits until no chat reply or scheduled job is running, or until the time is up. Then it stops the bots. A chat message that arrives during the wait is still handled, so a busy bot can use the whole time.
 
-**Gateway.** On SIGTERM the gateway closes client connections with code `1012`, which means "service restart". Turns already running for those clients get up to `drain_timeout` seconds to finish. The session is kept, so a client can reconnect to it later. See [Gateway Client](/features/gateway-client).
+**Gateway.** On SIGTERM or Ctrl+C the gateway tells its WebSocket clients that it is stopping, then closes their connections with code `1012`, which means "service restart". Turns already running for those clients get up to `drain_timeout` seconds to finish. The session is kept, so a client can reconnect to it later and read the answer. See [Gateway Client](/features/gateway-client).
 
 A config reload is different: it can also stop the runs of people you removed. See [Gateway Config Reload](/features/gateway-config-reload#revoked-access-cancels-in-flight-runs).
+
+---
+
+## Drain Notice for WebSocket Clients
+
+Before a planned stop closes the connections, each client gets one `gateway_draining` event:
+
+```json
+{
+  "type": "gateway_draining",
+  "data": {"reason": "shutdown"},
+  "event_id": "e0abfb15-3842-41e8-8f8d-24a6e9f1bae7",
+  "timestamp": 1798144993.2
+}
+```
+
+Use it to show "restarting" instead of an error. `GatewayClient` gives you the event and then reconnects by itself:
+
+```python
+import asyncio
+import os
+from praisonai.gateway import GatewayClient
+
+async def main():
+    client = GatewayClient(
+        url="ws://localhost:8765/ws",
+        agent_id="assistant",
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
+    )
+    await client.connect()
+
+    async for event in client.events():
+        if event.type == "gateway_draining":
+            print("Gateway is stopping:", event.data["data"]["reason"])
+
+asyncio.run(main())
+```
+
+- The gateway waits up to 1 second for the notice to reach slow clients.
+- If you use [operator scopes](/features/gateway-operator-scopes), only clients with the `read` scope get the notice.
+- A crash or a forced kill sends no notice, so still handle a plain disconnect.
 
 ---
 
@@ -145,7 +188,7 @@ BotOS: drain timeout — 3 turn(s) abandoned (agent_turns=2, scheduled_runs=1): 
 | YAML | `gateway.drain_timeout: 30` | Must be under `gateway:` |
 | Python gateway | `GatewayConfig(drain_timeout=30)` | Used when neither the command line nor the YAML file sets it |
 
-**Default:** 5 seconds. A gateway that listens on a public address waits 15 seconds. `0` or `reliability="off"` turns the wait off. See [Gateway Reliability](/features/gateway-reliability).
+**Default:** 5 seconds. With `reliability: production` it is 15 seconds. `0` or `reliability="off"` turns the wait off. See [Gateway Reliability](/features/gateway-reliability).
 
 ---
 

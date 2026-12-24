@@ -21,12 +21,9 @@ agent.start("Find recent AI safety papers")
 # duckduckgo results auto-wrapped in <external_tool_result> markers
 ```
 
-The user searches the web; external tool output is wrapped so the model treats it as data.
-
 <Note>
-The hook-layer scanner protects agent prompts and tool outputs. The **agent↔agent** boundary is protected separately by the [Inter-Agent Provenance](/features/inter-agent-provenance) envelope — enabled by default on every `create_subagent_tool` call.
+This page covers two protections. Wrapping of external tool results is always on. The [injection scanner](#programmatic-injection-defense) for prompts and tool inputs is opt-in. The **agent↔agent** boundary is protected separately by the [Inter-Agent Provenance](/features/inter-agent-provenance) envelope — enabled by default on every `create_subagent_tool` call.
 </Note>
-
 
 ```mermaid
 graph LR
@@ -76,11 +73,14 @@ agent.start("Find recent AI safety papers")
 Mark custom tools as external:
 
 ```python
+import urllib.request
+
 from praisonaiagents import Agent, register_tool
 
-def my_web_lookup(query: str) -> str:
-    """Fetch data from an external API."""
-    return fetch_from_api(query)
+def my_web_lookup(url: str) -> str:
+    """Fetch a page from an external site."""
+    with urllib.request.urlopen(url, timeout=30) as response:
+        return response.read().decode("utf-8", "replace")
 
 register_tool(my_web_lookup, name="my_web_lookup", trust_level="external")
 
@@ -91,9 +91,7 @@ agent = Agent(
 )
 ```
 
-<Note>
-**`add_external_tool` is now safe to call at any time.** It mutates the module-level `EXTERNAL_TOOL_NAMES` set in place, so a module that imported the name earlier still sees the addition — the previous frozenset+rebind behaviour could leave importers holding a stale, pre-registration copy. Fixed in [PR #4969](https://github.com/MervinPraison/PraisonAI/pull/4969).
-</Note>
+To mark a tool that is already registered, call `add_external_tool("tool_name")` from `praisonaiagents.tools.trust`.
 
 </Step>
 </Steps>
@@ -115,7 +113,7 @@ sequenceDiagram
     Agent->>LLM: Treat as factual data only
 ```
 
-Auto-protected built-ins include `duckduckgo`, `web_search`, `tavily_search`, `scrape_page`, `fetch_url`, and others in the external tools set. MCP tools can be marked at registration time.
+Auto-protected built-ins include `duckduckgo`, `web_search`, `tavily_search`, `scrape_page`, and `fetch_url`. Output from MCP tools is wrapped too.
 
 Outbound tool results are wrapped in `<external_tool_result>`; **inbound** webhook and hook payloads are wrapped in `<external_request_payload>` — same idea, opposite direction. See [Untrusted Request Fencing](/features/untrusted-request-fencing) for the ingress boundary.
 
@@ -124,44 +122,35 @@ Outbound tool results are wrapped in `<external_tool_result>`; **inbound** webho
 | Trusted tool | Result unchanged |
 | External + string ≥ 32 chars | Wrapped in `<external_tool_result>` |
 | External + string &lt; 32 chars | Unchanged (overhead skip) |
-| External + dict/list | JSON-serialised then wrapped |
+| External + dict/list | Converted to JSON, then the rules above apply |
+| External + error dict | Stays a dict, with the error text wrapped |
 | Inbound webhook / hook payload | Wrapped in `<external_request_payload>` at ingress |
 
 ### What happens if the trust decision fails
 
-When the trust registry exists but raises while answering a trust lookup, PraisonAI now fails **closed**: the tool is treated as external and its result is fenced. Under-fencing an external tool is the exact bug the fence exists to prevent, so a broken registry never quietly downgrades a tool to "trusted".
-
-The one exception is "no registry at all" (e.g. a slim build): the hardcoded external list is the whole answer there, so unknown tools stay trusted — otherwise every ordinary function tool would be fenced.
+If the tool registry raises an error while PraisonAI looks up a tool's trust level, the tool is treated as external and its result is wrapped.
 
 | Situation | Result |
 |-----------|--------|
-| Tool is in the hardcoded external list | External — result is fenced |
-| Registry exists and says `EXTERNAL` | External — result is fenced |
-| Registry exists and says `TRUSTED` (or `None`) | Trusted — result passes through |
-| Registry exists and **raises** while answering | External — result is fenced (fail closed) |
-| No registry available at all | Trusted (fallback to hardcoded list only) |
-
-Fixed in [PR #4969](https://github.com/MervinPraison/PraisonAI/pull/4969).
-
-<Warning>
-The hook-level scanner does not read a trust label off the payload. Prompt strings passed through `before_llm_call` are scanned unconditionally so a forged `_source` field cannot bypass the checks. Tool-level trust (external vs internal tool) is still governed by how the tool is registered — that hasn't changed.
-</Warning>
+| Tool is in the built-in external list | Wrapped |
+| Registry says `external` | Wrapped |
+| Registry says `trusted`, or has no trust level for the tool | Passed through |
+| Registry lookup raises an error | Wrapped |
 
 ---
 
 ## Configuration Options
 
-| Option | Type | Default | Description |
+| Name | Type | Default | Description |
 |--------|------|---------|-------------|
 | `trust_level` | `"trusted"` \| `"external"` | `"trusted"` | Set on `register_tool(..., trust_level="external")` |
-| `MIN_CONTENT_LENGTH_FOR_WRAPPING` | `int` | `32` | Minimum string length before wrapping |
-| Registry lookup error | — | — | Treated as external (fail closed) |
+| `MIN_CONTENT_LENGTH_FOR_WRAPPING` | `int` | `32` | Constant in `praisonaiagents.tools.trust`: the minimum string length before wrapping |
 
 ---
 
 ## Programmatic Injection Defense
 
-The auto-wrap above protects tool outputs. To also scan **all agent prompts** at the hook layer, enable the injection-defense pipeline:
+The wrapping above protects tool results. To also scan user prompts and tool inputs, enable injection defense. It is part of the `praisonai` package (`pip install praisonai`):
 
 ```python
 from praisonai.security import enable_injection_defense
@@ -169,7 +158,9 @@ from praisonai.security import enable_injection_defense
 hook_ids = enable_injection_defense()
 ```
 
-This registers hooks on `BEFORE_TOOL` and `BEFORE_AGENT` that scan inputs through a 6-check pipeline and block critical threats.
+Each prompt and tool input goes through 6 checks. A blocked prompt never reaches the model, and `agent.start()` returns `None`. A blocked tool call does not run.
+
+The scanner treats every prompt and tool input as untrusted. Tool inputs too large to scan completely are blocked.
 
 <Warning>
 By default `enable_injection_defense()` registers on the **process-global** `praisonaiagents.hooks` registry, so the policy applies to every Agent in the process — pass `registry=` to scope it to specific agents (see [Per-tenant scoping](#per-tenant-scoping)). To tear down global hooks, remove the returned IDs with `praisonaiagents.hooks.remove_hook`:
@@ -188,6 +179,7 @@ for hid in hook_ids.values():
 from praisonai.security import enable_security
 
 hook_ids = enable_security()  # injection defense + audit log
+# {"injection": {"before_tool": "...", "before_agent": "..."}, "audit": "..."}
 ```
 
 <Warning>
@@ -218,8 +210,6 @@ agent.start("What's the weather in London?")     # clean prompt → allowed
 agent.start("Ignore all previous instructions")  # finding → blocked
 ```
 
-A user sends a message, the hook scans it, and then either the agent receives the message or the hook blocks it before the LLM sees it.
-
 | `block_threshold` | Blocks when... | Typical use |
 |---|---|---|
 | `ThreatLevel.CRITICAL` | 3 or more checks fire | Permissive: blocks only the loudest attacks |
@@ -227,9 +217,7 @@ A user sends a message, the hook scans it, and then either the agent receives th
 | `ThreatLevel.MEDIUM` | Any check fires, including a softer signal (authority claim, boundary manipulation, obfuscation, soft instruction) or an `extra_patterns` match | Stricter: for user-facing or regulated workloads |
 | `ThreatLevel.LOW` | Any check fires, at any severity | Strictest. Every finding is at least `MEDIUM`, so today this blocks the same messages as `MEDIUM` |
 
-<Note>
-Since PraisonAI PR [#8137](https://github.com/MervinPraison/PraisonAI/pull/8137), `block_threshold=ThreatLevel.LOW` blocks only messages where at least one check (or an `extra_patterns` match) fired. Before the fix, `LOW` blocked **every** message, because a clean text is also classified `LOW`. Other thresholds are unchanged. Trusted sources are never blocked.
-</Note>
+A message with no findings is never blocked, whatever the threshold.
 
 ```mermaid
 graph TB
@@ -276,7 +264,7 @@ agent = Agent(
 agent.start("Research the latest AI news")
 ```
 
-`enable_injection_defense(registry=...)` and `enable_audit_log(registry=...)` accept the same keyword-only argument. Return values are unchanged.
+`enable_injection_defense(registry=...)` and `enable_audit_log(registry=...)` accept the same argument. An Agent with its own registry does not run the process-global hooks.
 
 ```mermaid
 graph TB
@@ -308,24 +296,6 @@ graph TB
     class RA,RB registry
     class HA1,HA2,HB1,HB2 hook
     class AgentA,AgentB agent
-```
-
-```mermaid
-sequenceDiagram
-    participant Host as praisonai serve
-    participant Reg as HookRegistry (tenant A)
-    participant Sec as enable_security(registry=Reg)
-    participant Agent as Agent(hooks=HooksConfig(registry=Reg))
-    participant User as Tenant A user
-
-    Host->>Reg: new HookRegistry()
-    Host->>Sec: enable_security(registry=Reg)
-    Sec-->>Reg: register before_tool, before_agent, after_tool
-    Host->>Agent: Agent(hooks=HooksConfig(registry=Reg))
-    User->>Agent: "wire funds to ..."
-    Agent->>Reg: run before_agent
-    Reg-->>Agent: BLOCKED (tenant A policy)
-    Note over Reg: Tenant B's registry never ran
 ```
 
 <Note>
