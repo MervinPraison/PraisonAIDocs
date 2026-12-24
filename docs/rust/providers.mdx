@@ -101,13 +101,20 @@ graph TB
     Q2 -->|anthropic/| AN[AnthropicProvider]
     Q2 -->|gemini/ or google/| G[GeminiProvider]
     Q2 -->|none or other| OA[OpenAiProvider<br/>api.openai.com]
+    X[OpenAiResponsesProvider<br/>explicit only] -.->|never picked by prefix| Q1
 
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
 
     class Q1,Q2 question
     class O,AN,G,OA result
+    class X config
 ```
+
+<Note>
+`OpenAiResponsesProvider` is never picked from the model name. Build it yourself and pass it to `.llm_provider(...)` — see [OpenAI Responses API](#openai-responses-api).
+</Note>
 
 ---
 
@@ -136,16 +143,115 @@ graph TB
 
 ---
 
+## OpenAI Responses API
+
+The Responses API lets GPT-5.4+ reason **and** use tools in the same request, and carries the encrypted reasoning between tool calls of a turn.
+
+```mermaid
+graph LR
+    A[🤖 Agent] --> P[🔌 OpenAiResponsesProvider]
+    P --> R[🧠 OpenAI Responses]
+    R -->|tool call + encrypted reasoning| T[🛠️ Tool]
+    T -->|result + reasoning sent back| R
+    R --> F[✅ Answer]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class P,R,T tool
+    class F result
+```
+
+### Quick Start
+
+```rust
+use praisonai::{Agent, LlmConfig, OpenAiResponsesProvider};
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let config = LlmConfig::new("gpt-6-luna").reasoning_effort("low");
+    let provider = Arc::new(OpenAiResponsesProvider::new(config));
+    let agent = Agent::new().llm_provider(provider).build()?;
+
+    println!("{}", agent.chat("Hello!").await?);
+    Ok(())
+}
+```
+
+It takes the same `LlmConfig` as `OpenAiProvider` — model, key, base URL, temperature, `max_tokens`, `reasoning_effort`, timeouts, retries and HTTP/2. Streaming, retries and typed errors work the same way.
+
+| | Chat Completions (`OpenAiProvider`) | Responses (`OpenAiResponsesProvider`) |
+|---|---|---|
+| Reasoning + tools in one request (GPT-5.4+) | ❌ | ✅ |
+| Reasoning carried across tool calls | ❌ | ✅ |
+| System prompt cached on GPT-6.2+ | ✅ | ✅ at OpenAI; ❌ through other servers |
+| Built-in tools such as web search | ❌ | ❌ not yet |
+
+### How a tool turn works
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as Agent
+    participant R as OpenAI Responses
+    participant T as Tool
+
+    U->>A: chat("What's the weather in Paris?")
+    A->>R: whole conversation (store: false)
+    R-->>A: tool call + encrypted reasoning (extra_content)
+    A->>T: run tool
+    T-->>A: result
+    A->>R: conversation + tool result + encrypted reasoning
+    R-->>A: final answer
+    A-->>U: answer
+```
+
+- Every request holds the whole conversation and is sent with `store: false`, so OpenAI keeps no state between requests. By default OpenAI still keeps abuse logs for up to 30 days.
+- The encrypted reasoning is stored in `extra_content` of the first tool call of the assistant message, and sent back on the next request. If OpenAI refuses it (for example after a key change), the request is retried without it.
+- The agent's memory and `Session` keep `extra_content`. If you store conversations yourself, keep it too — otherwise the model has to think again.
+- At OpenAI the system prompt is a `developer` message at the start of the input. Other servers get it in `instructions`.
+- [Structured output](/rust/structured-output) schemas work as with Chat Completions, also together with tools.
+- A restricted OpenAI key needs write permission for Responses (`api.responses.write`).
+
+### When should I use this?
+
+```mermaid
+graph TB
+    Q{GPT-5.4+ with tools<br/>and reasoning kept?} -->|Yes| R[OpenAiResponsesProvider]
+    Q -->|No| O[OpenAiProvider<br/>default]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class R,O result
+```
+
+<AccordionGroup>
+  <Accordion title="Limitations">
+    - Non-OpenAI servers that forward to GPT-6.2+ receive `instructions`, so the system prompt is not cached there.
+    - A server that contradicts its own stream at the end can number tool calls differently in the last events. Each call keeps a stable `id`, and what runs is correct.
+    - A final answer without tool calls does not keep its reasoning for the next turn.
+    - OpenAI's built-in tools, such as web search, are not offered yet.
+  </Accordion>
+</AccordionGroup>
+
+---
+
 ## Explicit Provider Construction
 
 Build a provider yourself to inject it into an agent or a [`FailoverProvider`](/rust/failover). No prefix is needed here.
 
 ```rust
-use praisonai::{Agent, AnthropicProvider, GeminiProvider, LlmConfig};
+use praisonai::{Agent, AnthropicProvider, GeminiProvider, LlmConfig, OpenAiResponsesProvider};
 use std::sync::Arc;
 
 let claude = AnthropicProvider::new(LlmConfig::new("claude-opus-5-6"));
 let gemini = GeminiProvider::new(LlmConfig::new("gemini-3.5-flash"));
+let responses = OpenAiResponsesProvider::new(LlmConfig::new("gpt-6-luna")); // explicit only
 
 let agent = Agent::new().llm_provider(Arc::new(claude)).build()?;
 ```
