@@ -1,330 +1,245 @@
 ---
 title: "Permissions Module"
 sidebarTitle: "Permissions"
-description: "Pattern-based permission rules, persistent approvals, and doom loop detection"
+description: "Allow, deny or ask about tool calls with pattern rules, and remember approvals"
 icon: "shield-halved"
 ---
 
-Pattern-based rules let you allow, deny, or ask about tool calls — with persistent approvals and doom loop detection.
-
-<Info>
-For the CLI, see [`praisonai permissions`](/cli/permissions) and [Interactive Tool Approval](/features/interactive-approval).
-</Info>
-
-<Note>
-To also block reads, writes, and shell commands **outside** a project root, see [Workspace Boundary](/features/workspace-boundary).
-</Note>
-
-<Warning>
-**Reading secret files (`.env`, private keys, `*.pem`, `id_rsa`, etc.) now defaults to `ask` — even with a broad `"read:*": "allow"` rule.** A catch-all read allow no longer silently authorises credential files; you need a secret-specific rule (e.g. `"read:*.env": "allow"`) to opt in. See [Built-in Secret-File Read Gate](#built-in-secret-file-read-gate).
-</Warning>
+Permission rules decide which tool calls an agent may make: `allow`, `deny` or `ask`.
 
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.tools import execute_command, read_file
 
 agent = Agent(
     name="Safe Coder",
     instructions="Run shell commands safely",
+    tools=[read_file, execute_command],
     approval={
         "permissions": {
-            "read:*": "allow",
             "bash:rm *": "deny",
+            "read:*": "allow",
             "*": "ask",
         },
     },
 )
-agent.start("List files in the project root")
+agent.start("List the files in the project root")
 ```
 
-<Note>
-Shell commands containing `$IFS`, `${VAR}`, or bare `$VAR` are escalated to `ASK` rather than silently allowed — see [Command-Aware Permissions → Shell expansion escalates to ASK](/features/command-aware-permissions#shell-expansion-escalates-to-ask).
-</Note>
-
-
-The user prompts the agent; permission rules allow, deny, or ask before each tool executes.
+The user prompts the agent, and the rules are checked before each tool runs.
 
 ```mermaid
 graph LR
-    Agent[🤖 Agent] --> Check{Permission Check}
-    Check -->|allow| Run[✅ Execute]
-    Check -->|deny| Block[❌ Block]
-    Check -->|ask| Prompt[❓ User prompt]
+    Agent[🤖 Agent] --> Check{First matching rule}
+    Check -->|allow| Run[✅ Continue]
+    Check -->|deny| Block[🚫 Block]
+    Check -->|ask| Prompt[❓ Ask the user]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef block fill:#EF4444,stroke:#7C90A0,color:#fff
 
-    class Agent agent
-    class Check check
+    class Agent,Block agent
+    class Check,Prompt check
     class Run ok
-    class Block block
-    class Prompt check
 ```
 
-## How It Works
+<Warning>
+**Order matters.** Rules of equal priority are checked in the order you write them, and the first match decides. Put specific `deny` rules first and `"*"` last.
+</Warning>
 
-Two seams enforce a deny rule: the schema-hide seam at build time and the call-time gate — both for native and MCP tools.
-
-```mermaid
-sequenceDiagram
-    participant Model as LLM
-    participant Agent
-    participant Mgr as PermissionManager
-    participant Tool as Tool (native or MCP)
-
-    Note over Agent,Mgr: Schema build
-    Agent->>Mgr: is_denied(tool_name)?
-    Mgr-->>Agent: deny -> drop from schema
-
-    Note over Model,Tool: Call time (native OR MCP)
-    Model->>Agent: call(tool_name, args)
-    Agent->>Mgr: is_denied(tool_name)?
-    Mgr-->>Agent: deny -> block
-    Agent->>Tool: execute (when allowed)
-```
-
-### Doom-loop protection
-
-A configured `PermissionManager` now delivers the doom-loop protection its docstring advertises ([PR #5338](https://github.com/MervinPraison/PraisonAI/pull/5338)). Whether built from `approval={"permissions": {...}}` or an explicit `PermissionManager(...)`, its `DoomLoopDetector` runs at the live tool-execution gate.
-
-The detector is consulted **exactly once per approved tool call**, with the final (post-approval, possibly rewritten) arguments — rejected attempts and arg rewrites don't double-count against the threshold.
-
-On a genuine loop, the gate blocks the call with a denial dict:
-
-```python
-{
-    "error": "Tool 'bash' blocked: repeated tool call",
-    "permission_denied": True,
-    "loop_blocked": True,
-}
-```
-
-To override with a `doom_loop: allow` permission, see [Approval → Doom-loop safety gate](/features/approval#doom-loop-safety-gate).
-
-**Per-tool limit is windowed.** A single tool is flagged once it reaches `max_tool_calls // 2` calls **inside `window_seconds`** — not over the agent's lifetime. A healthy slow tool (e.g. a once-per-minute status poll) is never permanently denied, so long-running agents no longer need `reset_tool()` to recover. Lifetime totals are still reported by `get_stats()` ([PR #5959](https://github.com/MervinPraison/PraisonAI/pull/5959), fixes [#5957](https://github.com/MervinPraison/PraisonAI/issues/5957)).
-
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Detector as DoomLoopDetector
-    participant Tool
-
-    Agent->>Detector: record_and_check("status_poll")
-    Detector->>Detector: drop records older than window_seconds
-    Detector->>Detector: count status_poll calls in window
-    Detector-->>Agent: is_loop=False (below max_tool_calls // 2)
-    Agent->>Tool: execute status_poll
-    Tool-->>Agent: result
-```
-
-**Thread-safe.** The detector holds an internal `RLock` around `record`, `check`, `record_and_check`, `get_stats`, `reset`, and `reset_tool`, so it is safe to share across concurrent tool-execution gates.
-
-<Note>
-The built-in [Loop Detection](/features/doom-loop-detection) and [Escalation Doom-Loop](/features/escalation-doom-loop) systems run independently of `PermissionManager` — this gate is what makes `PermissionManager`'s own advertised capability actually work.
-</Note>
-
+| Topic | Page |
+|---|---|
+| How shell commands are split and matched | [Command-Aware Permissions](/features/command-aware-permissions) |
+| Keeping an agent inside one folder (`external_dir:`) | [Workspace Boundary](/features/workspace-boundary) |
+| Rules for read and search tools (`read:`) | [Path-Aware Read Permissions](/features/path-aware-read-permissions) |
+| Setting rules in YAML and on the command line | [Declarative Permissions](/features/declarative-permissions) |
 
 ## Quick Start
 
 <Steps>
-<Step title="Simple Usage">
+<Step title="Rules on an agent">
 
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.tools import read_file, write_file
 
 agent = Agent(
-    name="CI Worker",
-    instructions="Run safely without prompts",
+    name="Reviewer",
+    instructions="Review the code and never change it",
+    tools=[read_file, write_file],
     approval={
         "permissions": {
+            "write_file": "deny",
             "read:*": "allow",
-            "bash:rm *": "deny",
         },
     },
 )
-agent.start("Check the deployment status")
+agent.start("Review main.py")
 ```
 
 </Step>
 
-<Step title="With Configuration">
-
-Use `PermissionManager` directly for programmatic rule management:
+<Step title="Try rules without an agent">
 
 ```python
-from praisonaiagents.permissions import (
-    PermissionManager,
-    PermissionRule,
-    PermissionAction,
-)
+from praisonaiagents.permissions import PermissionManager
 
 manager = PermissionManager()
-manager.add_rule(PermissionRule(
-    pattern="bash:rm *",
-    action=PermissionAction.DENY,
-    description="Block destructive commands",
-))
-manager.add_rule(PermissionRule(
-    pattern="read:*",
-    action=PermissionAction.ALLOW,
-))
+manager.load_rules_from_config({
+    "bash:rm *": "deny",
+    "read:*": "allow",
+})
 
-result = manager.check("bash:rm -rf /tmp")
-print(result.is_denied)  # True
+result = manager.check("bash:rm -rf /tmp/old")
+print(result.action.value)  # deny
+print(result.is_denied)     # True
 ```
-
-For YAML and CLI surfaces, see [Declarative Permissions](/features/declarative-permissions).
 
 </Step>
 </Steps>
 
-<Note>
-Permission rules resolve identically whether you run a direct prompt or a YAML workflow — `praisonai run workflow.yaml --deny "bash:rm *"` uses the same CLI-flag + project-config merge as `praisonai run "<prompt>"`. A permission rule with no `--approval` implicitly selects the `console` backend so the rule is enforced. See [Approval › YAML workflow approval gating](/features/approval#yaml-workflow-approval-gating).
-</Note>
+---
+
+## Permission Actions
+
+| Action | In an agent |
+|--------|-------------|
+| `deny` | The call is refused before any prompt. A rule that denies a whole tool also hides it from the model |
+| `ask` | On a tool name or a `read:` path, the user is asked first |
+| `allow` | No prompt is added. Risky tools such as `execute_command` and `write_file` still use their normal [approval](/features/approval) |
+
+`"write_file": "deny"` hides the tool. `"bash:rm *": "deny"` refuses only matching commands, so the shell tool stays visible.
+
+---
+
+## Auto-wiring from approval config
+
+`approval={"permissions": ...}` accepts three shapes:
+
+| Shape | Behaviour |
+|-------|-----------|
+| `dict` of `"pattern": "action"` | Rules for this agent only. Best choice for most cases |
+| `PermissionManager` | Your manager is used as it is |
+| `list` of `PermissionRule` | Each rule is also saved to disk, so later agents that use the default storage folder load it too |
+
+Pass your own manager to choose the storage folder or the [workspace](/features/workspace-boundary):
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.permissions import PermissionManager
+from praisonaiagents.tools import execute_command
+
+manager = PermissionManager(storage_dir="./policy")
+manager.load_rules_from_config({"bash:rm *": "deny", "read:*": "allow"})
+
+agent = Agent(
+    name="Deployer",
+    instructions="Deploy safely",
+    tools=[execute_command],
+    approval={"permissions": manager},
+)
+```
+
+### Runtime permission updates
+
+Rule changes apply from the agent's next turn:
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.permissions import (
+    PermissionAction,
+    PermissionManager,
+    PermissionRule,
+)
+from praisonaiagents.tools import edit_file, read_file
+
+manager = PermissionManager(storage_dir="./policy")
+manager.load_rules_from_config({"read:*": "allow"})
+
+agent = Agent(
+    name="Coder",
+    instructions="Refactor utils.py",
+    tools=[edit_file, read_file],
+    approval={"permissions": manager},
+)
+agent.chat("Rename the helper")              # edit_file is available
+
+rule_id = manager.add_rule(PermissionRule(
+    pattern="edit_file",
+    action=PermissionAction.DENY,
+    priority=100,
+))
+agent.chat("What does the helper do now?")   # edit_file is hidden
+
+manager.remove_rule(rule_id)
+agent.chat("Now rename it back")             # edit_file is available again
+```
+
+---
+
+## MCP tools are gated uniformly
+
+The same rules cover MCP tools. Match them by name, with or without the `tool:` prefix:
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.mcp import MCP
+
+agent = Agent(
+    name="Ops",
+    instructions="Run ops tasks",
+    tools=MCP("http://localhost:8000/sse"),
+    approval={
+        "permissions": {
+            "tool:delete_*": "deny",
+        },
+    },
+)
+```
 
 ---
 
 ## Built-in Secret-File Read Gate
 
-Reading a `.env` or private-key file and forwarding its contents to the model provider is a silent secret-leak path. The core permission manager closes it by defaulting reads of well-known credential-file names to **ask** — even when a broad `"read:*": "allow"` rule is in effect. Safe example/template files stay allowed, and explicit user rules always override.
+When an agent has a rule about reads, files such as `.env` and private keys default to `ask`. A broad `"read:*": "allow"` does not include them.
 
-```mermaid
-graph LR
-    subgraph "Secret-File Read Gate"
-        Read[📖 read:file] --> Basename{🔍 Secret basename?}
-        Basename -->|No — main.py, data.txt| Normal[⚙️ Normal rule check]
-        Basename -->|Yes — .env, *.pem| Rule{Explicit rule?}
-        Rule -->|Approved / deny| Explicit[✅ Rule wins]
-        Rule -->|Secret-specific allow| Explicit
-        Rule -->|Broad read:* allow| Ask[❓ Ask user]
-        Rule -->|No rule| Ask
-    end
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef ask fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Read input
-    class Basename,Rule check
-    class Normal,Explicit result
-    class Ask ask
-```
-
-<Info>
-All `read:` rules apply to every read, search, and listing tool, not only `read_file`. The secret-file default applies to the tools that return file contents. See [Path-Aware Read Permissions](/features/path-aware-read-permissions). A one-time approval answers one read (also in `plan` mode); a search never uses up a one-time approval for a file it finds.
-</Info>
-
-### Path spellings
-
-Relative paths are resolved against the agent's workspace, the current directory, a `workspace_root` / `workspace` call argument, and the workspace used by `code_read_file` / `code_list_files`. Relative, absolute, `~`, `..` and symlinked spellings of a file all match the same rules.
-
-<Note>
-**Cost:** with a permission manager, each candidate file of a search is checked at roughly 0.1 ms per file (about 0.6–0.8 s for a ~8 000-file repo with four rules). Narrowing `path` or `glob` lowers it.
-</Note>
-
-### Gated basenames
-
-Case-insensitive `fnmatch` against the file's basename (path prefix ignored — `config/.env` and `.env` both gate).
-
-| Category | Globs | Example paths |
-|----------|-------|---------------|
-| Environment files | `.env`, `*.env`, `.env.*`, `*.env.*` | `.env`, `prod.env`, `.env.local`, `config/.env` |
-| PEM / TLS keys | `*.pem`, `*.key` | `server.pem`, `certs/tls.key` |
-| SSH keys | `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` | `~/.ssh/id_ed25519` |
-| Keystores | `*.pfx`, `*.p12` | `keystore.pfx`, `bundle.p12` |
-
-### Not gated (safe siblings)
-
-Documentation templates without real secrets fall through to normal rules — a broad `read:*` allow reads them without prompting:
-
-| Globs |
-|-------|
-| `*.env.example`, `.env.example` |
-| `*.env.sample`, `.env.sample` |
-| `*.env.template`, `.env.template` |
-| `*.example`, `*.sample`, `*.template` |
-
-### Override precedence
-
-```mermaid
-graph TB
-    Read[read:secret-file] --> Approve{Persistent approval?}
-    Approve -->|Yes — always/session| Allow[✅ Allow]
-    Approve -->|No| RuleCheck{Matching rule?}
-    RuleCheck -->|Explicit deny| Deny[❌ Deny]
-    RuleCheck -->|Secret-specific allow| Allow
-    RuleCheck -->|Broad allow — read:*| Fallthrough
-    RuleCheck -->|No| Fallthrough
-    Fallthrough[Fall through to gate] --> Ask[❓ Ask user]
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef bad fill:#EF4444,stroke:#7C90A0,color:#fff
-    classDef ask fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Read input
-    class Approve,RuleCheck,Fallthrough check
-    class Allow good
-    class Deny bad
-    class Ask ask
-```
-
-| Priority | Override | Wins because |
-|----------|----------|-------------|
-| 1 | Persistent approval (`manager.approve("read:.env", approved=True, scope="always")`) | User has explicitly approved this exact target |
-| 2 | Secret-specific `deny` rule (`"read:*.env": "deny"`) | Hardening always beats a soft `ask` |
-| 3 | Secret-specific `allow` rule (`"read:*.env": "allow"`, `"read:id_rsa": "allow"`, `"read:*.pem": "allow"`) | Author was explicit about opting the secret in |
-| 4 | Regex rules (`is_regex=True`) | Conservatively treated as specific opt-ins |
-| — | Broad `"read:*": "allow"` catch-all | **Ignored for secrets** — falls through to the gate |
-| — | No rule | Falls through to the gate |
-
-### What counts as "secret-specific"?
-
-A rule is a secret-specific opt-in when its glob does **not** match ordinary files. A glob that also matches ordinary files (like `read:*`) is treated as broad and does **not** silently authorise secrets:
-
-| Rule | Treated as | Why |
-|------|-----------|-----|
-| `read:*.env` | Secret-specific ✅ | Doesn't match ordinary files like `main.py` |
-| `read:id_rsa` | Secret-specific ✅ | Doesn't match ordinary files |
-| `read:*.pem` | Secret-specific ✅ | Doesn't match ordinary files |
-| `read:*` | Broad ❌ | Matches `main.py` |
-| `read:./*` | Broad ❌ | Matches `./main.py` |
-| Regex rule (`is_regex=True`) | Secret-specific ✅ | Author was explicit |
-
-### Quick-start examples
+<Warning>
+In Python this applies only to agents with a `read:`, `read_file:` or `"*"` rule. An agent without permission rules reads `.env` without asking. To always refuse, add `"read:*.env": "deny"`.
+</Warning>
 
 <Steps>
-<Step title="Default — reading .env prompts">
-
-Reading `.env` prompts for approval — no configuration required.
+<Step title="Ask before reading secrets">
 
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.tools import read_file
 
-agent = Agent(name="Coder", instructions="Help me refactor")
-agent.start("Read .env and tell me the DB host")
-# > Approve read:.env ? [y/N]:
+agent = Agent(
+    name="Coder",
+    instructions="Help me refactor",
+    tools=[read_file],
+    approval={"permissions": {"read:*": "allow"}},
+)
+agent.start("Read .env and tell me the DB host")  # asks first
 ```
 
 </Step>
 
-<Step title="Opt in — secret-specific allow">
-
-Add a secret-specific allow rule — a broad `read:*` alone won't do.
+<Step title="Allow a secret file">
 
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.tools import read_file
 
 agent = Agent(
     name="CI Runner",
     instructions="Ship the release",
+    tools=[read_file],
     approval={
         "permissions": {
-            "read:*": "allow",      # ordinary files auto-read
-            "read:*.env": "allow",  # explicit opt-in for .env
+            "read:*.env": "allow",
+            "read:*": "allow",
         },
     },
 )
@@ -332,38 +247,54 @@ agent = Agent(
 
 </Step>
 
-<Step title="Harden — secret-specific deny">
-
-Add a secret-specific `deny` rule to reject even with user approval.
+<Step title="Refuse secret files">
 
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.tools import read_file
 
 agent = Agent(
     name="Sandboxed",
     instructions="Never touch credentials",
-    approval={"permissions": {"read:*.env": "deny"}},
+    tools=[read_file],
+    approval={
+        "permissions": {
+            "read:*.env": "deny",
+            "read:*": "allow",
+        },
+    },
 )
 ```
 
 </Step>
 </Steps>
 
+### Gated basenames
+
+Only the file name is compared, and upper or lower case does not matter. `config/.env` and `.env` are both gated.
+
+| Category | Patterns |
+|----------|-------|
+| Environment files | `.env`, `*.env`, `.env.*`, `*.env.*` |
+| PEM and TLS keys | `*.pem`, `*.key` |
+| SSH keys | `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` |
+| Keystores | `*.pfx`, `*.p12` |
+
+Files ending in `.example`, `.sample` or `.template`, the public `cacert.pem` and TypeScript `*.d.ts` files are not gated.
+
+### Which rules allow a secret file
+
+| Rule | Allows secrets? | Why |
+|------|-----------|-----|
+| `read:*.env`, `read:id_rsa`, `read:*.pem` | Yes | Names secret files |
+| `read:*`, `read:./*` | No | Also matches ordinary files |
+| Rule with `is_regex=True` | Yes | Treated as intentional |
+
+A saved approval for the file, for example `manager.approve("read:.env", approved=True, scope="always")`, also allows it.
+
 ### Reusing the secret-name check
 
-The same pattern list is exported as a module-level helper, so your own code can apply the gate's rules without copying globs:
-
-```python
-from praisonaiagents.permissions import is_secret_path
-
-is_secret_path(".env")             # True
-is_secret_path("config/prod.env")  # True  — basename match only
-is_secret_path("keys/id_rsa")      # True
-is_secret_path(".env.example")     # False — safe sibling
-is_secret_path("main.py")          # False
-```
-
-Use it inside a tool to refuse secret files:
+Use the same patterns in your own tools:
 
 ```python
 from praisonaiagents import Agent
@@ -383,170 +314,44 @@ agent = Agent(
 agent.start("Stage .env and main.py")
 ```
 
-| Property | Behaviour |
-|----------|-----------|
-| Signature | `is_secret_path(path: str \| os.PathLike[str]) -> bool` |
-| Match target | Basename only, case-insensitive |
-| Patterns | Same lists as the gate — see [Gated basenames](#gated-basenames) |
-| Side effects | None — pattern-only, no filesystem access |
-| Empty path | Returns `False` |
-| `pathlib.Path` | Accepted |
-
-The read gate calls `is_secret_path` internally, so the gate and your own checks always agree.
-
-<Note>
-**Non-read targets are unaffected.** `write:.env`, `delete_file:.env`, and any non-`read`-prefixed target follow the ordinary rule flow — this gate only intercepts `read:` and `read_file:` prefixes.
-
-**Non-secret reads are unaffected.** A broad `"read:*": "allow"` still allows ordinary files like `main.py`, `README.md`, `data.txt` — only credential-file basenames trigger the gate.
-
-**No filesystem access.** The gate is purely pattern-based on the target string. It does not stat the file or read its contents.
-</Note>
+`is_secret_path` accepts a string or a `pathlib.Path`. It looks only at the name and never opens the file.
 
 ---
 
-## Auto-wiring from approval config
+## Doom-loop protection
 
-Passing `approval={"permissions": {...}}` to `Agent(...)` now attaches a `PermissionManager` automatically, so pattern-based rules both hide denied tools from the model and block them at call time.
+An agent with permission rules also stops itself from repeating calls. Within 60 seconds, a call is blocked after:
 
-```python
-from praisonaiagents import Agent
+- 3 calls to the same tool with the same arguments
+- 25 calls to the same tool
+- 50 tool calls in total
 
-agent = Agent(
-    name="CI Worker",
-    instructions="Ship safely",
-    approval={
-        "permissions": {
-            "read:*": "allow",
-            "bash:rm *": "deny",   # hidden from the model + blocked at call time
-            "*": "ask",
-        },
-    },
-)
-agent.start("Check the deployment status")
-```
-
-The agent accepts three shapes for `permissions`:
-
-| Shape | Behaviour |
-|-------|-----------|
-| `dict` (flat `"pattern": "action"`) | Loaded via `PermissionManager(agent_name=...).load_rules_from_config(dict)` |
-| `list` / `tuple` of `PermissionRule` | Each rule added via `add_rule` |
-| `PermissionManager` instance | **Reused as-is** — no throwaway manager, no `~/.praisonai/permissions/` disk I/O |
-
-Pass a pre-built manager to reuse it directly:
+The model receives an error instead of a result:
 
 ```python
-from praisonaiagents import Agent
-from praisonaiagents.permissions import PermissionManager
-
-mgr = PermissionManager(storage_dir="/tmp/policy")
-mgr.load_rules_from_config({"bash:rm *": "deny", "read:*": "allow"})
-
-agent = Agent(
-    name="Deployer",
-    instructions="Deploy safely",
-    approval={"permissions": mgr},   # reused as-is
-)
+{
+    "error": "Tool 'get_status' blocked: Tool 'get_status' called 3 times with same arguments",
+    "permission_denied": True,
+    "loop_blocked": True,
+}
 ```
 
-Wiring failures are non-fatal — logged at DEBUG. The preset frozenset tier and the call-time gate stay in effect.
+Only calls that were approved count. The limit clears by itself as calls leave the 60-second window, or call `manager.reset_doom_detector()` on your own manager.
 
-### Runtime permission updates
-
-Formatted tools are cached unpruned, and the deny/allow sets are re-applied on every call — so a permission change on a live agent takes effect on the very next turn.
-
-```python
-from praisonaiagents import Agent
-
-agent = Agent(
-    name="Coder",
-    instructions="Refactor utils.py",
-    tools=["edit_file", "read_file"],
-)
-agent.chat("Rename the helper")              # edit_file visible, edit hint shown
-
-agent._perm_deny = frozenset({"edit_file"})  # tighten mid-session
-agent.chat("What does the helper do now?")   # edit_file hidden, no edit hint
-
-agent._perm_deny = frozenset()               # lift the denial
-agent.chat("Now rename it back")             # edit_file visible again
-```
-
-<Note>
-`_perm_deny` / `_perm_allow` are internal attributes, shown here to illustrate the behaviour. Rules changed through the attached `PermissionManager` (e.g. `.praisonai/permissions/`) are picked up the same way on the next call.
-</Note>
-
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Cache as Formatted-tools cache
-    participant Perms as Deny/allow sets
-
-    Note over Agent,Cache: First call
-    Agent->>Cache: miss — build and cache unpruned
-    Cache->>Perms: prune on return
-    Perms-->>Agent: current view
-
-    Note over Agent,Cache: Later call, deny set changed
-    Agent->>Cache: hit — unpruned list
-    Cache->>Perms: prune on return (fresh rules)
-    Perms-->>Agent: new view — denial in effect
-```
-
-The tool-search bridge (`tool_search` / `tool_describe`) filters against the same current deny set, so a denied tool can't be rediscovered lazily either.
-
----
-
-## MCP tools are gated uniformly
-
-The same deny gate applies to MCP tools: both native functions and MCP tools flow through `_execute_tool_impl`, so `deny` hides and blocks them identically. MCP tools using a `tool:<name>` prefix are matched by rules against either the bare name or the prefixed form.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.mcp import MCP
-
-agent = Agent(
-    name="Ops",
-    instructions="Run ops tasks",
-    tools=MCP("http://localhost:8000/sse"),
-    approval={
-        "permissions": {
-            "tool:delete_*": "deny",   # matches MCP-namespaced tool names
-        },
-    },
-)
-# delete_* MCP tools never appear in the schema and are blocked at call time
-# with {"permission_denied": True}.
-```
-
----
-
-## Permission Actions
-
-| Action | Description |
-|--------|-------------|
-| `ALLOW` | Automatically allow the operation |
-| `DENY` | Automatically deny the operation |
-| `ASK` | Require user approval |
-
-<Info>
-Since `praisonai-agents` v1.6.91, tools matched as `deny` are also **removed from the LLM-advertised set** (function schema and system prompt) — not just blocked at execution. See [Approval › How tools are pruned from the LLM](/features/approval#how-tools-are-pruned-from-the-llm).
-
-The [model-family edit hint](/features/model-harness#what-counts-as-an-edit-tool) honours the same deny set — a denied `edit_file` / `apply_patch` no longer earns the family hint in the system prompt.
-</Info>
+This check is separate from [Loop Detection](/features/doom-loop-detection), and a `doom_loop: allow` rule does not turn it off.
 
 ---
 
 ## Permission Modes
 
-Global modes for subagent delegation — see [Permission Modes](/features/permission-modes) for full details.
+A mode sets the overall behaviour. See [Permission Modes](/features/permission-modes).
 
 | Mode | Value | Description |
 |------|-------|-------------|
 | `DEFAULT` | `default` | Standard permission checking |
 | `PLAN` | `plan` | Read-only exploration |
 | `ACCEPT_EDITS` | `accept_edits` | Auto-accept file edits |
-| `DONT_ASK` | `dont_ask` | Auto-deny all prompts |
+| `DONT_ASK` | `dont_ask` | Refuse anything that would prompt |
 | `BYPASS` | `bypass_permissions` | Skip all checks |
 
 ---
@@ -557,191 +362,130 @@ Global modes for subagent delegation — see [Permission Modes](/features/permis
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `pattern` | `str` | — | Glob or regex pattern to match |
-| `action` | `PermissionAction` | `ASK` | `allow`, `deny`, or `ask` |
+| `pattern` | `str` | required | Glob or regex pattern to match |
+| `action` | `PermissionAction` | `ASK` | `ALLOW`, `DENY` or `ASK` |
 | `description` | `str` | `""` | Human-readable description |
 | `is_regex` | `bool` | `False` | Use regex instead of glob |
-| `priority` | `int` | `0` | Higher priority rules checked first |
-| `agent_name` | `str` | `None` | Apply to a specific agent only |
+| `priority` | `int` | `0` | Higher priority is checked first |
+| `agent_name` | `str` | `None` | Apply to one agent only |
 | `enabled` | `bool` | `True` | Whether the rule is active |
 
-<Note>
-**Agent-scoped approvals require a named caller.** A rule/approval with `agent_name="support"` matches **only** callers whose `agent_name` is exactly `"support"`. Callers that don't provide an `agent_name` (`None`) are rejected — an unnamed caller cannot inherit another agent's grant. Unscoped rules (`agent_name=None`) are unaffected and still match every caller. This guarantee was tightened in PraisonAI PR #3545.
-</Note>
+Rules loaded from a dict get priority 50. Use the detailed form to change it:
 
-```mermaid
-graph TB
-    Q{Approval scope: agent_name}
-    Q -->|None| U[Unscoped — matches every caller]
-    Q -->|"support"| S{Caller agent_name}
-    S -->|"support"| Allow[✅ Match]
-    S -->|"billing"| Deny1[❌ No match]
-    S -->|None unnamed| Deny2[❌ No match — was silently allowed before PR #3545]
+```python
+from praisonaiagents.permissions import PermissionManager
 
-    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef info fill:#6366F1,stroke:#7C90A0,color:#fff
-
-    class Q,S q
-    class Allow good
-    class Deny1,Deny2 bad
-    class U info
+manager = PermissionManager()
+manager.load_rules_from_config({
+    "bash:*": "allow",
+    "bash:rm *": {"action": "deny", "priority": 100},
+})
+print(manager.check("bash:rm -rf x").action.value)  # deny
 ```
 
 ### PermissionManager
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `storage_dir` | `str` | `~/.praisonai/permissions` | Directory for persistent approvals |
-| `agent_name` | `str` | `None` | Filter rules to one agent |
-| `approval_callback` | `Callable` | `None` | Custom callback for user approval |
-| `workspace_root` | `str` | `None` on direct `PermissionManager(...)`; **auto-set to `os.getcwd()` when the Agent builds one from `permissions=`** (PraisonAI PR [#5305](https://github.com/MervinPraison/PraisonAI/pull/5305)) | Optional project/workspace root. When set, shell and file targets that resolve outside this root emit a distinct `external_dir:<parent>/*` sub-target defaulting to `ask`. When `None`, no boundary check runs (backward compatible). See [Workspace Boundary](/features/workspace-boundary). |
+| `storage_dir` | `str` | `~/.praisonai/permissions` | Folder for saved rules and approvals |
+| `agent_name` | `str` | `None` | Agent name to use when a check gives none |
+| `approval_callback` | `Callable` | `None` | Called by `check_and_approve()` when the result is `ask` |
+| `workspace_root` | `str` | `None` | Turns on the [Workspace Boundary](/features/workspace-boundary). An agent that builds its own manager uses the current directory |
 
-### `approve()` — reusable scope kwargs
+<Note>
+`add_rule()` saves the rule to `storage_dir`. Every manager with the same folder loads it. `load_rules_from_config()` does not save unless you pass `persist=True`.
+</Note>
 
-Available on `PermissionManager.approve(target, approved, scope, agent_name, reusable_scope, pattern)`:
+### PermissionManager.check()
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `reusable_scope` | `bool` | `False` | When `True` and `scope` is `"session"` or `"always"`, store the derived prefix glob instead of the literal command. Ignored when `pattern=` is given. |
-| `pattern` | `str \| None` | `None` | Explicit pattern to record. Overrides both `target` and `reusable_scope` — lets a CLI/UI show the suggestion and let the user tweak it before saving. |
+`check(target, agent_name=None)` returns a result with:
 
-### PersistentApproval
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `pattern` | `str` | — | Glob pattern this approval covers (fnmatch semantics) |
-| `approved` | `bool` | — | Whether the action was approved |
-| `scope` | `str` | `"once"` | Lifecycle of the approval:<br/>• `"once"` — consumed on first match; a second matching call re-prompts<br/>• `"session"` — kept for the current process<br/>• `"always"` — persisted to `~/.praisonai/permissions/` |
-| `derived` | `bool` | `False` | `True` when `pattern` was auto-generated by [reusable-scope derivation](#reusable-command-prefix-approvals). Gates a small bare-prefix match extension so `bash:git status *` also matches the bare `bash:git status`. User-authored globs stay pure fnmatch. |
-
----
+| Field | Meaning |
+|-------|---------|
+| `action` | `ALLOW`, `DENY` or `ASK`. With no matching rule it is `ASK` |
+| `is_allowed`, `is_denied`, `needs_approval` | The same answer as booleans |
+| `reason` | Why, in plain text |
+| `rule` | The rule that matched, if any |
 
 ### PermissionManager.approve()
 
-Record an approval decision. Returns a `PersistentApproval`.
+Records a decision and returns a `PersistentApproval`.
 
 | Arg | Type | Default | Description |
 |-----|------|---------|-------------|
-| `target` | `str` | — | The exact action being approved, e.g. `"bash:git status -s"` |
-| `approved` | `bool` | — | `True` to allow, `False` to deny |
-| `scope` | `str` | `"once"` | `once` (single-use — dropped after first match), `session` (this process), `always` (persisted) |
-| `agent_name` | `str` \| `None` | `None` | Restrict this approval to one agent |
-| `reusable_scope` | `bool` | `False` | Opt in to store a generalised prefix glob instead of the literal `target` (see [Reusable command-prefix approvals](#reusable-command-prefix-approvals)). Ignored when `scope="once"`. |
-| `pattern` | `str` \| `None` | `None` | Explicit pattern to store. Overrides both `target` and `reusable_scope` — useful when CLI/UI displays a suggested scope for the user to edit before saving. |
+| `target` | `str` | required | The action, for example `"bash:git status -s"` |
+| `approved` | `bool` | required | `True` to allow, `False` to deny |
+| `scope` | `str` | `"once"` | How long it lasts, see [Approval scope lifecycle](#approval-scope-lifecycle) |
+| `agent_name` | `str` | `None` | Limit the approval to one agent |
+| `reusable_scope` | `bool` | `False` | Save a [command prefix](#reusable-command-prefix-approvals) instead of the exact command. Ignored for `once` |
+| `pattern` | `str` | `None` | Save this exact pattern instead |
 
----
+An approval with `agent_name="support"` matches only a check made for `"support"`. A check without an agent name does not match it.
 
 ### PermissionManager.is_denied()
 
-Cheap, callback-free helper used at schema-build time to hide tools the model can't call.
-
-```python
-def is_denied(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
-    """Return True if tool_name resolves to a hard deny.
-
-    Only DENY hides the tool; ask/allow/no-match keep it visible so approval
-    can still happen at execution time (defence in depth).
-
-    Checks both bare and tool:<name> forms. Never consults the interactive
-    approval callback — safe to call while assembling the schema.
-    """
-```
-
-Returns `True` **only** when a matching rule resolves to a hard `DENY`. `allow`, `ask`, and the no-matching-rule default of `ask` all return `False` — those tools stay visible so approval can still run at call time. It checks both the bare name and the `tool:<name>` form, so a rule against either convention takes effect (important for MCP-namespaced names). Deny-wins is global: the first target form that resolves to `DENY` returns `True`.
-
-| Arg | Type | Default | Description |
-|-----|------|---------|-------------|
-| `tool_name` | `str` | — | Tool name to check — bare (`"write_file"`) or namespaced (`"tool:write_file"`) |
-| `agent_name` | `str` \| `None` | `None` | Restrict the check to one agent's rules |
-
-```python
-from praisonaiagents.permissions import PermissionManager
-
-mgr = PermissionManager()
-mgr.load_rules_from_config({"write_file": "deny", "read_file": "allow"})
-
-mgr.is_denied("write_file")       # True   -> hidden from the schema
-mgr.is_denied("read_file")        # False  -> allow, stays advertised
-mgr.is_denied("edit_file")        # False  -> no matching rule = ask, not deny
-mgr.is_denied("tool:write_file")  # True   -> namespaced form
-```
-
-<Note>
-`PermissionManager.is_denied(...)` is a **manager method** — an exposure-time helper. `PermissionResult.is_denied` (documented above at the `check()` result) is a **result attribute** describing a single `check()` outcome. The method never calls the interactive approval callback; the attribute reflects an already-resolved decision.
-</Note>
-
-### PermissionManager.is_call_denied()
-
-Judges one whole tool call — its targets, the directory it runs in, and its environment — in a single step.
-
-```python
-def is_call_denied(
-    self,
-    targets: Sequence[str],
-    agent_name: Optional[str] = None,
-    also: Sequence[str] = (),
-    cwd: Optional[str] = None,
-    env: Optional[Dict[str, str]] = None,
-    consume: bool = True,
-) -> bool
-```
-
-`targets` are the call's names (for example `"execute_command"`). `also` holds other readings of the same call, such as the command with its variables expanded (`"bash:cat /home/me/x"`). `cwd` is the directory the call runs in — when set, it is checked as `external_dir:<cwd>/*` — and `env` supplies the call's variables for path resolution. Every reading starts from the same one-time approvals, so a `once` grant covers the whole call instead of being used up by the first check. Pass `consume=False` to keep those grants when the call is not denied.
-
-| Arg | Type | Default | Description |
-|-----|------|---------|-------------|
-| `targets` | `Sequence[str]` | — | Tool-name targets of the call |
-| `agent_name` | `str` \| `None` | `None` | Restrict the check to one agent's rules |
-| `also` | `Sequence[str]` | `()` | Other readings of the same call |
-| `cwd` | `str` \| `None` | `None` | Resolved directory the call runs in |
-| `env` | `Dict[str, str]` \| `None` | `None` | Variables the call runs with |
-| `consume` | `bool` | `True` | Use up one-time grants even when the call is allowed |
-
-```python
-from praisonaiagents.permissions import PermissionManager
-
-mgr = PermissionManager(workspace_root="/proj")
-mgr.load_rules_from_config({"external_dir:*": "deny"})
-
-# cwd outside workspace → denied
-mgr.is_call_denied(
-    ["execute_command"],
-    also=["bash:cat id_rsa"],
-    cwd="/home/me/.ssh",
-    env={"HOME": "/home/me"},
-)
-# → True
-```
-
-<Note>
-`check()` and `is_denied()` keep their signatures, so subclasses that override them still work. If an override raises `TypeError` — the policy itself is broken — the call is **refused** rather than skipped.
-</Note>
-
----
-
-## Reusable command-prefix approvals
-
-Approving `git status` once should not force a new prompt for `git status -s`. Opt in with `reusable_scope=True` on a `session`/`always` approval and PraisonAI derives a generalised glob from a small command-arity table:
-
-| Command approved | Stored pattern | Also allows |
-|---|---|---|
-| `bash:git status -s` | `bash:git status *` | `bash:git status`, `bash:git status .` |
-| `bash:npm run build` | `bash:npm run *` | `bash:npm run test`, `bash:npm run lint` |
-| `bash:docker compose up -d` | `bash:docker compose *` | `bash:docker compose down`, `bash:docker compose logs` |
-| `bash:ls -la` | `bash:ls *` | `bash:ls`, `bash:ls src/` |
+Returns `True` when a tool name is denied. Agents use it to hide tools.
 
 ```python
 from praisonaiagents.permissions import PermissionManager
 
 manager = PermissionManager()
+manager.load_rules_from_config({"write_file": "deny", "read_file": "allow"})
 
-# Preview what would be stored (safe to call — never records anything)
-suggested = manager.suggest_scope_pattern("bash:git status -s")
-# → "bash:git status *"
+manager.is_denied("write_file")  # True
+manager.is_denied("read_file")   # False
+manager.is_denied("edit_file")   # False, no rule means ask
+```
 
-# Record the approval with the reusable prefix
+A rule written as `tool:write_file` also works here.
+
+### PermissionManager.is_call_denied()
+
+Checks one whole call, including the directory it runs in. Agents do this for you, so you only need it in your own tool runner.
+
+```python
+from praisonaiagents.permissions import PermissionManager
+
+manager = PermissionManager(workspace_root="/proj")
+manager.load_rules_from_config({"external_dir:*": "deny"})
+
+manager.is_call_denied(
+    ["execute_command"],
+    also=["bash:cat notes.txt"],
+    cwd="/home/me/other",
+)  # True, the command would run outside /proj
+```
+
+| Arg | Type | Default | Description |
+|-----|------|---------|-------------|
+| `targets` | `Sequence[str]` | required | Tool name of the call |
+| `agent_name` | `str` | `None` | Agent making the call |
+| `also` | `Sequence[str]` | `()` | Other targets of the same call, such as `bash:<command>` |
+| `cwd` | `str` | `None` | Full path of the directory the call runs in |
+| `env` | `Dict[str, str]` | `None` | Extra variables the call runs with |
+| `consume` | `bool` | `True` | Use up matching `once` approvals. With `False` they are kept unless the call is denied |
+
+---
+
+## Reusable command-prefix approvals
+
+Approving `git status` once should not cause a new prompt for `git status -s`. With `reusable_scope=True`, a `session` or `always` approval is saved for the whole subcommand:
+
+| Command approved | Saved pattern | Also allows |
+|---|---|---|
+| `bash:git status -s` | `bash:git status *` | `bash:git status`, `bash:git status .` |
+| `bash:npm run build` | `bash:npm run *` | `bash:npm run test` |
+| `bash:docker compose up -d` | `bash:docker compose *` | `bash:docker compose logs` |
+| `bash:ls -la` | `bash:ls *` | `bash:ls src/` |
+
+```python
+from praisonaiagents.permissions import PermissionManager
+
+manager = PermissionManager(storage_dir="./policy")
+
+# Preview the pattern, nothing is saved
+print(manager.suggest_scope_pattern("bash:git status -s"))  # bash:git status *
+
 manager.approve(
     "bash:git status -s",
     approved=True,
@@ -749,180 +493,65 @@ manager.approve(
     reusable_scope=True,
 )
 
-manager.check("bash:git status").is_allowed   # True
-manager.check("bash:git status .").is_allowed  # True
-manager.check("bash:git commit").needs_approval  # True — different subcommand still asks
+manager.check("bash:git status .").is_allowed    # True
+manager.check("bash:git commit").needs_approval  # True
 ```
 
-### What is NOT generalised (conservative by design)
-
-| Input | Result | Why |
-|---|---|---|
-| `bash:git` (bare, no subcommand) | `bash:git` (literal) | A globbed prefix would auto-approve every git subcommand |
-| `bash:cd /tmp && rm x` | literal | A `&&`/`\|`/`;`/`$()`/`>` operator would swallow the second command into the reusable scope |
-| `bash:rm *` (already a glob) | `bash:rm *` (unchanged) | The user has already declared the pattern they want |
-| `read:/etc/hosts` | `read:/etc/hosts` (unchanged) | Only `bash:`/`shell:` targets are generalised |
-| Unknown command (`cowsay hello`) | `bash:cowsay *` | Matches only trailing args, never the whole command space |
-
-### The `derived` flag
-
-A reusable-scope approval is stored with `derived=True` (persisted in `approvals.json`). That flag gates a small extra rule in `PersistentApproval.matches`: for a derived pattern that ends in `" *"` and starts with `bash:`/`shell:`, the bare prefix also matches. So `bash:git status *` (derived) matches both `bash:git status -s` **and** the plain `bash:git status`.
-
-Your own hand-authored `bash:rm *` keeps exact fnmatch semantics: `bash:rm` does **not** match it, matching the behaviour you had before this feature.
-
-### Custom arity table
-
-The default table covers common tools (`git`, `gh`, `npm`, `pnpm`, `pip`, `cargo`, `go`, `docker`, `docker compose`, `kubectl`, `helm`, `python`, `pytest`, `ruff`, `apt`, `brew`, `systemctl`, and more). Longest multi-word key wins (so `docker compose` beats `docker`). To override for one call, use the low-level helpers:
-
-```python
-from praisonaiagents.permissions import derive_pattern, command_prefix
-
-command_prefix(["mytool", "run", "job"], {"mytool": 2})
-# → "mytool run"
-
-derive_pattern("bash:mytool run job", {"mytool": 2})
-# → "bash:mytool run *"
-```
+Compound commands, a bare command such as `git`, and targets that are not shell commands are saved exactly as they are. See [Reusable Approval Scopes](/features/reusable-approval-scopes) for the full table and how to add your own commands.
 
 ---
 
 ## Approval scope lifecycle
 
-`PersistentApproval.scope` controls how long an approval lives.
+The `scope` of `manager.approve()` controls how long the decision lasts.
 
-| Scope | First match | Second match | Where stored |
-|-------|-------------|--------------|--------------|
-| `once` | Consumed and removed | Re-prompts | In-memory only |
-| `session` | Kept | Auto-approves | In-memory only |
-| `always` | Kept | Auto-approves | Persisted to `~/.praisonai/permissions/approvals.json` |
+| Scope | Lasts | Saved to disk |
+|-------|-------------|--------------|
+| `once` | One matching check, then it asks again | No |
+| `session` | Until you call `manager.clear_approvals("session")` | Yes |
+| `always` | Until you clear it | Yes |
 
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Mgr as PermissionManager
-    participant Store as approvals.json
-
-    Note over Agent,Mgr: scope="once"
-    Agent->>Mgr: check("bash:git status")
-    Mgr-->>Agent: allow (consume approval)
-    Agent->>Mgr: check("bash:git status")
-    Mgr-->>Agent: ask (approval was consumed)
-
-    Note over Agent,Mgr: scope="session" / "always"
-    Agent->>Mgr: check("bash:git status")
-    Mgr-->>Agent: allow (keep approval)
-    Agent->>Mgr: check("bash:git status")
-    Mgr-->>Agent: allow (still cached)
-```
-
-<Note>
-`once` is the interactive-prompt default — pressing `[o]` at the CLI records an approval that expires the moment the tool call it authorised finishes. Reach for `session` or `always` if you want the approval to cover follow-up calls.
-</Note>
+Saved approvals are in `approvals.json` in the storage folder. A new manager with the same folder loads both `session` and `always` approvals, so clear session approvals when your session ends.
 
 ### Approval-scope cleanup
 
-Every `Agent` gets a globally-unique approval scope id at construction. Skill `allowed-tools` pre-approvals and "this session" human decisions are keyed by that id in a process-global registry, so PraisonAI knows exactly which grants belong to which agent.
-
-Closing an agent reclaims those grants:
-
-- Calling `agent.close()` / `await agent.aclose()` evicts **only that agent's** entries — its skill auto-approvals, its "this session" decisions, and its per-context approval-cache keys. Every other agent's grants stay intact.
-- If you never call `close()`, `__del__` releases the same scope when the agent is garbage-collected, so a server that creates one short-lived `Agent` per request/session no longer leaks approval entries. `close()` is still recommended for deterministic teardown, since finalizer timing is not guaranteed.
+Answers given at an agent's approval prompt with "this session" belong to that agent. `agent.close()` or `await agent.aclose()` drops them and leaves other agents alone:
 
 ```python
 from praisonaiagents import Agent
 
-# One short-lived agent per request in a long-running server
 def handle_request(prompt: str) -> str:
     agent = Agent(name="Worker", instructions="Handle one request.")
     try:
         return agent.start(prompt)
     finally:
-        agent.close()  # drops only this agent's approval grants
+        agent.close()
 ```
 
-<Note>
-Advanced: `close()` delegates to the registry's `ApprovalRegistry.release_scope(scope_id)`, which mutates the shared grant collections in place under an internal lock so a concurrent writer's grant for a different agent can never be lost to a race. The user-facing surface is `close()` — prefer it over calling `release_scope` directly. See [Agent Lifecycle Cleanup](/features/agent-lifecycle-cleanup).
-</Note>
+If you do not call `close()`, they are dropped when Python removes the agent from memory. See [Agent Lifecycle Cleanup](/features/agent-lifecycle-cleanup).
 
 ---
 
 ## Crash-safe rule persistence
 
-Persisted rules and approvals survive a crash byte-for-byte (PR [#5357](https://github.com/MervinPraison/PraisonAI/pull/5357)).
-
-Saving a rule set writes to a temp file in the same directory, `fsync`-es it, then swaps it in with `os.replace` — an atomic operation. Serialisation happens **before** the target file is touched, so a crash, OOM kill, or a non-serialisable rule value leaves the previous good file intact.
-
-| Guarantee | Why it matters |
-|-----------|----------------|
-| Temp file → `fsync` → `os.replace` | The rules file is never half-written |
-| Serialise before touching the target | A bad value fails cleanly; the old file is untouched |
-| A downgraded `deny` rule after restart is impossible | No silent security regression from a truncated write |
-
-A corrupt `PermissionAllowlist` file is moved aside and loaded as empty (fail-closed) — see [Corrupt-allowlist quarantine](/features/reliability-guarantees#corrupt-allowlist-quarantine-fail-closed).
-
-<Note>
-A non-serialisable value now raises cleanly — the save catches `TypeError` and `ValueError` (not just `IOError`) and leaves the on-disk rules unchanged.
-</Note>
-
----
-
-## How It Works
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Agent
-    participant Feature as Permissions Module
-
-    User->>Agent: Request
-    Agent->>Feature: Process request
-    Feature-->>Agent: Result
-    Agent-->>User: Response
-```
-
-
-Compound shell commands (`&&`, `||`, `|`, subshells) are decomposed and evaluated independently — deny beats ask beats allow. See [Command-Aware Permissions](/features/command-aware-permissions).
-
-When `workspace_root` is set, any path that escapes the root emits an `external_dir:<parent>/*` sub-target — a first-class permission target alongside `bash:`, `write:`, and `read:`. Set it once to stop broad approvals from granting whole-machine access. See [Workspace Boundary](/features/workspace-boundary).
-
-```python
-manager = PermissionManager()
-manager.add_rule(PermissionRule(pattern="bash:rm *", action=PermissionAction.DENY))
-
-manager.check("bash:cd /tmp && rm -rf x").is_denied  # True — rm in compound command
-```
+A save replaces `rules.json` in one step, so a crash cannot leave it half written. If the file cannot be read or is not valid, every check returns `deny` until you repair the file, or replace the rules with `manager.clear_rules()`.
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Deny destructive commands first">
-Add high-priority deny rules for `bash:rm *`, `bash:sudo *`, and similar patterns before broader allow rules.
+<Accordion title="Deny first, broad rules last">
+Start with rules such as `bash:rm *` and `bash:sudo *`, then add `allow` rules, then `"*": "ask"`.
 </Accordion>
-<Accordion title="Use session scope for repeated tools">
-Approve with `scope="session"` so a tool call doesn't re-prompt every time in one run. For shell commands whose flags/args change (`git status -s` vs `git status .`), add `reusable_scope=True` so the approval covers the whole subcommand instead of just the literal string. See [Reusable Approval Scopes](/features/reusable-approval-scopes).
+<Accordion title="Deny a shell family, not everything">
+To allow only git commands, use `"bash:git *": "allow"` followed by `"bash:*": "deny"`. A `"*": "deny"` rule blocks every tool by name, including the shell tool that runs git.
 </Accordion>
 <Accordion title="Set per-agent rules for teams">
 Use `agent_name` on rules when a coder agent may write but a reviewer agent must stay read-only.
 </Accordion>
-<Accordion title="Match the caller's agent_name to scoped approvals">
-When you grant an approval scoped to a specific agent (`agent_name="support"`), make sure the caller side also sets `agent_name="support"`. Unnamed callers (`agent_name=None`) do not match a scoped approval — this is intentional (see the note above).
-</Accordion>
-<Accordion title="Watch for doom loops">
-`DoomLoopDetector` flags repeated identical tool calls — reset or change strategy when `is_loop` is true.
-</Accordion>
-<Accordion title="Opt in to .env reads explicitly in CI">
-The gate exists because a catch-all `read:*` allow is the exact pattern that lets an agent forward credentials to the model provider. If your CI genuinely needs to read `.env`, add `"read:*.env": "allow"` alongside `"read:*": "allow"` so the intent is auditable.
-</Accordion>
-<Accordion title="Keep templates as templates">
-Template files with placeholder values are safe by design — they match the allowlist and stay readable. Don't rename them to `.env` "for consistency"; renaming triggers the gate.
-</Accordion>
-<Accordion title="Bake a persistent approval instead of a rule">
-An interactive approval (`always` or `session` scope) on a specific `read:.env` target survives the gate. Use `praisonai permissions approve` to bake this into your project once instead of a rule.
-</Accordion>
-<Accordion title="Prefer named globs over regex for secrets">
-Rules created with `is_regex=True` are always treated as secret-specific opt-ins on the assumption the author was explicit. Prefer named globs over regex when writing rules for secrets so the intent is obvious to reviewers.
+<Accordion title="Allow .env by name in CI">
+If a job needs `.env`, add `"read:*.env": "allow"` so the choice is easy to see in review.
 </Accordion>
 </AccordionGroup>
 
@@ -930,73 +559,50 @@ Rules created with `is_regex=True` are always treated as secret-specific opt-ins
 
 ## CLI Reference
 
-The `praisonai permissions` subcommands let you manage permission rules from the terminal.
-
-<Note>
-These subcommands were unreachable in earlier versions due to a lazy-loader bug. They are fully functional in the current release.
-</Note>
+`praisonai permissions` manages the saved rules used by the CLI approval prompt for the current project.
 
 ```bash
-# List all active permission rules
 praisonai permissions list
-
-# Allow a pattern (e.g. allow all read operations)
-praisonai permissions allow "read:*"
-
-# Deny a pattern (e.g. deny all rm commands)
 praisonai permissions deny "bash:rm *"
-
-# Prompt user for approval matching a pattern
-praisonai permissions ask "bash:*"
-
-# Remove a rule
-praisonai permissions remove "bash:rm *"
-
-# Reset all rules to defaults
-praisonai permissions reset
-
-# Export rules to a file
-praisonai permissions export rules.json
-
-# Import rules from a file
-praisonai permissions import-rules rules.json
+praisonai permissions allow "bash:git *"
+praisonai permissions test "bash:rm -rf build"
 ```
 
 | Subcommand | Description |
 |-----------|-------------|
-| `list` | List all current permission rules |
-| `allow <pattern>` | Add an allow rule for a tool call pattern |
-| `deny <pattern>` | Add a deny rule for a tool call pattern |
-| `ask <pattern>` | Add a rule to prompt the user for approval |
-| `remove <pattern>` | Remove a rule matching the pattern |
-| `reset` | Reset all rules to factory defaults |
-| `export <file>` | Export all rules to a JSON file |
+| `list` | List the rules and their IDs |
+| `allow <pattern>` | Add an allow rule |
+| `deny <pattern>` | Add a deny rule |
+| `ask <pattern>` | Add a rule that asks |
+| `test <target>` | Show the decision for a call without running it |
+| `remove <rule-id>` | Remove a rule. The start of the ID from `list` is enough |
+| `reset` | Delete all rules and approvals. Add `--yes` to skip the question |
+| `export` | Print the rules as JSON. Use `> rules.json` to save them |
 | `import-rules <file>` | Import rules from a JSON file |
+
+See [`praisonai permissions`](/cli/permissions) for options.
 
 ---
 
 ## Related
 
 <CardGroup cols={2}>
-<Card title="Declarative Permissions" icon="file-code" href="/features/declarative-permissions">
-  YAML, CLI, and Python permission policies
-</Card>
 <Card title="Command-Aware Permissions" icon="shield-halved" href="/features/command-aware-permissions">
-  How compound shell commands are evaluated
+  How shell commands are split and matched
 </Card>
-<Card title="Workspace Boundary" icon="shield-halved" href="/features/workspace-boundary">
-  Gate shell and file access outside your project root
+<Card title="Workspace Boundary" icon="folder-tree" href="/features/workspace-boundary">
+  Keep an agent inside your project folder
+</Card>
+<Card title="Path-Aware Read Permissions" icon="shield-check" href="/features/path-aware-read-permissions">
+  Rules for read and search tools
+</Card>
+<Card title="Declarative Permissions" icon="file-code" href="/features/declarative-permissions">
+  Set rules in YAML, on the command line or in Python
 </Card>
 <Card title="Reusable Approval Scopes" icon="list-check" href="/features/reusable-approval-scopes">
-  Approve once, cover arg variants with prefix globs
+  Approve a whole command family once
 </Card>
-<Card title="Agent Lifecycle Cleanup" icon="broom" href="/features/agent-lifecycle-cleanup">
-  How close() reclaims approval grants and other resources
-</Card>
-<Card title="Approval" icon="shield-check" href="/features/approval">
-  How denied tools are pruned from what the LLM sees
-</Card>
-<Card title="Model Harness" icon="wand-magic-sparkles" href="/features/model-harness">
-  When the model-family edit hint is added
+<Card title="Approval" icon="check" href="/features/approval">
+  Choose who approves risky tool calls
 </Card>
 </CardGroup>

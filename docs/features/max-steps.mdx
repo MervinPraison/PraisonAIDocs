@@ -1,20 +1,19 @@
 ---
 title: "Step Budget"
 sidebarTitle: "Step Budget"
-description: "Cap the number of tool-use steps and detect graceful truncation"
+description: "Limit how many tool-use steps an agent may take, and tell when it stopped early"
 icon: "gauge-max"
 ---
 
-Cap how many tool-use steps an agent may take before wrapping up with its best final answer.
+Limit how many tool-use steps an agent may take. When the limit is reached, the agent still gives you an answer based on the work it has done.
 
 ```mermaid
 graph LR
     subgraph "Step Budget"
-        Req[📝 Request] --> S1[🔧 Step 1]
-        S1 --> S2[🔧 Step 2]
-        S2 --> Dots[⋯]
-        Dots --> SN[⚠️ Final step\nwrap-up injected]
-        SN --> Ans[✅ Final answer\n+ last_stop_reason]
+        Req[📝 Request] --> Steps[🔧 Tool steps]
+        Steps -->|limit reached| Wrap[⚠️ One last request<br/>no tools allowed]
+        Steps -->|task done| Done[✅ completed]
+        Wrap --> Ans[✅ Answer so far<br/>max_steps]
     end
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -23,17 +22,17 @@ graph LR
     classDef output fill:#10B981,stroke:#7C90A0,color:#fff
 
     class Req input
-    class S1,S2,Dots process
-    class SN warn
-    class Ans output
+    class Steps process
+    class Wrap warn
+    class Done,Ans output
 ```
-
-`max_steps` is the unified outer-loop step budget honoured by both tool-execution loops (OpenAI-native and LiteLLM). When the budget runs out, both loops make one tool-free request so you get a real answer instead of a hard cut.
 
 ## Quick Start
 
 <Steps>
-<Step title="Raise the budget with a scalar">
+<Step title="Raise the limits">
+
+A long task needs both limits raised. `max_steps` counts model replies, and `max_tool_calls_per_turn` counts tool calls.
 
 ```python
 from praisonaiagents import Agent, ExecutionConfig
@@ -41,7 +40,7 @@ from praisonaiagents import Agent, ExecutionConfig
 agent = Agent(
     name="coder",
     instructions="You are a coding assistant.",
-    execution=ExecutionConfig(max_steps=50),
+    execution=ExecutionConfig(max_steps=50, max_tool_calls_per_turn=50),
 )
 
 result = agent.start("Refactor the auth module across all files")
@@ -49,212 +48,95 @@ result = agent.start("Refactor the auth module across all files")
 
 </Step>
 
-<Step title="Detect truncation with last_stop_reason">
+<Step title="Check whether it finished">
 
 ```python
-from praisonaiagents import Agent, ExecutionConfig
-
-agent = Agent(
-    name="coder",
-    instructions="You are a coding assistant.",
-    execution=ExecutionConfig(max_steps=50),
-)
-
-result = agent.start("Refactor the auth module across all files")
-
 if agent.last_stop_reason == "max_steps":
-    # Truncated — the wrap-up answer summarises progress. Re-invoke to continue.
-    print("Run truncated, continuing…")
-    result = agent.start("Continue from where you left off.")
-elif agent.last_stop_reason == "completed":
-    print("Done:", result)
+    print("Stopped early. Progress so far:", result)
+else:
+    print(agent.last_stop_reason, result)
 ```
 
 </Step>
 </Steps>
 
+<Warning>
+Raising `max_steps` alone is usually not enough. `max_tool_calls_per_turn` defaults to `10`, so an agent with `max_steps=50` still stops after 10 tool calls.
+</Warning>
+
 ---
 
 ## How It Works
 
-```mermaid
-sequenceDiagram
-    participant User as 👤 User
-    participant Agent as 🧠 Agent
-    participant LLM as 🤖 LLM
-    participant Tools as 🔧 Tools
+One step is one model reply plus the tools it asked for. If the last allowed step ends with tool calls, the agent runs them and then makes **one extra request** in which tools are not allowed, so the model answers from the results it has. `agent.last_stop_reason` is then `"max_steps"`.
 
-    User->>Agent: Big multi-step task
-    Agent->>LLM: Step 1
-    LLM->>Tools: tool calls
-    Tools-->>Agent: results
-    Note over Agent,LLM: Steps 2…N-1 repeat
-    Agent->>LLM: Step N
-    LLM->>Tools: tool calls
-    Tools-->>Agent: results
-    Agent->>LLM: One extra request, no tools
-    LLM-->>Agent: Final answer from tool results
-    Agent-->>User: Answer + last_stop_reason == "max_steps"
-    User->>Agent: Inspect property, decide to re-invoke
-```
+- A run that hits the limit makes up to `max_steps + 1` model requests.
+- A run that answers by itself on the last step makes no extra request and is `"completed"`.
+- This works the same for `chat()`, `start()`, `achat()`, `astart()` and streaming.
 
-When the last permitted step ends on a tool call, both loops make **one more request** with `tool_choice="none"` so the model answers from the tool results it has collected. Either way, `agent.last_stop_reason` stays `"max_steps"` and the caller's history is not changed.
+The model is asked to stop calling tools and to say what is done and what is left. That note is not saved in the agent's chat history.
 
-| | LiteLLM route | Native OpenAI route (`gpt-*`) |
-|---|---|---|
-| Extra request | Exactly one | Exactly one |
-| `tool_choice="none"` | Yes | Yes |
-| `tools` removed from the request | Yes | No — only `tool_choice` changes |
-| Wrap-up prompt added | Yes (below) | No |
-| If the extra request fails | Last-turn text, then `"Reached the step limit before finishing this task."` | The turn ends as an error, like any other failed request |
+The details depend on how the agent reaches the model:
 
-The LiteLLM route adds this wrap-up prompt to a local copy of the conversation:
+| | OpenAI models (`gpt-*`) | OpenAI models with `start(stream=True)` | Other providers, or `Agent(base_url=...)` |
+|---|---|---|---|
+| When the note is added | On the last step, and kept for the extra request | No note | On the extra request |
+| Tools in the extra request | Listed, but switched off with `tool_choice="none"` | Removed | Removed |
+| If the extra request fails | `chat()` returns `None` and the reason is `"error"` | The error is raised | You get the last text, or `"Reached the step limit before finishing this task."` |
 
-> "You are approaching the maximum number of tool-use steps for this task. Stop calling tools now and provide your best final answer, summarising the work completed so far and clearly noting anything left incomplete."
-
-A cut-short run therefore makes **one request more than `max_iter`**. `max_iter=1` is covered too: the first request may run tools, and the extra request gives the answer. A run that answers on its own on the last step needs no extra request and stays `"completed"`.
-
-<Accordion title="Edge case: the server ignores tool_choice none">
-On the native OpenAI route, if the server returns another tool call on the extra request, that tool is **not** run. The turn ends without an answer and `last_stop_reason == "max_steps"`.
+<Accordion title="What if a server ignores tool_choice?">
+Some OpenAI-compatible servers return a tool call even when tools are switched off. That tool is not run and the turn ends without a real answer: `chat()` returns an empty string, `achat()` returns a `[tool_calls: ...]` placeholder, and streaming raises an error.
 </Accordion>
+
+### Stop reasons
 
 | `last_stop_reason` | Meaning |
 |---|---|
-| `"completed"` | Task finished normally (also the default before the first run) |
-| `"max_steps"` | The `max_steps` budget was reached and the run was truncated |
-| `"timeout"` | The turn was cut by `ExecutionConfig.max_execution_time` or the `run_autonomous(timeout_seconds=...)` deadline — see [Execution Time Caps](/features/execution-time-caps). Added in [PR #6062](https://github.com/MervinPraison/PraisonAI/pull/6062). |
-| `"error"` | A terminal LLM failure (`chat()` / `achat()` returned `None`). Set in every catch-all `except` on the chat path as of [PR #5764](https://github.com/MervinPraison/PraisonAI/pull/5764). Reset to `"completed"` at the start of the next turn. |
-| `"content_filtered"` / `"refused"` / `"length_truncated"` | The provider blocked, refused, or truncated the response — see [Run Outcome → Provider block outcomes](/features/run-outcome#provider-block-outcomes) |
-
-A `"max_steps"` result is **sticky** and is never downgraded by a later provider block; a provider block/refusal recorded on a run that *did not* hit `max_steps` surfaces as `content_filtered` / `refused` / `length_truncated` instead of `completed`.
-
----
-
-## On the CLI
-
-A step-limit-truncated run through `praisonai run` / `praisonai-code run` exits `2` and emits `status: "truncated"` under `--output json`, preserving the wrap-up summary in `result`.
-
-```mermaid
-graph LR
-    subgraph "CLI truncation"
-        Hit[⚠️ Run hits max_steps] --> Wrap[📝 Wrap-up summary produced]
-        Wrap --> Out[⚠️ exit 2<br/>status: "truncated"]
-    end
-
-    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-
-    class Hit,Out warn
-    class Wrap process
-```
-
-```bash
-praisonai run --output json "Refactor the auth module across all files"
-# →
-# {"status": "truncated", "result": "I started by …, but did not finish because the step limit was reached."}
-# exit code: 2
-```
-
-Set a low ceiling in the YAML to demonstrate:
-
-```yaml
-# agents.yaml
-execution:
-  max_steps: 5
-```
-
-Interactive (non-JSON) mode additionally prints a one-line stderr warning:
-
-```
-Run hit the step/iteration limit; the answer above is a summary of partial progress, not a completed task. Raise the budget with ExecutionConfig(max_steps=…) on the agent (or `execution: {max_steps: …}` in the YAML) and re-run.
-```
-
-`praisonai code` overrides this general default with a coding-sized budget and adds a `--max-steps` flag — see [`praisonai code` defaults](#praisonai-code-defaults).
-
-See [`praisonai run` → Exit Codes](/cli/run#exit-codes) for the full CLI contract.
-
----
-
-## Choosing a Value
-
-```mermaid
-graph TB
-    Q{What kind of task?}
-    Q -->|Quick chat / no tools| D[Leave unset\nfalls back to max_iter]
-    Q -->|Short agentic 1–5 tools| Short[max_steps=20]
-    Q -->|Long refactor / deep research| Long[max_steps=50–100]
-    Q -->|CI-driven / open-ended| CI[Set explicitly,\ncheck last_stop_reason,\nre-invoke]
-
-    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef option fill:#6366F1,stroke:#7C90A0,color:#fff
-
-    class Q decision
-    class D,Short,Long,CI option
-```
-
-### `praisonai code` defaults
-
-`praisonai code` overrides the general-purpose Agent default with a **coding-sized** budget of `200` steps, raising *both* `ExecutionConfig.max_steps` and `ExecutionConfig.max_tool_calls_per_turn`. This applies only to the coding CLI — the SDK `Agent` defaults (`max_steps=20`, `max_tool_calls_per_turn=10`) are unchanged.
-
-Override at any level:
-
-| Level | How | Precedence |
-|---|---|---|
-| CLI flag | `praisonai code --max-steps 300 "…"` | Highest |
-| Environment | `PRAISONAI_CODE_MAX_STEPS=300 praisonai code "…"` | Middle |
-| Default | `DEFAULT_CODE_MAX_STEPS = 200` | Lowest |
-
-See [`praisonai code` → Step budget](/cli/code#step-budget-for-coding-sessions) for the full contract and the "why 200" rationale.
+| `"completed"` | The model gave its final answer. Also the value before the first run |
+| `"max_steps"` | The step limit was reached, or tool calls were skipped because of `max_tool_calls_per_turn` |
+| `"timeout"` | The turn ran out of time. See [Execution Time Caps](/features/execution-time-caps) |
+| `"cancelled"` | The run was cancelled |
+| `"planning_failed"` | An agent with planning turned on could not complete its plan |
+| `"error"` | The model request failed, and `chat()` returned `None` |
+| `"content_filtered"`, `"refused"`, `"length_truncated"` | The provider blocked, refused or cut off the answer. See [Run Outcome](/features/run-outcome#provider-block-outcomes) |
 
 ---
 
 ## Configuration Options
 
-<Card icon="code" href="/sdk/reference/praisonaiagents/modules/feature_configs">
-  Full list of options, types, and defaults — `ExecutionConfig`
-</Card>
-
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `max_steps` | `Optional[int]` | `None` | Unified outer-loop step budget honoured by both tool-execution loops. `None` → fall back to `max_iter`. Must be `>= 1` when set. |
-| `max_iter` | `int` | `20` | Legacy per-loop iteration cap. Still used when `max_steps` is unset. |
-| `max_tool_calls_per_turn` | `int` | `10` | Cap on tool calls within a **single** LLM response (parallel-tool guardrail). Independent of `max_steps`. |
+| `max_steps` | `int \| None` | `None` | Most steps in one turn. `None` uses `max_iter`. Must be `1` or more, otherwise `ExecutionConfig` raises `ValueError` |
+| `max_iter` | `int` | `20` | Older name for the same limit. Used only when `max_steps` is not set |
+| `max_tool_calls_per_turn` | `int` | `10` | Most tool calls in one turn, counted across all steps |
 
-Two helpers resolve the effective values:
+<Card icon="code" href="/sdk/reference/praisonaiagents/modules/feature_configs">
+  Full list of `ExecutionConfig` options
+</Card>
 
-| Helper | Returns |
-|---|---|
-| `ExecutionConfig.resolved_max_steps()` | `max_steps` when set, else `max_iter` |
-| `ExecutionConfig.resolved_max_tool_calls()` | `max_tool_calls_per_turn` (independent of `max_steps`) |
+### Steps and tool calls
 
-### How it relates to `max_tool_calls_per_turn`
+The agent stops at whichever limit it meets first. One model reply can ask for several tools at once, so 3 steps may use 10 tool calls.
 
-`max_steps` bounds **outer-loop iterations** — one LLM round-trip each. `max_tool_calls_per_turn` caps **how many tool calls the model can fire inside one response**. They are independent on purpose: if they were coupled, a single parallel-tool response could exhaust the whole step budget (e.g. `max_steps=5` truncating after one round of 5 parallel calls). Set them separately when you need both a long overall budget and a small per-turn burst.
+When the tool-call limit is reached, any extra calls are skipped and the model is asked to answer from the results it has.
 
 <Note>
-Safe to read on any agent, including LiteLLM-only ones — reading `agent.last_stop_reason` never lazily creates the OpenAI client. Returns `"completed"` by default when no run has finished yet. A terminal LLM failure sets `last_stop_reason = "error"` and `chat()` returns `None` — the attribute is the only observable signal when the raised exception is swallowed by the display helper. Hitting `max_tool_calls_per_turn` sets `last_stop_reason = "max_steps"` in the sync, async and Responses-API tool loops, and — as of PraisonAI [PR #7817](https://github.com/MervinPraison/PraisonAI/pull/7817) — in the native (Chat Completions) OpenAI tool loop too (before PraisonAI [PR #6203](https://github.com/MervinPraison/PraisonAI/pull/6203) the sync Responses-API branch did not apply the cap at all).
-
-As of PraisonAI [PR #8109](https://github.com/MervinPraison/PraisonAI/pull/8109), a native OpenAI (Chat Completions) run whose last permitted step is a tool call returns a real answer built from the tool results, instead of `''` or a raw `[tool_calls: …]` placeholder.
+On OpenAI models, using exactly `max_tool_calls_per_turn` calls ends the turn as `"completed"`, because no call was skipped. Set this limit a little above what you expect so that you can rely on `last_stop_reason`.
 </Note>
 
 ---
 
-## Common Patterns
+## Choosing a Value
 
-### Pattern 1 — Raise the budget for long runs
+| Task | Suggestion |
+|---|---|
+| Chat, or a few tool calls | Keep the defaults |
+| Long refactor or deep research | `max_steps=50` to `100`, with `max_tool_calls_per_turn` at least as high |
+| CI or unattended runs | Set both limits and check `last_stop_reason` |
 
-```python
-from praisonaiagents import Agent, ExecutionConfig
+### Continue after stopping early
 
-agent = Agent(
-    name="coder",
-    instructions="Refactor the auth module across all files",
-    execution=ExecutionConfig(max_steps=50),
-)
-result = agent.start("Refactor the auth module across all files")
-```
-
-### Pattern 2 — Detect and continue after truncation
+The agent remembers the conversation, so you can ask it to carry on. Limit the number of attempts so that the loop always ends.
 
 ```python
 from praisonaiagents import Agent, ExecutionConfig
@@ -262,52 +144,68 @@ from praisonaiagents import Agent, ExecutionConfig
 agent = Agent(
     name="coder",
     instructions="You are a coding assistant.",
-    execution=ExecutionConfig(max_steps=50),
+    execution=ExecutionConfig(max_steps=50, max_tool_calls_per_turn=50),
 )
 
 result = agent.start("Refactor the auth module across all files")
 
-while agent.last_stop_reason == "max_steps":
+for _ in range(3):
+    if agent.last_stop_reason != "max_steps":
+        break
     result = agent.start("Continue from where you left off.")
 
 print(result)
 ```
 
-### Pattern 3 — Independent per-turn guardrail
-
-```python
-from praisonaiagents import Agent, ExecutionConfig
-
-agent = Agent(
-    name="researcher",
-    execution=ExecutionConfig(
-        max_steps=50,              # outer-loop budget
-        max_tool_calls_per_turn=5, # parallel-tool guardrail per LLM response
-    ),
-)
-```
-
 ---
 
-## Best Practices
+## On the CLI
 
-<AccordionGroup>
-<Accordion title="Set an explicit budget for long agentic runs">
-The default (20, via `max_iter`) is fine for short tasks but truncates deep refactors and multi-step research. Raise `max_steps` to `50–100` for those.
-</Accordion>
+### `praisonai code` defaults
 
-<Accordion title="Branch on last_stop_reason, not on message content">
-Check `agent.last_stop_reason == "max_steps"` instead of parsing the answer text. The old magic `"Tool call limit reached"` string is now suppressed when a genuine final answer exists.
-</Accordion>
+`praisonai code` allows `200` steps and `200` tool calls. This does not change the defaults for agents you create in Python.
 
-<Accordion title="Keep max_tool_calls_per_turn independent">
-`max_steps` and `max_tool_calls_per_turn` govern different things — a per-turn cap of 5 does not halve your step budget. Coupling them would let one parallel-tool response exhaust the whole budget.
-</Accordion>
+| Priority | How to change it |
+|---|---|
+| 1 | `praisonai code --max-steps 300 "..."` |
+| 2 | `PRAISONAI_CODE_MAX_STEPS=300 praisonai code "..."` |
 
-<Accordion title="max_steps is validated at construction">
-`max_steps` must be `>= 1` when set, otherwise `ExecutionConfig` raises `ValueError`. Catch it in config-driven setups.
-</Accordion>
-</AccordionGroup>
+With `-p`, a run that stops early exits with code `2` and `"status": "truncated"`. See [Step budget for coding sessions](/cli/code#step-budget-for-coding-sessions).
+
+### `praisonai run`
+
+With `--output json`, `--output stream-json` or `--output actions`, a prompt that stops early exits with code `2`. The JSON output keeps the partial answer:
+
+```bash
+praisonai run --output json "Refactor the auth module across all files"
+# {"result": "I updated the login code, but the tests are not done.", "status": "truncated"}
+# exit code: 2
+```
+
+<Warning>
+The default text output and YAML files do not report this. They exit with code `0` even when an agent stopped early. In scripts, use `--output json` with a prompt.
+</Warning>
+
+In an agents YAML file, set the limits under the agent:
+
+```yaml
+framework: praisonai
+topic: Refactor the auth module
+roles:
+  coder:
+    role: Coder
+    goal: Refactor code safely
+    backstory: You are a careful coding assistant.
+    execution:
+      max_steps: 50
+      max_tool_calls_per_turn: 50
+    tasks:
+      refactor:
+        description: Refactor the auth module across all files.
+        expected_output: A summary of the changes.
+```
+
+See [Exit Codes](/cli/run#exit-codes) for the full list.
 
 ---
 
@@ -315,18 +213,15 @@ Check `agent.last_stop_reason == "max_steps"` instead of parsing the answer text
 
 <CardGroup cols={2}>
 <Card title="Execution" icon="play" href="/features/execution">
-  Iteration limits, retries, rate limiting, and code execution
+  Iteration limits, retries, rate limits and code execution
+</Card>
+<Card title="Execution Time Caps" icon="clock" href="/features/execution-time-caps">
+  Limit how long a turn may run
 </Card>
 <Card title="Error Handling" icon="shield-alert" href="/features/error-handling">
-  Catch and recover from agent, tool, and LLM errors
+  Catch and recover from agent, tool and model errors
 </Card>
 <Card title="Turn Completion Notes" icon="flag" href="/features/turn-completion-notes">
-  Surface the reason to chat users when a turn hits the step limit
-</Card>
-<Card title="praisonai run → Exit Codes" icon="terminal" href="/cli/run#exit-codes">
-  How a truncated run maps to exit `2` and `status: "truncated"` on the CLI
-</Card>
-<Card title="praisonai code → Step budget" icon="code" href="/cli/code#step-budget-for-coding-sessions">
-  The coding-sized default (200) and the `--max-steps` flag
+  Tell chat users why a turn stopped early
 </Card>
 </CardGroup>
