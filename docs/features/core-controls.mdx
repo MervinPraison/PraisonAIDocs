@@ -131,7 +131,7 @@ sequenceDiagram
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `seed` | `int \| None` | `None` | Per-call random seed forwarded to the LLM. Overrides any `seed` set on the `LLM` instance for this call only. |
-| `cancel_token` | `InterruptController \| None` | `None` | Cooperative cancellation token. When `is_set()` returns true at a checkpoint, raises `InterruptedError(reason)`. Falls back to `agent.interrupt_controller` if not provided. Threaded through both the LiteLLM and OpenAI-native paths for sync `chat()`; async `achat()` currently only honours it on the LiteLLM path. Also forwarded end-to-end on the streaming path (`start(stream=True)` / `iter_stream()`) since PR #5081. |
+| `cancel_token` | `InterruptController \| None` | `None` | Cooperative cancellation token. When it is set, the turn ends, also in the middle of a model request; a running sync tool finishes first. Plain OpenAI models raise `InterruptedError`, `provider/model` agents return `"Task interrupted: <reason>"`. Falls back to `agent.interrupt_controller` if not provided. Works in `chat()` and `achat()` on both. Also forwarded end-to-end on the streaming path (`start(stream=True)` / `iter_stream()`) since PR #5081. |
 
 ---
 
@@ -193,9 +193,9 @@ Fixed in [PR #4301](https://github.com/MervinPraison/PraisonAI/pull/4301) (relea
 PR #4301 threads `cancel_token` through the four sync hops (`_chat_completion` → `_chat_completion_with_retry` → `_execute_unified_chat_completion` → `_unified_dispatcher.chat_completion`), so a `/stop` on the default path now halts between tool iterations exactly as documented. Any model string containing `/` (LiteLLM path) was already working via PR #2751.
 </Note>
 
-<Warning>
-**Async default-path still needs threading.** PR #4301 covers only the sync path. The async twin `_achat_impl` has the same shape and the same dropped-token defect — `await agent.achat(..., cancel_token=tok)` on the default OpenAI-native path will still run its tool loop to completion. Use the sync `chat(...)` entry point, or route through a `provider/model` string (LiteLLM path, already fixed by PR #2751) if you need cancellation from `achat()` today. Tracking follow-up in [PR #4301](https://github.com/MervinPraison/PraisonAI/pull/4301) discussion.
-</Warning>
+<Note>
+Cancelling also ends the model request in flight, the wait before a retry and the reads of a stream, in `chat()`, `achat()` and streams. Plain OpenAI models raise `InterruptedError`; `provider/model` agents return `"Task interrupted: <reason>"`. Both set `agent.last_stop_reason` to `"cancelled"`. See [What you get back](/features/execution-time-caps#what-you-get-back).
+</Note>
 
 <Note>
 Extended in [PR #4248](https://github.com/MervinPraison/PraisonAI/pull/4248): sync `Agent.chat()` with a managed backend now honours the cancel token **before** the backend call, matching `achat()`.
@@ -226,7 +226,7 @@ import threading
 from praisonaiagents import Agent
 from praisonaiagents.agent.interrupt import InterruptController
 
-agent = Agent(name="worker", instructions="You are a helpful assistant.", model={"model": "gpt-4o-mini"})
+agent = Agent(name="worker", instructions="You are a helpful assistant.", model="gpt-4o-mini")
 tok = InterruptController()
 
 def do_work():
@@ -235,9 +235,12 @@ def do_work():
     except InterruptedError as e:
         print(f"Aborted cleanly: {e}")
 
-threading.Thread(target=do_work).start()
+worker = threading.Thread(target=do_work)
+worker.start()
 # … later, from any thread:
 tok.request("user pressed stop")
+worker.join()
+print(agent.last_stop_reason)  # "cancelled"
 ```
 
 ---
@@ -401,7 +404,7 @@ import signal
 from praisonaiagents import Agent
 from praisonaiagents.agent.interrupt import InterruptController
 
-agent = Agent(name="worker", instructions="You are helpful", model={"model": "gpt-4o-mini"})
+agent = Agent(name="worker", instructions="You are helpful", model="gpt-4o-mini")
 tok = InterruptController()
 
 def signal_handler(signum, frame):
