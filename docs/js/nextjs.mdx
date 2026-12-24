@@ -37,11 +37,12 @@ const agent = new Agent({
 });
 
 export const POST = createRouteHandler({ agent });
+// POST { "message": "Hi" } → { "text": "...", "response": "..." }
 ```
 
 </Step>
 
-<Step title="With Configuration">
+<Step title="Add a page">
 
 ```typescript
 // app/chat/page.tsx
@@ -81,6 +82,28 @@ export default function ChatPage() {
 
 </Steps>
 
+## What the Route Accepts and Returns
+
+| Request body | Meaning |
+|--------------|---------|
+| `{ "message": "Hi" }` | One question |
+| `{ "messages": [...] }` | A conversation, ending with a user message |
+| Anything else | Answered with status 400 |
+
+Every request is a conversation of its own, so visitors never see each other's messages. The route does not remember earlier requests. To continue a conversation, send all of it in `messages`:
+
+```json
+{
+  "messages": [
+    { "role": "user", "content": "My name is Ada." },
+    { "role": "assistant", "content": "Hello Ada!" },
+    { "role": "user", "content": "What is my name?" }
+  ]
+}
+```
+
+Only `user` and `assistant` messages are used. A visitor cannot send new instructions as a `system` message.
+
 ## Streaming Responses
 
 ### API Route with Streaming
@@ -99,6 +122,16 @@ export const POST = createRouteHandler({
   streaming: true,
 });
 ```
+
+The answer arrives as events, one JSON object each:
+
+| Event | Meaning |
+|-------|---------|
+| `{ "type": "text", "content": "..." }` | The next piece of the answer |
+| `{ "type": "done" }` | The answer is complete |
+| `{ "type": "error", "error": "..." }` | It failed part of the way |
+
+When the visitor closes the page, the model request is cancelled too.
 
 ### Client with Streaming
 
@@ -121,21 +154,21 @@ export default function StreamingChat() {
 
     const reader = res.body?.getReader();
     const decoder = new TextDecoder();
+    let buffer = '';
 
     while (reader) {
       const { done, value } = await reader.read();
       if (done) break;
-      
-      const chunk = decoder.decode(value);
-      const lines = chunk.split('\n');
-      
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const data = JSON.parse(line.slice(6));
-          if (data.type === 'text') {
-            setResponse(prev => prev + data.content);
-          }
-        }
+
+      // An event can arrive in two pieces: keep the unfinished one for the next round.
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split('\n\n');
+      buffer = events.pop() ?? '';
+
+      for (const event of events) {
+        const data = JSON.parse(event.slice('data: '.length));
+        if (data.type === 'text') setResponse(prev => prev + data.content);
+        if (data.type === 'error') setResponse(`Sorry, that failed: ${data.error}`);
       }
     }
   };
@@ -153,7 +186,6 @@ export default function StreamingChat() {
 
 ```typescript
 // pages/api/chat.ts
-import type { NextApiRequest, NextApiResponse } from 'next';
 import { Agent, createPagesHandler } from 'praisonai';
 
 const agent = new Agent({
@@ -170,12 +202,12 @@ export default createPagesHandler({ agent });
 // app/page.tsx
 import { Agent } from 'praisonai';
 
-const agent = new Agent({
-  name: 'ServerAgent',
-  instructions: 'You are a helpful assistant.',
-});
-
 export default async function Page() {
+  // Created here, not outside: an Agent remembers its conversation, and every visitor gets this page.
+  const agent = new Agent({
+    name: 'ServerAgent',
+    instructions: 'You are a helpful assistant.',
+  });
   const response = await agent.chat('What is PraisonAI?');
   
   return (
@@ -218,23 +250,31 @@ export const POST = createRouteHandler({
 
 ## UIMessage Protocol
 
-For compatibility with AI SDK's useChat:
+The AI SDK's `useChat` sends the whole conversation and expects its own event names. This route translates both:
 
 ```typescript
 // app/api/chat/route.ts
 import { Agent, toUIMessageStreamResponse } from 'praisonai';
 
-const agent = new Agent({
-  name: 'UIAgent',
-  instructions: 'You are a helpful assistant.',
-});
+type Message = { role: string; parts: { type: string; text?: string }[] };
+
+const textOf = (message: Message) => message.parts.map(part => part.text ?? '').join('');
+
+async function* events(answer: AsyncIterable<string>) {
+  yield { type: 'text-start', id: 'answer' };
+  for await (const delta of answer) yield { type: 'text-delta', id: 'answer', delta };
+  yield { type: 'text-end', id: 'answer' };
+}
 
 export async function POST(req: Request) {
-  const { messages } = await req.json();
-  
-  const stream = await agent.streamChat(messages[messages.length - 1].content);
-  
-  return toUIMessageStreamResponse(stream);
+  const { messages } = (await req.json()) as { messages: Message[] };
+  const earlier = messages.slice(0, -1).filter(m => m.role === 'user' || m.role === 'assistant');
+
+  // One agent per request, with the conversation so far.
+  const agent = new Agent({ instructions: 'You are a helpful assistant.', verbose: false });
+  agent.setHistory(earlier.map(m => ({ role: m.role as 'user' | 'assistant', content: textOf(m) })));
+
+  return toUIMessageStreamResponse(events(agent.stream(textOf(messages[messages.length - 1]))));
 }
 ```
 
@@ -247,25 +287,25 @@ OPENAI_API_KEY=sk-...
 ## Configuration
 
 ```typescript
+import { Agent, createRouteHandler } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant.' });
+
 export const POST = createRouteHandler({
   agent,
-  
-  // Streaming
+
+  // Send the answer piece by piece (default: false for an agent)
   streaming: true,
-  
-  // CORS (for external access)
+
+  // Let pages on another site call this route
   cors: {
     origin: ['https://example.com'],
     methods: ['POST'],
   },
-  
-  // Rate limiting
-  rateLimit: {
-    windowMs: 60000,
-    max: 100,
-  },
 });
 ```
+
+`createRouteHandler` has no rate limit of its own. Add one in front of it, for example in your hosting platform's settings or in Next.js middleware.
 
 ## Best Practices
 
@@ -276,7 +316,7 @@ export const POST = createRouteHandler({
 1. **Use streaming** - Better UX for long responses
 2. **Handle errors** - Show user-friendly error messages
 3. **Add loading states** - Indicate when AI is thinking
-4. **Secure API routes** - Add authentication
+4. **Secure API routes** - Add authentication and a rate limit; every call costs model tokens
 5. **Cache responses** - For repeated queries
 
   </Accordion>

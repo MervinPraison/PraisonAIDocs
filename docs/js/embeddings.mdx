@@ -117,17 +117,17 @@ console.log('Embeddings:', batchResult.embeddings.length);
 
 The `dimensions?: number` option is forwarded to OpenAI as `dimensions` and to the AI SDK as `providerOptions.openai.dimensions`. Other providers ignore it today. Omit it to use the model's native size.
 
-## Sync vs. Async
+## Which Function to Use
 
-Embeddings need a network call, so the sync API cannot produce real vectors — the async API does.
+Embeddings need a network call, so every function that returns vectors returns a promise: `await` it. `embed()`, `embedding()` and `embeddings()` used to throw; since 1.10.1 they return real vectors.
 
 ```mermaid
 graph TB
     Start([I need embeddings]) --> Q1{Do I need the<br/>actual vector?}
     Q1 -->|No, just dims| GetDim[getDimensions<br/>sync, no network]
     Q1 -->|Yes| Q2{One text<br/>or many?}
-    Q2 -->|One| Async1[await embed<br/>from praisonai/llm/embeddings]
-    Q2 -->|Many| Async2[await embedMany<br/>from praisonai/llm/embeddings]
+    Q2 -->|One| Async1[await embed]
+    Q2 -->|Many| Async2[await embedMany]
 
     classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -138,22 +138,22 @@ graph TB
     class GetDim,Async1,Async2 result
 ```
 
-The sync `embed(...)` and `embeddings(...)` functions from `praisonai` throw — they cannot make a network call. The error names the async replacement:
+| Function | Input | Result |
+|----------|-------|--------|
+| `embed(text)`, `embedding(text)`, `aembed(text)` | one text | `{ embedding, model, dimensions, usage }` |
+| `embedMany(texts)` | a list | `{ embeddings, usage }` |
+| `embeddings(texts)`, `aembeddings(texts)` | a list | `{ embeddings, model, dimensions, usage }` |
 
-```text
-Cannot embed synchronously (model 'text-embedding-3-small', 1536 dims).
-Use the async embedder instead:
-  import { embed } from 'praisonai/llm/embeddings';
-  const { embedding } = await embed(text, { model });
-```
+All are exported by `praisonai` and take the same options: `model`, `dimensions`, `provider`, `backend`, `maxRetries`, `headers` and `abortSignal`.
 
-For batches:
+```typescript
+import { embed, embeddings } from 'praisonai';
 
-```text
-Cannot embed N text(s) synchronously (model '...', ... dims).
-Use the async embedder instead:
-  import { embedMany } from 'praisonai/llm/embeddings';
-  const vectors = await embedMany(texts, { model });
+const one = await embed('Hello world');
+console.log(one.embedding.length); // 1536
+
+const many = await embeddings(['Hello', 'World']);
+console.log(many.embeddings.length); // 2
 ```
 
 `getDimensions(model)` stays synchronous — it is a lookup, no network — so callers who only need the dimension size do not `await`:
@@ -164,7 +164,7 @@ import { getDimensions } from 'praisonai';
 const dims = getDimensions('text-embedding-3-small'); // 1536, no network
 ```
 
-`aembed(...)` and `aembeddings(...)` delegate to the real network-backed embedder in `praisonai/llm/embeddings` (AI SDK preferred, native OpenAI fallback). The returned `dimensions` is the **real vector length**, not a lookup:
+The returned `dimensions` is the **real vector length**, not a lookup:
 
 ```typescript
 import { aembed } from 'praisonai';
@@ -246,13 +246,15 @@ const relevant = await memory.search('What does the user like?');
 A provider registered through the [Provider Registry](/js/provider-registry) now applies to embeddings as well as chat. As of [PraisonAI PR #4874](https://github.com/MervinPraison/PraisonAI/pull/4874), `embed(...)`, `embedMany(...)`, and `agent.embed(...)` resolve their provider through the same `createAISDKProvider(...)` path chat has always used. Previously a `registerCustomProvider('openai', ...)` call took effect for a chat completion and was silently ignored for an embedding of the same provider.
 
 ```typescript
-import { registerCustomProvider, embed } from 'praisonai';
+import { embed } from 'praisonai';
+import { registerCustomProvider } from 'praisonai/llm/providers/ai-sdk';
+import { createOpenAI } from '@ai-sdk/openai';
 
 // Register a custom provider factory once
-registerCustomProvider('openai', () => myCustomOpenAIProvider);
+registerCustomProvider('openai', () => createOpenAI({ headers: { 'X-Team': 'search' } }));
 
 // The embedding now routes through your custom provider too
-const result = await embed('Hello world', { model: 'openai/text-embedding-3-small' });
+const result = await embed('Hello world', { model: 'openai/text-embedding-3-small', backend: 'ai-sdk' });
 ```
 
 ### Embedding provider aliases
@@ -277,14 +279,16 @@ For the AI SDK backend, the provider package is loaded through a **computed spec
 ### Force Backend
 
 ```typescript
-// Force AI SDK
-const result = await embed('Hello', { backend: 'ai-sdk' });
+import { embed } from 'praisonai';
 
-// Force native OpenAI
-const result = await embed('Hello', { backend: 'native' });
+// Native OpenAI client
+const native = await embed('Hello', { backend: 'native' });
 
-// Auto-select (default)
-const result = await embed('Hello', { backend: 'auto' });
+// AI SDK: needs `npm install ai @ai-sdk/openai`
+const viaAiSdk = await embed('Hello', { backend: 'ai-sdk' });
+
+// Pick automatically (default)
+const auto = await embed('Hello', { backend: 'auto' });
 ```
 
 ### Environment Variable
@@ -299,7 +303,7 @@ export PRAISONAI_BACKEND=ai-sdk  # or 'native' or 'auto'
 Built-in similarity functions for comparing embeddings:
 
 ```typescript
-import { cosineSimilarity, euclideanDistance } from 'praisonai';
+import { embed, cosineSimilarity, euclideanDistance } from 'praisonai';
 
 const emb1 = await embed('Hello');
 const emb2 = await embed('Hi there');
@@ -320,27 +324,26 @@ console.log('Distance:', distance);
 3. **Choose model wisely**: `text-embedding-3-small` is fast and cheap
 
 ```typescript
-// Efficient batch processing
-const texts = documents.map(d => d.content);
-const { embeddings } = await embedMany(texts);
+import { embedMany } from 'praisonai';
 
-// Store with documents
-documents.forEach((doc, i) => {
-  doc.embedding = embeddings[i];
-});
+const documents = [{ content: 'First text' }, { content: 'Second text' }];
+
+// One request for all texts
+const { embeddings } = await embedMany(documents.map(d => d.content));
+
+// Keep each vector next to its text
+const stored = documents.map((doc, i) => ({ ...doc, embedding: embeddings[i] }));
 ```
 
 ## Error Handling
 
 ```typescript
+import { embed } from 'praisonai';
+
 try {
   const result = await embed('Hello');
 } catch (error) {
-  if (error.message.includes('API key')) {
-    console.error('Missing OPENAI_API_KEY');
-  } else if (error.message.includes('not installed')) {
-    console.error('Install AI SDK: npm install ai @ai-sdk/openai');
-  }
+  console.error('Embedding failed:', (error as Error).message);
 }
 ```
 
@@ -352,14 +355,10 @@ Unavailable provider packages surface one of two messages:
 ## TypeScript Types
 
 ```typescript
-import type { 
-  EmbeddingOptions, 
-  EmbeddingResult, 
-  EmbeddingBatchResult,
-  EmbeddingProvider 
-} from 'praisonai';
+import { embed } from 'praisonai';
+import type { EmbeddingConfig, EmbeddingResult } from 'praisonai';
 
-const options: EmbeddingOptions = {
+const options: EmbeddingConfig = {
   model: 'text-embedding-3-small',
   dimensions: 512,   // optional
   backend: 'auto',
