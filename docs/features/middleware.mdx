@@ -7,7 +7,13 @@ icon: "webhook"
 Middleware lets your agent intercept every LLM call and every tool call — log them, modify inputs, retry on failure, or block execution entirely.
 
 <Note>
-**Behaviour at a glance.** `before_model`, `after_model`, and `wrap_model_call` run around **every model request** on every chat path — native, LiteLLM chat, LiteLLM Responses; `chat()`, `achat()`, and streams. Requests the agent makes for itself (reflection, planner, guardrails, learning, goal judge, panel) also run the hooks, with `context.metadata["internal"]` set. Since PraisonAI [#8029](https://github.com/MervinPraison/PraisonAI/pull/8029).
+As of PraisonAI [#4334](https://github.com/MervinPraison/PraisonAI/pull/4334) (2026-08-25), model middleware (`@before_model` / `@after_model` / `@wrap_model_call`) now fires on every model call for both sync (`agent.start`, `agent.chat`) and async (`agent.astart`, `agent.achat`) paths. Prior to this fix only tool hooks were wired — model hooks registered but never ran. If you defined model hooks that "seemed to do nothing" before, they will now execute. Zero-overhead fast path preserved: agents with no model hooks bypass the middleware chain entirely.
+</Note>
+
+<Note>
+As of PraisonAI [#3086](https://github.com/MervinPraison/PraisonAI/pull/3086) (2026-07-16), tool middleware (`before_tool` / `after_tool` / `wrap_tool_call`) gates **async** tool calls as well — the same hooks fire around `agent.astart(...)` and `execute_tool_async(...)`. No API change; existing hooks work unmodified.
+
+[PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016) completes the async tool middleware story: `BEFORE_TOOL`, loop detection, the tool validator, approval, policy, result guardrails, and `AFTER_TOOL` now all run inside the same middleware chain on `achat()` that they run on `chat()`. Every step sees the final arguments. A middleware that answers without calling the downstream handler also skips the hooks.
 </Note>
 
 <Note>
@@ -19,11 +25,10 @@ from praisonaiagents import Agent
 from praisonaiagents.hooks import before_model
 
 @before_model
-def log_request(request):
-    print(f"Model call: {len(request.messages)} messages")
-    return request
+def log_request(event):
+    print(f"Model call: {len(event.messages)} messages")
 
-agent = Agent(name="Guarded", instructions="Answer helpfully.", hooks=[log_request])
+agent = Agent(name="Guarded", instructions="Answer helpfully.")
 agent.start("Explain middleware in one paragraph.")
 ```
 
@@ -119,8 +124,6 @@ agent = Agent(
 result = agent.start("Search for today's news.")
 ```
 
-The built-in retry/backoff is the last handler in the chain, so `retry_model` wraps it — and it wraps internal requests (guardrails, reflection) too.
-
 </Step>
 
 <Step title="Async parity">
@@ -152,38 +155,6 @@ Under the hood the synchronous `wrap_tool_call` chain runs in a thread-pool work
 
 ---
 
-## When hooks fire
-
-Model hooks run once per **request**, not once per turn. A turn that calls a tool and then reflects makes three requests, so each hook runs three times.
-
-```mermaid
-graph TB
-    subgraph "A single agent.start(...) turn"
-        T[Turn] --> R1[Request 1 — user-facing]
-        R1 --> H1[before_model → wrap_model_call → model → after_model]
-        H1 --> R2[Request 2 — tool follow-up]
-        R2 --> H2[before_model → wrap_model_call → model → after_model]
-        H2 --> R3[Request 3 — reflection or guardrail<br/>internal=True]
-        R3 --> H3[before_model → wrap_model_call → model → after_model]
-    end
-
-    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef request fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef internal fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef hooks fill:#F59E0B,stroke:#7C90A0,color:#fff
-
-    class T input
-    class R1,R2 request
-    class R3 internal
-    class H1,H2,H3 hooks
-```
-
-- A hook that counted turns now counts requests.
-- A reply continued after an output-length cut is several requests, so `after_model` runs **once per part**.
-- A hook that raises on a user-facing request **ends the turn** — the request is not sent, or billed, a second time. `chat()` and `achat()` return `None`; the error is printed and kept on `agent._last_error`.
-
----
-
 ## How It Works
 
 ```mermaid
@@ -211,13 +182,11 @@ Execution order for a model call:
 4. All `after_model` hooks run in **reverse** registration order
 
 Under the hood:
-- One shared runner (`praisonaiagents/llm/_model_middleware.py`) sits behind every path, so sync, async, and streamed requests on the native, LiteLLM chat, and LiteLLM Responses routes all behave the same.
-- The retry/backoff logic is the **final handler** of the chain — a `wrap_model_call` that calls `call_next` wraps the retry loop, on user-facing and internal requests alike.
-- Hooks work on a **copy** of `request.messages` and `request.tools`, made for each request; a later hook sees what an earlier one changed. A rewrite changes what is sent to the model, not the conversation history, and is applied afresh each round.
+- `_chat_completion_with_retry` / `_achat_completion_with_retry` build a `ModelRequest` (with `InvocationContext`), pass it through `MiddlewareManager.execute_model_call`, and unwrap the returned `ModelResponse` back to the agent's expected return shape.
+- The retry/backoff logic is the **final handler** of the middleware chain — so if a hook wraps `call_next`, it wraps the retry loop.
+- `before_model` / `wrap_model_call` mutations to `request.messages`, `request.temperature`, and `request.tools` are threaded into the retry core.
 - `after_model` / `wrap_model_call` edits to `response.content` win over the raw provider payload; unchanged content passes the original object through untouched.
-- On a sync turn (`chat()` / `start()`) with model hooks set, hooks run on **your calling thread** while the request loop runs on a background thread. `achat()` runs them on a worker thread. With no model hooks, neither happens.
-- A model hook that returns `None` instead of a request or response raises a clear `TypeError`.
-- Usage and budget include replies a `wrap_model_call` discarded and replies an `after_model` hook raised on. A wrapper cannot retry past a spent budget or a cancelled turn, nor answer in place of a failed `after_model` hook.
+- The async path runs the sync middleware chain in an executor and bridges back to the async retry core via `asyncio.run_coroutine_threadsafe` — hooks are written the same way for sync and async.
 
 The same order applies for tool calls with `before_tool`, `wrap_tool_call`, and `after_tool` — including **async** tool calls:
 
@@ -250,93 +219,6 @@ sequenceDiagram
 | `@before_tool` | `ToolRequest` | `ToolRequest` | Validate arguments, add auth |
 | `@after_tool` | `ToolResponse` | `ToolResponse` | Sanitize results, log usage |
 | `@wrap_tool_call` | `(ToolRequest, call_next)` | `ToolResponse` | Retry flaky tools, mock in tests |
-
----
-
-## Internal vs user-facing requests
-
-Requests the agent makes for itself carry `request.context.metadata["internal"] = True`, visible in `before_model` and `wrap_model_call`. The engine reads those replies itself — a verdict, a JSON plan — so **edits to their text are ignored** (an `after_model` rewrite of an internal reply is simply dropped). A hook may still change or answer the request.
-
-Exception: with `planning=True` on the native OpenAI path, the planner's request uses the agent's own model and is not marked `internal`.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.hooks import wrap_model_call
-
-_cache = {}
-
-@wrap_model_call
-def cache_user_only(request, call_next):
-    if request.context.metadata.get("internal"):
-        return call_next(request)  # let guardrails, reflection, etc. reach the real model
-    key = (request.model, request.messages[-1]["content"])
-    if key not in _cache:
-        _cache[key] = call_next(request)
-    return _cache[key]
-
-agent = Agent(name="Cached", instructions="Answer briefly.", guardrails="Be polite.", hooks=[cache_user_only])
-agent.start("What is 2+2?")
-```
-
-<Warning>
-A `wrap_model_call` that returns a response **without calling `call_next`** also answers the agent's internal requests — including a guardrail's verdict. Always branch on `metadata["internal"]` in such a hook.
-</Warning>
-
-If a hook raises on an internal request, it is handled like any failure of that helper:
-
-```mermaid
-graph LR
-    H[Hook raises] --> G[Guardrail]
-    H --> J[Goal judge]
-    H --> R[Reflection]
-    H --> L[Learning]
-    H --> P[Panel]
-    G --> G2[Answer blocked]
-    J --> J2[Goal paused]
-    R --> R2[Answer so far kept]
-    L --> L2[Learning skipped]
-    P --> P2[Turn ends]
-
-    classDef hook fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef caller fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef outcome fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class H hook
-    class G,J,R,L,P caller
-    class G2,J2,R2,L2,P2 outcome
-```
-
-A hook that raises on the planner's request stops the planned run: `start()` can raise.
-
-Hooks for a **tool guardrail's** model request run on the thread that runs the tool.
-
----
-
-## Streaming
-
-A streamed reply has already reached the user, so the contract is narrower:
-
-| Hook | On streams |
-|------|-----------|
-| `before_model` | Applies as usual |
-| `after_model` | Sees the full reply, **cannot change it** (a change logs a warning) |
-| `wrap_model_call` | **Skipped**, with a warning |
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.hooks import after_model
-
-@after_model
-def log_stream(response):
-    print(f"\n[stream] {len(response.content)} chars")
-    return response
-
-agent = Agent(name="Streamer", instructions="Answer.", hooks=[log_stream])
-for chunk in agent.start("Write a haiku.", stream=True):
-    print(chunk, end="", flush=True)
-```
-
-Use `after_model` on streams for logging and tracing only. To rewrite or wrap replies, use `chat()` / `achat()` without streaming. After a tool call on the LiteLLM route, the next request is sent without streaming, so all hooks apply there.
 
 ---
 
@@ -475,7 +357,7 @@ See [HOL Guard Tool Policy](/features/hol-guard-tool-policy) for a complete fail
 
 <AccordionGroup>
 <Accordion title="Always return the request/response object">
-  Every `before_*` and `after_*` hook must return the (possibly modified) object. A `before_model` or `after_model` hook that returns `None` raises a `TypeError` naming the hook. A `before_tool` hook that returns `None` makes the tool call fail, and an `after_tool` hook that returns `None` loses the tool's result.
+  Every `before_*` and `after_*` hook must return the (possibly modified) object. Returning `None` breaks the chain and raises a runtime error.
 </Accordion>
 
 <Accordion title="Use wrap_* for retry and circuit-breaking">
@@ -509,41 +391,11 @@ set_session_context(user_id="alice", platform="telegram")
 </Accordion>
 
 <Accordion title="Zero overhead when hooks are empty">
-  The middleware manager checks for registered hooks before executing any code. When `hooks=[]` (the default), the fast path skips all hook processing entirely — for both model calls (`_chat_completion_with_retry` / `_achat_completion_with_retry`) and tool calls (sync `execute_tool` and async `execute_tool_async`). This still holds: agents with no model hooks call the retry core directly, and neither the caller-thread bridge (sync) nor the middleware worker (async) is used unless model hooks are registered.
+  The middleware manager checks for registered hooks before executing any code. When `hooks=[]` (the default), the fast path skips all hook processing entirely — for both model calls (`_chat_completion_with_retry` / `_achat_completion_with_retry`) and tool calls (sync `execute_tool` and async `execute_tool_async`). Agents with no model hooks call the retry core directly, and the async path only spins up the thread-pool middleware worker when hooks are actually registered.
 </Accordion>
 
 <Accordion title="HooksConfig.on_step / on_tool_call route through this chain">
   The `on_step` and `on_tool_call` callbacks on [`HooksConfig`](/features/hooks) run through this same middleware chain: `on_step` is adapted to an `after_model` slot and `on_tool_call` to a `before_tool` slot. They are **observers** — their return value is ignored, so they cannot short-circuit or rewrite. When both a controller `middleware` and an observer `on_tool_call` are set, the **middleware runs first**. Use `middleware=[...]` (returning `HookResult`) when you need control.
-</Accordion>
-</AccordionGroup>
-
----
-
-## Not covered
-
-<Warning>
-- **Embeddings** — the embedding requests memory makes are not hooked, so a redacting `before_model` does not change the text that memory embeds.
-- **Custom model objects** that do not subclass `LLM` make their own requests, so hooks do not run for them. A warning is logged.
-- **`PlanningConfig(tools=...)`** — the separate research agent does not inherit the parent agent's hooks.
-- Goal-judge and panel-reference replies are not yet counted in the agent's cumulative usage.
-</Warning>
-
----
-
-## History
-
-<AccordionGroup>
-<Accordion title="#4334 — model hooks wired on sync and async (2026-08-25)">
-<Note>
-As of PraisonAI [#4334](https://github.com/MervinPraison/PraisonAI/pull/4334) (2026-08-25), model middleware (`@before_model` / `@after_model` / `@wrap_model_call`) now fires on every model call for both sync (`agent.start`, `agent.chat`) and async (`agent.astart`, `agent.achat`) paths. Prior to this fix only tool hooks were wired — model hooks registered but never ran. If you defined model hooks that "seemed to do nothing" before, they will now execute. Zero-overhead fast path preserved: agents with no model hooks bypass the middleware chain entirely.
-</Note>
-</Accordion>
-<Accordion title="#3086 — tool middleware on async tool calls (2026-07-16)">
-<Note>
-As of PraisonAI [#3086](https://github.com/MervinPraison/PraisonAI/pull/3086) (2026-07-16), tool middleware (`before_tool` / `after_tool` / `wrap_tool_call`) gates **async** tool calls as well — the same hooks fire around `agent.astart(...)` and `execute_tool_async(...)`. No API change; existing hooks work unmodified.
-
-[PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016) completes the async tool middleware story: `BEFORE_TOOL`, loop detection, the tool validator, approval, policy, result guardrails, and `AFTER_TOOL` now all run inside the same middleware chain on `achat()` that they run on `chat()`. Every step sees the final arguments. A middleware that answers without calling the downstream handler also skips the hooks.
-</Note>
 </Accordion>
 </AccordionGroup>
 
