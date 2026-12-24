@@ -1,0 +1,196 @@
+---
+title: "Explicit Approval Rule"
+sidebarTitle: "Explicit Approval"
+description: "Callback, webhook, gateway and plan approvals accept only a real True, 1, or one of six strings. Everything else denies."
+icon: "shield-check"
+---
+
+Callback, webhook, gateway and plan approvals let a tool run only when the answer is an **explicit yes**. Unclear answers such as `"false"`, `"ok"` or a bare dict deny.
+
+```mermaid
+graph LR
+    R[👤 Reviewer answer] --> E[🛡️ explicit_approval]
+    E -->|True, 1, allow-listed string| A[✅ Approve]
+    E -->|anything else| D[⛔ Deny]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef deny fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class R input
+    class E gate
+    class A ok
+    class D deny
+```
+
+<Warning>
+**Slack, Telegram and Discord are looser.** A person who types `yes`, `y`, `approve`, `approved`, `ok`, `allow`, `go`, `proceed` or `confirm` in reply to an approval request approves the tool call. This rule does not check typed keywords. Limit who can answer with `allowed_approvers` — see [Approval Keywords](/features/approval-protocol#approval-keywords).
+</Warning>
+
+## Quick Start
+
+<Steps>
+<Step title="Return a real bool">
+The shortest safe path: an `async def` callback that returns `True` or `False`.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.approval import CallbackBackend, require_approval
+
+ALLOWED = {"team@example.com"}
+
+@require_approval(risk_level="high")
+def send_email(to: str, body: str) -> str:
+    """Send an email."""
+    return f"sent to {to}"
+
+async def check(tool_name, arguments, risk_level):
+    return arguments.get("to") in ALLOWED   # True approves, False denies
+
+agent = Agent(
+    name="mailer",
+    tools=[send_email],
+    approval=CallbackBackend(check),
+)
+agent.start("Email team@example.com that the build is green")
+```
+</Step>
+
+<Step title="Check a value yourself">
+Use the same rule in your own code:
+
+```python
+from praisonaiagents.approval.utils import explicit_approval
+
+explicit_approval("Yes")    # True
+explicit_approval("false")  # False
+explicit_approval("ok")     # False
+```
+</Step>
+</Steps>
+
+<Note>
+Callbacks that return `True`/`False` and webhooks that send JSON booleans see **no change**.
+</Note>
+
+---
+
+## What approves
+
+Strings are matched after `.strip().lower()`.
+
+| Value | Result |
+|---|---|
+| `True` | ✅ Approve |
+| `1`, `1.0` | ✅ Approve |
+| `"true"` | ✅ Approve |
+| `"yes"` | ✅ Approve |
+| `"1"` | ✅ Approve |
+| `"on"` | ✅ Approve |
+| `"approve"` | ✅ Approve |
+| `"approved"` | ✅ Approve |
+
+## What denies
+
+| Value | Result |
+|---|---|
+| `False`, `None`, `0` | ⛔ Deny |
+| `"false"`, `"no"` | ⛔ Deny — `bool("false")` is `True`, but the gate no longer uses truthiness |
+| `"ok"`, `"y"`, `"n"` | ⛔ Deny — not on the allow-list |
+| `{"approved": True}` passed straight in | ⛔ Deny — a bare dict is not an answer (callers that accept dicts unpack `["approved"]` first) |
+| `[True]` or any other object | ⛔ Deny |
+
+---
+
+## Upgrading a callback
+
+A callback that returned a casual string used to approve because any non-empty string is truthy. It now denies.
+
+```python
+# Before: approved on older releases, denies now
+async def check(tool_name, arguments, risk_level):
+    return "ok"
+
+# Fix: return a real bool
+async def check(tool_name, arguments, risk_level):
+    return True
+```
+
+---
+
+## Progressive tiers
+
+<AccordionGroup>
+<Accordion title="Dict return (tool approval, safe edit)">
+`CallbackBackend` and `SafeEditPipeline` unpack a dict by its `approved` key, then apply the rule.
+
+```python
+async def check(tool_name, arguments, risk_level):
+    return {"approved": True, "reason": "allow-listed recipient"}
+```
+
+Plan approval does **not** do this — a dict from `approve_fn` is a denial. See [Plan Approval Callback](/features/plan-approval-callback).
+</Accordion>
+
+<Accordion title="Custom ApprovalDecision">
+`ApprovalDecision(approved=...)` coerces its value through `explicit_approval`, so `approved="false"` becomes `False`. A custom decision object whose `.approved` is not a real `bool` is replaced by the registry with a denial (`"Invalid approval decision from backend"`).
+</Accordion>
+
+<Accordion title="Webhooks">
+Webhook POST bodies and polled GET responses pass `approved` through `explicit_approval`. A webhook that returns `{"approved": "ok"}` denies. See [Approval Protocol](/features/approval-protocol).
+</Accordion>
+
+<Accordion title="Slack, Telegram and Discord replies">
+Typed keywords are matched first: `ok`, `y`, `go`, `allow` and the other approve words approve straight away. Only when a reply matches no keyword and an LLM reads the free text does the LLM's `approved` verdict go through `explicit_approval`.
+</Accordion>
+
+<Accordion title="Gateway /resolve">
+`approved` and `allow_always` follow the rule. `scope_to_agent` / `scope_to_args` only widen a grant on JSON `false`. See [Gateway Scoped Approvals](/features/gateway-scoped-approvals).
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Where else it applies
+
+- `@require_approval`, the approval registry and trace
+- "Always allow" grants — recorded only together with an approved decision
+- Plan approval (`ApprovalCallback.approve_fn`)
+- Workflow manager approval replies — a reply without an `"approved"` key now denies
+- `praisonai-mcp` computer-mode callback (`mode_approval_cb`) — stricter: only a real `True` approves
+
+<Info>
+`praisonai-bot` ships a local fallback of the same rule, so it applies even against an older `praisonaiagents` release that lacks the helper. The dependency floor did not change. `SafeEditPipeline` falls back to accepting only a real `True` on older cores.
+</Info>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Return True or False">
+A real `bool` is the clearest answer and works on every surface, including the stricter computer-mode callback.
+</Accordion>
+
+<Accordion title="Do not invent new tokens">
+In callback and webhook answers only the six strings above approve. Map your UI's answers (`"y"`, `"ok"`, `"👍"`) to `True` before returning.
+</Accordion>
+
+<Accordion title="Unpack dicts for plan approval">
+Plan approval is boolean-only. Return `result["approved"]`, not `result`.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Approval" icon="shield" href="/features/approval">
+Approval presets, policies and denial guarantees
+</Card>
+<Card title="Approval Backends" icon="plug" href="/features/approval-backends">
+Console, webhook, callback and agent backends
+</Card>
+</CardGroup>

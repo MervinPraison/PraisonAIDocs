@@ -1,0 +1,151 @@
+---
+title: "Agent Turn Deadlock Detection"
+sidebarTitle: "Turn Deadlock Detection"
+description: "Nested agent calls that would wait for each other for ever are refused instead of hanging"
+icon: "circle-stop"
+---
+
+Two agents that call each other at the same time no longer hang. The call that would close the circle fails fast, and both agents still answer.
+
+```python
+import threading
+from praisonaiagents import Agent
+
+def ask_researcher(question: str) -> str:
+    """Ask the Researcher agent a question."""
+    return researcher.chat(question)
+
+def ask_writer(text: str) -> str:
+    """Ask the Writer agent to polish some text."""
+    return writer.chat(text)
+
+researcher = Agent(name="Researcher", instructions="Research topics. Ask Writer for wording help.", tools=[ask_writer])
+writer = Agent(name="Writer", instructions="Write reports. Ask Researcher for facts.", tools=[ask_researcher])
+
+# Both turns run at once and each calls the other.
+t1 = threading.Thread(target=writer.start, args=("Write a short report on reinforcement learning.",))
+t2 = threading.Thread(target=researcher.start, args=("Find three facts about RL and polish them.",))
+t1.start(); t2.start(); t1.join(); t2.join()  # finishes — no hang
+```
+
+```mermaid
+graph LR
+    W[✍️ Writer turn] -->|calls| R[🔬 Researcher]
+    R2[🔬 Researcher turn] -->|calls| W2[✍️ Writer]
+    W2 -->|would close the circle| X[🛑 AgentTurnDeadlockError]
+    X -->|tool error| M[🤖 Model continues]
+    M --> A[✅ Both agents answer]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef stop fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class W,R,R2,W2 agent
+    class X stop
+    class M tool
+    class A ok
+```
+
+<Note>
+Added in PraisonAI [PR #8002](https://github.com/MervinPraison/PraisonAI/pull/8002). Before, a circle like this left both turns waiting for ever.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Nothing to turn on">
+Detection is always on. An `Agent` runs one turn at a time for sync callers, and for async callers on one event loop ([Thread Safety](/features/thread-safety)); a call that would wait in a circle is refused automatically.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="Assistant", instructions="You are helpful.")
+agent.start("Hello")  # protected by default
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant W as Writer turn
+    participant R as Researcher turn
+    participant D as Cycle check
+
+    W->>W: holds Writer's turn
+    R->>R: holds Researcher's turn
+    W->>D: wait for Researcher
+    D-->>W: no circle yet — wait
+    R->>D: wait for Writer
+    D-->>R: Writer is waiting for me — circle!
+    D-->>R: raise AgentTurnDeadlockError
+    R->>R: tool error sent to the model, turn finishes
+    R-->>W: Researcher free — Writer's call goes ahead
+```
+
+The model sees a tool result like:
+
+```text
+Agent 'Writer' is busy with a turn that is waiting for this one, so this call could never finish. Continue without it.
+```
+
+`AgentTurnDeadlockError` subclasses both `RuntimeError` and `PraisonAIError`, so existing `except RuntimeError` handlers still catch it.
+
+---
+
+## Refused vs. Queued
+
+A call is refused **only** when the wait is certain to last for ever. Anything that could end the wait on its own just queues as before.
+
+| The waiting call… | Result |
+|---|---|
+| Runs in the turn's own thread or asyncio task, with no time limit | ❌ Refused — `AgentTurnDeadlockError` |
+| Runs under `asyncio.wait_for`, `asyncio.timeout`, or `agent.astart(..., return_outcome=True, timeout=…)` | ⏳ Queues |
+| Belongs to a task that is being cancelled | ⏳ Queues |
+| Goes through a `handoff()` (default `timeout_seconds=300`) | ⏳ Queues |
+| Runs on uvloop (timers are not visible) | ⏳ Queues |
+| Hops to a thread the turn did not start | ⏳ Queues |
+
+<Tip>
+Streams and the SDK's sync↔async bridge carry the turn across worker threads, so a circle that passes through them is still caught.
+</Tip>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Let the model handle it">
+Do not wrap agent-as-tool calls in your own `try/except`. The tool error tells the model to continue without the answer, which is usually the right move.
+</Accordion>
+
+<Accordion title="Add a time limit to long chains">
+If you would rather wait than fail, give the call a limit — `await asyncio.wait_for(agent.achat(prompt), 60)` or a `handoff()` — and it will queue instead of being refused.
+</Accordion>
+
+<Accordion title="Avoid mutual calls where you can">
+A one-way chain (Writer → Researcher) never needs this safety net. Use [handoffs](/features/handoffs) for clear delegation.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Handoffs" icon="arrow-right-arrow-left" href="/features/handoffs">
+    Delegate between agents
+  </Card>
+  <Card title="Thread-Safe Agent State" icon="lock" href="/features/thread-safety">
+    One turn at a time per agent
+  </Card>
+  <Card title="Concurrency" icon="layer-group" href="/features/concurrency">
+    Run agents in parallel
+  </Card>
+  <Card title="Fail-Loud Defaults" icon="triangle-exclamation" href="/features/fail-loud-defaults">
+    Errors surface instead of hiding
+  </Card>
+</CardGroup>
