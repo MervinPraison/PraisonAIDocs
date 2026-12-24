@@ -167,6 +167,8 @@ graph TB
 | File deleted before the checkpoint | Stays deleted after restore |
 | File added after the checkpoint | Removed by restore (no leak) |
 | Ignored file (`.env`, `venv`, secrets) | Preserved — never snapshotted, never pruned |
+| Ignored file whose path is in HEAD or the target checkpoint | Restore refuses with a conflict message naming the file (same guard as oversized files) |
+| Restoring the initial checkpoint | Refused with `Nothing to go back to: the initial checkpoint recorded no files.` Workspace is unchanged. |
 | Selective restore (`files=[...]` / partial) | Only listed files touched; no project prune |
 | Uncommitted work when `restore()` is called | Auto-saved as a `[pre-restore] auto-save` checkpoint; recoverable via `restore(<pre_id>)` |
 | Uncommitted file above `max_file_size` | Preserved on disk; not deleted by restore |
@@ -174,6 +176,8 @@ graph TB
 ### Recoverable restore
 
 `restore()` and `rewind()` auto-save uncommitted work before touching the workspace. Restore to the wrong checkpoint? Restore the auto-save and your changes come back.
+
+The id to go back to is returned on `result.undo_id` and printed by the CLI (see [Undoing a restore](#undoing-a-restore)). The event subscription below is only needed if you want the id before `restore()` returns.
 
 ```python
 from praisonaiagents.checkpoints import CheckpointService, CheckpointEvent
@@ -223,12 +227,65 @@ If the pre-restore snapshot fails for any reason **other than** "No changes to c
 </Note>
 
 <Note>
-The auto-save is pinned under `refs/pre-restore/<id>`, so `git gc` never prunes it even though the reset moves HEAD off it. Because it sits off the HEAD timeline, `list_checkpoints()` does not show it — capture its id from the `CHECKPOINT_CREATED` event (or `get_checkpoint(<id>)` while it is in the in-memory view).
+The auto-save is pinned under `refs/pre-restore/<id>`, so `git gc` never prunes it even though the reset moves HEAD off it. Because it sits off the HEAD timeline, `list_checkpoints()` does not show it — but `get_checkpoint(<id>)` and `praisonai checkpoint restore <id>` still find it by id or prefix.
 </Note>
 
 <Note>
 Files above `max_file_size` cannot be snapshotted, so `restore()` **leaves them on disk** instead of deleting them.
 </Note>
+
+### Undoing a restore
+
+After a successful `restore` or `rewind`, the CLI prints the command that puts the files back:
+
+```
+✓ Restored to checkpoint: abc12345
+To undo: praisonai checkpoint restore def67890
+```
+
+When the workspace is not the current folder, the line ends with `--workspace "<path>"`. From Python, the same id is on the result:
+
+```python
+result = await service.restore(baseline.checkpoint.id)
+if result.undo_id:
+    await service.restore(result.undo_id)   # files are back
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as praisonai checkpoint
+    participant S as CheckpointService
+
+    User->>CLI: restore abc12345
+    CLI->>S: restore(abc12345)
+    S-->>CLI: success, undo_id=def67890
+    CLI-->>User: To undo: praisonai checkpoint restore def67890
+    User->>CLI: restore def67890
+    CLI->>S: restore(def67890)
+    S-->>User: files back
+```
+
+The id keeps working in a later process, because `get_checkpoint()` also looks up `refs/pre-restore/<id>*` by prefix.
+
+`undo_id` is `None` when there is nothing to come back to — the workspace already matched the target, or it was still at the initial checkpoint.
+
+<Note>
+**Known limits**
+- In a folder that was really **empty** at the start, `last` cannot go back to "empty" — the store does not record emptiness.
+- The bot / gateway `/undo` command uses a different store (`FileSnapshot`) and is not affected.
+</Note>
+
+<Accordion title="Recover files deleted by an older version">
+Older versions emptied the folder when `last` was the initial checkpoint. Those files are still in the shadow store. Find the pre-restore id:
+
+```bash
+git --git-dir ~/.praisonai/checkpoints/<folder>/.git \
+    for-each-ref --sort=-committerdate refs/pre-restore
+```
+
+Then run `praisonai checkpoint restore <id>` in the affected folder with a current version installed. Ignored files and new files over `max_file_size` (default 2 MB) were not deleted.
+</Accordion>
 
 ## How It Works
 
@@ -708,6 +765,17 @@ class CheckpointDiff:
     total_deletions: int
 ```
 
+### CheckpointResult
+
+```python
+@dataclass
+class CheckpointResult:
+    success: bool
+    checkpoint: Optional[Checkpoint] = None
+    error: Optional[str] = None
+    undo_id: Optional[str] = None   # Set by restore(): id that undoes it, if any
+```
+
 ## Best Practices
 
 <AccordionGroup>
@@ -724,7 +792,7 @@ class CheckpointDiff:
     `max_checkpoints` caps the in-memory view (`get_checkpoint()`) and how far `restore(step=N)` searches — the shadow git repo retains every commit. To reclaim disk, call `service.delete_all()` — this wipes **every** checkpoint for the workspace, so call `initialize()` again before saving.
   </Accordion>
   <Accordion title="A wrong restore() is itself undoable">
-    Every `restore()` and `rewind()` auto-saves current work as `[pre-restore] auto-save` and pins it under `refs/pre-restore/<id>`. Jumped to the wrong checkpoint? `restore()` the auto-save id and your edits come back.
+    Every `restore()` and `rewind()` auto-saves current work as `[pre-restore] auto-save` and pins it under `refs/pre-restore/<id>`. Jumped to the wrong checkpoint? `restore(result.undo_id)` — or run the `To undo:` command the CLI printed — and your edits come back.
   </Accordion>
   <Accordion title="Share one CheckpointService across concurrent agents">
     The op lock lives on the service instance. Parallel `save()` / `restore()` / `diff()` on one instance are safe; two instances on the same workspace are not — pass the same `CheckpointService` to every agent that touches the workspace.
@@ -739,7 +807,7 @@ class CheckpointDiff:
     `rewind` is the shortest path to undo the last change. When an agent loop wants to jump back to a specific point (e.g. "back to step 2"), tag checkpoints with `save(step=N)` and use `restore(step=N)`.
   </Accordion>
   <Accordion title="Ignored files survive restore/rewind">
-    Checkpoint restore mirrors `.gitignore` + built-in ignore rules (`.git`, `__pycache__`, `node_modules`, `venv`, `.venv`, `.pytest_cache`, `.mypy_cache`). Ignored files are never snapshotted and never pruned by restore/rewind — a `.env` sitting outside version control survives every `praisonai checkpoint rewind` / `restore`.
+    Checkpoint restore mirrors `.gitignore` + built-in ignore rules (`.git`, `__pycache__`, `node_modules`, `venv`, `.venv`, `.pytest_cache`, `.mypy_cache`). Ignored files are never snapshotted and never pruned by restore/rewind — a `.env` sitting outside version control survives every `praisonai checkpoint rewind` / `restore`. If an ignored file sits at a path that HEAD or the target checkpoint tracks, the restore is **refused** and names the file, because no checkpoint holds its copy. Move or delete it, then restore again.
   </Accordion>
   <Accordion title="Snapshot large fixtures with max_file_size">
     By default, files above **2 MB** are skipped from checkpoints (they stay on disk). If your project deliberately versions large fixtures inside the workspace and you want them snapshotted, pass `max_file_size=0` (disabled) or a larger byte cap to `CheckpointService`. On projects with model weights or build outputs, the default keeps the shadow store small. Skipped files are also never deleted by `restore()` — an uncommitted large fixture survives a rewind.
@@ -826,6 +894,15 @@ if result.success:
 | `checkpoint_id` | `Optional[str]` | `None` | Commit hash / short id |
 | `step` | `Optional[int]` | `None` | Restore the checkpoint tagged with this step index |
 
+**Returns:** `CheckpointResult` with the checkpoint restored to, and `undo_id` — the id that undoes this restore, or `None` when there is nothing to come back to.
+
+**Failure modes:**
+
+| Error | Cause |
+|-------|-------|
+| `"Nothing to go back to: the initial checkpoint recorded no files. No files were changed."` | The target id is the empty root checkpoint. The workspace is never touched. |
+| `"Restore would discard oversized or ignored file(s) that no checkpoint captured: <paths>. Move, shrink, or delete them first."` | A live file at a path tracked by HEAD or the target is oversized **or** ignored, so no checkpoint holds it. |
+
 #### rewind(steps=1)
 
 Rewind the workspace back `steps` checkpoints from the latest. This is a
@@ -848,7 +925,7 @@ else:
 |-----------|------|---------|-------------|
 | `steps` | `int` | `1` | Number of checkpoints to step back. Must be `>= 1`. |
 
-**Returns:** `CheckpointResult` with the checkpoint the workspace was restored to.
+**Returns:** `CheckpointResult` with the checkpoint the workspace was restored to, and `undo_id` as for `restore()`.
 
 **Failure modes:**
 
@@ -857,6 +934,9 @@ else:
 | `"Service not initialized"` | `initialize()` was not awaited |
 | `"steps must be >= 1"` | `steps=0` or negative |
 | `"Cannot rewind N step(s): only M checkpoint(s) available"` | Not enough checkpoints |
+| `"Nothing to go back to: the initial checkpoint recorded no files. No files were changed."` | `steps` lands on the initial checkpoint |
+
+`rewind` also inherits the oversized/ignored-file refusal from `restore()`.
 
 <Note>
 `rewind` is not capped by `max_checkpoints` — pruning only trims the in-memory
