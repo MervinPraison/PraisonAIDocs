@@ -5,7 +5,7 @@ description: "Bound a chat turn or an autonomous run with max_execution_time and
 icon: "clock"
 ---
 
-Cap how long one chat turn runs with `ExecutionConfig(max_execution_time=...)`, or how long a whole autonomous run takes with `run_autonomous(timeout_seconds=...)` — a timed-out turn stops at its next loop boundary and reports `last_stop_reason == "timeout"`.
+Cap how long one chat turn runs with `ExecutionConfig(max_execution_time=...)`, or how long a whole autonomous run takes with `run_autonomous(timeout_seconds=...)` — a turn that runs out of time stops at once, even in the middle of a model request, and reports `last_stop_reason == "timeout"`.
 
 ```python
 from praisonaiagents import Agent, ExecutionConfig
@@ -16,7 +16,10 @@ agent = Agent(
     execution=ExecutionConfig(max_execution_time=30),  # 30s per turn
 )
 
-agent.start("Summarise today's AI news.")
+try:
+    print(agent.start("Summarise today's AI news."))
+except InterruptedError:
+    pass  # plain OpenAI models raise when the time is up
 
 if agent.last_stop_reason == "timeout":
     print("Turn cut by max_execution_time")
@@ -55,7 +58,10 @@ agent = Agent(
     instructions="Answer briefly.",
     execution=ExecutionConfig(max_execution_time=30),
 )
-agent.start("Explain quantum computing.")
+try:
+    agent.start("Explain quantum computing.")
+except InterruptedError:
+    pass
 print(agent.last_stop_reason)  # "completed" or "timeout"
 ```
 
@@ -107,25 +113,147 @@ graph TB
 
 | Cap | Scope | When it fires |
 |---|---|---|
-| `ExecutionConfig.max_execution_time` | Each chat turn (`chat()` / `start()` / `achat()` / `astart()`) | Turn stops; `agent.last_stop_reason == "timeout"` |
+| `ExecutionConfig.max_execution_time` | Each chat turn (`chat()` / `start()` / `achat()` / `astart()`) | Turn stops; `agent.last_stop_reason == "timeout"`. See [What you get back](#what-you-get-back) |
 | `run_autonomous(timeout_seconds=...)` | The whole autonomous run (sync and async) | Returns `AutonomyResult(completion_reason="timeout", success=False)` |
 
-They compose: with `timeout_seconds=600` and `max_execution_time=120`, any single turn stops after 2 minutes and the whole run after 10. In an autonomous run, a turn cut by `max_execution_time` is also reported as `completion_reason="timeout"`.
+They compose: with `timeout_seconds=600` and `max_execution_time=120`, any single turn stops after 2 minutes and the whole run after 10. In an autonomous run, a turn cut by `max_execution_time` also ends the run, with `completion_reason="timeout"` and `success=False`.
 
 ---
 
 ## What a timeout stops
 
-| In flight when the deadline passes | Behaviour |
+| In flight when the time is up | Behaviour |
 |---|---|
-| An LLM request | Not interrupted mid-request — the turn stops at the next loop boundary after it returns |
-| The step between tool calls | Stops at the next boundary |
-| A Python tool that is running | **Not** interrupted — bound it with [`ToolConfig(timeout=...)`](/features/tool-timeout) |
+| A model request | The turn ends at once. Most requests are closed too; a `chat()` request of a `provider/model` agent may stay open in the background until its own timeout |
+| An answer that comes after the limit, even just after it | Does not count. The turn ends as out of time |
+| A stream | Ended at once, also when the provider goes silent |
+| The wait before a retry | Ended at once |
+| The wait for a [rate limiter](/features/rate-limiter) | Ended at once in `chat()` and `achat()`. A stream waits for its slot first |
+| An `async` tool in `achat()` | Cancelled |
+| Any other Python tool | The turn stops waiting for it. The function itself runs on in the background until it returns. See below |
+| Code that the model wrote, with [`code_execution=True`](/features/execution) | The turn stops waiting for it. It starts no other tool, in `"isolated"` and in `"unsafe"` mode |
+| A tool that waits for a person's [approval](/features/approval) | The waiting time counts. The turn ends without the answer, the tool does not run, and a late "yes" has no effect |
+| Tools and retries not started yet | Not started |
 | The autonomous loop between turns | The next turn only gets the time that remains |
+| Background work that the turn started, such as a [background task](/features/background-tasks) or a spawned team member | Goes on. Only its own agent's limit applies |
+
+<Warning>
+Python cannot stop a running function. A tool that is still busy when the time is up may finish its work later, for example a payment or a file write. Give slow tools their own [`ToolConfig(timeout=...)`](/features/tool-timeout), or let them [watch the cancel event](/features/cooperative-tool-cancellation).
+</Warning>
 
 <Note>
-The deadline is checked at loop boundaries, not inside running code. Pair `max_execution_time` with `tool_config=ToolConfig(timeout=...)` on slow tools, and with an [LLM timeout](/features/llm-timeouts) on slow providers, to keep the overall cap tight.
+With a time limit, sync tools run on another thread than your call. A tool that depends on the thread it runs on, such as one using a SQLite connection opened elsewhere, should open what it needs inside the function.
 </Note>
+
+[Cancelling a turn](/features/core-controls#cooperative-cancellation) ends the same requests and waits, with two differences: a sync tool that is running is waited for, and an open approval is noticed only once the person has answered. The tool does not run then either.
+
+---
+
+## What you get back
+
+```mermaid
+graph LR
+    Cut[⏰ Time is up, or cancelled] --> Route{Which model?}
+    Route -->|Plain OpenAI: gpt-6-luna| Raise[InterruptedError is raised]
+    Route -->|provider/model: anthropic/...| Text[Text: Task interrupted: reason]
+    Raise --> Reason[📬 last_stop_reason]
+    Text --> Reason
+
+    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Cut stop
+    class Route decision
+    class Raise,Text process
+    class Reason result
+```
+
+| Agent's model | `chat()` / `achat()` | Stream |
+|---|---|---|
+| Plain OpenAI name, such as `gpt-6-luna` | Raises `InterruptedError`, also while it waits to retry | Raises `InterruptedError` after the chunks you already have |
+| `provider/model`, such as `anthropic/claude-sonnet-4-20250514` | Returns `"Task interrupted: <reason>"`: `timeout` when the time is up, else the reason given for the cancel | Yields that text as its last chunk |
+
+Either way `agent.last_stop_reason` is `"timeout"`, or `"cancelled"` when you [cancelled the turn](/features/core-controls#cooperative-cancellation). One check covers both:
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+agent = Agent(
+    name="Helper",
+    instructions="Answer briefly.",
+    execution=ExecutionConfig(max_execution_time=30),
+)
+
+def ask(question):
+    try:
+        answer = agent.chat(question)
+    except InterruptedError:
+        answer = None
+    if agent.last_stop_reason in ("timeout", "cancelled"):
+        return "Sorry, that took too long."
+    return answer
+
+print(ask("Explain quantum computing."))
+```
+
+---
+
+## In a team, workflow or handoff
+
+An agent that runs out of its own time has failed its work, and is not run again.
+
+| Where the agent works | Result |
+|---|---|
+| `AgentTeam` task | The task is `"failed"` and is not retried, whatever `max_retries` says. With `on_error="continue"` the team goes on |
+| Workflow step | The step is `"failed"` and is not retried; `on_step_error` is called |
+| Handoff, or an agent used as a tool | The calling agent is told that it failed and goes on; the agent that ran out of time is not run a second time |
+
+```python
+from praisonaiagents import Agent, AgentTeam, ExecutionConfig, Task
+
+researcher = Agent(
+    name="Researcher",
+    instructions="Research the topic.",
+    execution=ExecutionConfig(max_execution_time=30),
+)
+writer = Agent(name="Writer", instructions="Write a short summary.")
+
+research = Task(
+    name="research",
+    description="Find three facts about solar power.",
+    agent=researcher,
+    on_error="continue",  # go on without the facts
+)
+summary = Task(name="summary", description="Summarise solar power.", agent=writer)
+
+team = AgentTeam(agents=[researcher, writer], tasks=[research, summary])
+team.start()
+
+print(research.status)  # "failed" when the researcher ran out of time
+print(summary.status)   # "completed"
+```
+
+Cancelling is different: it stops the whole team.
+
+---
+
+## In a bot, the gateway or the command line
+
+A turn that was cut may already have run its tools, so nothing sends it again by itself. The user can.
+
+| Where | What happens on a plain OpenAI model |
+|---|---|
+| Bot | The user reads that the request timed out or was cancelled. The message is not kept in the [dead-letter queue](/features/inbound-dlq) |
+| Gateway client | Gets an error with code `timeout` or `cancelled` and `retryable: false` |
+| [Scheduler](/features/async-agent-scheduler) | The run counts as one failed run and is not retried, whatever `max_retries` says |
+| Your own HTTP server | `InterruptedError` reaches your handler. Catch it, or the server answers with status 500 |
+| Interactive terminal | Shows `Task interrupted: user` after a cancel, or an error when the time is up. The prompt is not run a second time. The same with `praisonai-code` alone |
+
+On `provider/model` agents the text `"Task interrupted: ..."` is the reply, and a scheduler counts the run as done.
+
+A scheduled agent with `autonomy={"mode": "iterative"}` returns a result instead of raising. When it was cut, the scheduler counts a failed run too, on every model.
 
 ---
 
@@ -155,8 +283,8 @@ You can also limit [spend](/features/agent-max-budget#on-the-gateway) and [steps
 Check `agent.last_stop_reason == "timeout"` or `result.completion_reason == "timeout"` instead of parsing the reply. See [Agent Run Outcomes](/features/agent-run-outcomes) for every stop reason.
 </Accordion>
 
-<Accordion title="Leave headroom for wrap-up">
-A turn stops at the next boundary, so actual elapsed time can run past the cap by one LLM call or tool call. Set the cap a little below your hard limit.
+<Accordion title="Leave room for the answer">
+A turn that is cut gives no answer. Set the cap above the time a healthy turn needs, and use [`max_steps`](/features/max-steps) when you want the model to wrap up with what it has.
 </Accordion>
 </AccordionGroup>
 
