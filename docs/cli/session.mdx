@@ -793,14 +793,14 @@ The interactive [`/export` slash command](/cli/slash-commands#export) uses this 
 |------|---------|-------------|
 | `--format` / `-f` | `md` | Export format — `md` or `json` |
 | `--output` / `-o` | _(stdout)_ | Write to a file instead of printing |
-| `--sanitise` / `--sanitize` | _(off)_ | Redact secrets, absolute paths, the cwd, and embedded file contents with stable `[redacted:<category>:<n>]` placeholders. Opt-in; default export unchanged. |
+| `--sanitise` / `--sanitize` | _(off)_ | Mask secrets that are recognised, absolute paths and the working directory with stable `[redacted:<category>:<n>]` placeholders. Opt-in; default export unchanged. |
 | `--redact-level` | `standard` | Redaction level when `--sanitise` is set: `standard` or `strict`. An unknown value is rejected with an actionable error. |
 
-Legacy-only sessions fall back to the `SessionManager` exporter automatically — and legacy sessions **also** honour `--sanitise` now, so a raw transcript is never leaked through the fallback (see [Sanitise before sharing](#sanitise-before-sharing)).
+Sessions from the older store are exported too, and `--sanitise` applies to them in the same way.
 
 #### Sanitise before sharing
 
-`praisonai session export <id> --sanitise` (alias `--sanitize`) redacts secrets, absolute file paths, the working directory, and file contents embedded in tool I/O — replacing them with stable `[redacted:<category>:<n>]` placeholders — so a session is safe to paste into a bug report, share with a teammate, or attach to an audit trail. The default export (no flag) is **byte-for-byte unchanged**; sanitisation is strictly opt-in.
+`praisonai session export <id> --sanitise` (alias `--sanitize`) masks secrets that it recognises, absolute file paths and the working directory, so that a session is safer to paste into a bug report or share with a teammate. Without the flag, the export is the raw transcript.
 
 ```mermaid
 graph LR
@@ -808,7 +808,7 @@ graph LR
         Raw[📝 Raw transcript] --> Redact[🛡️ redact_transcript<br/>standard · strict]
         Redact --> Secrets["[redacted:secret:n]"]
         Redact --> Paths["[redacted:path:n]"]
-        Secrets --> Safe[✅ Safe to share]
+        Secrets --> Safe[👀 Review, then share]
         Paths --> Safe
     end
 
@@ -840,8 +840,8 @@ praisonai session export my-project --sanitise --redact-level strict
 Every masked span becomes `[redacted:<category>:<n>]`, where the same source value maps to the **same** placeholder within one export — so the reader still follows which value recurs where, without ever seeing it.
 
 ```
-Before:   read /home/alice/project/config.yaml — api_key=sk-ABCDEF0123456789ABCDEF
-After:    read [redacted:path:1] — api_key=[redacted:secret:1]
+Before:   read /home/alice/project/config.yaml with sk-ABCDEF0123456789ABCDEF
+After:    read [redacted:path:1] with [redacted:secret:1]
 ```
 
 The same path appearing three times becomes `[redacted:path:1]` three times, not `:1`, `:2`, `:3`.
@@ -853,32 +853,28 @@ Before:   password='my long secret' done
 After:    [redacted:secret:1] done
 ```
 
-The name may be quoted, as in JSON text (`"api_key": "…"`, or escaped `\"api_key\"`), and a quoted value may end in `=` or `:`, such as a base64 secret. A value in double quotes that spans a line break, as in pretty-printed JSON, is masked whole.
+Quoted names, as in JSON text, work in the same way:
 
 ```
 Before:   {"api_key": "abcdefgh12345"}  password="abcd1234=="
 After:    {[redacted:secret:1]}  [redacted:secret:2]
 ```
 
-In structured data such as `metadata`, text of 8+ characters or numbers of 8+ digits under a secret-named key are masked and the **key is kept**. Usage numbers such as `total_tokens`, `prompt_tokens`, `promptTokenCount`, `token_count`, or `token_limit` stay as they are:
+In structured data such as `metadata`, only the value is masked and the key stays. Usage numbers such as `total_tokens` stay as they are:
 
 ```
 Before:   {"db password": "hunter2hunter2", "access_key": 123456789, "total_tokens": 123456789}
 After:    {"db password": "[redacted:secret:1]", "access_key": "[redacted:secret:2]", "total_tokens": 123456789}
 ```
 
-Keys that hold a path are masked too. If two keys end up with the same masked name, the later ones get ` (2)`, ` (3)`, so no entry is lost.
-
-<Note>
-Code that tests for a name, such as `if key == "token":` and the statement under it, is kept as written, so debugging transcripts stay readable.
-</Note>
+Keys that hold a path are masked too. If two keys become equal, the later ones get ` (2)`, ` (3)`, so no entry is lost.
 
 **Redaction levels.**
 
 | Level | Also masks | When to use |
 |-------|------------|-------------|
-| `standard` (default for `export`) | Process-registered secrets; OpenAI-style `sk-…` **and Stripe `sk_live_…` / `sk_test_…`** keys; Slack / GitHub / AWS / Google / JWT token shapes; `key = value` / `key: value` pairs whose key **contains** any of `api_key`, `secret`, `token`, `password`, `access_key` — so `AWS_SECRET_ACCESS_KEY=…` and `STRIPE_SECRET_KEY=…` are caught, not only keys that *end* in one; absolute POSIX / Windows / UNC paths; and the current working directory. Detected secret values are masked as a **whole** — no half-masking when a value contains `/`. | Almost every case — a safe default that keeps the transcript readable. |
-| `strict` (default for `share`) | Everything `standard` masks, **plus** `Authorization: Bearer …` credentials and PEM `-----BEGIN … PRIVATE KEY-----` blocks | Wide sharing (public gist, open bug report, external audit) where over-redacting beats leaking. `session share` uses this by default. |
+| `standard` (default for `export`) | Process-registered secrets; OpenAI-style `sk-…` **and Stripe `sk_live_…` / `sk_test_…`** keys; Slack / GitHub / AWS / Google / JWT token shapes; `key = value` / `key: value` pairs whose key **contains** any of `api_key`, `secret`, `token`, `password`, `access_key` — such as `AWS_SECRET_ACCESS_KEY=…` and `STRIPE_SECRET_KEY=…`; absolute POSIX / Windows / UNC paths; and the current working directory. | Most cases. The transcript stays readable. |
+| `strict` (default for `share`) | Everything `standard` masks, **plus** `Authorization: Bearer …` credentials and PEM `-----BEGIN … PRIVATE KEY-----` blocks | Wide sharing, such as a public gist or an open bug report. |
 
 An unknown value is rejected up front (exit 1):
 
@@ -888,16 +884,12 @@ $ praisonai session export my-project --sanitise --redact-level loose
 ```
 
 <Note>
-The redactor is a small, self-contained helper (`praisonai_code/cli/state/redact.py`, stdlib only — no new dependencies). It reuses `praisonaiagents.secrets` when available, so any value registered via the process-wide secret registry is masked first, even if it does not match a built-in token shape.
+Values that you registered with `praisonaiagents.secrets.register_secret_for_redaction()` in the same process are masked as well.
 </Note>
 
 <Warning>
-`--sanitise` is a **best-effort safety net**, not a compliance guarantee. It masks the shapes above deterministically, but a novel secret shape that matches no built-in pattern and was never registered can still slip through. Before publishing a redacted transcript widely, skim the output for anything that looks like a credential and consider `--redact-level strict`.
+`--sanitise` is a **best-effort safety net**, not a compliance guarantee. Read the output before you share it, and use `--redact-level strict` for anything public. Do not put secrets in a session on purpose, and replace any key that may have been shared.
 </Warning>
-
-<Note>
-Legacy `SessionManager` sessions (created before 2026-07-17) also honour `--sanitise` — they used to return a raw verbatim transcript ignoring the flag, a secret-leak gap closed by [praisonai/PraisonAI#3434](https://github.com/MervinPraison/PraisonAI/pull/3434). With `--format json`, a sanitised legacy export is valid, indented JSON.
-</Note>
 
 <Note>
 To hand a redacted transcript straight to someone, use [`session share`](#share-a-session) instead — it runs this same redactor, wraps the result in a self-contained HTML file, and returns a `file://` link, so there's no manual `export --sanitise > out.md` plus attach step.
@@ -953,7 +945,7 @@ graph LR
 ```
 
 ```bash
-# default: strict (safe for public sharing)
+# default: strict
 praisonai session share sess-abc123
 
 # → ✅ Shared session: sess-abc123
@@ -968,7 +960,7 @@ praisonai session unshare sess-abc123
 # → ✅ Unshared session: sess-abc123
 ```
 
-`share` resolves `session_id` through the same shared resolver as `list` / `resume` / `show` / `export` (project store first, then global default store, then a best-effort legacy `SessionManager` fallback for pre-2026-07-17 ids), then calls `export_session(session_id, format="md", redact=True, redact_level=<level>)`. Sharing is **always** redacted — there is intentionally no `--no-redact` escape hatch. The redacted Markdown is wrapped in a single self-contained HTML file (inline CSS, no external assets), with the transcript inserted via `html.escape` inside a `<pre>` block so no session text can be interpreted as markup.
+`share` resolves `session_id` through the same shared resolver as `list` / `resume` / `show` / `export` (project store first, then global default store, then a best-effort legacy `SessionManager` fallback for pre-2026-07-17 ids), then exports it as markdown with masking on. Sharing always masks; there is no flag to turn that off. The redacted Markdown is wrapped in a single self-contained HTML file (inline CSS, no external assets), with the transcript inserted via `html.escape` inside a `<pre>` block so no session text can be interpreted as markup.
 
 | Argument | Type | Required | Description |
 |----------|------|----------|-------------|
@@ -1022,7 +1014,7 @@ The `.html` file lands under the canonical data home alongside `sessions/`, so s
 The filename is `sha256(id)[:16]` — a **stable per-session path**. Re-sharing the same id overwrites the same file, and the write is **atomic**: the HTML is written to a sibling temp file, then `os.replace()` swaps it in, so a failed or interrupted write never truncates a previously published transcript. On an `OSError` the temp file is cleaned up and the command exits non-zero.
 
 <Warning>
-Redaction is a **best-effort safety net**, not a compliance guarantee — the same caveat as [`export --sanitise`](#sanitise-before-sharing). A novel secret shape that matches no built-in pattern and was never registered via `praisonaiagents.secrets` can still slip through. Skim the published HTML before sharing widely; use `--redact-level strict` for anything public.
+Redaction is a **best-effort safety net**, not a compliance guarantee, as with [`export --sanitise`](#sanitise-before-sharing). Read the HTML before you share it.
 </Warning>
 
 <Note>

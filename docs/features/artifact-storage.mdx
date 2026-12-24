@@ -22,7 +22,7 @@ agent = Agent(
 agent.start("Fetch the latest release notes and summarise breaking changes.")
 ```
 
-The user asks for a large result; the agent stores the overflow, and any secret-shaped value in that artifact is masked in both the stored file and the summary before it is ever read back.
+The user asks for a large result; the agent stores the overflow on disk. Credentials that PraisonAI recognises are masked in the stored file and its summary.
 
 ```mermaid
 graph LR
@@ -81,10 +81,10 @@ agent = Agent(
     instructions="Analyse application logs",
     tools=[read_file],
     tool_config=ToolConfig(
-        output_limit=32000,           # raise threshold to 32 KB
+        output_limit=32000,           # raise the limit to 32,000 characters
         enable_artifacts=True,
         artifact_retention_days=14,   # keep artifacts for 2 weeks
-        redact_secrets=True,          # strip API keys / tokens before writing
+        redact_secrets=True,          # mask API keys and tokens before writing
     )
 )
 
@@ -149,16 +149,16 @@ The agent picks these up autonomously — you do not call them manually.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `output_limit` | `int` | `16000` | Maximum bytes of tool output before spilling to the artifact store |
+| `output_limit` | `int` | `16000` | Maximum characters of tool output before it goes to the artifact store |
 | `output_max_lines` | `int` | `None` | Max lines kept from a tool's output (`None` = no line cap). The line cap truncates; with `enable_artifacts=True` the full output is still stored as an artifact |
 | `output_direction` | `str` | `"both"` | Which end(s) survive the line cap and the `output_limit` char cap: `"head"`, `"tail"`, or `"both"` (with a marker between) |
 | `enable_artifacts` | `bool` | `False` | Master switch — enables artifact spillover. Off by default for backward compatibility |
 | `artifact_retention_days` | `int` | `7` | Days to keep artifacts before garbage collection on agent destruction |
-| `artifact_store` | `Any` | `None` | Custom store instance — pass a `FileSystemArtifactStore(...)` or another `ArtifactStoreProtocol` implementation |
+| `artifact_store` | `Any` | `None` | Custom store: a `FileSystemArtifactStore(...)` or another `ArtifactStoreProtocol` implementation. Set `retention_days` and `redact_secrets` on the store itself |
 | `redact_secrets` | `bool` | `True` | Mask secrets in the stored file and its summary before writing to disk — see [Secret Redaction](#secret-redaction) |
 | `timeout` | `int` | `None` | Tool execution timeout in seconds |
 | `retry_policy` | `RetryPolicy` | `None` | Tool retry configuration |
-| `parallel` | `bool` | `False` | Enable parallel tool execution |
+| `parallel` | `bool` | `None` | Deprecated. Use `ExecutionConfig(parallel_tool_calls=...)` |
 
 **Validation rules:**
 - `output_limit` must be `> 0`
@@ -211,7 +211,7 @@ The `.meta.json` file contains size, mime type, checksum (SHA256), tool name, an
 
 **Security:** The store rejects any retrieval path outside `base_dir` and any extension other than `.artifact`. Keep this in mind when writing custom store implementations.
 
-**Cleanup:** Artifacts older than `artifact_retention_days` are removed when the agent is finalized (garbage collected). Set `artifact_retention_days=0` to disable retention-based cleanup.
+**Cleanup:** Artifacts older than `artifact_retention_days` are removed when the agent is garbage collected. This covers every artifact in the store, also those of other agents. `artifact_retention_days=0` removes all of them.
 
 <Warning>
 Redaction applies to new writes. Delete artifacts written before you upgraded if they may hold secrets.
@@ -221,19 +221,22 @@ Redaction applies to new writes. Delete artifacts written before you upgraded if
 
 ## Secret Redaction
 
-With `redact_secrets=True` (the default), both the core `praisonaiagents` store and the `praisonai` wrapper store mask the same set of secrets through one function, `redact_content()`. Setting `redact_secrets=False` stores content byte-for-byte as before.
+With `redact_secrets=True` (the default), the store masks credentials that it recognises in the file and its summary before writing. `redact_secrets=False` stores the content as it is.
 
-**What is masked** (case-insensitive):
+<Warning>
+Masking is a best-effort safety net, not a guarantee. Keep the artifact folder private, and replace any key that may have been stored.
+</Warning>
 
-- **Key-based:** `api_key` / `api-key` / `apikey`, `secret`, `password` / `passwd` / `pwd`, `token`, `bearer`, `auth`, `authorization` — a `Bearer` / `Basic` / `Token` / `Digest` scheme is masked together with its value (`Authorization: Bearer <value>` → `[REDACTED]`). Longer names that end in a credential word are recognised too, such as `aws_secret_access_key`, and `access_key`, `secret_key`, `private_key`, `signing_key`, `encryption_key`, `account_key`, `master_key`, `auth_key` with `_`, `-` or a space between the words.
-- **Shape-based:** OpenAI (`sk-...`), GitHub (`ghp_...`, `gho_...`), Slack (`xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`), JSON Web Tokens (`eyJ...`), plus every shape listed in [Outbound Secret Scrub](/features/outbound-secret-scrub#what-gets-masked).
-- **URL passwords:** `postgres://bob:hunter2@db/app` → `postgres://bob:[REDACTED]@db/app` — the user and host stay readable.
-- **Registered secrets:** anything passed to `praisonaiagents.secrets.register_secret_for_redaction()` is masked on top of these.
-- Local-server placeholder keys (`ollama`, `lm-studio`, `local`, `not-needed`, `empty`, `none`) are **never** registered, so `ollama/llama3` stays readable.
+**What it looks for:**
+
+- **Named values:** the value of names such as `password`, `secret`, `token`, `api_key` and `authorization`, also at the end of a longer name such as `aws_secret_access_key`.
+- **Common key formats:** the [same list as for chat replies](/features/outbound-secret-scrub#what-gets-masked), such as OpenAI, GitHub and Slack keys and JSON Web Tokens.
+- **URL passwords:** `postgres://bob:hunter2@db/app` becomes `postgres://bob:[REDACTED]@db/app`.
+- **Values you registered** with `praisonaiagents.secrets.register_secret_for_redaction()`.
 
 ### Structured content stays loadable
 
-Masking happens before serialization, so a masked JSON field becomes `"key": "[REDACTED]"` and the artifact still loads back as a dict:
+A masked field becomes `"key": "[REDACTED]"`, and the artifact still loads back as a dict:
 
 ```python
 from praisonaiagents.context import FileSystemArtifactStore
@@ -248,27 +251,11 @@ store.load(ref)
 # -> {"api_key": "[REDACTED]", "rows": [{"token": "[REDACTED]", "id": 1}]}
 ```
 
-- Content of any nesting depth is masked and round-trips as valid JSON.
-- Keys can be masked too (numeric keys included); keys that become equal are numbered: `"[REDACTED]"`, `"[REDACTED] 2"`.
-- A match that spans more than one field masks each value it touches as a whole. `null`, `true` and `false` are never replaced.
-- UTF-8 text held as bytes is masked; genuinely binary bytes are stored as-is.
-- JSON held as a single string (`'{"api_key": "abc123xyz"}'`) is masked like structured data, and the result is still valid JSON.
-
-### Lists under a credential key
-
-Each item of a list under a credential key is masked on its own:
-
-```python
-from praisonaiagents.context.artifacts import redact_content
-
-redact_content({"password": ["hunter22", "x9y8z7w6"]})
-# -> {"password": ["[REDACTED]", "[REDACTED]"]}
-
-redact_content({"token": ["beautiful", "sk-abcdefghijklmnopqrstuvwx"]})
-# -> {"token": ["beautiful", "[REDACTED]"]}
-```
-
-Lists under `token`, `auth`, `authorization` or `bearer` usually hold tokenizer output or OAuth scopes, so only items that match a credential shape (or one of your custom `patterns`) are masked there.
+- Nested data and JSON held in a string stay valid JSON.
+- Each item of a list under a name such as `password` is masked on its own.
+- Keys can be masked too. Keys that become equal are numbered: `"[REDACTED]"`, `"[REDACTED] 2"`.
+- `null`, `true` and `false` are never replaced.
+- UTF-8 text held as bytes is masked. Other binary data is stored as it is.
 
 ```mermaid
 graph TB
@@ -306,10 +293,14 @@ redact_content("my api_key=sk-ABCDEF1234567890ABCDEF")
 redact_content({"token": "x.y.z", "id": 1})
 # -> {"token": "[REDACTED]", "id": 1}
 
-# Custom patterns replace the key-based defaults; credential shapes,
-# URL passwords and registered secrets still apply
-redact_content({"ssn": "123-45-6789", "id": 1}, patterns=[r'ssn["\']?\s*:\s*["\']?\d[\d-]+'])
-# -> {"ssn": "[REDACTED]", "id": 1}
+# Add your own pattern and keep the defaults
+from praisonaiagents.context.artifacts import DEFAULT_SECRET_PATTERNS
+
+redact_content(
+    {"note": "badge ACME-1234", "password": "hunter2"},
+    patterns=[*DEFAULT_SECRET_PATTERNS, r"ACME-\d+"],
+)
+# -> {"note": "badge [REDACTED]", "password": "[REDACTED]"}
 ```
 
 ```python
@@ -321,10 +312,10 @@ def redact_content(
 
 | Argument | Type | Default | Behaviour |
 |----------|------|---------|-----------|
-| `content` | `Any` (str / bytes / JSON-serializable) | — | Bytes are returned as-is. Strings are masked. Anything else is JSON-serialized, masked value-by-value and then key-by-key, and parsed back. |
-| `patterns` | `Optional[Sequence[str]]` | `None` → `DEFAULT_SECRET_PATTERNS` | When set, replaces the default patterns. **Invalid regex is logged and skipped**, not raised. Credential shapes, URL passwords and registered secrets always apply on top, each looked up in the original text so one mask never hides another match. |
+| `content` | `Any` (str / bytes / JSON-serializable) | — | Bytes are returned as they are. Strings are masked. Anything else is masked as JSON data and returned as such. |
+| `patterns` | `Optional[Sequence[str]]` | `None` → `DEFAULT_SECRET_PATTERNS` | Replaces the default patterns, so include `DEFAULT_SECRET_PATTERNS` to keep masking named values such as `password`. Common key formats, URL passwords and registered values are always masked. An invalid pattern is logged and skipped. |
 
-**Custom patterns for the wrapper store:** `QueueConfig.secret_patterns` (in `praisonaiagents.context.artifacts`) defaults to `list(DEFAULT_SECRET_PATTERNS)`. Pass a custom list to the `praisonai.context.artifact_store.FileSystemArtifactStore(config=QueueConfig(...))` wrapper and it flows straight to `redact_content()`.
+**Custom patterns for the wrapper store:** `QueueConfig.secret_patterns` (in `praisonaiagents.context.artifacts`) defaults to `list(DEFAULT_SECRET_PATTERNS)`. Pass your own list with `praisonai.context.artifact_store.FileSystemArtifactStore(config=QueueConfig(secret_patterns=[...]))`. It is used as `patterns` above.
 
 ---
 
@@ -401,21 +392,22 @@ agent.start("Find what caused the 503 errors at 14:32 UTC in /var/log/app.log")
 
 ### Custom store backend
 
-Power users can supply their own store instead of the filesystem default:
+You can supply your own store instead of the filesystem default. It has to mask secrets itself, for example with `redact_content()`:
 
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.config import ToolConfig
-from praisonaiagents.context import ArtifactStoreProtocol
 
 class S3ArtifactStore:
     """Custom store that writes artifacts to S3."""
+    def __init__(self, bucket): ...
     def store(self, content, metadata): ...
     def load(self, ref): ...
     def head(self, ref, lines=50): ...
     def tail(self, ref, lines=50): ...
     def grep(self, ref, pattern, context_lines=2, max_matches=50): ...
     def chunk(self, ref, start_line=1, end_line=None): ...
+    def delete(self, ref): ...
     def list_artifacts(self, run_id=None, agent_id=None, tool_name=None): ...
 
 agent = Agent(
@@ -439,15 +431,15 @@ agent = Agent(
 </Accordion>
 
 <Accordion title="Tune output_limit to your model's context budget">
-Set `output_limit` based on how much context your model can handle, not arbitrarily large. A value of 8,000–32,000 bytes works well for most models. Larger values mean less of the context window is available for the agent's reasoning.
+Set `output_limit` based on how much context your model can handle, not arbitrarily large. A value of 8,000 to 32,000 characters works well for most models. Larger values mean less of the context window is available for the agent's reasoning.
 </Accordion>
 
 <Accordion title="Set short retention in CI and sandboxes">
-Cleanup only runs on agent finalization (garbage collection). In CI environments or sandboxes, set `artifact_retention_days=0` or `artifact_retention_days=1` to avoid disk buildup if agents are not properly finalized.
+Cleanup runs only when an agent is garbage collected. In CI or a sandbox, set `artifact_retention_days=1` and delete the artifact folder when the job ends.
 </Accordion>
 
-<Accordion title="Trust redact_secrets=True for any web or file tool">
-The default `redact_secrets=True` masks key-based secrets (`api_key`, `secret`, `password`, `token`, `bearer`, `auth`, `authorization`, including `Bearer`/`Basic`/`Token`/`Digest` scheme + value), OpenAI keys (`sk-...`), GitHub tokens (`ghp_...`, `gho_...`), Slack tokens (`xox[baprs]-...`) and every value registered with `register_secret_for_redaction()` — in both the file and its summary, while keeping JSON loadable. Only disable it for known-safe content (e.g., structured scientific data with no credentials). See [Secret Redaction](#secret-redaction).
+<Accordion title="Keep redact_secrets=True for web and file tools">
+Turn it off only for content that you know holds no credentials. Masking is best effort, so keep the artifact folder private too. See [Secret Redaction](#secret-redaction).
 </Accordion>
 </AccordionGroup>
 

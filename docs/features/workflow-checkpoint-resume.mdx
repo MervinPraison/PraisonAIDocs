@@ -1,393 +1,221 @@
 ---
 title: "Workflow Checkpoint & Resume"
 sidebarTitle: "Checkpoint & Resume"
-description: "Resume interrupted workflows from the CLI — safely, with definition fingerprinting"
+description: "Continue a markdown workflow from the step where it stopped"
 icon: "rotate"
 ---
 
-Resume a workflow from where it stopped after a crash or an interruption — without re-running steps that already finished.
-
-```python
-from praisonaiagents import Agent
-from praisonaiagents.workflows import WorkflowManager
-
-agent = Agent(name="Runner", instructions="Execute workflow steps.")
-manager = WorkflowManager()
-manager.execute("release-notes", default_agent=agent, checkpoint="run-1")   # saves after each step
-# ...later, after a crash...
-manager.execute("release-notes", default_agent=agent, checkpoint="run-1", resume="run-1")
-# -> continues from where it stopped
-```
-
-<Note>
-This page is about **workflow-step checkpoint & resume** — saving how far a
-`WorkflowManager` workflow got so you can continue it. This is a different
-feature from **workspace file checkpoints** at
-[/features/checkpoints](/features/checkpoints), which snapshot files with a
-shadow git repo so you can undo an agent's edits. The two systems are
-independent and use separate storage.
-</Note>
+A checkpoint saves how far a workflow got. If a step fails or your program stops, you can continue from that step. Finished steps do not run again.
 
 ```mermaid
 graph LR
-    subgraph "Checkpoint & Resume"
-        Run[📝 workflow run] --> Step[▶️ Run step]
-        Step -->|success| SaveOK[💾 Save at step+1]
-        Step -->|failed, on_error=stop| SaveFail[💾 Save at step<br/>failed step not stored]
-        SaveOK --> Crash[💥 Interrupt]
-        SaveFail --> Stop[🛑 Workflow stops]
-        Crash --> Resume[⏭️ --resume]
-        Stop --> Resume
-        Resume --> FP{🔒 Fingerprint match?}
-        FP -->|Yes| Continue[✅ Continue from saved step]
-        FP -->|No| Refuse[⚠️ Refuse — --rebase-checkpoint to force]
-    end
+    Step[▶️ Run a step] --> Save[💾 Save checkpoint]
+    Save --> Stop[💥 Something stops the run]
+    Stop --> Check{🔒 Same workflow<br/>as before?}
+    Check -->|Yes| Continue[✅ Continue at the<br/>next step]
+    Check -->|No| Refuse[⚠️ Refuse and<br/>explain why]
+
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
     classDef warn fill:#8B0000,stroke:#7C90A0,color:#fff
-    class Run,Step,SaveOK,SaveFail input
-    class Crash,Resume,FP process
+
+    class Step,Save input
+    class Stop,Check process
     class Continue result
-    class Stop,Refuse warn
+    class Refuse warn
 ```
 
-<Warning>
-Checkpoint & resume on **this page** applies to **markdown workflows** run
-through `WorkflowManager.execute()` / `aexecute()`, with the `--checkpoint` /
-`--resume` / `--rebase-checkpoint` CLI flags.
+This page is about markdown workflows run with `WorkflowManager`. For other cases:
 
-YAML workflows and `AgentFlow.start()` / `AgentFlow.run()` do **not** support
-those CLI flags yet. For `AgentFlow`, use `cache=FileStepCache("run.json")`
-(see [Step-Result Cache → Durable Resume](/features/workflow-step-cache#durable-resume-filestepcache))
-for programmatic durable resume across processes.
-Upgrading with saved runs? One step re-runs on the first resume — see
-[the upgrade note](/features/workflow-step-cache#upgrade-note-one-step-re-runs-on-the-first-resume).
-
-For a Python-instantiated `AgentTeam`, use `team.save_session_state()` /
-`team.restore_session_state()` instead — see
-[Team Checkpoint & Resume](/features/team-checkpoint-resume).
-</Warning>
+| You use | See |
+|---|---|
+| `AgentFlow` | [Step-Result Cache](/features/workflow-step-cache#durable-resume-filestepcache) |
+| `AgentTeam` | [Team Checkpoint & Resume](/features/team-checkpoint-resume) |
+| Undo for files an agent changed | [File Checkpoints](/features/checkpoints) |
 
 ## Quick Start
 
 <Steps>
-  <Step title="Run with a checkpoint">
-    A checkpoint is saved after each completed step.
-
-    ```bash
-    praisonai workflow run release-notes --checkpoint run-1
-    ```
-  </Step>
-  <Step title="Resume after an interruption">
-    Continue from the last saved step. If you omit `--checkpoint`, the
-    checkpoint name defaults to the workflow name.
-
-    ```bash
-    praisonai workflow run release-notes --resume
-    ```
-
-    The CLI prints `Resumed from step N` when a run continues.
-  </Step>
-  <Step title="List saved checkpoints">
-    ```bash
-    praisonai workflow checkpoints
-    ```
-  </Step>
-  <Step title="Delete when done">
-    ```bash
-    praisonai workflow checkpoints --delete release-notes
-    ```
-  </Step>
-</Steps>
-
-## How It Works
-
-Each completed step writes a checkpoint file that records how many steps are
-done, the results so far, the current variables, and a **definition
-fingerprint** of the workflow. On resume, the fingerprint is compared before
-anything runs.
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant CLI
-    participant WorkflowManager
-    participant Store as Checkpoint Store
-
-    User->>CLI: workflow run release-notes --checkpoint run-1
-    CLI->>WorkflowManager: execute(checkpoint="run-1")
-    loop Each step
-        WorkflowManager->>WorkflowManager: run step
-        alt step succeeded
-            WorkflowManager->>Store: save completed_steps + fingerprint
-        else step failed (on_error="stop")
-            WorkflowManager->>Store: save at failed step's index
-            Note over WorkflowManager: failed row dropped — resume re-runs it
-        end
-    end
-    Note over WorkflowManager: 💥 interrupted at step 3
-    User->>CLI: workflow checkpoints
-    CLI->>Store: list_checkpoints()
-    Store-->>User: run-1 · 2 steps · a1b2c3d4e5f6
-    User->>CLI: workflow run release-notes --resume
-    CLI->>WorkflowManager: execute(resume="run-1")
-    WorkflowManager->>Store: load run-1
-    WorkflowManager->>WorkflowManager: compare saved vs current fingerprint
-    WorkflowManager-->>User: Resumed from step 3
-```
-
-<Note>
-Each checkpoint is written atomically (PR [#5357](https://github.com/MervinPraison/PraisonAI/pull/5357)): temp file → `fsync` → `os.replace`. A crash mid-write cannot destroy the previous checkpoint and force a restart from step 0 — the last completed step's checkpoint always survives.
-</Note>
-
-## Resuming after a failed step
-
-When a step fails and `on_error="stop"` (the default), the workflow stops and
-the checkpoint points **at the failed step**. `--resume` re-runs that step —
-it is never skipped.
-
+<Step title="Create the workflow and run it with a checkpoint">
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.workflows import WorkflowManager
 
-agent = Agent(name="Checkout", instructions="Run checkout steps.")
+agent = Agent(name="Writer", instructions="Do the step you are given. Be brief.")
+
+def run_step(prompt):
+    answer = agent.chat(prompt)
+    if answer is None:
+        raise RuntimeError("The model did not answer")
+    return answer
+
 manager = WorkflowManager()
-manager.create_workflow("checkout", steps=[
-    {"name": "fetch",   "action": "fetch cart"},
-    {"name": "charge",  "action": "charge the card"},
-    {"name": "receipt", "action": "send receipt"},
+manager.create_workflow("release-notes", steps=[
+    {"name": "collect", "action": "List the changes in version 2.0"},
+    {"name": "write", "action": "Write release notes from the list"},
+    {"name": "post", "action": "Write a short post about the release"},
 ])
 
-# Run 1: payment API is down, `charge` fails, workflow stops.
-manager.execute("checkout", default_agent=agent, checkpoint="run-1")
-
-# Run 2 (after the outage): resume re-runs `charge`, then `receipt`.
-result = manager.execute("checkout", default_agent=agent, checkpoint="run-1", resume="run-1")
-print(result["resumed_from_step"])   # 1 — the failed `charge` step
+result = manager.execute("release-notes", executor=run_step, checkpoint="run-1")
+print(result["success"])
 ```
 
-- **The failed step is re-run.** `resumed_from_step` is the failed step's
-  0-indexed position, and the stale failure is not carried into `results`.
-- **A failed first step can be retried too.** The checkpoint is written at
-  step 0, so resume runs the whole workflow (`resumed_from_step == 0`) instead
-  of skipping the failed first step.
-- **Older checkpoints are fixed automatically.** A checkpoint from an older
-  PraisonAI version that counted the failed step as done is rewound on load —
-  no need to delete it and start over.
+The workflow is saved in `.praisonai/workflows/release-notes.md`. A checkpoint named `run-1` is saved after each step.
+</Step>
 
-<Note>
-Only `on_error="stop"` steps are retried. A step with `on_error="continue"`
-is recorded as failed and the checkpoint moves past it, as before.
-</Note>
+<Step title="Resume after a problem">
+In a new program, define `agent` and `run_step` as above, then:
 
-## Choosing Between Restart, Resume, and Rebase
+```python
+manager = WorkflowManager()
+result = manager.execute(
+    "release-notes",
+    executor=run_step,
+    checkpoint="run-1",
+    resume="run-1",
+)
+print(result["resumed_from_step"])  # 2 if the third step had failed
+```
 
-After an interruption you have three options. Use this to pick one:
+`resumed_from_step` counts from 0. Keep `checkpoint="run-1"`, so that this run saves its progress too.
+</Step>
+
+<Step title="List and delete checkpoints">
+```python
+print(manager.list_checkpoints())
+manager.delete_checkpoint("run-1")
+```
+
+Or on the command line:
+
+```bash
+praisonai workflow checkpoints
+praisonai workflow checkpoints --delete run-1
+```
+</Step>
+</Steps>
+
+<Warning>
+**Raise an error when the model does not answer**, as `run_step` does. With `default_agent=agent` instead of `executor=`, a failed model call counts as a finished step, and resume skips it.
+</Warning>
+
+<Warning>
+**Run and resume from Python.** In this release `praisonai workflow run` stops with an error for markdown workflows, so its `--checkpoint` and `--resume` options do not work yet.
+</Warning>
+
+## Resuming after a failed step
+
+A step fails when it raises an error. It is tried up to 4 times. Then the workflow stops, and the checkpoint points at the failed step.
+
+- **The failed step runs again** when you resume, also if it was the first step.
+- **A step with `on_error="continue"` does not run again.** The workflow recorded the failure and moved on.
+- **A loop step (`loop_over`) saves one checkpoint at its end.** If it stops halfway, the whole loop runs again.
+- **Resume goes on with the next step in the file.** If your workflow branches, check that this is the step you want.
+
+<Tip>
+If a step sends an email or charges a card, make it check first whether that was already done. It may run more than once.
+</Tip>
+
+## If You Edited the Workflow
+
+A checkpoint remembers the name, action and agent settings of every step. If any of them changed, or you added, removed or reordered steps, resume stops with an error:
+
+```text
+workflow definition changed since the checkpoint (fingerprint mismatch: ...)
+```
+
+You can edit blank lines and comments freely. Changes to a step's condition, loop, `on_error` or next steps are **not** noticed, so start again yourself after such an edit.
 
 ```mermaid
 graph TD
-    Start{Did you edit the<br/>workflow file?} -->|No| Resume[✅ --resume<br/>continues from next step]
-    Start -->|Yes, only whitespace<br/>or comments| Resume
-    Start -->|Yes, changed steps<br/>or agent config| Decide{Continue at the<br/>same step index?}
-    Decide -->|No, safest| Restart[🔁 Re-run without --resume<br/>start fresh]
-    Decide -->|Yes, deliberately| Rebase[⚠️ --resume --rebase-checkpoint<br/>force at same index]
+    Start{Did you edit<br/>the workflow?} -->|No, or only comments| Resume[✅ Resume]
+    Start -->|Yes| Decide{Do the finished steps<br/>still fit?}
+    Decide -->|No, or not sure| Restart[🔁 Run again<br/>without resume]
+    Decide -->|Yes| Rebase[⚠️ Resume with<br/>rebase_checkpoint=True]
 
     classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
     classDef restart fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef warn fill:#8B0000,stroke:#7C90A0,color:#fff
+
     class Start,Decide q
     class Resume ok
     class Restart restart
     class Rebase warn
 ```
 
-## Definition Fingerprint
+`rebase_checkpoint=True` skips the check and continues at the same step number in the edited workflow.
 
-The fingerprint is a stable content hash of the workflow's steps — the first
-12 characters of a SHA-256 over each step's **name, action, agent name, and
-full agent config**. It hashes step content, not the raw file bytes.
+## Change Variables When You Resume
 
-- **Same fingerprint** for whitespace-only or comment-only edits — a resume
-  still works.
-- **New fingerprint** when you add, remove, or reorder steps, or change a
-  step's action or agent config value (instructions, model, tools, condition,
-  routing).
-
-```python
-# Cosmetic edit — same fingerprint, resume works:
-#   add a blank line or a comment to the workflow file
-
-# Semantic edit — new fingerprint, resume refuses:
-#   change an agent's instructions from "Summarize." to "Summarize briefly."
-```
-
-When you resume against a workflow whose fingerprint changed, the run refuses
-and the error names both fingerprints so you can see the mismatch:
-
-```text
-Error: workflow definition changed since the checkpoint (fingerprint mismatch:
-checkpoint=a1b2c3d4e5f6, current=9f8e7d6c5b4a). Re-run without --resume to start
-fresh, or pass --rebase-checkpoint to deliberately continue at the same step
-index against the edited definition.
-```
-
-## Passing Variables on Resume (Human-in-the-Loop)
-
-A workflow that paused for human review resumes with the reviewer's decision handed in as a variable.
-
-```bash
-praisonai workflow run release-notes --resume --var reviewer_decision=approved
-```
+Pass `variables=` to give the remaining steps new values, for example a reviewer's decision:
 
 ```python
 result = manager.execute(
     "release-notes",
-    default_agent=agent,
+    executor=run_step,
+    checkpoint="run-1",
     resume="run-1",
     variables={"reviewer_decision": "approved"},
 )
 ```
 
-Variables merge in three layers — the freshest statement of intent wins.
-
-| Layer | Wins over | Source |
-|---|---|---|
-| Workflow defaults | — | The workflow definition |
-| Checkpoint snapshot | defaults | State at the moment the run paused |
-| Resume-time `variables=` / `--var` | both above | The caller's fresh input on this resume |
-
-```mermaid
-sequenceDiagram
-    participant Defaults as Workflow defaults
-    participant Checkpoint as Checkpoint snapshot
-    participant Resume as Resume-time --var
-    participant Step as Next step
-
-    Defaults->>Checkpoint: merge (checkpoint wins)
-    Checkpoint->>Resume: merge (resume wins)
-    Resume->>Step: effective variables
-```
-
-Before this fix, resume-time variables were silently discarded — the checkpoint's snapshot overwrote them. The `variables=` / `--var` argument on resume now always wins.
-
-## Fail-Closed Safety
-
-Resuming onto a checkpoint that does not exist **refuses to run** rather than
-silently starting over from step 1 and repeating side effects.
-
-```python
-result = manager.execute("release-notes", default_agent=agent, resume="does-not-exist")
-print(result["success"])   # False
-print(result["error"])     # checkpoint 'does-not-exist' not found; refusing to resume. ...
-```
-
-| Situation | Behaviour |
-|---|---|
-| Resume, no checkpoint by that name | Refuses to run; error names the missing checkpoint |
-| Resume, file edited (whitespace / comments only) | Runs; same fingerprint |
-| Resume, file edited (steps added/reordered, agent config changed) | Refuses; error names both fingerprints and the `--rebase-checkpoint` remediation |
-| Resume with `rebase_checkpoint=True` after a real edit | Runs at the same numeric step index; warning logged |
-| Resume after a step failed with `on_error="stop"` | Re-runs that step; `resumed_from_step` is its 0-indexed position; the stale failure row is not carried into `results` |
-| Resume from a legacy checkpoint that counted a failed `on_error="stop"` step as completed | Auto-rewinds on load: the trailing `status: "failed"` row is dropped and the step is re-run |
-| Loop step (`loop_over`) | Checkpoint written once **after** the whole loop completes; resume skips the loop entirely |
+These values win over the ones saved in the checkpoint, and those win over the defaults in the workflow file.
 
 ## Configuration Options
 
-Three parameters on `execute()` and `aexecute()` control this feature:
+Options of `execute()` and `aexecute()`:
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `checkpoint` | `Optional[str]` | `None` | Save a checkpoint under this name after each step |
-| `resume` | `Optional[str]` | `None` | Resume from the checkpoint with this name |
-| `rebase_checkpoint` | `bool` | `False` | Force resume at the same step index even when the definition changed (skips the fingerprint check with a warning) |
+| `checkpoint` | `str` | `None` | Save a checkpoint under this name after each step |
+| `resume` | `str` | `None` | Continue from the checkpoint with this name |
+| `rebase_checkpoint` | `bool` | `False` | Continue even if the workflow was edited |
 
-A successful resume adds `resumed_from_step` (a 0-indexed `int`) to the result
-dict. It is absent when the run did not resume.
+If there is no checkpoint with that name, nothing runs. The result has `success` set to `False` and an `error` that names the checkpoint.
 
-```python
-result = manager.execute(
-    "release-notes",
-    default_agent=agent,
-    checkpoint="run-1",
-    resume="run-1",
-    rebase_checkpoint=False,
-)
-print(result.get("resumed_from_step"))   # e.g. 2 (resumed at step 3)
-```
+### Checkpoint file
 
-### Checkpoint File Schema
+Checkpoints are JSON files in `.praisonai/checkpoints/`, one per name.
 
-Checkpoint files live in `{workspace}/.praisonai/checkpoints/{name}.json`.
+| Field | Description |
+|---|---|
+| `name` | Checkpoint name |
+| `workflow_name` | The workflow it belongs to |
+| `completed_steps` | Number of finished steps |
+| `results` | Result of each finished step |
+| `variables` | Variables at that moment |
+| `definition_fingerprint` | Short code used to notice edits |
+| `saved_at`, `saved_at_iso` | When it was saved |
 
-| Field in `{name}.json` | Type | Notes |
-|---|---|---|
-| `name` | str | Checkpoint name (defaults to the workflow name from the CLI) |
-| `workflow_name` | str | Which workflow the checkpoint belongs to |
-| `completed_steps` | int | Zero-based count of finished steps. A step that failed with `on_error="stop"` is **not** counted; resume restarts at this index |
-| `results` | list | Per-step results. A failed `on_error="stop"` step is not written here; a legacy trailing `status: "failed"` row is dropped on resume |
-| `variables` | dict | The snapshot layer — not the final value the resumed step sees. See _Passing Variables on Resume_ |
-| `definition_fingerprint` | str \| null | 12-char SHA-256 prefix; `null` on checkpoints written before this feature existed |
-| `saved_at` | float | Unix epoch seconds |
-| `saved_at_iso` | str | ISO-8601 timestamp |
+The file contains the step results as plain text. Keep it as private as the data your workflow handles.
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Name the checkpoint per run when running in parallel">
-    If you run the same workflow more than once at a time, give each run a
-    distinct `--checkpoint` name so they don't overwrite each other.
+<Accordion title="Use a new checkpoint name for each run">
+Two runs with the same name overwrite each other's progress.
+</Accordion>
 
-    ```bash
-    praisonai workflow run release-notes --checkpoint run-nightly
-    praisonai workflow run release-notes --checkpoint run-hotfix
-    ```
-  </Accordion>
-  <Accordion title="Delete stale checkpoints when a run finishes">
-    Old checkpoints accumulate under `.praisonai/checkpoints/`. Remove one you
-    no longer need:
-
-    ```bash
-    praisonai workflow checkpoints --delete run-1
-    ```
-  </Accordion>
-  <Accordion title="Prefer starting fresh over --rebase-checkpoint">
-    After a real edit, re-running without `--resume` is the safe default. Only
-    use `--rebase-checkpoint` when the edit was truly cosmetic and you
-    deliberately want to continue at the same numeric step index.
-  </Accordion>
-  <Accordion title="Hand a reviewer's decision back with --var">
-    After a workflow pauses for human review, resume with the decision as a
-    variable: `--var reviewer_decision=approved`. It wins over the checkpoint
-    snapshot, so the resumed step sees the fresh value.
-  </Accordion>
-  <Accordion title="Resume replays the failed step — make external calls idempotent">
-    A step that failed with `on_error="stop"` is **re-run** on `--resume`, not
-    skipped. If the step calls an external API (payment, email, deploy), make
-    the call idempotent — for example with an idempotency key or a
-    "already done?" check — so the retry does not act twice.
-  </Accordion>
-  <Accordion title="loop_over steps checkpoint once after the loop">
-    A `loop_over` step saves a single checkpoint **after** the whole loop
-    completes. On resume the loop is never re-run — execution continues from
-    the next step.
-  </Accordion>
+<Accordion title="Delete a checkpoint when the run is done">
+Checkpoints are not deleted for you.
+</Accordion>
 </AccordionGroup>
 
 ## Related
 
 <CardGroup cols={2}>
   <Card title="Workflows" icon="diagram-project" href="/features/workflows">
-    Build multi-step markdown workflows
+    Build workflows with several steps
   </Card>
-  <Card title="File Checkpoints" icon="clock-rotate-left" href="/features/checkpoints">
-    Shadow-git file undo (a different feature)
+  <Card title="Step-Result Cache" icon="database" href="/features/workflow-step-cache">
+    Skip finished steps in an AgentFlow
   </Card>
   <Card title="Workflow CLI" icon="terminal" href="/cli/workflow">
-    The `workflow run` and `workflow checkpoints` commands
+    Workflow commands
   </Card>
   <Card title="Error Recovery" icon="shield" href="/features/workflow-error-recovery">
-    Handle step failures and retries
+    Handle failed steps and retries
   </Card>
 </CardGroup>
