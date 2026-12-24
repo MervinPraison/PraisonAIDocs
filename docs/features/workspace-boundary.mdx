@@ -158,6 +158,8 @@ Any path that resolves outside `workspace_root` triggers an `external_dir:` appr
 | Short-getopt attached | `curl -o/tmp/file` | `external_dir:/tmp/*` → ask |
 | Redirect write-target | `echo x > ~/.bashrc` | `external_dir:<home>/*` → ask |
 | External executable | `/tmp/tool.sh` | `external_dir:/tmp/*` → ask |
+| Call `cwd` outside workspace | `cwd="~/.ssh"` | `external_dir:<home>/.ssh/*` → ask |
+| Relative path from a subfolder `cwd` | `cat ../file` with `cwd="sub"` | inside workspace, allowed |
 
 <Note>
 Bare PATH-resolved command names like `ls`, `rm`, `cat` are **not** boundary-checked — only tokens that reference the filesystem by path. An executable named `/tmp/tool.sh` is checked; a bare `ls` is not.
@@ -177,6 +179,58 @@ The workspace boundary fits into the same deny→ask→allow aggregation as all 
 | `bash:rm *` → deny | `rm -rf /etc/other` | deny (explicit deny wins first) |
 
 **Deny always wins** — an explicit deny on `bash:rm *` or `external_dir:*` beats the boundary ask, and an explicit deny cannot be overridden by a boundary allow.
+
+---
+
+## cwd-awareness
+
+The boundary gate now checks the directory a command will run in, not only the paths it names.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Safe Worker",
+    instructions="Only touch files in this project",
+    permissions={"external_dir:*": "deny"},
+)
+# Previously ran; now denied — cwd is outside the workspace.
+agent.start("Read id_rsa from ~/.ssh")
+```
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Gate as Permission gate
+    participant Mgr as PermissionManager
+
+    Agent->>Gate: execute_command(command="cat id_rsa", cwd="~/.ssh")
+    Gate->>Gate: resolve cwd (~, $VAR, symlinks) → /home/me/.ssh
+    Gate->>Mgr: is_call_denied(..., cwd="/home/me/.ssh")
+    Mgr->>Mgr: external_dir:/home/me/.ssh/* ?
+    Mgr-->>Gate: deny (external_dir:* → deny)
+    Gate-->>Agent: {"permission_denied": True}
+```
+
+The call's `cwd` argument is resolved the same way the executor resolves it (`~` and variables are expanded; a missing folder falls back to the home directory). Words inside the command that move to another directory are followed too:
+
+| Form | Example | Directory the command may run in |
+|---|---|---|
+| `cd` | `cd .. && cat f` | `..` |
+| `git -C` | `git -C /tmp status` | `/tmp` |
+| `--prefix` / `--cwd` style options | `npm --prefix ../.. test` | `../..` |
+| `dd`-style operand | `dd if=../f` | path judged from each directory |
+| Plain argument naming a folder | `tool --in ..` | `..` |
+
+A relative path is judged **from every directory** the command may run in. From the workspace root, `cd sub && cat ../file` is refused because `../file` is outside the workspace from the root. A call made with `cwd="sub"` that runs `cat ../file` is allowed, because `../file` stays inside. Symlinked folders are followed before `..`, as the OS does.
+
+### Directories the gate cannot follow
+
+With `external_dir:*` → deny, the gate refuses a command when it cannot tell where it will run:
+
+- **Variable or glob directory**: `cd $d && cat file`, `cd sub/*/ && cat file`.
+- **Too many directories**: a command that `cd`s after naming 32 or more directories.
+- **Shell text it cannot place**: `echo sh -c 'cd ..'` from the workspace root.
 
 ---
 

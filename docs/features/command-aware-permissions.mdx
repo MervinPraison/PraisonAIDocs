@@ -496,6 +496,82 @@ graph LR
 
 ---
 
+## Shell path resolution matches the executor
+
+The gate now resolves paths in a command the same way `execute_command` does, so every spelling of a path meets the same deny rule.
+
+```mermaid
+graph LR
+    Cmd[📥 Shell command] --> Resolve["🔧 Resolve ~, $VAR, ., .., quotes, env"]
+    Resolve --> Match{Matches a rule?}
+    Match -->|deny| Deny[🚫 DENY]
+    Match -->|allow / ask| Next[✅ Continue]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef deny fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Cmd input
+    class Resolve tool
+    class Match check
+    class Deny deny
+    class Next ok
+```
+
+| Form | Example | Resolved to |
+|---|---|---|
+| Tilde expansion | `~/x` | `/home/me/x` |
+| Env-var expansion | `$HOME/x`, `${HOME}/x` | `/home/me/x` |
+| `env` call argument | `execute_command(command="echo $FOO", env={"FOO": "bar"})` | `echo bar` |
+| Repeated slashes | `/tmp//x` | `/tmp/x` |
+| Current-dir segments | `./x`, `/a/./b` | `x`, `/a/b` |
+| Parent-dir segments | `/a/b/../c` | `/a/c` |
+| Full-command outer quotes | `"python script.py"` | `python script.py` |
+
+Rules may themselves use `~` or `$VAR` — `bash:cat ~/private/*` also matches `cat /home/me/private/x`.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.approval.protocols import ApprovalConfig
+
+agent = Agent(
+    name="Safe Reader",
+    instructions="Read project files safely",
+    approval=ApprovalConfig(permissions={
+        "bash:cat ~/private/*": "deny",
+        "bash:*": "allow",
+    }),
+)
+# Now blocked by the deny above:
+#   cat ~/private/notes.txt
+#   cat /home/me/private/notes.txt
+#   cat $HOME/private/notes.txt
+agent.start("Summarise my notes")
+```
+
+With `external_dir:*` → deny (or the specific deny shown), these calls change:
+
+| Command | Before | After |
+|---|---|---|
+| `rm -rf ~/x` (with `bash:rm -rf /*` deny) | ran | denied |
+| `cat $HOME/a` | ran | denied |
+| `echo $HOME` | ran | denied |
+| `execute_command(command="cat id_rsa", cwd="$HOME/.ssh")` | ran | denied |
+| `cd $d && cat file` (unknown dir) | ran | denied |
+| `cd sub/*/ && cat file` (glob dir) | ran | denied |
+| Command that `cd`s after naming 32+ directories | ran | denied |
+| `echo sh -c 'cd ..'` from workspace root (text after shell call) | ran | denied |
+
+`echo $PATH` still runs, including when the call's `env` sets `PATH` to a list. See [Workspace Boundary → cwd-awareness](/features/workspace-boundary#cwd-awareness) for how the directory a command runs in is checked.
+
+<Warning>
+**Known limits.** A deny on a full path does not match a relative path to the same file — set `workspace_root` and `external_dir:*` → deny to cover paths outside it. A symlink to a **file** is not resolved, and a directory change inside a script or another program is not seen. Rules are text-based; use a sandbox where you need strong isolation.
+</Warning>
+
+---
+
 ## Evasions Now Blocked
 
 A `deny: bash:rm *` rule now blocks **all** of these:
@@ -549,6 +625,8 @@ Windows dialects — with a matching cmdlet deny like `bash:Remove-Item *` (or `
 
 The rule engine has always understood argument-scoped patterns like `bash:rm *`. Since PR #4234 the enforcement path does too — the deny gate builds a scoped target from the call's arguments and checks it alongside the tool name.
 
+The gate judges the whole call in one step with [`PermissionManager.is_call_denied()`](/features/permissions), passing the tool name, the scoped target (with variables expanded), and the call's resolved `cwd` and `env`. A manager that only has `is_denied()` is still supported.
+
 ```mermaid
 sequenceDiagram
     participant Agent
@@ -560,9 +638,7 @@ sequenceDiagram
     Gate->>Gate: normalise kwargs (strip trailing '=')
     Gate->>Build: (execute_command, {"command": "rm -rf /tmp/x"})
     Build-->>Gate: "bash:rm -rf /tmp/x"
-    Gate->>Mgr: is_denied("execute_command")?
-    Mgr-->>Gate: no
-    Gate->>Mgr: is_denied("bash:rm -rf /tmp/x")?
+    Gate->>Mgr: is_call_denied(["execute_command"], also=["bash:rm -rf /tmp/x"], cwd, env)
     Mgr-->>Gate: YES (matches "bash:rm *")
     Gate-->>Agent: {"permission_denied": True}
 ```
