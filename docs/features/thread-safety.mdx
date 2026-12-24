@@ -783,7 +783,35 @@ graph LR
 
 Each `BaseAutoGenerator` owns its own core `OpenAIClient` (from `praisonaiagents.llm.openai_client`), which manages sync and async access internally — no cross-instance sharing, no LRU eviction surprises.
 
-`OpenAIClient` is also **loop-aware**: concurrent sync callers each on their own `asyncio.run` loop each get an `AsyncOpenAI` bound to their own loop, and the drop/rebuild is serialised under an internal `threading.Lock`, so no caller ever observes a transient `None`. Added in [PraisonAI PR #5682](https://github.com/MervinPraison/PraisonAI/pull/5682).
+`OpenAIClient` is also **loop-aware**: each event loop that uses the client keeps its own `AsyncOpenAI`, stored on the loop itself, so a new loop never picks up a stale client from an old one. Threads taking turns reuse their loop's client and sockets instead of rebuilding them every turn. When the loop shuts down (`asyncio.run` exit, `Runner.close`) it closes its client; if a thread ends without closing its loop, the client is released with the loop. The internal lock is reentrant (`threading.RLock`), so a finaliser that calls `close()` on a thread already holding it cannot deadlock, and no caller ever observes a transient `None`. Added in [PraisonAI PR #8131](https://github.com/MervinPraison/PraisonAI/pull/8131), which supersedes the earlier drop-and-rebuild-on-loop-change model from [PR #5682](https://github.com/MervinPraison/PraisonAI/pull/5682).
+
+```mermaid
+graph LR
+    subgraph "OpenAIClient (per loop)"
+        T1[🧵 Thread A loop] --> C1[📡 AsyncOpenAI A]
+        T2[🧵 Thread B loop] --> C2[📡 AsyncOpenAI B]
+        T1 -.shutdown.-> X1[♻️ await client.close]
+        T2 -.shutdown.-> X2[♻️ await client.close]
+    end
+
+    classDef thread fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef client fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef cleanup fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class T1,T2 thread
+    class C1,C2 client
+    class X1,X2 cleanup
+```
+
+| Threads (SDK route, local stub server) | Turns/s before #8131 | Turns/s after | CPU per turn |
+|---|---|---|---|
+| 1 | 446 | 459 | 2.2 ms → 1.9 ms |
+| 2 | 108 | 385 | 10.6 ms → 2.5 ms |
+| 32 | 101 | 335 | 11.1 ms → 2.7 ms |
+
+A real OpenAI call takes far longer than either, so the gain is in CPU time and sockets that are no longer rebuilt each turn, not end-to-end latency.
+
+With [Native Fast Path](/features/native-fast-path) (`PRAISONAI_NATIVE=1`), the aiohttp session of a thread that ended without closing its loop is dropped on the next fast-path call from a new loop (only sessions created in the current process, so a forked child leaves its parent's alone).
 
 ```python
 import os
