@@ -1,0 +1,285 @@
+---
+title: "Path-Aware Read Permissions"
+sidebarTitle: "Path-Aware Reads"
+description: "read: rules and the secret-file gate apply to every read, search, and listing tool, with paths matched by every spelling"
+icon: "shield-check"
+---
+
+`read:` rules now cover every tool that names or finds files — one rule, one answer, no matter which tool the agent reaches for.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Repo Searcher",
+    instructions="Find config references.",
+    approval={"permissions": {"read:*": "allow"}},
+)
+# A grep over the repo leaves out .env and ends with
+# "(1 file(s) skipped by read rules)".
+agent.start("Search the repo for DATABASE_URL")
+```
+
+```mermaid
+graph LR
+    A[📄 Named paths<br/>read_file, read_multiple_files,<br/>copy_file, move_file] --> S[🔀 path_spellings<br/>rel, abs, ~, .., symlinks]
+    B[🔍 Searches & listings<br/>grep, search_files,<br/>ast_grep_*, lsp_*] --> S
+    S --> R{⚖️ read: rule}
+    R -->|allow| OK[✅ Read]
+    R -->|ask| ASK[❓ Ask / skip in search]
+    R -->|deny| NO[🚫 Refuse / skip in search]
+
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef mid fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class A,B tool
+    class S mid
+    class R cfg
+    class OK ok
+    class ASK,NO agent
+```
+
+<Note>
+Added in [PraisonAI PR #8073](https://github.com/MervinPraison/PraisonAI/pull/8073). Only agents with a permission manager are affected. Without one, paths are not inspected; `bypass_permissions` mode skips the check, as before.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Safe by default">
+
+Any rule that concerns reads (`read:`, `read_file:`, or a wildcard such as `*`) turns on the secret-file default. Searches then leave out `.env`, private keys and similar files:
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Repo Searcher",
+    approval={"permissions": {"read:*": "allow"}},
+)
+agent.start("Search the repo for DATABASE_URL")
+```
+
+</Step>
+
+<Step title="Allow one sensitive file">
+
+Name the file in a rule to let it through the secret gate:
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Env Auditor",
+    approval={"permissions": {
+        "read:*": "allow",
+        "read:config/prod.env": "allow",  # named file — passes the secret gate
+    }},
+)
+agent.start("Compare config/prod.env with config/staging.env")
+```
+
+</Step>
+
+<Step title="Unattended / CI run">
+
+In `dont_ask` mode secret reads are refused at once instead of waiting for a prompt nobody can answer:
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.approval import ApprovalConfig
+
+agent = Agent(
+    name="CI Scanner",
+    approval=ApprovalConfig(
+        permissions={"read:*.env": "deny", "read:*": "allow"},
+        permission_mode="dont_ask",
+    ),
+)
+agent.start("Scan for TODOs across the repo")
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant PM as PermissionManager
+    participant PS as path_spellings
+    participant Tool as grep
+
+    User->>Agent: "Search for DATABASE_URL"
+    Agent->>PM: grep(path=".") — check named path
+    PM->>PS: ".", "./", "/abs/repo", "~/repo"
+    PS-->>PM: allow
+    Agent->>Tool: run with read filter set
+    Tool->>PM: may_read("prod.env")?
+    PM-->>Tool: no (secret-like)
+    Tool-->>Agent: matches + "(1 file(s) skipped by read rules)"
+    Agent-->>User: answer without .env lines
+```
+
+- Every path a call names is checked in all its spellings — relative, `./`, absolute, `~`, `..` and symlinks — so `config/prod.env` and `/home/me/repo/config/prod.env` get the same answer.
+- Relative paths are resolved against the agent's workspace, the current directory, a `workspace_root` or `workspace` argument, and the workspace that `code_read_file` and `code_list_files` use.
+- For searches, the agent sets a read filter (`read_filter` in `praisonaiagents/tools/path_safety.py`) for one tool call. Search tools ask `may_read(path)` for every file they find; ripgrep and ast-grep also get exclude globs. The filter follows async tools, worker threads and code mode, and is reset when the call ends, fails or is cancelled.
+- The sync path, the async path and code mode share the same check.
+
+<Info>
+**Cost:** no extra work without a permission manager. With one, each candidate file of a search is checked at roughly 0.1 ms per file. On a repo of about 8 000 files with four rules, a whole-tree `grep` takes about 0.6–0.8 s instead of under 0.1 s. Narrowing `path` or `glob` lowers it.
+</Info>
+
+---
+
+## Tools Covered
+
+| Tool | What's checked |
+|---|---|
+| `read_file`, `code_read_file`, `read_multiple_files`, `read_skill_file` | Every path named in the call |
+| `grep`, `grep_search` (core and wrapper), `grep_count`, `search_files` | Directory of the search, every result's file, plus `include` / `glob` / `file_pattern` selectors |
+| `ast_grep_search`, `ast_grep_scan` | Same as above, plus the `rule_file` selector |
+| `lsp_*` (incl. the text search behind `lsp_find_definition` / `lsp_find_references`) | Named paths and result files |
+| Listing tools | Directory + `pattern` selector |
+| `copy_file`, `move_file` | The **source** path follows the `read:` rules, also when calls are auto-approved |
+
+When one path of a call is denied, the refusal names it:
+
+```
+Tool 'read_multiple_files' blocked by permission policy for path 'config/prod.env'
+```
+
+---
+
+## Search Filtering
+
+A search over a directory leaves out files that a `read:` rule denies or that would need approval, secret-like files included. It never prompts file by file. The output ends with:
+
+```
+(3 file(s) skipped by read rules)
+```
+
+- `search_files`, and the wrapper's `grep_search` and `grep_count`, also report it as `files_skipped_by_read_rules`.
+- The count never depends on what the skipped files contain.
+- A search that stops at its match limit says `at least N`; in the wrapper tools the number is a minimum when `truncated` is true.
+- Core `grep_search` returns a list, so the note is an extra entry with an empty `path`; `ast_grep_search` JSON output adds an entry with an empty `file`.
+
+File selectors count as named files: `glob`, `include`, `include_patterns`, `file_pattern`, `rule_file`, and the `pattern` of listing tools. An approved selector covers the files it selects — `safe/.env` does not cover `private/.env`; `*.env` covers both.
+
+---
+
+## Custom Tools: `read_root`
+
+A tool with a workspace of its own can report it in a `read_root` attribute (a path or a callable returning one). Relative paths are then also matched as seen from that root — including for tools passed for one turn or in `tools_override`.
+
+```python
+from praisonaiagents import Agent
+
+def read_file(path: str) -> str:
+    """Read a file under the project root."""
+    with open(f"/srv/my-project/{path}") as f:
+        return f.read()
+
+read_file.read_root = "/srv/my-project"
+
+agent = Agent(
+    name="Reader",
+    tools=[read_file],
+    approval={"permissions": {"read:/srv/my-project/secrets/*": "deny", "read:*": "allow"}},
+)
+agent.start("Read config/app.yml")
+```
+
+<Warning>
+Only the built-in read tool names listed above are matched to `read:` rules. Custom tools with other names, and MCP tools, are matched only by rules that name the tool.
+</Warning>
+
+---
+
+## Unattended Behaviour
+
+```mermaid
+graph TB
+    Q{Permission manager?} -->|No| A[✅ Read as before]
+    Q -->|Yes| S{Secret-like file<br/>or ask rule?}
+    S -->|No| R[⚖️ Rule decides]
+    S -->|Yes| N{Rule names the file?}
+    N -->|allow| A2[✅ Read]
+    N -->|deny| D[🚫 Refused]
+    N -->|no| U{Someone can answer?}
+    U -->|Prompt / backend| ASK[❓ Ask]
+    U -->|dont_ask, plan,<br/>no backend + no TTY| D2[🚫 Refused with hint]
+
+    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef mid fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Q,S,N,U cfg
+    class A,A2 ok
+    class R,ASK mid
+    class D,D2 agent
+```
+
+`dont_ask` and `plan` modes, an approval backend that declines, and runs with no backend and no terminal all refuse — they do not read an answer from piped input. The refusal names the path and the rule that would permit it:
+
+```
+Reading '.env' needs approval. To permit it without asking, add this to the permission rules: "read:.env": "allow"
+```
+
+A broad `read:*: allow` does not cover secret files.
+
+---
+
+## Known Limits
+
+- Custom tools with other names, and tools on MCP servers, are not matched to `read:` rules. Rules that name the tool still apply.
+- Listing tools check the directory and pattern of the call; they do not filter the names they return.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep an ask default">
+A `"*": "ask"` or `"read:*": "allow"` rule is enough to turn on the secret-file default for every read and search tool.
+</Accordion>
+
+<Accordion title="Prefer secret-specific allows">
+Name the file (`read:config/prod.env`) or the type (`read:*.env`). A broad `read:*` never opts secrets in.
+</Accordion>
+
+<Accordion title="Narrow path and glob">
+Each candidate file of a search is checked against the rules. Searching a sub-folder or a glob keeps the overhead small on big repos.
+</Accordion>
+
+<Accordion title="Set a workspace">
+Set `workspace_root` on the `PermissionManager` (or `PRAISONAI_WORKSPACE`) so relative paths resolve against your project, not wherever the process started.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Permissions" icon="shield" href="/features/permissions">
+  PermissionManager rules and patterns
+</Card>
+<Card title="Secret Read Gate" icon="shield-lock" href="/features/secret-read-gate">
+  Which files count as secrets
+</Card>
+<Card title="Workspace Boundary" icon="shield-halved" href="/features/workspace-boundary">
+  Gate access outside the project root
+</Card>
+<Card title="Declarative Permissions" icon="file-code" href="/features/declarative-permissions">
+  YAML, CLI, and Python permission policies
+</Card>
+</CardGroup>
