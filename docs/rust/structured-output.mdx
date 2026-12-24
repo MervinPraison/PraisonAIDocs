@@ -1,101 +1,240 @@
 ---
 title: "Structured Output"
 sidebarTitle: "Output Types"
-description: "Get structured data from your agents"
+description: "Get answers that match a JSON Schema, as JSON text or a typed Rust value"
 icon: "brackets-curly"
 ---
 
-Get structured JSON, types, or formatted data from agents instead of plain text.
+Give an agent a JSON Schema and every answer comes back as JSON that matches it, checked by the SDK.
+
+```rust
+use praisonai::{Agent, OutputSchema};
+use serde_json::json;
+
+let schema = OutputSchema::new("city", json!({
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "population": {"type": "integer"}
+    },
+    "required": ["name", "population"],
+    "additionalProperties": false
+}));
+
+let agent = Agent::new().output_schema(schema).build()?;
+let run = agent.execute("The largest city of Japan").await?;
+println!("{}", run.content); // {"name":"Tokyo","population":...}
+```
 
 ```mermaid
 graph LR
-    subgraph "Structured Output"
-        A[🤖 Agent] --> P[📝 Prompt]
-        P --> S[📋 Schema]
-        S --> J[📦 JSON]
-    end
-    
-    classDef agent fill:#6366F1,stroke:#7C90A0,color:#fff
+    P[📝 Prompt] --> S[📋 Schema]
+    S --> API[🔌 API or Instructions]
+    API --> V{✅ Validator}
+    V -->|Wrong| R[🔁 Retry]
+    R --> API
+    V -->|Matches| T[📦 Typed value]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef retry fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef output fill:#10B981,stroke:#7C90A0,color:#fff
-    
-    class A agent
-    class P,S,J output
+
+    class P,S input
+    class API process
+    class V check
+    class R retry
+    class T output
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="Get JSON Output via Instructions">
+<Step title="Every run returns JSON">
+`.output_schema(...)` on the builder applies the schema to every run, streamed ones too. `run.content` holds the JSON text.
+
 ```rust
-use praisonai::Agent;
-use serde::{Deserialize, Serialize};
-use serde_json;
+use praisonai::{Agent, OutputSchema};
+use serde_json::json;
 
-#[derive(Serialize, Deserialize)]
-struct Person {
-    name: String,
-    age: u32,
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let schema = OutputSchema::new("city", json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "population": {"type": "integer"}
+        },
+        "required": ["name", "population"],
+        "additionalProperties": false
+    }));
+    let agent = Agent::new()
+        .instructions("Be exact")
+        .output_schema(schema)
+        .build()?;
+
+    let run = agent.execute("The largest city of Japan").await?;
+    println!("{}", run.content);
+    Ok(())
 }
-
-// Create agent with JSON output instruction
-let agent = Agent::new()
-    .name("Extractor")
-    .instructions("Extract information and respond ONLY with valid JSON, no other text.")
-    .build()?;
-
-let response = agent.chat("Extract: John is 30 years old. Format: {\"name\": \"...\", \"age\": ...}").await?;
-
-// Parse the JSON response
-let person: Person = serde_json::from_str(&response)?;
-println!("{} is {} years old", person.name, person.age);
 ```
 </Step>
 
-<Step title="Structured Extraction Tool">
+<Step title="One run returns a Rust value">
+`execute_structured` uses the schema for one run and returns the answer as your type, plus the `RunOutput`.
+
 ```rust
-use praisonai::{Agent, tool};
-use serde::{Deserialize, Serialize};
+use praisonai::{Agent, OutputSchema};
+use serde_json::json;
 
-#[derive(Serialize, Deserialize)]
-struct Person { name: String, age: u32 }
-
-#[tool(description = "Extract person info and return as JSON")]
-fn extract_person(name: String, age: u32) -> String {
-    let person = Person { name, age };
-    serde_json::to_string(&person).unwrap()
+#[derive(Debug, serde::Deserialize)] // needs the `serde` crate
+struct City {
+    name: String,
+    population: u64,
 }
 
-let agent = Agent::new()
-    .name("Extractor")
-    .instructions("Use extract_person to return structured data")
-    .tool(extract_person)
-    .build()?;
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let schema = OutputSchema::new("city", json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "population": {"type": "integer"}
+        },
+        "required": ["name", "population"],
+        "additionalProperties": false
+    }));
+    let agent = Agent::simple("Be exact")?;
+    let question = "The largest city of Japan";
+    let (city, _run) = agent.execute_structured::<City>(question, &schema).await?;
+    println!("{city:?}");
+    Ok(())
+}
 ```
+</Step>
+
+<Step title="From the CLI">
+Put the schema in a file and pass it with `--output-schema`. Only the JSON is printed.
+
+```bash
+praisonai-rust --output-schema city.json "The largest city of Japan"
+```
+
+See [CLI](/rust/cli#structured-answers) for the rules of the flag.
 </Step>
 </Steps>
 
 ---
 
-## Output Formats
+## How It Works
 
-| Format | Use Case |
-|--------|----------|
-| `String` | Plain text (default) |
-| `T: Deserialize` | Any struct |
-| `Vec<T>` | Lists |
-| `HashMap` | Key-value data |
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant API as Model API
+    participant Validator
+    participant You
+
+    Agent->>API: Prompt + schema (enforced if the API can)
+    API-->>Agent: Answer
+    Agent->>Validator: Check against schema
+    alt Matches
+        Validator-->>You: JSON text / Rust value
+    else Wrong (retries left)
+        Validator-->>Agent: What is wrong
+        Agent->>API: Answer + problem, ask again
+    else Wrong (no retries left)
+        Validator-->>You: Error::InvalidOutput
+    end
+```
+
+1. The schema is sent to the API when it can enforce it (OpenAI strict mode, Anthropic `output_config`, Gemini `responseSchema`).
+2. Otherwise the agent asks for the JSON in the request instructions.
+3. The answer is **always validated locally**, even when the API enforced it.
+4. A wrong answer goes back to the model with what is wrong, until retries run out.
+
+`OutputSchema::new(name, schema)` takes a name of 1–64 ASCII letters, digits, `_` or `-` (OpenAI's rule), such as `invoice`.
+
+---
+
+## Supported Schema Keywords
+
+The SDK checks answers itself, so it accepts only keywords it can check.
+
+| Group | Keywords |
+|-------|----------|
+| Any value | `type`, `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `not` |
+| Objects | `properties`, `required`, `additionalProperties`, `minProperties`, `maxProperties` |
+| Arrays | `items`, `prefixItems`, `minItems`, `maxItems`, `uniqueItems` |
+| Numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` |
+| Strings | `minLength`, `maxLength`, `pattern` (as in the `regex` crate: no lookaround) |
+| `format` | `date-time`, `date`, `time`, `duration`, `email` (no quoted names, no IP address as host), `hostname`, `ipv4`, `ipv6`, `uuid`, `uri` (ASCII only), or a number type such as `int32` |
+| References | `$ref` within the schema, `$defs`, `definitions` — nothing is ever fetched |
+| Notes | `title`, `description`, `default`, `examples` — these do not restrict an answer |
+
+<Warning>
+A schema with any other keyword, or an invalid name, is refused at `build()` (or before the model is asked, for `execute_structured`) with `Error::Config`.
+</Warning>
+
+Numbers are compared as they are read: a number with a fractional part is compared as `f64`.
+
+---
+
+## Retries and Failure
+
+A wrong answer is sent back to the model, up to `max_retries` of the output guardrails — **3** when no guardrails are set. Schema retries and guardrail retries share that counter, and all of them stay within `max_iterations`.
+
+| Behaviour | Detail |
+|-----------|--------|
+| Tool calls on retry | Already-run tool calls are not repeated; the model may ask for new ones, under the same controls |
+| Order per iteration | Schema → output guardrails → `AfterAgent` hooks → schema again if any of them rewrote the answer |
+| Final failure | `Error::InvalidOutput { problem, run }`, and nothing is stored in history |
+| Cut-off answer | Also `Error::InvalidOutput` |
+| Matches schema, not your type | `Error::InvalidOutput` from `execute_structured`; the turn stays in history |
+
+```rust
+use praisonai::Error;
+
+match agent.execute_structured::<City>(question, &schema).await {
+    Ok((city, _run)) => println!("{city:?}"),
+    Err(Error::InvalidOutput { problem, run }) => {
+        eprintln!("no valid answer: {problem}");
+        eprintln!("last answer: {}", run.content);
+    }
+    Err(error) => return Err(error),
+}
+```
+
+`error.partial_run()` also returns the run so far for `Error::InvalidOutput`.
+
+---
+
+## API Enforcement vs. Instructions
+
+Each provider tells the agent whether its API can enforce a schema; the local check runs either way.
+
+| Provider | How the schema reaches the model |
+|----------|---------------------------------|
+| OpenAI-compatible | `response_format` strict mode; a server that refuses it gets the schema in the system message |
+| Anthropic (Claude) | `output_config` when Claude can hold to the schema; Claude refuses some common keywords such as `minimum`, so such schemas are asked for in the instructions |
+| Gemini | `responseSchema`, except for keywords Gemini ignores, and before Gemini 3 not beside tools |
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Define clear schemas">
-    Well-defined types help the LLM produce correct output.
+  <Accordion title="Set additionalProperties to false">
+    Closed objects keep answers predictable and let strict modes enforce the schema.
   </Accordion>
-  
-  <Accordion title="Use serde for serialization">
-    Derive Serialize and Deserialize for your types.
+
+  <Accordion title="Keep schema and Rust type in step">
+    An answer that matches the schema but not your struct fails without a retry, because asking again would not help.
+  </Accordion>
+
+  <Accordion title="Use execute_structured for one-off extraction">
+    Keep `.output_schema(...)` for agents whose every answer must be JSON.
   </Accordion>
 </AccordionGroup>
 
@@ -103,11 +242,14 @@ let agent = Agent::new()
 
 ## Related
 
-<CardGroup cols={2}>
-  <Card title="Agent" icon="robot" href="/rust/agent">
-    Agent configuration
+<CardGroup cols={3}>
+  <Card title="Providers" icon="server" href="/rust/providers">
+    Which API enforces the schema
   </Card>
   <Card title="Output" icon="display" href="/rust/output">
-    Output formatting
+    Display modes
+  </Card>
+  <Card title="Guardrails" icon="shield" href="/rust/guardrails">
+    Share retries with the schema
   </Card>
 </CardGroup>
