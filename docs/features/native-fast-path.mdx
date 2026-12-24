@@ -1,11 +1,11 @@
 ---
 title: "Native Fast Path"
 sidebarTitle: "Native Fast Path"
-description: "Opt-in fast path for OpenAI chat completions and Responses that skips the openai SDK (PRAISONAI_NATIVE=1)"
+description: "Start faster and use less memory by skipping the openai SDK (PRAISONAI_NATIVE=1)"
 icon: "bolt"
 ---
 
-`PRAISONAI_NATIVE=1` skips the `openai` SDK on eligible chat-completion **and Responses API** calls to cut startup time and memory — one env var, no code change.
+`PRAISONAI_NATIVE=1` skips the `openai` SDK on calls that do not need it. Your agent starts faster and uses less memory, with no code change.
 
 ```mermaid
 graph LR
@@ -44,7 +44,7 @@ from praisonaiagents import Agent
 agent = Agent(
     name="Assistant",
     instructions="You are a helpful assistant.",
-    model="gpt-4o-mini",  # no OPENAI_BASE_URL — Responses API route
+    model="gpt-4o-mini",
 )
 agent.start("What is the capital of France?")
 ```
@@ -66,15 +66,13 @@ agent.start("What is the capital of France?")
 ```
 </Tab>
 </Tabs>
-
-The user sets one env var; eligible chat-completion and Responses calls now skip the `openai` SDK.
 </Step>
 
 <Step title="Confirm it's active">
 ```python
 import logging
 
-# Only the PraisonAI logger — INFO logs on openai/httpx disable the fast path
+# Only this logger: INFO logs on openai or httpx turn the fast path off
 logging.basicConfig()
 logging.getLogger("praisonaiagents.llm._fast_client").setLevel(logging.DEBUG)
 ```
@@ -84,7 +82,7 @@ No `Fast LLM path not used: ...` line means the call went through the fast trans
 </Steps>
 
 <Note>
-The fast path covers both **Chat Completions** and the **[Responses API](/models/openai#transparent-responses-api-routing)**. The default OpenAI route (`/v1/responses`, no `OPENAI_BASE_URL`) is accelerated too — set `PRAISONAI_NATIVE=1` and no code change is needed. Streaming on either endpoint still uses the `openai` SDK.
+The fast path covers Chat Completions and the [Responses API](/models/openai#transparent-responses-api-routing). Streaming still uses the `openai` SDK.
 </Note>
 
 <Warning>
@@ -95,32 +93,7 @@ Set a custom endpoint with `OPENAI_BASE_URL`, not `Agent(base_url=...)`. When `l
 
 ## How It Works
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant Agent
-    participant Client as OpenAIClient
-    participant Fast as Fast transport
-    participant SDK as openai SDK
-    participant API as LLM API
-
-    User->>Agent: agent.start(...)
-    Agent->>Client: chat.completions.create / responses.create
-    Client->>Client: Eligibility check (nothing sent yet)
-    alt Eligible
-        Client->>Fast: POST /chat/completions or /responses
-        Fast->>API: HTTP request
-        API-->>Fast: JSON
-    else Not eligible
-        Client->>SDK: same call via SDK
-        SDK->>API: HTTP request
-        API-->>SDK: ChatCompletion / Response
-    end
-    Client-->>Agent: Response
-    Agent-->>User: Answer
-```
-
-Eligibility is decided **before any byte is sent**. A request the fast transport has started is never re-sent through the SDK. The flag is re-read on every call.
+PraisonAI checks each call before it sends anything, then uses either the fast transport or the SDK. A request is never sent through both.
 
 | Goes through the fast path | Falls back to the `openai` SDK |
 |---|---|
@@ -132,44 +105,25 @@ Eligibility is decided **before any byte is sent**. A request the fast transport
 | | SDK, `httpx` or `httpcore` classes patched by tracing or mocking tools, so the tool sees the request ([details](#works-with-tracing-and-mocks)) |
 | | INFO-level logging enabled on the `openai` / `httpx` loggers |
 
-`model` and `messages` are required for Chat Completions; `model` and `input` for Responses. The full Responses field list is `include`, `input`, `instructions`, `max_output_tokens`, `metadata`, `model`, `parallel_tool_calls`, `previous_response_id`, `reasoning`, `store`, `stream`, `temperature`, `text`, `tool_choice`, `tools`, `top_p`, `truncation`, `user`.
+<Accordion title="All Responses API fields the fast path accepts">
+`include`, `input`, `instructions`, `max_output_tokens`, `metadata`, `model`, `parallel_tool_calls`, `previous_response_id`, `reasoning`, `store`, `stream`, `temperature`, `text`, `tool_choice`, `tools`, `top_p`, `truncation`, `user`
+</Accordion>
 
 If the fast transport cannot load (for example `aiohttp` is missing), PraisonAI logs one warning and uses the SDK.
 
-### Sync bridge on Linux / macOS
-
-`agent.start()` is a sync call that drives a coroutine on an internal event loop. When one sync caller waits for one result on that loop (the common case), the fast transport runs the exchange without loading `aiohttp`:
-
-- The TCP connect runs on the event loop, so `asyncio.CancelledError` ends it at once. Happy Eyeballs picks the first working address across IPv4 and IPv6.
-- TLS, any `CONNECT` tunnel, and the request / response exchange run in a worker thread through the same `http.client` code as direct sync calls, sharing the sync connection pool.
-- A cancel shuts down a duplicate of the connection's socket, ending a TLS handshake, read or write in progress. A cancelled call is never redialled or resent, and a connection cancelled after its reply arrived is not pooled.
-
-```mermaid
-graph LR
-    L[🔄 Event loop: TCP connect] --> W[🧵 Worker thread: TLS + exchange] --> R[✅ Response]
-
-    classDef loop fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef worker fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class L loop
-    class W worker
-    class R ok
-```
-
-`aiohttp` is used instead when the call is truly async (not through the sync bridge), a custom transport is installed, the Python runtime lacks the thread-loop Runner, no finite timeout is set, or the OS is Windows.
-
-<Warning>
-**Windows:** `agent.start()` on Windows still uses `aiohttp`. The cancel design relies on a socket shutdown waking a blocked worker thread, which Winsock does not document and the Windows CI job does not yet cover. This lifts once a Windows test proves the behaviour.
-</Warning>
+`agent.start()` on Linux and macOS (Python 3.11 or newer) also skips `aiohttp`. `agent.astart()` and Windows use `aiohttp`, so the gain is smaller there.
 
 ### Proxy handling
 
-The fast path checks env vars whose names end in `_PROXY` (such as `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, in any letter case) on every request, and re-parses them only when they change.
+A change to `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `NO_PROXY` while your program runs applies from the next request.
 
-- Changes made while the process runs apply from the **next** request.
-- A request already in flight keeps the route it started with, even if another thread adds, changes or removes a proxy variable at the same moment.
-- Values of unrelated variables are not read, only their names.
+### Cancelled calls
+
+When a call is cancelled, for example with Ctrl+C, its connection closes at once and the request is not sent again. A `start(timeout=...)` limit is checked between steps, so a request already on its way still runs to its end. In both cases the provider may still process and bill a request that reached it.
+
+### Refused endpoints fail fast
+
+If nothing is listening at `OPENAI_BASE_URL`, the call fails in about 2 seconds, with the flag on or off. `agent.start()` then returns `None`. Other network problems, such as timeouts, are retried as usual.
 
 ---
 
@@ -179,7 +133,7 @@ The fast path checks env vars whose names end in `_PROXY` (such as `HTTP_PROXY`,
 graph TB
     Q{Your calls}
     Q -->|Non-streaming chat or Responses| Y[⚡ Turn it on]
-    Q -->|Streaming, any endpoint| N1[📦 No effect — SDK used]
+    Q -->|Streaming, any endpoint| N1[📦 No effect, SDK used]
     Q -->|Need isinstance ChatCompletion/Response| N2[📦 Leave it off]
 
     classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -195,80 +149,26 @@ graph TB
 
 ## Benchmark Results
 
-Measured in [PraisonAI PR #7800](https://github.com/MervinPraison/PraisonAI/pull/7800) against a local mock LLM:
+Measured against a local mock server. Your numbers will differ, and the model's own response time is not included.
 
 | Metric | Flag off | Flag on | Change |
 |---|---|---|---|
 | First task, process start to done | 585 ms | 249 ms | **-57%** |
-| Memory (USS) after warm-up | 70.5 MiB | 47.1 MiB | **-33%** |
-| Modules loaded | 1242 | 524 | -58% |
-| Tasks/s at 1 / 4 / 16 / 32 concurrent | 464 / 430 / 461 / 467 | 672 / 686 / 846 / 915 | **+45% to +96%** |
+| Memory after warm-up | 70.5 MiB | 47.1 MiB | **-33%** |
+| Tasks per second, 1 at a time | 464 | 672 | **+45%** |
+| Tasks per second, 32 at a time | 467 | 915 | **+96%** |
 
-First `agent.start()` across host kinds, measured in [PraisonAI PR #7930](https://github.com/MervinPraison/PraisonAI/pull/7930) (local mock, 7 fresh processes, medians):
-
-| URL | Previous design | PR #7930 | `aiohttp` loaded |
-|---|---|---|---|
-| `https://localhost` | 341 ms | **280 ms** | yes → **no** |
-| `http://localhost` | 308 ms | **243 ms** | yes → **no** |
-| `http://127.0.0.1` | 222 ms | 223 ms | no → no |
-
-With the flag off, the first call takes about 640–660 ms on the same bench.
-
-No new dependencies. Direct sync calls use stdlib `http.client` with a keep-alive pool. `agent.start()` on Linux and macOS uses that same pool (connect on the event loop, TLS and exchange on a worker thread), so `aiohttp` is not loaded. True async callers, custom transports and Windows keep using `aiohttp`.
-
-### Responses API (default OpenAI route)
-
-Measured in [PraisonAI PR #7991](https://github.com/MervinPraison/PraisonAI/pull/7991); first task, median of 12 fresh processes against a local TLS server.
-
-| `openai` version | Flag off | Flag on, before #7991 | Flag on, after #7991 |
-|---|---|---|---|
-| 3.76.1 | 703 ms | 703 ms | **308 ms** |
-| 2.54.0 | 1186 ms | 1136 ms | **293 ms** |
-| 1.68.2 | 570 ms | 580 ms | **288 ms** |
-
----
-
-## Faster First Sync Call
-
-With the flag on, a plain synchronous `agent.start()` no longer loads `aiohttp`. This covers any `OPENAI_BASE_URL`: local or remote, `http` or `https`, and calls through an HTTP proxy.
-
-The first call is about 60 ms faster on a `localhost` URL — see [Benchmark Results](#benchmark-results).
-
-Non-streaming Responses calls on the default OpenAI route (`/v1/responses`, no `OPENAI_BASE_URL`) use the same sync transport. Async calls (`agent.astart()`) still use `aiohttp`, and so does Windows for now.
-
-<Warning>
-When one of these calls is cancelled or interrupted (for example by Ctrl+C), its connection closes at once and the request is never resent. A `start(timeout=...)` limit is different: it is checked between steps, so a request already in flight runs until the reply arrives or the transport's own timeout fires. Either way, a request that already reached the server may still be processed and billed by the provider.
-</Warning>
-
-### Refused endpoints fail fast
-
-If nothing is listening at `OPENAI_BASE_URL`, the call fails in about 2 seconds, with the flag on or off ([PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005)). `agent.start()` then returns `None` and keeps the error on `agent._last_error`. Other network faults (DNS failures, timeouts, resets) are still retried.
-
----
-
-## Pydantic Loads Only When Needed
-
-With the flag on, a script that imports only `Agent` and uses no tools never imports `pydantic` for a plain-text answer. Structured output, tools that return `BaseModel` objects, and importing `Task` or `AgentTeam` still load it.
-
-| First answer, flag on | Before | After |
-|---|---|---|
-| Script that imports only `Agent` | 351 ms | **241 ms** |
-| Script that also imports `Task` or `AgentTeam` | 374 ms | 370 ms |
-
-Measured in [PraisonAI PR #8007](https://github.com/MervinPraison/PraisonAI/pull/8007) (mock server, 15 fresh processes, medians). With the flag off, nothing changes.
+A script that imports only `Agent` and uses no tools gains the most. Importing `Task` or `AgentTeam`, or asking for structured output, loads `pydantic` and adds to the start time.
 
 ---
 
 ## What Changes for Callers
 
 - Responses are `FastView` (Chat Completions) or `ResponseView` (Responses API) objects. Attribute access, `str`/`repr`, `model_dump`, `==`, copy and pickle match the SDK's `ChatCompletion` / `Response`, but `isinstance(resp, ChatCompletion)` and `isinstance(resp, Response)` are `False`.
-- When passing a view or its output items back through `with_options()`, `with_raw_response`, or another openai client, dump it first with `item.model_dump()` — the SDK only serialises its own objects.
-- Calls on a closed async client raise `RuntimeError("Cannot send a request, as the client has been closed.")` and send nothing — matching a closed SDK async client.
+- To pass a response or its output items to another `openai` client, convert it first with `item.model_dump()`.
+- Calls on a closed async client raise `RuntimeError("Cannot send a request, as the client has been closed.")`, as with the SDK.
 - Requests carry `User-Agent: praisonaiagents` and no `X-Stainless-*` headers.
-- Errors, retry waits and printed responses still come from the installed `openai` SDK (imported only when an error happens).
-- A proxy that answers `CONNECT` with a malformed reply is retried like any connection error, then raises `openai.APIConnectionError`. Its socket is closed each time. This applies to direct sync calls and `agent.start()`.
-- On the sync-bridge route each warm call pays one `asyncio.to_thread` handoff: about +0.2 to +0.5 ms per later call, against a first call that is about 60 ms faster.
-- A **refused connection** (nothing listening at `OPENAI_BASE_URL`) fails in about 2 seconds, as on the SDK path.
+- Errors are the usual `openai` exception classes, so your `except openai.RateLimitError` code keeps working. The SDK is imported only when an error happens.
 
 ---
 
@@ -306,10 +206,8 @@ graph LR
 | [`vcrpy`](https://vcrpy.readthedocs.io/) (sync) | Record and replay |
 | `ddtrace`, New Relic, other `wrapt` import hooks | APM. The SDK is used while their hook waits for `openai` to load |
 
-The tools in the first four rows were run for real with the flag on. Mocks, `wrapt` proxies, decorators and replaced classes added in tests are detected the same way.
-
 <Note>
-Traced or mocked requests go through the SDK, so they lose the speed-up. Calls with no patch still take the fast path and still don't import `openai`. If something else has already loaded `openai`, the check adds about 6–12 µs per request. Calls made while another thread is still importing `openai` also use the SDK, so concurrent first calls keep their traces.
+Traced or mocked requests go through the SDK, so they lose the speed-up. Other calls stay on the fast path.
 </Note>
 
 ---
@@ -334,8 +232,6 @@ agent = Agent(
 agent.start("Name three primary colours.")
 ```
 
-On Linux and macOS this is the fastest case: the whole exchange goes through `http.client` without loading `aiohttp`.
-
 ### Async agent
 
 ```python
@@ -359,7 +255,7 @@ export OPENAI_MAX_RETRIES=5
 export OPENAI_TIMEOUT=30
 ```
 
-The fast path reads the same `max_retries` and timeout as the SDK client and retries with the SDK's own rules (429 / 5xx / `Retry-After`). See [OpenAI Client Retries](/features/openai-client-retries).
+The fast path uses the same retry count, timeout and retry rules as the SDK. See [OpenAI Client Retries](/features/openai-client-retries).
 
 ---
 
@@ -374,15 +270,8 @@ Short-lived workers, CLIs and serverless functions gain the most: fewer modules 
 Code that checks `isinstance(resp, ChatCompletion)` or `isinstance(resp, Response)` sees `False` on fast-path responses. Use attribute access instead, or keep the flag off.
 </Accordion>
 
-<Accordion title="Set retry policy with the usual env vars">
-`OPENAI_MAX_RETRIES` and `OPENAI_TIMEOUT` apply on both routes, so retry behaviour stays the same with the flag on or off.
-</Accordion>
-
 <Accordion title="Update request audits">
 Gateways or logs that match on the OpenAI SDK `User-Agent` or `X-Stainless-*` headers will see `User-Agent: praisonaiagents` instead.
-</Accordion>
-<Accordion title="Keep it on when you add tracing or mocks">
-Phoenix / OpenInference, OpenTelemetry httpx, respx and vcrpy are detected automatically. Those calls use the SDK so the tool sees them, and calls with no patch stay on the fast path.
 </Accordion>
 </AccordionGroup>
 

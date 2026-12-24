@@ -125,14 +125,17 @@ sequenceDiagram
 | `supported_file_types` | `List[str]` | `["*"]` | Allowed mime types or extensions |
 | `accepts_webhooks` | `bool` | `False` | Channel receives inbound HTTP webhooks |
 | `verifies_webhook_signature` | `bool` | `False` | Adapter exposes a webhook verifier |
-| `reconciles_unknown_send` | `bool` | `False` | Adapter can confirm whether a prior send actually landed (via `was_delivered(idempotency_key)`). Enables effectively-once delivery via the durable outbox. |
+| `reconciles_unknown_send` | `bool` | `False` | Adapter can confirm whether a prior send actually landed (via `was_delivered(target, idempotency_key)`). Enables effectively-once delivery via the durable outbox. |
 | `supports_idempotency_token` | `bool` | `False` | **Informational** — transport accepts a provider-level idempotency token. Set `reconciles_unknown_send` as well if you need effectively-once. |
+| `supports_media` | `bool` | `False` | Adapter can attach media files to outgoing messages |
+| `supports_threads` | `bool` | `False` | Adapter can open a new thread or topic |
+| `supports_reactions` | `bool` or `None` | `None` | Adapter can add reactions. When `True`, it must override `add_reaction`. |
 | `supports_status_text` | `bool` | `False` | Whether the adapter can render a short, replaceable textual status line (e.g. `🔍 Searching the web...`) without editing a message or adding reactions. When `True`, the adapter SHOULD implement `async set_status_text(channel_id, text)` (an empty `text` clears the line at turn end). Streaming `auto`/`progress` on a channel that can't edit then routes the activity line there instead of degrading to `off`. See [Textual Status Line](/features/bot-status-text-surface) and [Streaming Replies](/features/bot-streaming-replies#edit-less-channels-with-status-text). |
 
-Methods: `to_dict()` and `from_dict(data)` — both round-trip `supports_delete` and `supports_status_text` alongside the other flags. Both are appended last in the dataclass on purpose, preserving the positional constructor order for existing callers.
+Methods: `to_dict()` and `from_dict(data)` convert to and from a dictionary.
 
 <Note>
-**Capability contract.** Every flag in the [Contract Backing Map](/features/bot-capability-contract#how-it-works) (currently `supports_edit` and `supports_delete`) is verified at adapter build time: if you set the flag `True` without overriding the backing method, `CapabilityContractError` is raised on construction. Purely informational descriptors (e.g. `supports_idempotency_token`) carry no method obligation and are not checked.
+**Capability contract.** Every flag in the [Contract Backing Map](/features/bot-capability-contract#how-it-works) (currently `supports_edit`, `supports_delete` and `supports_reactions`) is verified at adapter build time: if you set the flag `True` without overriding the backing method, `CapabilityContractError` is raised on construction. Purely informational descriptors (e.g. `supports_idempotency_token`) carry no method obligation and are not checked.
 
 `supports_status_text` is **not** in the backing map. Its `set_status_text` method is optional and checked at runtime with `callable(...)`, not at build time. `BotProtocol` is `@runtime_checkable`, so adding the method to it would break `isinstance` checks for every existing adapter. If the method is missing, streaming falls back to `off`.
 </Note>
@@ -153,7 +156,7 @@ print(_calculate_length(reply, "utf16"))       # 400
 
 So a 200-emoji reply is well under 4096 codepoints but is measured as 400 UTF-16 units on Telegram. A longer emoji-heavy reply that looks safe by codepoint count can still exceed Telegram's 4096-unit cap — measuring in `utf16` chunks it at the point the platform actually enforces, so the message is accepted instead of rejected as "message too long".
 
-`length_unit` also drives the **streaming** path: `DraftStreamer` truncates the live draft and decides whether to chunk the final answer in this unit, so an emoji- or CJK-heavy Telegram stream is split where Telegram's 4096-unit limit actually bites ([PR #6081](https://github.com/MervinPraison/PraisonAI/pull/6081)).
+`length_unit` also drives the **streaming** path: `DraftStreamer` truncates the live draft and decides whether to chunk the final answer in this unit, so an emoji- or CJK-heavy Telegram stream is split where Telegram's 4096-unit limit actually bites.
 
 ```python
 from praisonai.bots._registry import get_platform_capabilities
@@ -166,17 +169,17 @@ print(caps.length_unit)  # utf16
 
 After a gateway restart, can the adapter confirm that a client-side-keyed send actually landed — so a `recovered` outbox entry is marked `sent` instead of re-dispatched? That question is answered per adapter by `reconciles_unknown_send`. It is **not** a silent global default: at-least-once vs effectively-once is a **per-channel fact**.
 
-An adapter opts in only when it both declares `reconciles_unknown_send=True` **and** exposes an async `was_delivered(idempotency_key) -> bool`. The durable outbox auto-wires the reconciler from these two signals (`DurableDelivery._build_reconciler`); when either is absent, `recovered` entries fall back to at-least-once re-send.
+An adapter opts in only when it both declares `reconciles_unknown_send=True` **and** exposes an async `was_delivered(target, idempotency_key) -> bool`. The durable outbox uses it when both are present; otherwise `recovered` entries fall back to at-least-once re-send.
 
 | Adapter | `reconciles_unknown_send` | Reconciliation behaviour |
 |---------|---------------------------|--------------------------|
 | Telegram | `False` | At-least-once — the Telegram Bot API cannot confirm a client-side-keyed send. |
 | Discord | `False` | At-least-once — no client-keyed delivery lookup. |
-| Slack | `False` | At-least-once — inherits the `PlatformCapabilities()` default. |
+| Slack | `True` | Effectively-once: looks for the message in recent channel history, and sends again if it cannot find it. |
 | Webhook / HTTP | `False` | At-least-once by design. |
 
 <Note>
-No built-in adapter declares `reconciles_unknown_send=True` in the current SDK — every channel is at-least-once out of the box. The flag and its `was_delivered` hook are the extension point a custom adapter implements to reach effectively-once. See [Effectively-Once Delivery](/features/durable-delivery#effectively-once-delivery) for a worked `was_delivered` implementation.
+Of the built-in adapters, only Slack can confirm a prior send. The other channels are at-least-once. A custom adapter can add the flag and `was_delivered`. See [Effectively-Once Delivery](/features/durable-delivery#effectively-once-delivery) for a worked `was_delivered` implementation.
 </Note>
 
 ### Labelling the at-least-once fallback
@@ -202,10 +205,10 @@ The recipient sees this prefix on a labelled re-send:
 
 > ♻️ Recovered reply — the gateway restarted during delivery, so this may be a duplicate.
 
-Enable it once at setup:
+Enable it in your adapter's `__init__` (the adapter inherits from `DurableAdapterMixin`):
 
 ```python
-setup_durable_delivery(
+self.setup_durable_delivery(
     outbox_path="~/.praisonai/state/gateway_outbox.sqlite",
     platform="telegram",
     mark_recovered=True,   # opt-in: label crash-recovered re-sends
@@ -278,7 +281,7 @@ graph LR
 | `"discord_markdown"` | Passthrough — Discord speaks CommonMark | `None` |
 | `"markdown"` / unknown | Safe plain text (via `strip_markdown`) | `None` |
 
-The `slack` and `markdown` dialects convert `[label](url)` for `http` and `https` links. A link with a URL longer than about 8,000 characters is not converted.
+For `http` and `https` links of any length, `slack` turns `[label](url)` into `<url|label>`, and `markdown` keeps only the label.
 
 All four helpers are importable from `praisonaiagents.bots`:
 
@@ -317,12 +320,11 @@ Platforms that set `accepts_webhooks=True` must also expose a `webhook_verifier`
 
 | Platform | Notes |
 |----------|-------|
-| **Telegram** | `max_message_length=4096`, `length_unit="utf16"`, `supports_edit=True`, `supports_delete=False`, `markdown_dialect="telegram_markdown_v2"`, `needs_rate_limit=True`, `edit_interval_ms=1000`, `max_file_size_mb=50` |
-| **Discord** | `max_message_length=2000`, `length_unit="codepoints"`, `supports_edit=True`, `supports_delete=False`, `needs_rate_limit=False`, `edit_interval_ms=500`, `max_files_per_message=10`, `max_file_size_mb=8` |
+| **Telegram** | `max_message_length=4096`, `length_unit="utf16"`, `supports_edit=True`, `supports_delete=True`, `markdown_dialect="telegram_markdown_v2"`, `needs_rate_limit=True`, `edit_interval_ms=1000`, `max_file_size_mb=50` |
+| **Discord** | `max_message_length=2000`, `length_unit="codepoints"`, `supports_edit=True`, `supports_delete=True`, `markdown_dialect="discord_markdown"`, `needs_rate_limit=False`, `edit_interval_ms=500`, `max_files_per_message=10`, `max_file_size_mb=8` |
 | **Local** | `supports_edit=False`, `supports_delete=False`, `supports_typing=False`, `needs_rate_limit=False`, `accepts_webhooks=False`, `supports_media=False` — a TTY-honest declaration (text-only, pull-based, no rate limit). See [Local (Terminal) Channel](/features/local-channel). |
-| slack, whatsapp, linear, email, agentmail | Uses `PlatformCapabilities()` defaults (`supports_delete=False`) until the adapter declares its own |
-
-No built-in adapter declares `supports_delete=True`, so none trips the capability contract.
+| **Slack** | `max_message_length=40000`, `supports_edit=True`, `supports_delete=True`, `markdown_dialect="slack"`, `reconciles_unknown_send=True` |
+| WhatsApp, Linear, email, AgentMail | `PlatformCapabilities()` defaults |
 
 ## Native `/` command menu
 
@@ -338,7 +340,7 @@ See [Native `/` Autocomplete](/features/bot-commands) for user-facing behaviour 
 
 ## Common patterns
 
-**Subclass with `default_capabilities()`** (Telegram and Discord use this):
+**Subclass with `default_capabilities()`** (Telegram, Discord and Slack use this):
 
 ```python
 @classmethod
