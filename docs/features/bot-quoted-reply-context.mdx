@@ -5,7 +5,7 @@ description: "Agents see what a user replied to or quoted, so \"do the second on
 icon: "reply-all"
 ---
 
-When a user replies to or quotes an earlier message on Telegram, the referenced text is folded into the agent turn as a compact quoted block so the agent honours the referent — including when the bot's own rich message is quoted and Telegram sends only the message id.
+When a user replies to or quotes an earlier message on Telegram, the referenced text is folded into the agent turn as a compact quoted block so the agent honours the referent — including when the bot's own rich message is quoted and Telegram sends only the message id. Replies to the bot's own **scheduled deliveries** are re-framed as a past delivery, so a benign "thanks" doesn't re-run the reported work.
 
 ```mermaid
 graph LR
@@ -14,7 +14,9 @@ graph LR
         B -->|Inbound carries text| C["📝 Prompt: [In reply to: …]<br/>+ new text"]
         B -->|Body missing<br/>+ bot authored| F[💾 Sent-message index<br/>fallback]
         F --> C
+        B -->|Referent was a<br/>scheduled delivery| G["🕰️ Prompt: [Replying to an earlier<br/>scheduled report — a past delivery…]<br/>+ new text"]
         C --> D[🧠 Agent honours<br/>the referent]
+        G --> D
     end
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -24,7 +26,7 @@ graph LR
 
     class A input
     class B,F process
-    class C prompt
+    class C,G prompt
     class D output
 ```
 
@@ -50,6 +52,20 @@ User: (taps Reply on the presentation) do the second one
 # What the agent sees (body recovered from the sent-message index)
 [In reply to: "<rendered text of the presentation>"]
 do the second one
+```
+
+Replies to a scheduled report are framed as a past delivery, not a new instruction:
+
+```text
+Bot (7am, scheduled): Action items: 1) email Bob  2) file taxes  3) book flight
+User (7pm, taps Reply): thanks
+
+# What the agent sees
+[Replying to an earlier scheduled report — a past delivery, not a new instruction; act on it only if the message below asks you to. Quoted: "Action items: 1) email Bob  2) file taxes  3) book flight"]
+thanks
+
+# Agent answers "You're welcome!" instead of re-running the report.
+# "dig into item 3" still works — the quoted text is kept.
 ```
 
 ## Quick Start
@@ -85,13 +101,31 @@ print(msg.prompt_text)
 # do the second one
 ```
 </Step>
+
+<Step title="See how a reply to a scheduled report is framed">
+```python
+from praisonaiagents.bots import BotMessage, QuotedRef
+
+msg = BotMessage(
+    content="thanks",
+    quoted=QuotedRef(
+        text="Action items: 1) email Bob  2) file taxes",
+        author="bot",
+        source="scheduled",
+    ),
+)
+print(msg.prompt_text)
+# [Replying to an earlier scheduled report — a past delivery, not a new instruction; act on it only if the message below asks you to. Quoted: "Action items: 1) email Bob  2) file taxes"]
+# thanks
+```
+</Step>
 </Steps>
 
 ---
 
 ## How It Works
 
-The adapter resolves the referenced text from the inbound update. When the update carries only an id and the replied-to message was the bot's own, it falls back to a bounded in-memory sent-message index. `prompt_text` then renders the quote above the new text before the message reaches the agent.
+The adapter resolves the referenced text from the inbound update. When the update carries only an id and the replied-to message was the bot's own, it falls back to a bounded in-memory sent-message index. If the referent is one of the bot's confirmed scheduled sends in this chat, the adapter sets `QuotedRef.source` from a durable delivery-source store. `prompt_text` then renders the quote above the new text before the message reaches the agent.
 
 ```mermaid
 sequenceDiagram
@@ -99,6 +133,7 @@ sequenceDiagram
     participant Telegram
     participant Adapter as Telegram adapter
     participant Index as Sent-message index
+    participant Store as delivery_sources.sqlite
     participant Hook as MESSAGE_RECEIVED
     participant Agent
 
@@ -111,10 +146,17 @@ sequenceDiagram
         Index-->>Adapter: last sent / edited text (if recorded)
         Adapter->>Adapter: QuotedRef(text=…, author="bot")
     end
+    Adapter->>Store: lookup "chat_id:message_id"
+    alt Referent was a scheduled delivery
+        Store-->>Adapter: "scheduled"
+        Adapter->>Adapter: ref.source = …
+    else Unknown id / store unavailable
+        Store-->>Adapter: (none) → source stays ""
+    end
     Adapter->>Hook: content = prompt_text (folds quoted block above text)
     alt Hook allows unchanged
         Hook-->>Adapter: allow
-        Adapter->>Agent: "[In reply to: …]\ndo the second one"
+        Adapter->>Agent: "[In reply to: …]" or "[Replying to an earlier scheduled report — …]" + new text
     else Hook rewrites content (redaction)
         Hook-->>Adapter: modified_input.content = "[REDACTED]"
         Note over Adapter: message.quoted cleared → no re-append post-hook
@@ -137,6 +179,10 @@ sequenceDiagram
 | Referenced message has caption only | Caption used as the quoted text |
 | New text empty (reply with just a sticker/reaction) | Only the `[In reply to: "…"]` block |
 | Quoted text > 500 chars | Truncated with `…` |
+| Reply to a bot's **scheduled** delivery (`source="scheduled"`) | `[Replying to an earlier scheduled report — … Quoted: "…"]\n<new text>` |
+| Reply to any other bot send, including [proactive messages](/features/proactive-delivery) | Ordinary `[In reply to: "…"]` block |
+| Reply to a scheduled delivery after a gateway **restart** (up to 30 days) | Still re-framed, unless newer deliveries have pushed it out of the store |
+| Same text from a **different chat**, author, or message id | Ordinary `[In reply to: "…"]` block — no cross-chat leak |
 
 Behavioural rules:
 
@@ -146,20 +192,31 @@ Behavioural rules:
 - **Runs behind the gate.** `MESSAGE_RECEIVED` sees `content = prompt_text` (the rendered turn including the quoted block). Redacting content in the hook is authoritative — the separately-resolved quote is cleared so unredacted quoted text can't leak past.
 - **Sent-message index (bot messages only).** Each `TelegramBot` keeps up to 1,024 recent outbound messages in memory, keyed by `(chat_id, message_id)` — plain sends, each chunk of a long reply, presentations, and edits. Edits (including streaming edits) overwrite the stored text, so the fallback matches what the user sees. Text echoed by Telegram always wins; the index is only consulted when the body is missing, and never for peer messages.
 - **In-memory, per-process.** The index is not persisted. After a restart, replies to earlier bot messages without an echoed body go through without the quoted block. With several bot replicas, each worker has its own index.
+- **Replies to scheduled deliveries are re-framed.** The gateway tags every successful scheduled delivery with `source="scheduled"`. Replies to those messages render as a past delivery, not a new instruction — the same 500-char truncation applies. Nothing built in sets `source="proactive"`; your own code may, and it renders as "an earlier proactive message".
+- **Durable across restart.** Delivery tags are stored in `delivery_sources.sqlite` in the Telegram bot's state directory, so replies after a gateway restart still re-frame. An entry lasts at most 30 days. The store keeps the newest 4,096 entries per bot account, so a busy bot drops older ones sooner; replies to those use the ordinary quoted block.
+- **Platform id, not text.** Matching uses the platform's confirmed `message_id` per chat. Same text under a different id, chat, or author is not tagged.
+- **Chunked long reports.** When the gateway sends through its durable outbox, each chunk is tagged, so a reply to any chunk re-frames. Without the outbox only the message id returned by the send is tagged.
+- **Older core compatible.** The adapter sets `source` after building `QuotedRef`, so an older `praisonaiagents` without the field still renders the ordinary quote block.
 - **Works in the standalone bot and the gateway.** Both `praisonai bot` and `praisonai gateway` render `prompt_text` before dispatch.
 
 ---
 
 ## Platform Support
 
-Quoted reply resolution is wired on Telegram in this release. On Discord and Slack a reply to the bot still counts as addressing it (see [Implicit Mentions](/features/bot-implicit-mentions)), but the replied-to message's text is not folded into the agent turn.
+Quoted reply resolution — including re-framing of scheduled deliveries — is wired on Telegram in this release. On Discord and Slack a reply to the bot still counts as addressing it (see [Implicit Mentions](/features/bot-implicit-mentions)), but the replied-to message's text is not folded into the agent turn.
 
-| Platform | Quoted reply resolved? |
-|---|:---:|
-| Telegram | ✅ |
-| Discord | ❌ (not yet) |
-| Slack | ❌ (not yet) |
-| WhatsApp | ❌ (not yet) |
+| Platform | Quoted reply resolved? | Scheduled re-framing? |
+|---|:---:|:---:|
+| Telegram | ✅ | ✅ |
+| Discord | ❌ (not yet) | ❌ (not yet) |
+| Slack | ❌ (not yet) | ❌ (not yet) |
+| WhatsApp | ❌ (not yet) | ❌ (not yet) |
+
+<Warning>
+**Known limits of re-framing:**
+- **Separate-process sends are not tagged.** Reports sent by `praisonai schedule tick` without a live gateway skip the gateway send path, so replies to them render as ordinary quotes.
+- **Not stripped from history.** Like the ordinary `[In reply to: …]` block, the re-framed block stays in the conversation history.
+</Warning>
 
 ---
 
@@ -179,6 +236,8 @@ asyncio.run(bot.start())
 ```
 
 **Replies to rich messages work out of the box.** Nothing to configure. When a user taps Reply on one of the bot's presentations, button messages, or long chunked replies, the adapter recovers the body from the sent-message index if Telegram omits it.
+
+**Reply to a scheduled report doesn't re-run it.** A gateway schedule delivers a 7am report to Telegram and tags the sent message as `scheduled`. At 7pm the user taps Reply and types "thanks". The adapter finds the message id in the delivery-source store and the agent sees `[Replying to an earlier scheduled report — a past delivery, not a new instruction; … Quoted: "…"]` above "thanks" — so it replies "You're welcome!" instead of running the report again. A follow-up like "dig into item 3" still works because the quoted text is kept.
 
 **Redact quoted secrets before the agent sees them.** The `MESSAGE_RECEIVED` hook receives the rendered turn, so scrubbing `event_data.content` covers a secret that appeared **in the quoted message**, not just the new text.
 
@@ -232,6 +291,10 @@ It comes from whoever sent the referenced message. It is context, never a contro
 
 <Accordion title="Expect graceful degradation across Telegram clients">
 If a client doesn't send the `quote` span, the adapter falls back to `reply_to_message.text` / `caption`; if neither is present and the referenced message is the bot's own, it checks the sent-message index; otherwise the turn goes through unchanged.
+</Accordion>
+
+<Accordion title="Treat QuotedRef.source as advisory context, not a permission flag">
+The re-framed block tells the agent the referent was a past delivery. It never promotes or demotes the new user text — `allow_control` still governs that.
 </Accordion>
 
 <Accordion title="Treat the sent-message index as best-effort">
