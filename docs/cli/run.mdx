@@ -4,39 +4,59 @@ description: "Run agents from files or prompts"
 icon: "play"
 ---
 
-The `run` command executes agents from YAML configuration files or direct prompts.
+`praisonai run` sends a prompt to an agent, or runs a workflow from a YAML file.
 
-The same modern engine also handles bare prompts with `run`-supported flags: `praisonai "fix bug" --model gpt-6-luna` is equivalent to `praisonai run "fix bug" --model gpt-6-luna`. See [CLI Dispatcher](/features/cli-dispatcher) for how routing is decided.
+```mermaid
+graph LR
+    In[📝 Prompt or<br/>agents.yaml] --> Agent[🤖 Agent]
+    Agent --> Tools[🔧 Tools]
+    Tools --> Agent
+    Agent --> Out[✅ Answer and<br/>exit code]
 
-<Note>
-You can omit the `run` subcommand for prompts **and** YAML workflows: `praisonai "..."` and `praisonai agents.yaml` are equivalent to `praisonai run "..."` and `praisonai run agents.yaml` (see [YAML workflows through the modern run engine](#yaml-workflows-through-the-modern-run-engine)). Flags that `run` accepts (`--output`, `--continue`, `--session`, `--fork`, `--stream`, `--allow`, `--deny`, `--approval`, `--permission-default`, `--plan`, …) reach the modern engine on either shape; only legacy-only flags (`--auto`, `--serve`, `--n8n`, …) drop to the legacy dispatcher. The short-form `-s` (legacy `--save`) and `-f` (legacy `--file`) stay on legacy to protect existing scripts — use the long forms `--session` / `--framework` for modern behaviour.
-</Note>
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
 
-<Note>
-Single-word direct prompts that look like reserved commands or common typos now fail fast with a hint on `stderr` and exit code `2`. To send a genuine single word to the model, use `praisonai run "<word>"` explicitly. See [Unknown Command Guard](/cli/cli#unknown-command-guard).
-</Note>
-
-<Info>
-`praisonai run` exits **`1`** whenever the agent fails to produce a result. Under `--output json` / `--output stream-json` the failure surfaces as `{"status": "failed", "code": "run_failed"}` with an actionable remediation. See [Exit Codes](#exit-codes) for the full table.
-</Info>
-
-<Info>
-`praisonai run` exits **`2`** when the run hits its `max_iter` / `max_steps` budget and wraps up with a partial-progress summary. Under `--output json` / `--output stream-json` this surfaces as `{"status": "truncated", "result": "<summary>"}`, so CI and scripts never mistake a truncated run for a completed one. See [Exit Codes](#exit-codes) and the [Truncated payload](#truncated-payload-output-json-output-stream-json) subsection.
-</Info>
-
-<Info>
-Exit **`2`** also covers three provider-block outcomes — `content_filtered`, `refused`, and `length_truncated` — when the model's `finish_reason` / `refusal` signals a content-filter block, safety refusal, or length cutoff. Under `--output json` the `status` carries the specific reason (`{"status": "<reason>", "result": "<partial text or null>"}`). See the [Provider-block payload](#provider-block-payload-output-json-output-stream-json) subsection.
-</Info>
-
-<Note>
-`praisonai run "..."` with no cloud key and no `--model` picks a reachable local model automatically. If Ollama (or any OpenAI-compatible local server) is running, you'll see a one-line stderr notice and the run continues:
-
-```
-No cloud key found; using local model ollama/llama3.2. Run `praisonai setup` to add a hosted provider.
+    class In input
+    class Agent agent
+    class Tools tool
+    class Out output
 ```
 
-An explicit `--model` still takes over. See [Keyless Local-First Run](/features/keyless-local-first-run).
-</Note>
+## Quick Start
+
+<Steps>
+<Step title="Run a prompt">
+```bash
+praisonai run "What is the capital of France?"
+```
+</Step>
+
+<Step title="Run a workflow file">
+```bash
+praisonai run agents.yaml
+```
+See [Agent File Format](#agent-file-format) for an example file.
+</Step>
+
+<Step title="Continue where you left off">
+```bash
+praisonai run --continue "Now tell me about its history"
+```
+</Step>
+</Steps>
+
+<Warning>
+**Put options before the prompt or file.** An option after it is read as a command name, and the run stops with exit code `2`:
+
+```
+$ praisonai run "What is the capital of France?" --model gpt-6-luna
+Error: No such command '--model'.
+```
+
+Write `praisonai run --model gpt-6-luna "What is the capital of France?"`.
+</Warning>
 
 ## Usage
 
@@ -44,1662 +64,117 @@ An explicit `--model` still takes over. See [Keyless Local-First Run](/features/
 praisonai run [OPTIONS] [TARGET]
 ```
 
-## Arguments
+`TARGET` is a prompt or a `.yaml` / `.yml` file.
 
-| Argument | Description |
-|----------|-------------|
-| `TARGET` | Agent file (YAML) or direct prompt text |
+Without options, you can leave out `run`: `praisonai "Say hello"` and `praisonai agents.yaml` do the same. See [CLI Dispatcher](/features/cli-dispatcher).
 
-`TARGET` may be a YAML/agent file path or a direct prompt. When you type the verb explicitly (`praisonai run TARGET`), the router hands `TARGET` to the modern agent runner whenever it ends in `.yaml` / `.yml` **(even if the file does not exist yet — the runner is what emits the clear file-not-found error)**, or it is an existing file on disk. Only a `TARGET` that is neither of those **and** is not a reserved async-jobs verb (`submit / status / result / cancel / list / stream`) falls through to the jobs argparse parser and errors out. For free-text prompts, prefer the bare-prompt shape (`praisonai "TARGET"`), which reaches the modern engine unconditionally — see [CLI Dispatcher](/features/cli-dispatcher).
-
-## Bare Prompts and YAML
-
-You can drop the `run` keyword entirely for one-shot prompts **and** YAML workflows:
-
-```bash
-praisonai "Find the weather in London"       # equivalent to: praisonai run "Find the weather in London"
-praisonai build a weather agent               # unquoted multi-token prompt also works
-praisonai "fix the auth bug" --model gpt-6-luna  # run-supported flag → still modern engine
-praisonai agents.yaml                         # equivalent to: praisonai run agents.yaml
-praisonai agents.yaml --continue --output json  # run flags apply to YAML too
-```
-
-```bash
-# Typo? Wrong directory? You still get a clear error from the runner.
-praisonai run typo.yaml
-# Error: [Errno 2] No such file or directory: 'typo.yaml'
-```
-
-Both shapes inherit everything `run` gives you — `--output` modes, session continuity, credential gate, and permissions.
-
-```mermaid
-graph TB
-    A[praisonai ARGV] --> B{First token is<br/>Typer command?}
-    B -->|Yes| C[Typer command]
-    B -->|No| D{All flags<br/>run-supported?}
-    D -->|No — legacy-only flag| E[Legacy argparse<br/>+ stderr notice]
-    D -->|Yes / no flags| F[Modern Typer run<br/>prompt or .yaml]
-    F --> G[Same as: praisonai run TARGET flags]
-
-    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef legacy fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef modern fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class B,D decision
-    class C,E legacy
-    class F,G modern
-```
-
-<Note>
-A prompt or a `.yaml`/`.yml` workflow whose flags are all accepted by `run` (`--continue`, `--session`, `--output`, `--stream`, `--framework`, …) reaches the modern engine; the value of a value-taking option stays attached to its flag. Only a genuinely legacy-only flag (`--auto`, `--serve`, `--n8n`, …) keeps the legacy dispatcher — and when one forces that, a one-line stderr notice points at `praisonai run "…"`. The short-form `-s` (legacy `--save`) and `-f` (legacy `--file`) also stay on legacy to protect existing scripts; use `--session` / `--framework` for the modern equivalents. Multi-token unquoted prompts are joined into a single `run` positional so `praisonai build a weather agent` reaches the model as one prompt.
-</Note>
-
-## YAML workflows through the modern run engine
-
-<Note>
-Both shapes reach the same modern engine. `praisonai agents.yaml` was rewritten to `praisonai run agents.yaml` by the unified dispatcher (PR #3797); typing `run` explicitly used to fall into the async-jobs argparse parser and exit 2 with `invalid choice: 'agents.yaml'` (issue #4374). Since PR [#4424](https://github.com/MervinPraison/PraisonAI/pull/4424), the legacy `run` branch inspects its first positional and routes YAML paths, existing files, and anything that is not a reserved job verb (`submit / status / result / cancel / list / stream`) into the modern agent runner. Since PR [#5606](https://github.com/MervinPraison/PraisonAI/pull/5606), the delegation back and forth no longer recurses: the modern runner sets an internal `PRAISONAI_IN_MODERN_RUN` sentinel while handing YAML to the legacy executor, and the legacy `run` branch executes the YAML directly when it sees the sentinel instead of bouncing back into `run_app` (the Typer `app` in `commands/run.py` — not the deprecated `praisonai.cli.commands.run_app` alias; see [Legacy app aliases](/developers/wrapper#legacy-app-aliases)). This closes [issue #5597](https://github.com/MervinPraison/PraisonAI/issues/5597) (`maximum recursion depth exceeded` on `python -m praisonai agents.yaml`) and is locked by a regression test. [PR #5636](https://github.com/MervinPraison/PraisonAI/pull/5636) hardens the sentinel restore: `_prev_in_run` is now captured **before** the guarded `PraisonAI` import, so a broken environment surfaces its real `ImportError` (via `typer.Exit(1)`) instead of being masked by an `UnboundLocalError` from the `finally` block. Fixes [issue #5632](https://github.com/MervinPraison/PraisonAI/issues/5632). See [Async Jobs → How routing works inside `run`](/cli/async-jobs#how-routing-works-inside-run) for the full split.
-</Note>
-
-`praisonai agents.yaml` now flows through the same modern `run` envelope as `praisonai run agents.yaml` — the router forwards a `.yaml`/`.yml` target to the Typer `run` engine automatically.
-
-<Note>
-A misspelled or missing-on-disk `.yaml` target (e.g. wrong directory, typo like `agent.yaml` instead of `agents.yaml`) still routes to the modern agent runner and surfaces a clear file-not-found error — it does **not** fall through to the async-jobs `invalid choice` / missing-`job_id` failure that the [original onboarding report](https://github.com/MervinPraison/PraisonAI/issues/5095) described. This routing is locked by a regression test ([PR #5107](https://github.com/MervinPraison/PraisonAI/pull/5107)).
-</Note>
-
-That unlocks the full `run` surface for plain YAML invocations:
-
-| Capability | Flags |
-|-----------|-------|
-| Session continuity | `--continue`, `--session <id>`, `--fork` |
-| Output modes | `--output silent\|actions\|verbose\|json\|stream\|stream-json` |
-| First-run credential gate | Ollama detection + setup wizard rescue |
-| Permissions & approval | `--allow`, `--deny`, `--approval`, `--permission-default` |
-
-```bash
-# YAML with structured output + a named session
-praisonai agents.yaml --output json --session mysess
-
-# Resume the last run of this workflow
-praisonai agents.yaml --continue
-
-# Branch off an existing session without mutating it
-praisonai agents.yaml --session mysess --fork
-
-# Permission-gated YAML workflow
-praisonai agents.yaml --plan
-praisonai agents.yaml --allow "bash:git *" --approval console
-```
-
-`--framework crewai` / `--framework autogen` is a `run` option, so multi-framework YAML is carried into the modern envelope too.
-
-<Note>
-**Legacy fallback.** A YAML target carrying a genuinely legacy-only flag (or a short option whose meaning differs between engines, e.g. `-s` / `-f`) still drops to the legacy dispatcher — and prints a one-line notice so you know the flag downshifted you. Remove the legacy-only flag to stay on the modern engine.
-</Note>
-
+<Warning>
+**Check the file name.** A `.yaml` file that does not exist is sent to the model as a prompt. There is no "file not found" message.
+</Warning>
 
 ## Options
 
+### Model and prompt
+
 | Option | Short | Description | Default |
 |--------|-------|-------------|---------|
-| `--output` | `-o` | Output mode: `text`, `plain`, `verbose`, `silent`, `actions`, `json`, `stream`, `stream-json` | `text` |
-| `--model` | `-m` | LLM model to use | provider-aware; `gpt-6-luna` when no credential is set |
-| `--framework` | `-f` | Framework: praisonai, crewai, autogen | `praisonai` |
-| `--interactive` | `-i` | Enable interactive mode | `false` |
-| `--verbose` | `-v` | Verbose output | `false` |
-| `--stream` | | Stream output | `true` |
-| `--no-stream` | | Disable streaming | |
-| `--trace` | | Enable tracing | `false` |
-| `--memory` | | Enable memory | `false` |
-| `--tools` | `-t` | Comma-separated tool names (e.g. `web_search,github`) or a `tools.py` file path (resolved via [ToolResolver](/features/tool-resolver)) | |
-| `--toolset` | | Comma-separated named toolset groups to load | |
-| `--allow-local-tools` | | Load project-local `.praisonai/tools/*.py` for this run only (equivalent to `PRAISONAI_ALLOW_LOCAL_TOOLS=true`, but strictly per-invocation) | `false` |
-| `--pure` / `--no-plugins` | | Skip discovery/loading of external plugins for this run only (equivalent to `PRAISONAI_NO_PLUGINS=1`); persisted enable/disable state is unchanged. | `false` |
-| `--max-tokens` | | Maximum output tokens — model-aware default `min(16000, model_ceiling)`; explicit values above the model's real output ceiling are clamped down with a warning (falls back to `16000` if ceiling is unknown; [PR #5043](https://github.com/MervinPraison/PraisonAI/pull/5043)) | `min(16000, model_ceiling)` |
-| `--continue` | `-c` | Continue the most recent session for this project | `false` |
-| `--session` | `-s` | Resume a specific session ID | |
-| `--create-session` | | Create the `--session` ID if it does not exist (resume-or-create). Requires `--session`; cannot be used with `--fork` or `--no-save`. See [Create-or-Resume Session](/features/run-create-session). | `false` |
-| `--fork` | | Fork from the specified session (requires `--session`) | `false` |
-| `--pick` / `--interactive-session` | | Interactively pick a recent session to resume before running (TTY only; ignored with `--session` / `--continue` or `--json`). Aborts with exit 1 if the user cancels or no sessions exist. See [Pick a session to resume](#pick-a-session-to-resume). | `false` |
-| `--no-save` | | Don't auto-save the session after execution | `false` |
-| `--no-rules` | | Disable auto-injection of project instruction files (AGENTS.md, CLAUDE.md, etc.) — includes both the up-front project-root walk-up and the on-demand subtree attach fired as the agent touches files under a nested AGENTS.md. Also suppresses config-declared and `--instructions` sources. | `false` |
-| `--instructions` | | Extra instruction/context source (file path, glob, or `http(s)://` URL) to load alongside `AGENTS.md` / `CLAUDE.md`. Repeatable; merges on top of config-declared `instructions`. See [Instruction Sources](/features/instruction-sources). | |
-| `--append-system-prompt` | | Append text (literal or `@file`) to the system prompt for this invocation only. Env fallback: `PRAISONAI_APPEND_SYSTEM_PROMPT`. Never persisted. See [Append System Prompt](/features/append-system-prompt). | `None` |
-| `--image <path_or_url>` | | Attach an image (local path or `http(s)://` URL) to a one-shot run so the agent can see it. Repeatable for multiple images. Supported formats: `.png .jpg .jpeg .gif .webp .bmp .svg .tiff`. Direct-prompt runs only. See [Attach an image](#attach-an-image---image). | `None` |
-| `--no-context` | | Disable AGENTS.md/CLAUDE.md auto-loading into system prompt | `false` |
-| `--agent` | `-a` | Use a named custom agent from `.praisonai/agents/` | |
-| `--subagents` | | Comma-separated named agents (`.praisonai/agents/*.md`) the running agent may delegate to. Omit to expose agents marked `mode: subagent`. | |
-| `--thinking` | | Reasoning effort for this invocation: `off`, `minimal`, `low`, `medium`, `high` | |
-| `--command` | | Execute a named custom command; `TARGET` becomes `$ARGUMENTS` | |
-| `--allow` | | Allow a permission pattern (e.g. `'bash:git *'`); repeatable | |
-| `--deny` | | Deny a permission pattern; repeatable | |
-| `--permissions` | | Path to a YAML permission rules file | |
-| `--permission-default` | | Default action for unmatched patterns: `allow`, `deny`, or `ask` | |
-| `--approval` | | Approval backend mode: `console`, `plan`, `accept-edits`, `bypass` | |
-| `--plan` | | Read-only planning mode — the agent may explore/read/search but every mutating tool (write/edit/delete/shell/exec) is denied. Discoverable alias for `--approval plan`. Cannot be combined with `--approval`, `--allow`, `--deny`, or `--permission-default` (exits 1). | `false` |
-| `--restore` | | Restore workspace to a checkpoint (`id`, `last`, or `latest`) and exit | |
-| `--revert <ref>` | | Revert files + conversation together to a prior turn (`last` or N), showing the diff first, and exit | — |
-| `--no-checkpoint` | | Disable automatic pre-run checkpoint for this invocation | `false` |
-| `--attach` | | Event-stream label used only to fan out live events to `praisonai attach <id>` clients. It does **not** by itself select or persist a conversation. Paired with `--no-save`, the run streams events under `<id>` but stays on the anonymous, non-persisted path. Observers can also **steer** or **interrupt** the live turn via `praisonai attach -m "..." <id>` and `praisonai attach --interrupt <id>`. See [Attach](/cli/attach). | |
-| `--worktree` | | Run on an isolated git worktree/branch (branch-per-task); no-op outside a git repo | `false` |
-| `--keep` | | With `--worktree`, keep the worktree/branch after the run for review instead of tearing it down | `false` |
-| `--durable` | | Journal each tool step so an interrupted run can be resumed with `--resume`. Direct-prompt runs only. See [Durable runs and resume](#durable-runs-and-resume). | `false` |
-| `--resume <ref>` | | Resume an interrupted `--durable` run from this working directory (`last` or a run id) from its last completed step. Re-pass the same `--tools` / `--mcp` flags. | — |
-| `--append-system-prompt` | | Append text (or `@file`) to the system prompt for this invocation only. Env fallback: `PRAISONAI_APPEND_SYSTEM_PROMPT`. Runs in-process (bypasses the warm runtime). See [Append System Prompt](/features/append-system-prompt). | |
-| `--dry-run` / `--explain` | | Preview the effective configuration (model and its source, tools, permissions, MCP servers, config sources, paths) for a new direct prompt and exit — no LLM call. See [Preview configuration](#preview-configuration-dry-run). | `false` |
-
-<Note>
-Setting `--append-system-prompt` keeps `run` in-process; the warm-runtime fast path is bypassed for this invocation so the suffix is always applied. See [Append System Prompt](/features/append-system-prompt).
-</Note>
-
-<Note>
-The permission and approval flags (`--allow`, `--deny`, `--permissions`, `--permission-default`, `--approval`, `--approve-all-tools`, `--approval-timeout`) are honoured on **both** paths — a direct prompt **and** a YAML workflow file. On the YAML path, any `--allow` / `--deny` / `--permissions` / `--permission-default` rule with no explicit `--approval` implicitly activates the `console` backend so `deny` / `ask` patterns are actually enforced. See [YAML Workflows Are Permission-Gated](#yaml-workflows-are-permission-gated).
-</Note>
-
-<Note>
-`--plan` is honoured on the YAML path and under `--profile` too — a profiled run (`praisonai run --plan --profile "…"`) stays strictly read-only, and the profiling report still prints. It's a discoverable alias for `--approval plan` (`PermissionMode.PLAN`); see [Permission Modes](/features/permission-modes).
-</Note>
-
-<Note>
-For workflow guidance, see [Isolated Runs](/features/cli-worktree-isolation) or the flag-focused guide at [Run --worktree](/features/run-worktree).
-</Note>
-
-<Tip>
-Pass `--pure` (alias `--no-plugins`) to skip external-plugin discovery for a single run without touching your saved enable/disable state — see [Pure Mode](/features/pure-mode).
-</Tip>
-
-### Append to the system prompt
-
-`--append-system-prompt` adds a one-off suffix to the assembled system prompt for a single run. It is never persisted and disappears when the process exits.
-
-```bash
-# Literal text
-praisonai run "Refactor this module" --append-system-prompt "Always answer in French"
-
-# Read the suffix from a file (@file form)
-praisonai run "Refactor this module" --append-system-prompt @policy.md
-```
-
-Omit the flag and set the environment variable instead — handy for CI:
-
-```bash
-export PRAISONAI_APPEND_SYSTEM_PROMPT="Reply in strict JSON, no prose."
-praisonai run "Summarise the changelog"
-```
-
-<Note>
-`--append-system-prompt` **bypasses the warm runtime** and runs in-process. The warm runtime is a separate process that never receives the CLI's `PRAISONAI_APPEND_SYSTEM_PROMPT` export and reuses a cached agent whose system prompt is already assembled — so attaching would silently drop the suffix. The in-process path applies it correctly, at the cost of a slightly higher first-invocation startup than a plain `run`.
-</Note>
-
-See [Append System Prompt](/features/append-system-prompt) for the full behaviour.
-
-### Attach an image (`--image`)
-
-`--image` attaches a screenshot, mockup, or diagram to a single `praisonai run` so a vision-capable agent can see it — no code, no YAML.
-
-```mermaid
-graph LR
-    subgraph "praisonai run --image"
-        P[📝 Prompt] --> R[🖼️ ImageHandler]
-        I[📷 Local path or URL] --> R
-        R --> V[🤖 Vision LLM]
-        V --> A[✅ Answer]
-    end
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class P,I input
-    class R,V process
-    class A result
-```
-
-<Steps>
-<Step title="Attach one image">
-```bash
-praisonai run "Describe this screenshot" --image bug.png
-```
-</Step>
-
-<Step title="Attach multiple images">
-Repeat the flag — never comma-separate a single value.
-
-```bash
-praisonai run "Which of these two designs has better contrast?" \
-  --image mock-a.png --image mock-b.png
-```
-</Step>
-
-<Step title="Attach a remote URL">
-Any `http://` or `https://` URL is accepted verbatim.
-
-```bash
-praisonai run "Summarize this architecture diagram" \
-  --image https://raw.githubusercontent.com/example/repo/main/arch.png
-```
-</Step>
-</Steps>
-
-**How it works:** the run is routed through the vision path and picks a vision-capable model — defaulting to `gpt-6-luna`. Override it with `--model`, but the model you pick must support vision.
-
-```bash
-praisonai run "Extract every visible number" --image invoice.jpg --model gpt-6-luna
-```
-
-Supported formats: `.png` `.jpg` `.jpeg` `.gif` `.webp` `.bmp` `.svg` `.tiff`. An unsupported extension or a missing local file fails before any model call.
-
-<Warning>
-`--image` is supported for **direct prompt runs only**. Each of these fails fast with exit code `1`:
-
-```bash
-# ❌ --image is not supported with a YAML workflow
-praisonai run agents.yaml --image bug.png
-
-# ❌ --image is not supported with --agent (or --profile / --profile-deep)
-praisonai run "Describe this" --agent researcher --image bug.png
-
-# ❌ --image cannot combine with --output actions
-praisonai run "Describe this" --output actions --image bug.png
-```
-
-The `--agent` / `--profile` / YAML cases print:
-`--image is only supported for direct prompt runs (not with --agent, --profile, or a YAML file)`.
-The actions case prints `--image cannot be combined with --output actions`.
-</Warning>
-
-<Tip>
-Multiple images use **repeated `--image` flags** — do not comma-separate one value. A single value containing a comma is rejected:
-
-```
-Invalid --image value 'a,b.png': paths/URLs must not contain a comma. Pass multiple images with repeated --image flags.
-```
-</Tip>
-
-<Note>
-Image runs always execute **in-process** — attaching an image transparently falls back from the warm runtime, matching `--append-system-prompt` and `--worktree`. The warm runtime is a separate process that cannot carry a per-invocation attachment.
-</Note>
-
-<Card title="Multimodal Agents (Python / YAML)" icon="images" href="/features/multimodal#one-shot-cli">
-Attach images from the Python SDK or a YAML workflow — the full multimodal story.
-</Card>
-
-### Delegating to Named Agents
-
-Let a running agent delegate sub-tasks to your own named agents in `.praisonai/agents/*.md`. Pass `--subagents` to opt agents in for a single run, or mark agents with `mode: subagent` to expose them on every run.
-
-```bash
-praisonai run --agent lead --subagents researcher,reviewer "Draft and review a brief on X"
-```
-
-See [Named Agent Delegation](/features/named-agent-delegation) for the full guide.
-
-### Isolated Runs (Git Worktree)
-
-Add `--worktree` and each run gets its own git branch and checkout — concurrent runs never clobber each other's edits.
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Run as praisonai run --worktree
-    participant Worktree as Isolated Worktree
-    participant Agent
-
-    User->>Run: praisonai run --worktree "prompt"
-    Run->>Worktree: create fresh branch + checkout
-    Worktree-->>Agent: isolated working directory
-    Agent->>Worktree: edit files
-    Worktree->>Run: commit changes to branch on exit
-    Run-->>User: "Review/merge with: git merge <branch>"
-```
-
-```bash
-# Prompt run on a fresh branch — output committed to the branch on exit
-praisonai run --worktree "Refactor the auth module and add tests"
-
-# YAML file run — same isolation, YAML loaded from the original checkout
-praisonai run --worktree agents.yaml
-
-# Keep the worktree checkout for in-place review after the run
-praisonai run --worktree --keep "Draft a migration plan"
-
-# Two concurrent runs of the same target get independent worktrees/branches
-praisonai run --worktree "task A" &
-praisonai run --worktree "task A" &
-```
-
-**What happens on exit** depends on what the run produced:
-
-<AccordionGroup>
-<Accordion title="Changes produced (default)">
-The run commits everything (`git add -A` + `git commit --no-verify`) to the isolated branch, then removes the worktree checkout while keeping the branch. You'll see:
-
-```
-Committed changes to branch '<branch>'. Review/merge with: git merge <branch>
-```
-
-If the commit can't be made (e.g. no git identity configured), the worktree is kept in place with a warning so output is never lost.
-</Accordion>
-
-<Accordion title="No changes produced">
-The worktree checkout **and** its branch are torn down entirely — nothing is left behind.
-
-```
-No changes on '<branch>'.
-```
-</Accordion>
-
-<Accordion title="--keep set">
-The worktree checkout stays in place for in-place review, regardless of whether changes were made.
-
-```
-Worktree kept at <path> (branch '<branch>'). Review/merge then remove with: git worktree remove.
-```
-</Accordion>
-</AccordionGroup>
-
-<Note>
-`--worktree` is a no-op outside a git repository — it prints `Not a git repository; running without worktree isolation.` and runs in place, so it's safe to add unconditionally. Change detection uses `git status --porcelain`, so brand-new untracked output counts as a change.
-</Note>
-
-<Warning>
-Isolation applies to **direct prompt** and **YAML file** runs only. These combinations are rejected up front (exit code 1):
-
-- `--worktree` + `--attach` — the warm runtime is a separate process whose working directory can't be redirected.
-- `--worktree` + `--agent` / `--command` / `--profile` / `--profile-deep` — only prompt and YAML runs are supported.
-- `--keep` without `--worktree` — `--keep requires --worktree`.
-
-When `--worktree` is used with a warm-runtime-eligible prompt, the run falls back to in-process execution so it never attaches to a cached warm agent.
-</Warning>
-
-<Note>
-Human-facing worktree messages are suppressed under `--output json` / `--output stream-json`, so structured runs stay machine-parseable.
-</Note>
-
-This CLI flag wraps the same core primitive documented for the Python API. Pick the layer that fits:
-
-<CardGroup cols={2}>
-<Card title="Python API — GitWorktreeAdapter" icon="code" href="/features/workspace-isolation">
-Provision worktrees directly from Python for concurrent agents.
-</Card>
-<Card title="Per-Kanban-Task Worktrees" icon="kanban" href="/features/kanban#per-task-worktree-isolation">
-Give each kanban task its own worktree with `workspace_kind="worktree"`.
-</Card>
-</CardGroup>
-
-### Durable runs and resume
-
-Journal each tool step so a crash or Ctrl-C can resume from where it stopped.
-
-```mermaid
-graph LR
-    P[📝 Prompt] --> S1[🔧 Step 1 journaled]
-    S1 --> S2[🔧 Step 2 journaled]
-    S2 --> X[💥 Crash]
-    X --> R[🔁 praisonai run --resume last]
-    R --> RP[📼 Replay steps 1-2]
-    RP --> S3[🔧 Step 3 live]
-    S3 --> OK[✅ Done]
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class P input
-    class S1,S2,S3 tool
-    class X warn
-    class R,RP agent
-    class OK ok
-```
-
-<Steps>
-<Step title="Start a journaled run">
-```bash
-praisonai run --durable "Migrate the module"
-```
-</Step>
-<Step title="Resume after an interruption">
-From the same directory:
-
-```bash
-praisonai run --resume last
-# or by id:
-praisonai run --resume <RUN_ID>
-```
-</Step>
-</Steps>
-
-Completed tool steps replay from the journal; the run continues live from the first unfinished step. Output under `--output json` / `--output stream-json` is unchanged — no resume banner is printed.
-
-| Combination | Result (exit `1`) |
-|-------------|-------------------|
-| `--agent`, `--command`, `--profile` / `--profile-deep`, `--image`, `--attach`, `--worktree`, or a `.yaml` / `.yml` file | `--durable/--resume are only supported for direct prompt runs (not with --agent, --command, --profile, --image, --attach, --worktree or a YAML file)` |
-| `--continue`, `--session`, `--pick`, or `--fork` | `--durable/--resume cannot be combined with session continuation.` |
-| `--resume <ref>` plus a prompt argument | `--resume uses the recorded prompt. Remove the prompt argument.` |
-| `--resume` with no interrupted run matching `<ref>` | `No interrupted durable run found for '<ref>' from this working directory. Only runs started with --durable can be resumed.` |
-| Another durable run is already using this journal | `Another durable run is active or its journal is unavailable.` |
-
-<Note>
-`--resume` replays the **recorded prompt** — don't pass a prompt argument. Re-pass the same `--tools` / `--mcp` flags you used on the original run.
-</Note>
-
-<Note>
-The journal is scoped to the **current project and working directory** (`~/.praisonai/runs/projects/<project_id>/<cwd-hash>/journal.db`). `--resume last` run from another directory never sees it, and only one durable run per journal can be active at a time (file lock).
-</Note>
-
-<Warning>
-Durable runs always execute **in-process** — they bypass the warm runtime, which is a separate process that does not open the journal.
-</Warning>
-
-<CardGroup cols={2}>
-<Card title="Durable Tool Runs" icon="rotate" href="/features/durable-tool-runs">
-Engine semantics: idempotency keys, `restart_safe`, `NotSafelyResumable`, run outcomes.
-</Card>
-<Card title="Session Resume" icon="play" href="/cli/session-resume">
-Session resume restores conversation *history*; durable resume continues an *interrupted turn*.
-</Card>
-</CardGroup>
-
-## Piped Input
-
-`praisonai run` composes in Unix pipelines. Piped stdin is merged with your prompt argument (prompt first, then piped body).
-
-```bash
-cat error.log | praisonai run "Diagnose the root cause"
-git diff       | praisonai run "Review these changes for bugs"
-```
-
-Piped input is **skipped** when:
-
-- `TARGET` is an existing `.yaml` / `.yml` file (case-insensitive).
-- `--agent` or `--command` is used.
-- `--restore` is set (the command exits before ingestion).
-
-See [Piped Input](/features/cli-piped-stdin) for the full behaviour.
-
-## Output Modes
-
-`--output` controls how results and events are written to stdout.
-
-<Tabs>
-<Tab title="text (default)">
-Rich-formatted human-readable output in the terminal.
-
-```bash
-praisonai run "What is the capital of France?"
-```
-</Tab>
-
-<Tab title="actions">
-Runs in-process with the core `actions` preset — a structured event stream written by the core preset. Standalone-safe (`pip install praisonai-code`).
-
-```bash
-praisonai run --output actions "What is the capital of France?"
-```
-</Tab>
-
-<Tab title="json">
-Emits one single-line `{"result": "<text or null>", "status": "<outcome>"}` envelope on stdout for every outcome — `ok` on success, `truncated` on a step-limit cutoff, `failed` on an empty-result failure, and `content_filtered` / `refused` / `length_truncated` on a provider block.
-
-```bash
-praisonai run --output json "What is the capital of France?"
-# {"result": "Paris", "status": "ok"}
-```
-
-A `--output json | script` pipe never sees empty stdout — the envelope is written before the exit-2 reporters run (fixes [#5665](https://github.com/MervinPraison/PraisonAI/issues/5665) via [PR #5685](https://github.com/MervinPraison/PraisonAI/pull/5685)). Standalone-safe.
-
-When a warm daemon is running, `--output json` attaches to it and prints the same envelope and exit code — see [When `--output json` Attaches Warm](/features/daemon#when-output-json-attaches-warm).
-</Tab>
-
-<Tab title="stream">
-Prints the final answer text on stdout. On exit `2` (blocked / truncated) it also prints the partial answer, unless `--quiet` is set. Standalone-safe.
-
-```bash
-praisonai run --output stream "What is the capital of France?"
-# Paris
-```
-</Tab>
-
-<Tab title="stream-json">
-Emits one JSON object per line (NDJSON) as the run progresses — one event per agent action. Ideal for CI pipelines, scripts, and observability tooling.
-
-```bash
-praisonai run --output stream-json "Find the weather in London"
-```
-
-Transient rate limits surface as a `run.retry` event **before** the wait, so a rate-limited run shows a live countdown instead of a silent hang:
-
-```json
-{"event":"run.retry","data":{"schema_version":1,"attempt":2,"max_attempts":5,"delay":4.0,"reason":"rate_limit"}}
-```
-
-On exit `2` raw partial text is deliberately **not** printed (it would corrupt the NDJSON protocol); the terminal `run.result` event carries `ok: false` instead. See [Stream Events](/features/run-stream-events) for the full event protocol reference.
-</Tab>
-
-<Tab title="silent">
-No stdout output — useful when you only need the exit code.
-
-```bash
-praisonai run --output silent "Run tests" && echo "passed"
-```
-</Tab>
-
-<Tab title="verbose">
-Includes diagnostic details alongside normal output. Useful for debugging.
-
-```bash
-praisonai run --output verbose "What is the capital of France?"
-```
-</Tab>
-</Tabs>
-
-### Partial-answer stdout on exit 2
-
-On a blocked / truncated run (exit `2`), the mode-specific stdout payload is written **before** the exit reporter runs, so a pipe or redirect never loses it.
-
-```mermaid
-graph LR
-    Req[📝 run --output] --> Decide{🔍 outcome}
-    Decide -->|ok| Done[✅ stdout payload]
-    Decide -->|blocked / truncated| Emit[✅ stdout payload first]
-    Emit --> Exit[⚠️ exit-2 reporter]
-    Decide -->|stream + --quiet| Quiet[🚫 suppress partial print]
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef gate fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef write fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef reporter fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef suppress fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Req input
-    class Decide gate
-    class Done,Emit write
-    class Exit reporter
-    class Quiet suppress
-```
-
-| Mode | Exit-2 stdout | Notes |
-|------|---------------|-------|
-| `--output json` | `{"result": "<partial text or null>", "status": "truncated\|content_filtered\|refused\|length_truncated"}` | Single-line envelope; always printed |
-| `--output stream` | The partial answer text | Suppressed when `--quiet` is set |
-| `--output stream-json` | Terminal `run.result` event with `ok: false` (no raw text) | Raw text would corrupt the NDJSON protocol |
-| `--output actions` | Structured events already emitted by the core preset | No extra CLI write |
-
-The `--output stream` quiet-mode suppression keeps `--quiet` honest in the exit-2 path. The `--output json` envelope writes on every outcome (`ok`, `failed`, `truncated`, `content_filtered`, `refused`, `length_truncated`), so a scripting consumer can always parse `.status` out of stdout (via [PR #5685](https://github.com/MervinPraison/PraisonAI/pull/5685)).
-
----
-
-## Exit Codes
-
-`praisonai run` returns a non-zero exit code whenever the agent fails to produce a result, so CI pipelines and scripts can branch on the exit code instead of scraping stderr.
-
-```mermaid
-graph LR
-    subgraph "praisonai run outcome"
-        Start[📝 Agent.start/run result] --> Check{🔍 non-empty?}
-        Check -->|No: None or empty| Block{🔍 last_stop_reason<br/>provider block?}
-        Block -->|content_filtered| CF[🛡️ exit 2<br/>status: "content_filtered"]
-        Block -->|refused| Ref[🚫 exit 2<br/>status: "refused"]
-        Block -->|length_truncated| Len[✂️ exit 2<br/>status: "length_truncated"]
-        Block -->|No| Fail[❌ exit 1<br/>run_failed + remediation]
-        Check -->|Yes: real answer| Reason{🔍 last_stop_reason<br/>== "max_steps"?}
-        Reason -->|No| Ok[✅ exit 0<br/>Run completed]
-        Reason -->|Yes| Trunc[⚠️ exit 2<br/>status: "truncated"<br/>summary preserved]
-    end
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef truncated fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef failure fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Start input
-    class Check,Reason,Block gate
-    class Ok success
-    class Trunc,CF,Ref,Len truncated
-    class Fail failure
-```
-
-| Exit | When | Emitted where |
-|------|------|---------------|
-| `0` | Agent returned a non-empty result **and** did not hit the step/iteration limit | All modes |
-| `1` | Agent returned `None` or empty (swallowed LLM/auth error, guardrail block, tool failure) | All run modes (direct prompt, YAML file, `--agent`, `--attach`, `--profile`, `--profile-deep`) |
-| `1` | `--pick` used, but the user cancelled or no sessions exist | Direct prompt / YAML |
-| `1` | No API key configured in CI mode | Direct prompt |
-| `1` | Worktree flag combined with `--attach`, `--agent`, `--command`, or `--profile` | Direct prompt |
-| `1` | `--image` combined with `--agent` / `--profile` / a YAML file / `--output actions`, or a comma inside a single `--image` value | Direct-prompt run |
-| `1` | `--durable`/`--resume` combined with an unsupported surface (`--agent`, `--command`, `--profile`, `--image`, `--attach`, `--worktree`, YAML file, or any of `--continue` / `--session` / `--pick` / `--fork`) | Direct prompt |
-| `1` | `--resume` requested but no interrupted durable run exists for this working directory, or another durable run holds the journal lock | Direct prompt |
-| `1` | Warm-runtime major-version mismatch on `--attach` | `--attach <id>` |
-| `2` | Run hit its `max_iter` / `max_steps` budget and returned a wrap-up summary (`agent.last_stop_reason == "max_steps"`) | Actions path (`_run_prompt`), `--agent` (custom-agent) path, `--profile` / `--profile-deep` (profiling report is still printed first) |
-| `2` | Provider content filter blocked the response (`agent.last_stop_reason == "content_filtered"`) | All three run paths (`_run_prompt`, `--agent`, `--profile` / `--profile-deep`) |
-| `2` | Model refused to answer / safety refusal (`agent.last_stop_reason == "refused"`) | All three run paths |
-| `2` | Response hit the model's output length limit (`agent.last_stop_reason == "length_truncated"`) | All three run paths |
-| `2` | Single-word direct prompt collides with a reserved command / typo guard | Direct prompt |
-| `2` | `--dry-run` / `--explain` combined with an unsupported mode (YAML target, `--agent`, `--session`, …) | Direct prompt |
-
-<Info>
-An empty or dash-prefixed `--resume` value fails argument parsing with exit `2`: `Specify 'last' or a run ID.`
-</Info>
-
-<Note>
-Exit `2` covers several independent cases: **step-limit truncation** (`status: "truncated"`, PR [#4100](https://github.com/MervinPraison/PraisonAI/pull/4100)), the three **provider blocks** (`status: "content_filtered" \| "refused" \| "length_truncated"`, PR [#4472](https://github.com/MervinPraison/PraisonAI/pull/4472)), and the pre-existing **reserved-command guard**. They share the exit code but are unrelated — each incomplete-run case emits its specific `status` under `--output json`, while the guard fails fast before any run.
-</Note>
-
-### Unified envelope (`--output json`)
-
-Every outcome prints a single-line `{"result": "<text or null>", "status": "<outcome>"}` envelope on stdout — success included:
-
-```json
-{"result": "Paris", "status": "ok"}
-```
-
-The subsections below document each non-`ok` outcome; they all share this envelope shape. The envelope is identical whether the run is served in-process or by a [warm daemon](/features/daemon#when-output-json-attaches-warm).
-
-### Failure payload (`--output json` / `--output stream-json`)
-
-When the agent produces no result, the CLI emits a machine-readable failure object **and** exits `1`:
-
-```json
-{"status": "failed", "result": null}
-```
-
-The paired error event carries the same status and an error code:
-
-```json
-{"code": "run_failed", "status": "failed", "message": "Run failed: the agent did not produce a result."}
-```
-
-The human-facing stderr line includes an actionable remediation:
-
-```
-Run failed: the agent did not produce a result.
-Re-run with --verbose to see the underlying error, or check credentials with: praisonai setup
-```
-
-<Note>
-The failure contract applies to **every** run path — direct prompt, YAML file, `--agent`, `--attach`, `--profile`, and `--profile-deep`. Profiled runs still print the profiling report before exiting non-zero, so you keep the profile even on failure.
-</Note>
-
-### Truncated payload (`--output json` / `--output stream-json`)
-
-When a run hits its `max_iter` / `max_steps` budget, the CLI keeps the wrap-up summary but marks the run **truncated** and exits `2`:
-
-```json
-{"status": "truncated", "result": "…wrap-up summary text preserved verbatim…"}
-```
-
-In interactive (non-JSON) mode the CLI also prints a one-line stderr notice so a human knows the answer is partial:
-
-```
-Run hit the step/iteration limit; the answer above is a summary of partial progress, not a completed task. Raise the budget with ExecutionConfig(max_steps=...) on the agent (or `execution: {max_steps: ...}` in the YAML) and re-run.
-```
-
-JSON / stream-JSON consumers do **not** receive this stderr warning (the CLI checks `output.is_json_mode`) — the `status: "truncated"` field is the machine signal.
-
-<Note>
-**stream-json contract:** the terminal `run.result` event is emitted with `ok: false` (not `ok: true`), in lockstep with exit `2`. A stream-json consumer therefore never sees a contradictory success terminal event ahead of the `truncated` status. The classification runs `bridge.emit_run_result(result, ok=succeeded and not truncated)`, covered by the regression test `test_actions_stream_reports_truncated_run_not_ok`.
-</Note>
-
-See [Step Budget](/features/max-steps) for how `max_steps` truncation works, and [Agent Run Outcomes → CLI Mapping](/features/agent-run-outcomes#cli-mapping-praisonai-run) for the SDK-to-CLI status mapping.
-
-### Provider-block payload (`--output json` / `--output stream-json`)
-
-When the model's `finish_reason` / `refusal` signals a content-filter block, safety refusal, or length cutoff, the CLI preserves any partial text but marks the run with the **specific reason** and exits `2`:
-
-```json
-{"status": "content_filtered", "result": "<partial text or null>"}
-{"status": "refused", "result": "<partial text or null>"}
-{"status": "length_truncated", "result": "<partial text or null>"}
-```
-
-In interactive (non-JSON) mode the CLI prints the matching human-readable warning to stderr:
-
-```
-Run blocked: the provider's content filter blocked the response.
-Run refused: the model declined to answer (safety refusal).
-Run truncated: the response hit the model's output length limit.
-```
-
-JSON / stream-JSON consumers do **not** receive the stderr warning — the `status` field carries the machine signal. A provider block wins over a generic empty-result failure, so an actionable reason is never masked as a plain `run_failed`. See [Provider block outcomes](/features/run-outcome#provider-block-outcomes) for the SDK-level classifier and precedence.
-
-### CI usage
-
-Test the run in-process first — the CLI's exit-code contract mirrors this success test.
-
-```python
-from praisonaiagents import Agent
-
-agent = Agent(instructions="Answer succinctly")
-result = agent.start("Summarise yesterday's PRs")
-
-if not (result and (not isinstance(result, str) or result.strip())):
-    raise SystemExit("Agent run failed")
-```
-
-The CLI does the same success test for you and returns exit `1` on failure:
-
-```bash
-# Fails the CI job when the agent swallows an error
-if ! praisonai run "Summarise yesterday's PRs"; then
-  echo "Agent run failed"
-  exit 1
-fi
-```
-
-Branch on the `.status` field of the unified envelope — every outcome carries one:
-
-```bash
-result=$(praisonai run --output json "Refactor the auth module and add tests")
-status=$(echo "$result" | jq -r '.status')
-case "$status" in
-  ok)               echo "done" ;;
-  truncated)        echo "hit the step limit; raise ExecutionConfig(max_steps=…) and re-run"; exit 2 ;;
-  content_filtered) echo "provider blocked the response; try rephrasing"; exit 2 ;;
-  refused)          echo "model declined; try a different model"; exit 2 ;;
-  length_truncated) echo "response cut off; re-run with a higher --max-tokens"; exit 2 ;;
-  failed)           echo "$result" | jq -r '.result // "run failed"'; exit 1 ;;
-esac
-```
-
-Or branch on the exit code directly:
-
-```bash
-praisonai run "…big task…"
-case $? in
-  0) echo "done" ;;
-  1) echo "run failed" ;;
-  2) echo "incomplete run (truncated / content_filtered / refused / length_truncated) — check --output json status" ;;
-esac
-```
-
-See [Step Budget](/features/max-steps) for the truncation contract, and [Agent Run Outcomes → CLI Mapping](/features/agent-run-outcomes#cli-mapping-praisonai-run) for how the SDK-level statuses map to these exit signals.
-
----
-
-## Standalone vs wrapper
-
-On a standalone `pip install praisonai-code` install, default `run "…"` and the human-readable text modes (`--output plain/verbose/silent`) route through the in-process `Agent` (PR #2853) — the same path used by the structured modes (`--output actions|json|stream|stream-json`). As of PR #3818, `chat` and `code` also open their resident interactive TUI standalone — `pip install praisonai-code` alone delivers `run`, `chat`, and `code`:
-
-```bash
-pip install praisonai-code
-praisonai-code chat
-praisonai-code code "Refactor this function"
-```
-
-<Note>
-Pre-PR-#3818 `praisonai-code` builds emitted `Error: chat requires the praisonai wrapper` on a standalone install. Upgrading to a build with the resident TUI removes that hint — `chat` and `code` now run without the wrapper.
-</Note>
-
-Every text mode — default `run "…"` and `--output plain|verbose|silent|actions|json|stream|stream-json` — plus interactive `chat`/`code` runs with no wrapper. The structured-mode in-process dispatch and the per-mode stdout contract (the `{result, status}` envelope for `json`, partial-answer-before-exit for `stream`) were cemented by PR [#5685](https://github.com/MervinPraison/PraisonAI/pull/5685). The wrapper (`pip install praisonai`) still adds the gateway, channel bots, and the richer legacy interactive dispatch. See the [PraisonAI Code CLI standalone-limits table](/features/praisonai-code-cli#standalone-limits) for the full command matrix.
-
-<Note>
-**`run --output actions` honours `--tools` and `--toolset`.** These flags were previously dropped in actions mode; they now reach parity with the default, YAML, and Python surfaces. The same [ToolResolver](/features/tool-resolver) path resolves comma-separated names, and `tools.py` file paths continue to load as before.
-
-```bash
-praisonai run --output actions --tools tavily_search,github "Research the latest release"
-```
-</Note>
-
-<Note>
-**`run --agent` honours `--tools`, `--toolset`, and auto-discovers `.praisonai/tools/*.py`.** These were previously silently dropped when `--agent` was used. The `--agent` path now composes its toolset by unioning the agent's frontmatter `tools:` list with `--tools`/`--toolset` and (when `PRAISONAI_ALLOW_LOCAL_TOOLS=true` or `--allow-local-tools` is set) auto-discovered project-local tools, dedup'd by callable identity. Fixes [#3047](https://github.com/MervinPraison/PraisonAI/issues/3047).
-
-```bash
-praisonai run --agent researcher \
-  --tools github,tavily_search \
-  --allow-local-tools \
-  "Greet Ada, then research WebAssembly 3.0"
-```
-</Note>
-
----
-
-## Preview configuration (dry run)
-
-See what a run would use — model (and why), tools, permissions, MCP servers, session, config sources and paths — without calling the LLM.
-
-```bash
-# Human-readable
-praisonai run --explain --tools github "Fix the failing test"
-
-# JSON for CI and scripts
-praisonai run --dry-run -o json "Hello"
-```
-
-```json
-{
-  "target": {"kind": "prompt", "value": "Hello"},
-  "model": {"value": "gpt-5.5", "source": "provider:OPENAI_API_KEY"},
-  "tools": [],
-  "permissions": {"mode": "default", "rules": {}},
-  "mcp_servers": [],
-  "session": {"mode": "new", "id": null},
-  "config_sources": [],
-  "paths": {"home": "...", "state": "...", "sessions": "...", "cwd": "..."}
-}
-```
-
-The preview never builds an Agent, imports tools, connects to MCP servers, or calls the LLM — the credential gate, checkpoints, journals, plugin discovery and prompt processing are all skipped.
-
-It supports **new direct prompts only**. A YAML target, `--agent`, `--command`, `--interactive`, `--profile`, `--profile-deep`, `--image`, `--attach`, `--worktree`, `--keep`, `--restore`, `--revert`, `--durable`, `--resume`, `--continue`, `--session`, `--pick`, `--fork`, `--framework`, `--subagents`, `--approve-all-tools`, or an `--output` other than `text`/`json` exits with code `2` and `--dry-run supports a new direct prompt only`. `--plan` with explicit permission flags also exits `2`.
-
-See [Dry Run](/features/run-dry-run-explain) for the full report fields, model `source` values, and the Python equivalent `resolve_effective_config(...)`.
-
-## Examples
-
-### Run a built-in preset (no YAML required)
-
-```bash
-# Read-only planner — never modifies files
-praisonai run --agent plan "explore the codebase"
-
-# Code reviewer that asks before shell commands
-praisonai run --agent review "review the recent diff"
-
-# Full toolset
-praisonai run --agent build "add a /health endpoint"
-```
-
-### Run with a custom agent
-
-```bash
-praisonai run --agent researcher "Find info on X"
-```
-
-### Run with delegatable subagents
-
-Let the running agent hand named sub-tasks to your other `.praisonai/agents/*.md` agents, each under its own model/tools/permissions.
-
-```bash
-# Expose named agents with `mode: subagent` in frontmatter
-praisonai run --agent lead "Research 3 vector DBs, then draft an eval script"
-
-# Or opt any named agents in explicitly
-praisonai run --agent lead --subagents researcher,coder "Research 3 vector DBs, then draft an eval script"
-```
-
-Wiring is a no-op when no delegatable agents exist — default runs are unchanged. See [Named Agent Delegation](/features/named-agent-delegation).
-
-### Run with a custom agent and CLI permission override
-
-```bash
-# Agent definition has mode: review (bash:*: ask)
-# --allow overrides to let git commands run without prompting
-praisonai run --agent reviewer "review the diff" --allow 'bash:git *'
-```
-
-### Run with reasoning effort
-
-```bash
-praisonai run --thinking medium "Plan a release checklist for v4.7"
-
-# Works with custom agents too
-praisonai run --agent researcher --thinking high "Deep dive on vector DB options"
-```
-
-`--thinking` applies across direct-prompt, actions-mode, and custom-agent paths. See [Thinking](/cli/thinking).
-
-### Run with a custom command
-
-```bash
-praisonai run --command summarise "Long text here"
-```
-
-Session flags (`--continue`, `--session`, `--fork`, `--no-save`) work with `--agent`.
-
-### Run from YAML file
-
-```bash
-praisonai run agents.yaml
-```
-
-To gate a workflow file with the same `--allow` / `--deny` / `--approval` rules you use on a prompt run, see [YAML Workflows Are Permission-Gated](#yaml-workflows-are-permission-gated).
-
-### Run with a prompt
-
-```bash
-praisonai run "What is the capital of France?"
-```
-
-### Run in read-only planning mode
-
-```bash
-# Read-only run — the agent explores but writes nothing
-praisonai run --plan "Audit the auth module and propose a refactor"
-```
-
-`--plan` denies every mutating tool (write/edit/delete/shell/exec). See [Permission Modes](/features/permission-modes) and [Permissions](/cli/permissions).
-
-### Run in a monorepo
-
-Touching a nested package auto-loads that package's `AGENTS.md` — no config, same as `chat`.
-
-```bash
-# From the repo root, touching a nested package auto-loads packages/foo/AGENTS.md
-praisonai run "refactor packages/foo/bar.py to use the new logger"
-
-# Opt out for a one-off run
-praisonai run --no-rules "just print the file, don't apply project rules"
-
-# Or globally in CI
-export PRAISON_NO_RULES=true
-```
-
-### Run with specific model
-
-```bash
-praisonai run "Explain quantum computing" --model gpt-6-luna
-```
-
-### Run in interactive mode
-
-```bash
-praisonai run agents.yaml
-```
-
-### Run with memory enabled
-
-```bash
-praisonai run "Remember my name is John" --memory
-```
-
-### Run with verbose output
-
-```bash
-praisonai run agents.yaml --verbose
-```
-
-### Run with custom tools
-
-```bash
-# By name — the agent picks up built-in tools, no file needed
-praisonai run "Summarise today's AI news" --tools "web_search,github"
-
-# Or from a file
-praisonai run agents.yaml --tools tools.py
-```
-
-In `run` actions mode, `--tools` and `--toolset` are now wired end-to-end (previously silently dropped). The same is now true for `run --agent <name>` — `--tools`/`--toolset` merge into the agent's frontmatter `tools:` list instead of being dropped ([#3047](https://github.com/MervinPraison/PraisonAI/issues/3047)).
-
-### Run with project-local tools
-
-Local `.praisonai/tools/*.py` files require an opt-in because loading them executes Python:
-
-```bash
-# Discoverable per-invocation flag (recommended)
-praisonai run --allow-local-tools "use the greet tool"
-
-# Env-var equivalent (persists for the shell)
-PRAISONAI_ALLOW_LOCAL_TOOLS=true praisonai run "use the greet tool"
-
-# --agent runs also auto-discover .praisonai/tools/*.py now
-praisonai run --agent researcher --allow-local-tools "use the greet tool to greet Ada"
-```
-
-If tool files exist but neither is set, `run` prints a one-line hint naming the location(s) and enable step — no more silent skip. See [Project-Local Tools](/features/project-local-tools).
-
-### Resume a previous session
-
-<Note>
-Session resume restores conversation *history*. To continue an *interrupted turn* from its last completed tool step, see [Durable runs and resume](#durable-runs-and-resume).
-</Note>
-
-Continue where you left off in your current project:
-
-```bash
-praisonai run "now add tests" --continue
-```
-
-Resume a specific session by ID:
-
-```bash
-praisonai run "what were we working on?" --session abc12345
-```
-
-Unknown ids exit with `Session not found`. Add `--create-session` to create the session under that exact id on the first run and resume it afterwards — ideal for CI and cron jobs:
-
-```bash
-praisonai run "fix lint" --session ci-pr-42 --create-session
-```
-
-See [Create-or-Resume Session](/features/run-create-session).
-
-Fork from a session to try a different approach:
-
-```bash
-praisonai run "try a different approach" --fork --session abc12345
-```
-
-#### Pick a session to resume
-
-No id handy? Use `--pick` (alias `--interactive-session`) to choose a recent session from a picker, then run a new prompt against it:
-
-```bash
-# Pick a recent session interactively, then run a new prompt against it
-praisonai run --pick "now add tests"
-
-# Alias
-praisonai run --interactive-session "now add tests"
-```
-
-`--pick` opens the same picker as [`session resume`](/cli/session-resume#interactive-picker). It is a **no-op** when `--session` or `--continue` already names a session, and silently ignored under `--json` or a non-TTY so scripts and CI keep today's behaviour. On a TTY with no `--session` / `--continue`, cancelling or an empty store **aborts the run with exit code 1** rather than falling through to a fresh run.
-
-Run without saving the session:
-
-```bash
-praisonai run "one-off question" --no-save
-```
-
-<Note>
-`--continue` and `--session` restore the model recorded on that session — even if your default model has changed since. Pass `--model <name>` to override and update the recorded model going forward. See [Session Resume — Model Restoration](/cli/session-resume#model-restoration).
-</Note>
-
-<Note>
-After every run with an active session, a compact usage footer prints to stdout:
-
-```
-1,240 in / 3,980 out · $0.0140
-```
-
-This footer is silenced under `--output json`. Token and cost totals accumulate across resumed runs — they are never reset. See [Cost Tracking](/cli/cost-tracking) for per-session totals.
-</Note>
-
-### Run without project instruction files
-
-By default, `praisonai run` auto-loads `AGENTS.md`, `CLAUDE.md`, `PRAISON.md`, etc. from the project root **and** attaches nested-subtree instruction files as the agent touches them. Use `--no-rules` (or `PRAISON_NO_RULES=true`) to opt out of both:
-
-```bash
-praisonai run "Quick one-off task" --no-rules
-```
-
-Use `--verbose` to see which instruction files were loaded:
-
-```bash
-praisonai run "What does this codebase do?" --verbose
-# > Loaded project instructions: AGENTS.md, CLAUDE.md
-```
-
----
-
-## Isolated worktree runs
-
-Pass `--worktree` to run the agent on a fresh git branch and worktree so its output never touches your working tree. Add `--keep` to retain the worktree and branch for review.
-
-```bash
-praisonai run "Refactor the auth module" --worktree
-praisonai run agents.yaml --worktree --keep
-```
-
-See [Run in an Isolated Worktree](/features/run-worktree) for the full teardown behaviour matrix and rejected-combination rules.
-
----
-
-## Live session attach
-
-Tag a warm-runtime run with a session id so other terminals can stream its events with [`praisonai attach`](/cli/attach).
-
-```bash
-# Terminal A
-praisonai daemon start --background
-praisonai run "Research topic X" --attach my-session
-
-# Terminal B
-praisonai attach my-session
-```
-
-<Note>
-`--attach <id>` is an **event-stream label**, not a session identity — it only fans out live events to `praisonai attach <id>` clients (falling back to the session id when omitted). It does not by itself select or persist a conversation; persistence is driven by `--session <id>` or `--continue`. So `praisonai run "..." --no-save --attach obs-1` streams events under `obs-1` but persists nothing.
-
-`--attach` is supported for **direct prompt runs only** — not YAML files, `--agent`, or `--command`. Requires a compatible warm runtime (`praisonai daemon start`). Major-version mismatch falls back to in-process execution for `run`, or exit code 1 for `attach`.
-</Note>
-
----
-
-## Isolated Runs (`--worktree`)
-
-Add `--worktree` to run the agent on a fresh git branch and worktree so its edits never touch your working tree.
-
-```bash
-praisonai run "refactor auth to use bcrypt" --worktree
-# > Isolated run on branch 'praisonai/refactor-auth-<uid>' (./.praisonai/worktrees/refactor-auth-<uid>)
-# ... agent runs ...
-# > Committed changes to branch 'praisonai/refactor-auth-<uid>'.
-# > Review/merge with: git merge praisonai/refactor-auth-<uid>
-```
-
-```mermaid
-graph LR
-    subgraph "Isolated Run"
-        Start[📋 praisonai run --worktree] --> Fork[🌱 git worktree<br/>praisonai/branch]
-        Fork --> Agent[🧠 Agent runs<br/>cwd=worktree]
-        Agent --> Result{Changes?}
-        Result -->|Yes| Commit[💾 auto-commit<br/>keep branch]
-        Result -->|No| Prune[🧹 remove branch + worktree]
-        Commit --> Merge[🔀 git merge branch]
-    end
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef prune fill:#189AB4,stroke:#7C90A0,color:#fff
-
-    class Start input
-    class Fork,Agent process
-    class Commit,Merge result
-    class Prune prune
-```
-
-`--worktree` provisions a fresh git worktree on a new branch, `chdir`s into it, runs the agent, then prints the branch name and a `git status --short` summary. Every other flag (`--tools`, `--model`, `--session`, `--thinking`, `--memory`) applies unchanged.
-
-### How teardown protects your output
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant CLI as praisonai run
-    participant Git
-    participant Agent
-    participant Workspace as Original cwd
-
-    User->>CLI: praisonai run --worktree "prompt"
-    CLI->>Git: git worktree add (fresh branch)
-    Git-->>CLI: worktree ready
-    CLI->>Workspace: chdir(worktree)
-    CLI->>Agent: run(...)
-    Agent-->>CLI: done (files changed?)
-
-    alt changes present
-        CLI->>Git: git add -A && git commit --no-verify
-        CLI->>Git: git worktree remove (checkout only)
-        CLI-->>User: "Committed changes to branch 'praisonai/...'. Review/merge with: git merge praisonai/..."
-    else no changes
-        CLI->>Git: git worktree remove + delete branch
-        CLI-->>User: "No changes on 'praisonai/...'."
-    end
-```
-
-Changes are detected with `git status --porcelain`, so brand-new untracked files count. When the agent produced output, the CLI auto-commits everything to the branch (`praisonai run: <target>`, `--no-verify`) and retains the branch — only the worktree checkout is pruned. A run with no changes is torn down completely.
-
-If the auto-commit fails (for example no `user.email`/`user.name` is configured, or a hook rejects it), the worktree checkout is kept in place with a `Could not commit isolated changes; worktree kept at <path> (branch '<branch>') for manual review.` warning — your output is never lost.
-
-### What happens on teardown
-
-The run detects changes with `git status --porcelain`, so brand-new (untracked) files are never lost.
-
-| Situation | Worktree checkout | Branch | Reported |
-|-----------|-------------------|--------|----------|
-| No changes | Removed | Removed | `No changes on '<branch>'.` |
-| Any change (tracked **or** untracked) | Pruned | **Retained** with auto-commit | `Committed changes to branch '<branch>'. Review/merge with: git merge <branch>` |
-| `--keep` | **Retained** | **Retained** | `Worktree kept at <path> (branch '<branch>'). Review/merge then remove with: git worktree remove.` |
-| Commit fails (e.g. no git identity) | **Retained** for manual review | Retained | Warning: `Could not commit isolated changes; worktree kept at <path> ...` |
-| Cwd is not a git repo | n/a (no-op) | n/a | Warning: `Not a git repository; running without worktree isolation.` |
-
-<Warning>
-`--worktree` never destroys the agent's output. On any change the branch is committed and retained even without `--keep` — only the worktree checkout is pruned.
-</Warning>
-
-### When to use it
-
-```mermaid
-graph TB
-    Start([Should I use --worktree?])
-    Editing{Will the agent<br/>edit files?}
-    Multiple{Multiple agents<br/>in parallel?}
-    Review{Want to review<br/>before applying?}
-    Git{Inside a git repo?}
-
-    Start --> Editing
-    Editing -->|No| Skip[❌ Skip --worktree<br/>no isolation needed]
-    Editing -->|Yes| Git
-    Git -->|No| NoOp[⚠️ --worktree becomes a no-op<br/>runs in current cwd]
-    Git -->|Yes| Multiple
-    Multiple -->|Yes| Use[✅ --worktree<br/>one branch per run]
-    Multiple -->|No| Review
-    Review -->|Yes| Keep[✅ --worktree --keep<br/>inspect the worktree]
-    Review -->|No| Use
-
-    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef action fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef warn fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef skip fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Start,Editing,Multiple,Review,Git question
-    class Use,Keep action
-    class NoOp warn
-    class Skip skip
-```
-
-### Recipes
-
-```bash
-# Run an agent on a fresh branch, then merge if you like the result
-praisonai run agents.yaml --worktree
-# → prints:  Committed changes to branch 'praisonai/agents.yaml-a1b2c3d4'.
-#            Review/merge with: git merge praisonai/agents.yaml-a1b2c3d4
-git merge praisonai/agents.yaml-a1b2c3d4
-```
-
-```bash
-# Keep the worktree open for hands-on review
-praisonai run agents.yaml --worktree --keep
-# → prints:  Worktree kept at /path (branch 'praisonai/...').
-#            Review/merge then remove with: git worktree remove.
-```
-
-```bash
-# Run several agents in parallel on the same repo — each gets its own branch
-praisonai run "Add tests to lib/api" --worktree &
-praisonai run "Refactor lib/db"      --worktree &
-wait
-```
-
-A short `uuid4` token is appended to each run's branch name (e.g. `praisonai/agents.yaml-a1b2c3d4`), so concurrent runs of the same target never collide.
-
-### Compatibility
-
-The CLI rejects incompatible combinations at parse time.
-
-| Combined with | Behaviour |
-|---|---|
-| `--attach <id>` | ❌ `Error: --worktree cannot be combined with --attach` — isolated runs stay in-process, but `--attach` targets the warm runtime (a separate process). |
-| `--keep` without `--worktree` | ❌ `Error: --keep requires --worktree` — `--keep` is meaningless without isolation. |
-| `--agent <name>` | ❌ `Error: --worktree is only supported for direct prompt and YAML file runs` — the custom-agent flow has its own execution path. |
-| `--command <name>` | ❌ Same error — the custom-command flow has its own execution path. |
-| `--profile` / `--profile-deep` | ❌ Same error — the profiling flow has its own execution path. |
-| `--session <id>` / `--continue` | ✅ Works — session state is stored outside the worktree. |
-| `--tools`, `--toolset`, `--model`, `--thinking`, `--memory` | ✅ Works — orthogonal to isolation. |
-| Warm runtime (`praisonai daemon start`) | ⚠️ Bypassed — isolated runs always execute in-process, even when a warm runtime is available. |
-
-<Tip>
-A short random 8-char token is appended to every branch/worktree name, so two runs of the **same** target never collide — run `praisonai run "..." --worktree` twice in parallel and each gets its own branch and directory.
-</Tip>
-
-### Best practices
-
-<AccordionGroup>
-<Accordion title="Auto-commit means your output is never lost">
-On completion, any tracked or untracked change is committed to the branch and the branch is retained. Even if the auto-commit fails (missing `user.email`/`user.name`, hook rejection), the worktree checkout is kept in place — you never have to fight the CLI for your agent's output.
-</Accordion>
-
-<Accordion title="Use --keep for inspection, not for saving output">
-Auto-commit already preserves your work on a branch. `--keep` is for cases where you want to review files in place before merging — compare screenshots, or run a local dev server against the checkout.
-</Accordion>
-
-<Accordion title="Non-git directories still work">
-The flag is a transparent no-op outside git. Wire it into every project script without conditionals: `praisonai run --worktree "..."` runs in the current cwd if there's no repo, printing `Not a git repository; running without worktree isolation.`
-</Accordion>
-
-<Accordion title="Cleaning up abandoned worktrees">
-`--keep` never auto-removes. When you're done: `git worktree remove <path> && git branch -D praisonai/…`. To see leftovers from all runs: `git worktree list`.
-</Accordion>
-</AccordionGroup>
-
-<Note>
-Three ways to get worktree isolation, one shared primitive:
-- **CLI (this page)** — `praisonai run --worktree` for one-off human-driven runs.
-- **Kanban** — set `workspace_kind="worktree"` on a task so dispatched workers each get one ([Per-Task Worktree Isolation](/features/kanban#per-task-worktree-isolation)).
-- **Library** — instantiate `GitWorktreeAdapter` yourself for programmatic isolation ([Workspace Isolation](/features/workspace-isolation)).
-</Note>
-
-See [Workspace Isolation](/features/workspace-isolation) for the underlying `GitWorktreeAdapter` and the Python API.
----
-
-## Project context
-
-By default, `praisonai run` walks up from the current directory to your git root and prepends any `AGENTS.md` / `CLAUDE.md` / `agents.md` / `.agents/AGENTS.md` it finds to the agent's system prompt, layered on top of `~/.praisonai/AGENTS.md`. In a monorepo it also attaches a nested `packages/foo/AGENTS.md` the first time the agent touches a file under `packages/foo/` (parity with `chat`, wired in PR #3552). Pass `--no-context` (or set `PRAISON_NO_CONTEXT=true`) to disable the up-front walk-up, or `--no-rules` (or `PRAISON_NO_RULES=true`) to disable both. See [Context Files](/features/context-files) for details.
-
-### Declared instruction sources
-
-To declare extra instruction sources — files, globs, or URLs — that load on every run, use the top-level `instructions:` config key or the repeatable `--instructions` flag. Config sources merge first, then `--instructions` flags append on top; the result is prepended to the agent's backstory as `# Project Instructions`. See [Instruction Sources](/features/instruction-sources).
-
-```bash
-# One-off: layer an extra rules file on top of AGENTS.md for this run only
-praisonai run --instructions docs/rules.md "explain this codebase"
-
-# Repeatable: multiple sources merge in order
-praisonai run \
-  --instructions ~/company/ai-rules.md \
-  --instructions docs/standards/*.md \
-  "review the diff"
-```
-
-The `--agent` and `--command` paths honour declared instructions too:
-
-```bash
-praisonai run --agent lead --instructions docs/rules.md "task"
-praisonai run --command review --instructions docs/rules.md "task"
-```
-
-`--no-rules` (or `PRAISON_NO_RULES=true`) suppresses these declared sources along with the auto-discovered walk-up.
-
-### Environment variables
-
-These env vars gate the same context behaviour as the flags, for CI and scripted runs.
-
-| Variable | Effect | Precedence |
-|----------|--------|------------|
-| `PRAISON_NO_RULES=true` (`1`/`true`/`yes`, case-insensitive) | Same as passing `--no-rules`; skips both the up-front load and the subtree hook | CLI flag wins if both set |
-| `PRAISON_NO_CONTEXT=true` | Skips the up-front `AGENTS.md`/`CLAUDE.md` walk-up injection | CLI flag wins if both set |
-| `PRAISON_CONTEXT_BUDGET=<int>` | Char budget for the subtree hook. `0` (or missing / non-integer) disables the cap. | Applies to both `chat` and `run` |
-
-## First-run Credential Check
-
-`praisonai run` verifies credentials are configured before doing any work. With no cloud key, it first checks for a reachable local endpoint and adopts it automatically — the prompt below only appears when nothing is reachable.
-
-If no cloud key and no local endpoint is found, you'll see:
-
-**Interactive (TTY):**
-```
-No API key configured.
-Would you like to run the setup wizard now? [Y/n]:
-```
-
-**Local model reachable (no cloud key needed):**
-```
-No cloud key found; using local model ollama/llama3.2. Run `praisonai setup` to add a hosted provider.
-```
-
-**CI / non-interactive (no key and no local endpoint):**
-```
-Error: No API key configured. Run: praisonai setup
-(a running local endpoint such as Ollama would be used automatically)
-```
-
-When no cloud key is set, PraisonAI probes for a local OpenAI-compatible endpoint (Ollama or any `/v1`-speaking server) and adopts it automatically before falling back — see [Keyless local-first fallback](/models#keyless-local-first-fallback-no-env-vars-set). Non-TTY/CI still exits `1` when nothing is detected, so pipelines fail safe.
-
-Exit code is `1` in CI mode. Set any supported env var to bypass the check entirely:
-
-```bash
-export OPENAI_API_KEY=sk-...
-praisonai run "hello"
-```
-
-"Supported env var" now means any of the 14 credential keys in the [Credential → default-model map](/cli/setup#credential--default-model-map), so `MISTRAL_API_KEY` (or any catalogue key) also silences the credential gate:
-
-```bash
-export MISTRAL_API_KEY=...
-praisonai run "hello"
-# Uses mistral/mistral-large-latest — no --model, no wizard.
-```
-
-### Local model fallback
-
-When no cloud key is configured, `praisonai run "..."` probes for a reachable local endpoint (Ollama or any OpenAI-compatible server) and adopts its model + base URL for the run — no `--model` needed. A cloud key always wins; the local probe only runs as a fallback.
-
-```bash
-ollama serve
-praisonai run "Summarise this file"
-# stderr: No cloud key found; using local model ollama/llama3.2. Run `praisonai setup` to add a hosted provider.
-```
-
-See [Auth](/cli/auth), [First-run Onboarding](/features/first-run-onboarding), and [Keyless Local-First Run](/features/keyless-local-first-run) for the full behaviour matrix and CI examples.
-
----
-
-## Session Continuity
-
-Pick up where you left off — `praisonai run` remembers per-project conversations and tracks cumulative token usage and cost.
-
-### Continue / session runs attach to the warm daemon
-
-When a warm daemon is running, `--continue` and `--session <id>` runs now attach to it and reuse a warm, per-session agent instead of paying cold-start each turn. The first turn rehydrates history from the project session store; subsequent turns run against the retained warm agent. On failure the warm agent is dropped and the next turn rehydrates cleanly from the store, so recovery semantics match the in-process path. Fork (`--fork`) still runs the first turn in-process to mint the new id, then attaches warm on later turns against that id. See [Daemon](/features/daemon) for the full warm-runtime lifecycle.
-
-<Note>
-**Project rules and local tools apply whether or not the daemon is running.** As of PR [#4943](https://github.com/MervinPraison/PraisonAI/pull/4943), the warm runtime honors `AGENTS.md` / `CLAUDE.md` subtree instructions and loads project-local `.praisonai/tools/*.py` on every run, so a daemon-forwarded `praisonai run` produces the same result as the cold in-process path. Previously the warm runtime dropped both implicit sources silently. See [Daemon → Project rules and local tools](/cli/daemon#project-rules-and-local-tools).
-</Note>
-
-### Usage footer
-
-When running with an active session (`--session <id>` or `--continue`), a compact footer appears after each answer:
-
-```
-1,240 in / 3,980 out · $0.0140
-```
-
-The footer is suppressed in `--json` / `--output json` mode, but usage is still persisted into the session record. Totals accumulate across runs and survive resume. See [Cost & Token Tracking](/cli/session#cost--token-tracking) for the full breakdown.
-
-```mermaid
-graph LR
-    subgraph "Session Flow"
-        A[📋 Run 1] --> B[💾 Session stored per project]
-        B --> C[🔄 Run 2 --continue]
-        C --> D[📈 Conversation continues]
-    end
-    
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
-    
-    class A input
-    class B,C process
-    class D output
-```
-
-<Steps>
-<Step title="Continue the last run">
-Continue the most recent session for your current project:
-
-```bash
-praisonai run --continue "now add tests"
-```
-
-`--continue` searches **both** the project store and the global default store, so it resolves the genuinely most-recent **root** session — including ones created by `chat`, gateway, TUI, API, or a bare `Agent(memory={"session_id": "..."})`. If no previous session exists, a warning is shown and a new session starts.
-</Step>
-
-<Step title="Resume a specific session">
-Resume a specific session by ID (find IDs with `praisonai session list`):
-
-```bash
-praisonai run --session abc123 "what were we working on?"
-```
-
-Errors out if the session ID does not exist in the current project.
-</Step>
-
-<Step title="Try a different approach without losing history">
-Fork from an existing session to try alternatives:
-
-```bash
-praisonai run --fork --session abc123 "try Postgres instead of SQLite"
-```
-
-Creates a new session ID copied from the source. Both sessions evolve independently.
-</Step>
-
-<Step title="What gets restored on --continue / --session">
-When you use `--continue` or `--session <id>`, every prior user, assistant, **assistant-tool-call**, and **tool-result** message in that session is replayed into the agent's chat history before your new prompt runs. The agent answers with full awareness of what was discussed *and* what tools it called — no manual context-passing required. Tool-call persistence in the default JSON store landed in PraisonAI PR [#3099](https://github.com/MervinPraison/PraisonAI/pull/3099).
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant CLI
-    participant PS as Project session store
-    participant GS as Global default store
-    participant Agent
-
-    User->>CLI: praisonai run --continue "..."
-    CLI->>PS: list_sessions(limit)
-    CLI->>GS: list_sessions(limit)
-    Note over CLI: merge + dedup by session_id, freshest wins, prefer root sessions
-    CLI->>PS: get_chat_history(session_id)
-    PS-->>CLI: prior turns
-    CLI->>Agent: pre-populate chat_history, then run new prompt
-    Agent-->>User: response (aware of prior turns)
-```
-
-**Restored automatically:** user, assistant, assistant-tool-call, and tool-result `chat_history` messages; `auto_save` continues for the resumed session.
-
-**Not restored:** intermediate scratchpad beyond the persisted tool turns; file artefacts from earlier runs remain on disk but are not re-emitted.
-
-| Restored | From |
-|---|---|
-| Chat history (user + assistant + tool-call + tool-result messages) | Project store: `~/.praisonai/sessions/projects/<project_id>/<session_id>.json` — or global store: `~/.praisonai/sessions/<session_id>.json` (used when `--continue` picks up a session created by `chat`, gateway, TUI, API, or a bare `Agent(memory={"session_id": "..."})`) |
-| Auto-save bookmark (only new messages appended) | Same file the session lives in |
-| Session ID | `--session <id>` flag, or the last **root** session across both stores for `--continue` |
-
-<Note>
-As of the fix for [PraisonAI #2655](https://github.com/MervinPraison/PraisonAI/issues/2655), `--continue` searches both the project-scoped store **and** the global default store, so sessions created by `chat`, gateway, TUI, API, or a bare `Agent(memory={"session_id": "..."})` are all resumable. Sub-agent / forked child sessions are skipped in favour of the last root session.
-</Note>
-
-<Note>
-History restore and save wiring landed in [PR #1963](https://github.com/MervinPraison/PraisonAI/pull/1963). Earlier builds discovered the session but silently dropped prior history on resume — upgrade `praisonai` if `--continue` returns empty context.
-</Note>
-</Step>
-</Steps>
-
-### Choosing between the flags
-
-```mermaid
-graph TB
-    Start(["Need session continuity?"])
-    Continue["Just keep going?"] 
-    SpecificSession["Have a specific session ID?"]
-    Branch["Want to branch without affecting original?"]
-    NoSave["Don't want this run remembered?"]
-    
-    Start --> Continue
-    Start --> SpecificSession
-    Start --> Branch
-    Start --> NoSave
-    
-    Continue --> ContinueFlag["--continue"]
-    SpecificSession --> SessionFlag["--session <id>"]
-    Branch --> ForkFlag["--fork --session <id>"]
-    NoSave --> NoSaveFlag["--no-save"]
-    
-    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
-    
-    class Start,Continue,SpecificSession,Branch,NoSave question
-    class ContinueFlag,SessionFlag,ForkFlag,NoSaveFlag answer
-```
-
-<Tabs>
-<Tab title="Prompt mode">
-```bash
-# First run
-praisonai run "Build a FastAPI todo app"
-
-# Continue tomorrow
-praisonai run --continue "now add tests"
-
-# Continue with specific session
-praisonai run --session abc123 "deploy it to Fly.io"
-
-# Resume while emitting structured tool actions (JSON stream)
-praisonai run --session abc123 --output actions "deploy it to Fly.io"
-```
-</Tab>
-
-<Tab title="YAML mode">
-```bash
-# First run
-praisonai run agents.yaml
-
-# Continue with YAML file
-praisonai run agents.yaml --continue
-
-# Continue with specific session
-praisonai run agents.yaml --session abc123
-
-# Fork a YAML run to try a variation
-praisonai run agents.yaml --fork --session abc123
-```
-</Tab>
-</Tabs>
-
-<Note>
-`--continue` / `--session` / `--fork` / `--no-save` work for YAML/team runs identically to prompt runs. Prior team conversation — per-agent chat history **and** shared team state — is replayed. The flags are honored **regardless of whether `agents.yaml` sets `memory: true`**; session continuity opts the team into shared memory automatically. See [YAML / Team Session Continuity](/features/yaml-session-continuity).
-</Note>
-
-### Session usage footer
-
-After every prompt run inside an active session, a single-line footer shows cumulative token and cost totals:
-
-```mermaid
-graph LR
-    subgraph "Usage footer"
-        Run[📝 praisonai run] --> Agent[🧠 Agent]
-        Agent --> Collect[token_collector]
-        Collect --> Accumulate[accumulate_session_usage]
-        Accumulate --> Footer[⚡ 1,240 in / 3,980 out · $0.0140]
-    end
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Run input
-    class Agent,Collect,Accumulate process
-    class Footer result
-```
-
-```bash
-$ praisonai run "Summarise yesterday's PRs"
-... (agent output) ...
-1,240 in / 3,980 out · $0.0140
-```
-
-The format is:
-
-```
-{input_tokens:,} in / {output_tokens:,} out · ${cost:.4f}
-```
-
-- Totals are **cumulative since session start** — not just the last prompt.
-- **Best-effort:** if usage cannot be read or priced, the footer is silently skipped.
-- **Suppressed in JSON mode** (`--output json`, `--output stream-json`). There is no `--no-usage` flag.
-- Usage is persisted to `~/.praisonai/sessions/<id>.json` so resuming with `--continue` or `--session <id>` rehydrates the totals and keeps accumulating.
-
-**JSON mode** — the footer is suppressed; the stdout envelope carries `result` and `status`, and usage is attached when the run records it:
-
-```bash
-$ praisonai run --output json "Summarise yesterday's PRs"
-{"result":"...","status":"ok","session_id":"abc12345","usage":{"input_tokens":1240,"output_tokens":3980,"total_tokens":5220,"cost":0.0140,"requests":1}}
-```
-
-The minimal envelope is `{"result": "...", "status": "ok"}`; `session_id` and `usage` are added on paths that record them.
-
-### Troubleshooting session continuity
-
-<AccordionGroup>
-
-<Accordion title="`--continue` runs but the agent has no memory of the previous turn">
-Fixed in [PR #1963](https://github.com/MervinPraison/PraisonAI/pull/1963) — sessions were discovered but history was not loaded. Upgrade `praisonai` and re-run.
-</Accordion>
-
-<Accordion title="`--output actions --session <id>` raised TypeError about resume_session">
-Fixed by [PR #1963](https://github.com/MervinPraison/PraisonAI/pull/1963). Upgrade `praisonai`.
-</Accordion>
-
-<Accordion title="`--output actions` with `--auto-save` raised TypeError about `auto_save`">
-Fixed by [commit `7016bfa`](https://github.com/MervinPraison/PraisonAI/commit/7016bfaf5772b0c40d567cfbafeb363b21874505) (issue #2700). The actions-output branch of `run` re-imported `build_cli_memory_config` / `apply_cli_session_continuity` from `praisonai_code.cli.utils.project`, shadowing the correct `praisonai_code.cli.state.project_sessions` versions. The stale variant lacked the `auto_save` keyword, so wiring session continuity in actions mode raised `TypeError: apply_cli_session_continuity() got an unexpected keyword argument 'auto_save'`. Upgrade `praisonai-code` and re-run.
-</Accordion>
-
-<Accordion title="Session continuity works in prompt mode but not with agents.yaml">
-Also fixed by [PR #1963](https://github.com/MervinPraison/PraisonAI/pull/1963) — YAML and file-mode runs use the same project session store as prompt-mode runs.
-</Accordion>
-
-<Accordion title="`--no-save` together with `--session <id>`">
-`--no-save` wins — the run still resumes from the named session (agent has context), but new messages are not persisted. Useful for read-only follow-ups on an existing thread.
-</Accordion>
-
-<Accordion title="`praisonai-code run --output json '…' | script` prints nothing on standalone">
-Pre-PR [#5685](https://github.com/MervinPraison/PraisonAI/pull/5685) (merged 2026-10-07), `--output json/stream/stream-json` on a `pip install praisonai-code`-only install fell through to the wrapper's `handle_direct_prompt` and failed with `praisonai.cli.legacy.direct_prompt requires the praisonai wrapper`. Upgrade to a build with #5685 — the three structured modes now dispatch in-process and `--output json` writes the `{result, status}` envelope on every outcome.
-</Accordion>
-
-</AccordionGroup>
-
-<Info>
-Sessions are scoped to the current project — detected from the git root, or the current directory if you're not in a repo. Two projects never see each other's sessions.
-</Info>
-
----
+| `--model` | `-m` | Model to use | Chosen from the API key you have set |
+| `--thinking` | | Reasoning effort: `off`, `minimal`, `low`, `medium`, `high`. See [Thinking](/cli/thinking) | |
+| `--max-tokens` | | Most tokens in the answer | The model's limit |
+| `--image` | | Attach an image. See [Attach an image](#attach-an-image---image) | |
+| `--append-system-prompt` | | Add text (or `@file`) to the system prompt for this run. See [Append System Prompt](/features/append-system-prompt) | |
+| `--workspace-instructions` | | Tell the agent the date, folder and platform. See [Workspace Instructions](/features/workspace-instructions) | off |
+| `--git-status` | | Also tell it the Git branch and changed file counts | off |
+| `--instructions` | | Load an extra instruction file or URL. See [Project context](#project-context) | |
+| `--no-rules` | | Load fewer project instruction files. See [Project context](#project-context) | off |
+
+### Agents and tools
+
+| Option | Short | Description | Default |
+|--------|-------|-------------|---------|
+| `--agent` | `-a` | Use a built-in agent (`plan`, `review`, `build`) or your own from `.praisonai/agents/` | |
+| `--subagents` | | Agents that the running agent may hand work to, separated by commas | |
+| `--command` | | Run your own named command. The target becomes its argument | |
+| `--tools` | `-t` | Tool names separated by commas, or a `tools.py` file | |
+| `--toolset` | | Tool groups separated by commas, such as `web`. See [Toolsets](/features/toolsets) | |
+| `--allow-local-tools` | | Allow tools to load from your own Python files | off |
+| `--memory` | | Turn on memory | off |
+| `--framework` | `-f` | Run a YAML file with `praisonai`, `crewai` or `autogen` | `praisonai` |
+| `--pure`, `--no-plugins` | | Do not load external plugins for this run. See [Pure Mode](/features/pure-mode) | off |
+
+### Permissions
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--plan` | Read-only. For prompts only. For a YAML file, use `--approval plan` | off |
+| `--approval` | Who approves tool calls: `console`, `plan`, `accept-edits`, `bypass`, `auto`, `agent`, `none`, `stream`, `slack`, `telegram`, `discord`, `webhook`, `http`, `secure` or `presentation`. See [Approval](/features/approval) | |
+| `--allow` | Allow a pattern, such as `'bash:git *'`. Repeat for more | |
+| `--deny` | Deny a pattern, such as `'bash:rm *'`. Repeat for more | |
+| `--permissions` | A YAML or JSON file with allow and deny rules | |
+| `--permission-default` | What to do when no pattern matches: `allow`, `deny` or `ask` | `ask` |
+| `--approve-all-tools` | Ask before every tool call, not only the dangerous ones | off |
+| `--approval-timeout` | Seconds to wait for an answer, or `none` | |
+
+### Sessions
+
+| Option | Short | Description | Default |
+|--------|-------|-------------|---------|
+| `--continue` | `-c` | Continue the latest session of this project | off |
+| `--session` | `-s` | Continue the session with this ID | |
+| `--create-session` | | With `--session`: create the session if it does not exist | off |
+| `--fork` | | With `--session`: work on a copy of the session | off |
+| `--pick`, `--interactive-session` | | Choose a recent session from a list | off |
+| `--no-save` | | Do not save a new session | off |
+
+### Undo, isolation and recovery
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--worktree` | Work on a new Git branch. See [Isolated Runs](#isolated-runs-worktree) | off |
+| `--keep` | With `--worktree`: keep the folder after the run | off |
+| `--restore` | Restore files to a checkpoint ID or `last`, then exit | |
+| `--revert` | Restore files and conversation by `last` or a number of turns, then exit | |
+| `--no-checkpoint` | Do not save a checkpoint before a YAML run | off |
+| `--durable` | Record each tool step so the run can be resumed. See [Durable runs](#durable-runs-and-resume) | off |
+| `--resume` | Resume an interrupted `--durable` run by ID or `last` | |
+
+### Output
+
+| Option | Short | Description | Default |
+|--------|-------|-------------|---------|
+| `--output` | `-o` | Output mode. See [Output Modes](#output-modes) | `text` |
+| `--stream` / `--no-stream` | | Show the answer while it is written | `--no-stream` |
+| `--verbose` | `-v` | Show more detail | off |
+| `--interactive` | `-i` | Interactive mode | off |
+| `--attach` | | A label that other terminals can watch. See [Live session attach](#live-session-attach) | |
+| `--dry-run`, `--explain` | | Show the settings a prompt would use, then exit | off |
+| `--trace` | | Turn on tracing | off |
+| `--profile` | | Show timings | off |
+| `--profile-deep` | | Show detailed timings | off |
+
+## YAML files
+
+These options work with a YAML file as they do with a prompt: the session options, `--allow`, `--deny`, `--approval` and the other permission options, `--model`, `--max-tokens`, `--append-system-prompt`, `--git-status`, `--worktree`, `--verbose` and `--profile`.
+
+These are different:
+
+| Option | With a YAML file |
+|--------|------------------|
+| `--output` | Only `json` works. Other values stop with exit code `2` |
+| `--plan` | Stops with exit code `2`. Use `--approval plan` |
+| `--model` | Used only for agents that do not set their own `llm` |
+| `--framework` | Set it here. The `framework:` line in the file is not used by `run` |
+| `--tools`, `--toolset`, `--thinking`, `--memory`, `--stream`, `--instructions` | No effect. Set them in the file |
+
+```bash
+praisonai run --output json --session mysess --create-session agents.yaml
+```
+
+`--framework crewai` and `--framework autogen` need an extra package: `pip install "praisonai-frameworks"`.
 
 ## Agent File Format
 
-Create an `agents.yaml` file:
+Save this as `agents.yaml`:
 
 ```yaml
 framework: praisonai
@@ -1715,183 +190,435 @@ roles:
         expected_output: Comprehensive research summary
 ```
 
-## Session Management
-
-Sessions are scoped to the **current project** (git root, or current directory if not a git repository). Each run auto-saves to a generated `session-<uuid8>` unless `--no-save` is set.
-
-<Note>
-Use `praisonai session list` to view saved sessions for the current project, or `praisonai session list --all` to see sessions across all projects.
-</Note>
-
----
-
-## Checkpoint & Rewind
-
-`praisonai run` auto-checkpoints your workspace before YAML-file runs so a bad turn can be rewound with one command.
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant CLI as praisonai run
-    participant CP as Checkpoint Engine
-    participant Agents
-
-    User->>CLI: praisonai run agents.yaml
-    CLI->>CP: auto-checkpoint (run:<id>)
-    CP-->>CLI: ✅ saved
-    CLI->>Agents: execute
-    Agents-->>User: results
-
-    User->>CLI: praisonai run --restore last
-    CLI->>CP: restore last checkpoint
-    CP-->>User: workspace rewound
+```bash
+praisonai run agents.yaml
 ```
+
+## Agents and tools
+
+### Built-in agents
 
 ```bash
-praisonai run agents.yaml            # auto-checkpoint, then run
-praisonai run --restore last         # rewind workspace, exit
-praisonai run agents.yaml --no-checkpoint   # skip the auto-checkpoint
+# Reads your code, never changes files
+praisonai run --agent plan "Explore the codebase"
+
+# Reviews code and asks before shell commands
+praisonai run --agent review "Review the recent diff"
+
+# Has the full set of tools
+praisonai run --agent build "Add a /health endpoint"
 ```
 
-**Auto-checkpoint behaviour:**
-- Runs before any YAML-file execution (`*.yaml` / `*.yml` targets only).
-- Label: `run:<run_id>` (or `"auto checkpoint before run"` as a fallback).
-- Workspace: the directory of the target YAML file, not the current directory.
-- Plain-prompt runs are skipped to avoid empty-checkpoint noise.
-- Best-effort — failures are swallowed and never block the run. Use `--verbose` to see `"Auto-checkpoint skipped: …"` on failure.
-- Gated by `checkpoints.auto` (default `true`) in your project config; override per-run with `--no-checkpoint`.
-- Reads `checkpoints.storage_dir` from your project config so the auto-checkpoint/restore path shares the same store as `praisonai code --checkpoints` sessions. See [Checkpoints](/features/checkpoints) for the config block.
+### Your own agents
 
-**New checkpoint flags:**
-
-| Flag | Description | Default |
-|------|-------------|---------|
-| `--restore <id\|last\|latest>` | Restore the workspace to a checkpoint and exit — nothing runs. | — |
-| `--no-checkpoint` | Disable the automatic pre-run checkpoint for this invocation. | `false` |
-
-<Note>
-`--restore` rewinds the workspace and exits **before** any agent execution — it is a pure undo, not a run.
-See [Checkpoints](/features/checkpoints) and [Checkpoint CLI](/cli/checkpoint) for managing checkpoints directly.
-</Note>
-
-### Coherent rewind (`--revert`)
-
-Roll files **and** the named session's conversation back to a prior turn, then exit. Distinct from `--restore`, which is file-only.
+Put an agent in `.praisonai/agents/researcher.md`, then:
 
 ```bash
-praisonai run --revert                        # last turn, files-only preview
-praisonai run --revert last --session my-feat # last turn, rewinds my-feat conversation too
-praisonai run --revert 3    --session my-feat # last 3 turns
+praisonai run --agent researcher "Compare three vector databases"
 ```
 
-| Argument | Effect |
-|----------|--------|
-| `--revert` (no value) | Revert the last 1 turn. |
-| `--revert last` / `--revert latest` | Revert the last 1 turn. |
-| `--revert N` | Revert the last N turns (N ≥ 1). |
-
-When `--session <id>` is provided the flag also rewinds that session's conversation to the same boundary. Rewind counts real **user messages** (not a fixed 2·N assumption) so tool/system messages don't orphan a partial turn.
-
-<Note>
-File checkpoints are workspace-wide (they carry no session tag). In a workspace shared by multiple sessions the Nth-back file checkpoint may not belong to the session whose conversation is being rewound — the CLI prints this note explicitly and recommends interactive `/undo` for fully per-session coherence.
-</Note>
-
----
-
-## YAML Workflows Are Permission-Gated
-
-`praisonai run workflow.yaml` honours the **same** approval and permission flags as a single-agent `praisonai run "<prompt>"`. The flags are threaded onto the workflow engine, so a YAML run can no longer bypass a `deny` rule that a prompt run would enforce.
-
-<Warning>
-On older versions these flags were silently dropped on the YAML path, so a `--deny "bash:rm *"` on a workflow file did nothing. They are now enforced. Runs with **no** permission or approval flags are unchanged — see the backward-compatible default below.
-</Warning>
+Let one agent hand work to others:
 
 ```bash
-praisonai run workflow.yaml \
-  --deny "bash:rm *" \
-  --allow "bash:pytest *" \
-  --approval console \
-  --approval-timeout 60
+praisonai run --agent lead --subagents researcher,reviewer "Draft and review a brief on solar power"
 ```
 
-### Precedence ladder
+See [Custom Agents & Commands](/features/custom-agents-commands) and [Named Agent Delegation](/features/named-agent-delegation).
 
-```mermaid
-graph TB
-    Start[praisonai run workflow.yaml] --> Explicit{--approval set?}
-    Explicit -->|Yes| Backend[Use that backend<br/>console / plan / accept-edits / bypass]
-    Explicit -->|No| Rules{Any --allow / --deny /<br/>--permissions / --permission-default?}
-    Rules -->|Yes| Console[Implicit console backend<br/>so deny / ask rules are enforced]
-    Rules -->|No| Config{Project config rules?<br/>.praisonai/permissions.yaml}
-    Config -->|Yes| Console
-    Config -->|No| Legacy[No gate — legacy default preserved]
+### Tools
 
-    classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef backend fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef legacy fill:#8B0000,stroke:#7C90A0,color:#fff
+```bash
+# By name
+praisonai run --tools search_web "Summarise today's AI news"
 
-    class Start start
-    class Explicit,Rules,Config gate
-    class Backend,Console backend
-    class Legacy legacy
+# By group
+praisonai run --toolset web "Summarise today's AI news"
 ```
 
-| Priority | Condition | Result |
-|----------|-----------|--------|
-| 1 | `--approval <mode>` set explicitly | That backend wins (`console`, `plan`, `accept-edits`, `bypass`) |
-| 2 | Any `--allow` / `--deny` / `--permissions` / `--permission-default` present, no `--approval` | Implicit `console` backend so `deny` / `ask` patterns are enforced |
-| 3 | Project config rules (`.praisonai/permissions.yaml`, etc.) | Merged into the same rule set as the prompt path |
-| 4 | No approval flags **and** no permission rules | Legacy default — **no gate**, prior behaviour preserved exactly |
+Loading your own Python file runs its code, so you must allow it:
 
-### What propagates to a YAML run
+```bash
+# A file you name
+praisonai run --allow-local-tools --tools tools.py "Use the greet tool"
+
+# Files in .praisonai/tools/
+praisonai run --allow-local-tools "Use the greet tool"
+```
+
+See [Project-Local Tools](/features/project-local-tools).
+
+## Attach an image (`--image`)
+
+```bash
+# One image
+praisonai run --image bug.png "Describe this screenshot"
+
+# Two images: repeat the option
+praisonai run --image mock-a.png --image mock-b.png "Which design has better contrast?"
+
+# A URL
+praisonai run --image https://example.com/arch.png "Summarise this diagram"
+```
+
+The run uses `gpt-6-luna` unless you set `--model`. The model must be able to read images.
+
+Supported files: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.svg` and `.tiff`.
+
+`--image` works with prompts only. With a YAML file, `--agent`, `--profile` or `--output actions`, or with a comma in the path, the run stops with exit code `1`. Your `--append-system-prompt` and workspace text is not added to image runs.
+
+See [Multimodal Agents](/features/multimodal#one-shot-cli) for images in Python and YAML.
+
+## Piped Input
+
+You can pipe text into a prompt. The prompt comes first, then the piped text.
+
+```bash
+cat error.log | praisonai run "Diagnose the root cause"
+git diff | praisonai run "Review these changes for bugs"
+```
+
+Piped text is not read with a YAML file, `--agent` or `--command`. See [Piped Input](/features/cli-piped-stdin).
+
+## Output Modes
+
+| `--output` | What you get |
+|------|--------------|
+| `text` (default), `plain`, `silent` | The answer, in the terminal |
+| `verbose` | The answer in a panel with more detail |
+| `actions` | Each step as it happens, then the answer |
+| `stream` | Only the answer text |
+| `json` | One line of JSON at the end |
+| `stream-json` | One JSON event per line while the agent works |
+
+```bash
+praisonai run --output json "What is the capital of France?"
+# {"result": "Paris", "status": "ok"}
+
+praisonai run --output stream-json "Find the weather in London"
+```
+
+`--output stream-json` ends with a `run.result` event. Its `ok` field is `false` when the run did not finish. See [Stream Events](/features/run-stream-events).
+
+<Note>
+`silent` still prints the answer. To hide it, redirect the output: `praisonai run "Say hello" > /dev/null`.
+</Note>
+
+### Unified envelope (`--output json`)
+
+The last line on stdout always has the same shape:
+
+```json
+{"result": "Paris", "status": "ok"}
+```
+
+`result` is the text, or `null` when there is none. If a run fails, an error box can appear before this line, so read the last line.
+
+| `status` | Meaning | Exit code |
+|----------|---------|-----------|
+| `ok` | The agent answered | `0` |
+| `failed` | No answer | `1` |
+| `truncated` | The step limit was reached. `result` is a summary of unfinished work | `2` |
+| `content_filtered` | The provider blocked the answer | `2` |
+| `refused` | The model declined to answer | `2` |
+| `length_truncated` | The answer was cut off at the length limit | `2` |
+
+## Exit Codes
+
+| Exit code | When |
+|------|------|
+| `0` | The agent answered |
+| `1` | No answer, no API key, a session or run ID that does not exist, or options that cannot be combined |
+| `2` | The answer is not complete (see the table above), or an option is wrong or in the wrong place |
+
+When a run is cut off by the step limit, raise the limit. See [Step Budget](/features/max-steps).
+
+### Use it in CI
+
+```bash
+if ! praisonai run "Summarise yesterday's changes"; then
+  echo "Agent run failed"
+  exit 1
+fi
+```
+
+Or check the status:
+
+```bash
+status=$(praisonai run --output json "Refactor the auth module" | tail -n 1 | jq -r '.status')
+case "$status" in
+  ok)               echo "done" ;;
+  truncated)        echo "step limit reached"; exit 2 ;;
+  length_truncated) echo "answer cut off, try a higher --max-tokens"; exit 2 ;;
+  content_filtered) echo "blocked by the provider"; exit 2 ;;
+  refused)          echo "the model declined"; exit 2 ;;
+  *)                echo "run failed"; exit 1 ;;
+esac
+```
+
+## Preview configuration (dry run)
+
+See the model, tools, permissions and folders a prompt would use, without calling the model:
+
+```bash
+praisonai run --explain --tools search_web "Fix the failing test"
+praisonai run --dry-run -o json "Hello"
+```
+
+This works for new prompts only. With a YAML file, `--agent`, `--session`, `--image` and most other modes it stops with exit code `2`. See [Dry Run](/features/run-dry-run-explain).
+
+## Session Continuity
+
+Each run is saved as a session of the current project. The project is your Git repository, or the current folder if there is none.
+
+```bash
+# Continue the latest session
+praisonai run --continue "Now add tests"
+
+# Continue one session (find IDs with: praisonai session list)
+praisonai run --session abc12345 "What were we working on?"
+
+# Try another idea on a copy
+praisonai run --fork --session abc12345 "Try Postgres instead of SQLite"
+
+# Use your own ID. Good for CI and cron jobs
+praisonai run --session ci-pr-42 --create-session "Fix lint"
+
+# Do not save this run
+praisonai run --no-save "One quick question"
+```
+
+The agent gets the earlier messages and tool results back, and the session keeps its model unless you pass `--model`. An ID that does not exist stops with `Session not found`, unless you add `--create-session`.
+
+YAML files use the same options: `praisonai run --continue agents.yaml`. See [YAML / Team Session Continuity](/features/yaml-session-continuity).
+
+After a saved run, a line shows the tokens and cost of the whole session. It is not shown with `--output json`.
+
+```
+1,240 in / 3,980 out · $0.0140
+```
+
+See [Session](/cli/session), [Create-or-Resume Session](/features/run-create-session) and [Cost Tracking](/cli/cost-tracking).
+
+### Pick a session to resume
+
+```bash
+praisonai run --pick "Now add tests"
+```
+
+You choose a recent session from a list. If you cancel, or there are no sessions, the run stops with exit code `1`. In a script without a terminal, `--pick` is ignored and a new session starts. See [Interactive Picker](/cli/session-resume#interactive-picker).
+
+### Troubleshooting session continuity
 
 <AccordionGroup>
-<Accordion title="Explicit --approval wins">
-`praisonai run workflow.yaml --approval console` (or `plan`, `accept-edits`, `bypass`) sets the backend for the workflow run — identical to the prompt path.
+<Accordion title="The agent does not remember my last run">
+Run from the same project folder. `--continue` picks the latest session of the current project, which can be a newer run than the one you mean. Use `praisonai session list`, then `--session` with the ID.
 </Accordion>
-<Accordion title="Permission rules imply --approval console">
-A `--deny`, `--allow`, `--permissions`, or `--permission-default` on its own activates a `console` backend. Without this, a permission rule on a YAML workflow used to be silently bypassed.
 
-```bash
-# No --approval, but the deny rule still activates a console backend
-praisonai run workflow.yaml --deny "bash:rm *"
-```
+<Accordion title="Session not found">
+The ID does not exist in this project. Check it with `praisonai session list`, or add `--create-session`.
 </Accordion>
-<Accordion title="--approve-all-tools and --approval-timeout propagate">
-Both propagate to YAML runs, matching the single-agent `run "<prompt>"` semantics.
 
-```bash
-praisonai run workflow.yaml --approve-all-tools --approval-timeout 120
-```
-</Accordion>
-<Accordion title="Backward-compatible default (no flags → no gate)">
-A plain `praisonai run workflow.yaml --no-save` with no permission or approval flags threads no approval override at all, so the legacy engine preserves prior behaviour exactly. Existing pipelines see no change.
-</Accordion>
-<Accordion title="Composes with session flags">
-`--continue`, `--session <id>`, `--fork`, and `--no-save` already flow into the same YAML engine; the approval/permission flags now compose with them. A `--no-save` workflow run with only `--allow` sets approval **without** persisting a session.
-</Accordion>
-<Accordion title="Rule-source precedence (CLI + project config)">
-Permission rules come from CLI flags **and** project config, merged the same way the prompt path merges them — so a YAML run picks up `.praisonai/permissions.yaml` (or equivalent) identically. See [Permissions](/features/permissions).
+<Accordion title="--no-save with --session">
+`--no-save` stops a new session from being created. When you name a session with `--session`, the new messages are still added to it. To leave a session unchanged, use `--fork`.
 </Accordion>
 </AccordionGroup>
 
-For the full approval-gating story and backend semantics, see [Approval › YAML workflow approval gating](/features/approval#yaml-workflow-approval-gating).
+## Durable runs and resume
 
----
+With `--durable`, each finished tool step is recorded. If the run is interrupted, you can continue from the last finished step.
+
+```bash
+praisonai run --durable "Migrate the module"
+
+# After a crash or Ctrl+C, from the same folder
+praisonai run --resume last
+```
+
+- Do not give a prompt with `--resume`. The recorded prompt is used.
+- Use the same `--tools` as in the first run.
+- Only one durable run can be active in a folder at a time.
+
+`--durable` and `--resume` work with prompts only. They cannot be combined with a YAML file, `--agent`, `--command`, `--profile`, `--image`, `--attach`, `--worktree` or the session options. These stop with exit code `1`.
+
+See [Durable Tool Runs](/features/durable-tool-runs).
+
+## Isolated Runs (`--worktree`)
+
+<a id="isolated-runs"></a>
+<a id="isolated-runs-git-worktree"></a>
+<a id="per-run-worktree-isolation"></a>
+
+`--worktree` gives the run its own Git branch and folder, so your files stay as they are until you merge.
+
+```bash
+praisonai run --worktree "Refactor the auth module and add tests"
+# Committed changes to branch 'praisonai/refactor-the-auth-...'.
+# Review/merge with: git merge praisonai/refactor-the-auth-...
+```
+
+```mermaid
+graph LR
+    Start[📝 run --worktree] --> Branch[🌱 New branch<br/>and folder]
+    Branch --> Agent[🤖 Agent edits there]
+    Agent --> Commit[💾 Changes committed<br/>to the branch]
+    Commit --> Merge[✅ You review<br/>and merge]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start input
+    class Branch,Commit process
+    class Agent agent
+    class Merge output
+```
+
+| Situation | What happens |
+|-----------|--------------|
+| The agent changed files | They are committed to the branch. The branch stays, the folder is removed |
+| Nothing changed | The branch and the folder are removed |
+| `--keep` | The branch and the folder stay. Remove the folder later with `git worktree remove <path>` |
+| The commit fails, for example with no Git name and email set | The folder stays, with a warning |
+| Not a Git repository | A warning is shown and the run works in the current folder |
+
+You can start several runs at once. Each gets its own branch:
+
+```bash
+praisonai run --worktree "Add tests to lib/api" &
+praisonai run --worktree "Refactor lib/db" &
+wait
+```
+
+<Tip>
+Add `.praisonai/` to your `.gitignore`. Otherwise PraisonAI's own run files are committed to the branch too, even when the agent changed nothing.
+</Tip>
+
+`--worktree` works with prompts and YAML files. With `--attach`, `--agent`, `--command`, `--profile` or `--profile-deep` it stops with exit code `1`. With `--output json`, worktree messages appear around the JSON line.
+
+See [Run in an Isolated Worktree](/features/run-worktree) and [Workspace Isolation](/features/workspace-isolation).
+
+## Checkpoint & Rewind
+
+Before a YAML file runs, PraisonAI saves a checkpoint of the folder that holds the file. Prompt runs do not create one.
+
+```bash
+praisonai run agents.yaml          # saves a checkpoint, then runs
+praisonai checkpoint list          # shows the checkpoints
+praisonai run --restore last       # puts the files back, then exits
+```
+
+<Warning>
+**Look at the list before you restore.** If the only entry is `Initial checkpoint`, nothing of yours was saved, and restoring it **deletes the files in the folder**. Use `--restore` and `--revert` only when the list shows a checkpoint you know.
+</Warning>
+
+To skip the checkpoint for one run, use `--no-checkpoint`. To turn it off for a project, put this in `.praisonai/config.yaml`:
+
+```yaml
+checkpoints:
+  auto: false
+```
+
+### Coherent rewind (`--revert`)
+
+`--restore` changes only files. `--revert` can also take the conversation of a session back:
+
+```bash
+praisonai checkpoint list
+praisonai run --revert last --session my-feat   # back 1 turn
+praisonai run --revert 3 --session my-feat      # back 3 turns
+```
+
+Checkpoints belong to the folder, not to one session. If several sessions share a folder, the restored files can come from another session.
+
+See [Checkpoints](/features/checkpoints) and [Checkpoint CLI](/cli/checkpoint).
+
+## YAML Workflows Are Permission-Gated
+
+Permission options apply to every agent in a YAML file, as they do for a prompt:
+
+```bash
+praisonai run \
+  --deny "bash:rm *" \
+  --allow "bash:pytest *" \
+  --approval console \
+  --approval-timeout 60 \
+  agents.yaml
+```
+
+The first line that matches decides:
+
+| You set | What happens |
+|-----------|--------|
+| `--approval` | That mode is used |
+| `--allow`, `--deny`, `--permissions` or `--permission-default` | You are asked in the terminal when a rule says `ask` |
+| Rules under `permissions:` in `.praisonai/config.yaml` | Used in the same way, together with the options |
+| Nothing | No extra checks |
+
+A project's config file can only deny or ask. Put allow rules in your own `~/.praisonai/config.yaml`.
+
+See [Approval](/features/approval#yaml-workflow-approval-gating) and [Permissions](/cli/permissions).
+
+## Project context
+
+`praisonai run` adds `AGENTS.md` and `CLAUDE.md` files from your project to the agent's instructions. In a repository with many packages, `packages/foo/AGENTS.md` is added when the agent first opens a file in `packages/foo/`. See [Context Files](/features/context-files).
+
+`--no-rules`, or `PRAISON_NO_RULES=true`, skips part of this loading. An `AGENTS.md` in the current folder is still used, so move or rename that file if you do not want it.
+
+`PRAISON_CONTEXT_BUDGET` limits, in characters, how much is added from subfolders.
+
+### Declared instruction sources
+
+Add another file or URL with `--instructions`. Repeat it for more:
+
+```bash
+praisonai run --output actions --instructions docs/rules.md "Explain this codebase"
+```
+
+<Note>
+This works with `--output actions`, `stream`, `stream-json` or `json`, and with `--agent` or `--profile`. In the default text output it has no effect.
+</Note>
+
+See [Instruction Sources](/features/instruction-sources).
+
+## Live session attach
+
+Watch a run from another terminal:
+
+```bash
+# Terminal A
+praisonai daemon start --background
+praisonai run --attach my-session "Research electric cars"
+
+# Terminal B
+praisonai attach my-session
+```
+
+`--attach` is only a label for watching. To keep the conversation, also use `--session` or `--continue`. It works with prompts only. From terminal B you can also send a message to the run or stop it. See [Attach](/cli/attach) and [Daemon](/features/daemon).
+
+## First-run Credential Check
+
+`praisonai run` checks for an API key before it starts.
+
+| Situation | What happens |
+|-----------|--------------|
+| A provider key or stored credential is found | Runs with a model of that provider |
+| No key, but a local endpoint such as Ollama is running, and no `--model` | Uses the local model and says so on stderr |
+| No key, in a terminal | Offers to run the setup wizard |
+| No key, in a script or CI | Prints `Error: No API key configured. Run: praisonai setup` and exits with code `1` |
+
+```bash
+export OPENAI_API_KEY=sk-...
+praisonai run "Say hello"
+```
+
+See [First-run Onboarding](/features/first-run-onboarding), [Setup](/cli/setup) and [Keyless Local-First Run](/features/keyless-local-first-run).
 
 ## See Also
 
-- [Isolated Runs (`--worktree`)](/features/cli-worktree-isolation) - Run on a fresh git branch per run
-- [Session](/cli/session) - Session management commands
-- [Project-Scoped Sessions](/features/project-sessions) - How project sessions work
-- [Checkpoints](/features/checkpoints) - Auto-checkpoint and rewind feature
-- [Checkpoint CLI](/cli/checkpoint) - Checkpoint subcommands
-- [Agents](/cli/agents) - Agent management
-- [Custom Agents, Commands & Tools](/features/custom-agents-commands) - Define agents and how their tools compose on `--agent`
-- [Project-Local Tools](/features/project-local-tools) - Auto-discovered `.praisonai/tools/*.py` on `run` and `run --agent`
-- [Workspace Isolation](/features/workspace-isolation) - `--worktree` per-run git isolation and the `GitWorktreeAdapter` Python API
-- [Workflow](/cli/workflow) - Workflow execution
-- [Interactive TUI](/cli/interactive-tui) - Interactive terminal interface
-- [Attach](/cli/attach) - Stream live events from a warm-runtime session
-- [Workspace Isolation](/features/workspace-isolation) - Per-agent git worktree adapter (the SDK primitive `--worktree` exposes)
+- [Chat](/cli/chat): interactive chat
+- [Code](/cli/code): coding assistant
+- [Session](/cli/session): manage saved sessions
+- [Workflow](/cli/workflow): workflow commands
+- [Custom Agents & Commands](/features/custom-agents-commands): define your own agents
+- [PraisonAI Code CLI](/features/praisonai-code-cli): use the CLI without the full package

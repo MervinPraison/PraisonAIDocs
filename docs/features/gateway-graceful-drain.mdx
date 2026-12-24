@@ -1,90 +1,85 @@
 ---
 title: "Gateway Graceful Drain"
 sidebarTitle: "Graceful Drain"
-description: "Let in-flight bot turns and scheduled jobs finish before the gateway process exits — opt-in with a single timeout setting"
+description: "Let running agent work finish before the process stops"
 icon: "circle-stop"
 ---
 
-<Note>
-The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` still works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
-</Note>
-
-
-<Note>
-For the composed one-switch experience, see [Reliability Preset](/features/gateway-reliability). This page documents the drain-only knob.
-</Note>
-
-When a gateway process receives SIGTERM or SIGINT, it can wait for in-flight bot turns and in-flight scheduled jobs to complete before exiting — instead of cutting them off mid-response. Configure the drain window via the CLI, YAML, or Python.
-
-```python
-from praisonaiagents import Agent
-from praisonai.bots.botos import BotOS
-
-agent = Agent(
-    name="SupportBot",
-    instructions="Help users with support questions.",
-    model="gpt-6-luna",
-)
-
-bots = BotOS(
-    agent=agent,
-    drain_timeout=30,
-)
-bots.run()
-```
-
-
-The user sends SIGTERM to the gateway process; graceful drain stops new work and waits for in-flight bot turns up to `drain_timeout`.
+A graceful drain gives running agent work some time to finish before the process stops. You set the longest wait in seconds with `drain_timeout`.
 
 ```mermaid
 graph LR
-    subgraph "Graceful Drain on Shutdown"
-        SIG[🛑 SIGTERM / SIGINT] --> STOP["Stop accepting\nnew messages"]
-        JOB["⏰ Running\nscheduled job"] --> CHECK
-        STOP --> CHECK{In-flight turns?}
-        CHECK -->|Yes| WAIT["⏳ Wait up to\ndrain_timeout seconds"]
-        CHECK -->|No| EXIT["✅ Clean exit"]
-        WAIT --> DONE{Finished?}
-        DONE -->|Yes| EXIT
-        DONE -->|Timeout reached| FORCE["⚠️ Force exit"]
-        FORCE --> EXIT
-    end
+    STOP[🛑 Stop requested] --> CHECK{Work running?}
+    CHECK -->|No| EXIT[✅ Stop]
+    CHECK -->|Yes| WAIT[⏳ Wait up to drain_timeout]
+    WAIT --> EXIT
 
     classDef signal fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef success fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef warn fill:#6366F1,stroke:#7C90A0,color:#fff
 
-    class SIG signal
-    class STOP,WAIT,JOB process
-    class CHECK,DONE decision
+    class STOP signal
+    class CHECK,WAIT process
     class EXIT success
-    class FORCE warn
 ```
+
+What is waited for depends on how you run your bots:
+
+| How you run it | What starts the drain | What it waits for |
+|----------------|-----------------------|-------------------|
+| `BotOS` in Python | `await bots.stop()` | Chat replies and scheduled jobs |
+| `praisonai gateway start` with a config file | SIGTERM or Ctrl+C | Turns of clients connected over WebSocket, and turns started by [inbound hooks](/features/gateway-hooks) |
+
+<Warning>
+These cases are not drained today:
+
+- Chat channels under `praisonai gateway start`, such as Telegram or Slack. Their running replies can be cut off when the gateway stops.
+- Scheduled jobs under `praisonai gateway start`. A running job can be cut off too.
+- `praisonai gateway start` without a config file, for example with `--agents`. It stops at once, even if you set `--drain-timeout`.
+- `BotOS.run()` on SIGTERM. The process ends at once. Call `bots.stop()` from a signal handler instead, as shown below.
+</Warning>
 
 ## Quick Start
 
 <Steps>
-<Step title="Enable via the CLI flag">
+<Step title="Drain a BotOS bot">
 
-```bash
-praisonai gateway start gateway.yaml --drain-timeout 30
+```python
+import asyncio
+import signal
+from praisonaiagents import Agent
+from praisonai_bot.bots import BotOS
+
+agent = Agent(name="SupportBot", instructions="Help users with support questions.")
+
+async def main():
+    bots = BotOS(agent=agent, platforms=["telegram"], drain_timeout=30)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+
+    running = asyncio.create_task(bots.start())
+    stopping = asyncio.create_task(stop.wait())
+    await asyncio.wait({running, stopping}, return_when=asyncio.FIRST_COMPLETED)
+
+    await bots.stop()  # waits up to 30 seconds for running work
+    await running
+
+asyncio.run(main())
 ```
 
-The gateway waits up to 30 seconds for in-flight turns to complete before exiting.
-</Step>
+Set `TELEGRAM_BOT_TOKEN` before you run it. `add_signal_handler` works on Linux and macOS.
 
-<Step title="Enable via YAML config">
+</Step>
+<Step title="Drain a gateway">
 
 ```yaml
 # gateway.yaml
-drain_timeout: 30
+gateway:
+  drain_timeout: 30
 
-agent:
-  name: assistant
-  instructions: "Help users"
-  model: gpt-6-luna
+agents:
+  assistant:
+    instructions: "Help users"
 
 channels:
   telegram:
@@ -93,68 +88,15 @@ channels:
 ```
 
 ```bash
-praisonai gateway start gateway.yaml
-```
-</Step>
-
-<Step title="Enable via Python">
-
-```python
-from praisonaiagents import Agent
-from praisonai.bots.botos import BotOS
-
-agent = Agent(
-    name="Bot",
-    instructions="Be helpful.",
-    model="gpt-6-luna",
-)
-
-bots = BotOS(agent=agent, drain_timeout=30)
-bots.run()
-```
-</Step>
-
-<Step title="Override drain timeout at stop time">
-
-You can also pass a one-off timeout when stopping programmatically:
-
-```python
-import asyncio
-
-async def main():
-    bots = BotOS(agent=agent, drain_timeout=30)
-    asyncio.create_task(bots.run_async())
-
-    await asyncio.sleep(60)
-    await bots.stop(drain_timeout=10)
-```
-</Step>
-
-<Step title="Enable via GatewayConfig (Python-first)">
-
-Set `drain_timeout` on `GatewayConfig` directly — no CLI flag and no YAML key required. This closes the CLI + YAML + Python parity gap for embedders wiring up a gateway from Python.
-
-```python
-from praisonaiagents.gateway import GatewayConfig
-
-config = GatewayConfig(drain_timeout=20)
-# feed this config into the gateway/BotOS as usual
+praisonai gateway start --config gateway.yaml
 ```
 
-`drain_timeout` must be `>= 0` (`ValueError` otherwise); `0`/`None` disables the drain window.
-</Step>
+You can also set it on the command line, which wins over the file:
 
-<Step title="Bound a wedged teardown with a diagnostic deadline">
-
-`stop()` also accepts a `grace` budget — extra seconds beyond `drain_timeout` before the shutdown-phase deadline watchdog fires a diagnosable self-exit if teardown itself is wedged (adapter `disconnect()`, WS drain, ledger/DB close). Requires the loop watchdog to be configured; a no-op otherwise.
-
-```python
-await bots.stop(drain_timeout=30, grace=10)
-# → wedged teardown self-exits with an all-thread stack dump at ~40s,
-#   instead of hanging until the supervisor's SIGKILL.
+```bash
+praisonai gateway start --config gateway.yaml --drain-timeout 30
 ```
 
-Full mechanism and YAML config on the [Loop Watchdog → Shutdown-phase deadline mode](/features/gateway-loop-watchdog#shutdown-phase-deadline-mode) page.
 </Step>
 </Steps>
 
@@ -162,181 +104,107 @@ Full mechanism and YAML config on the [Loop Watchdog → Shutdown-phase deadline
 
 ## How It Works
 
-```mermaid
-sequenceDiagram
-    participant OS as Operating System
-    participant GW as Gateway Process
-    participant IN as Ingress (new messages)
-    participant TURN as In-flight Turn
-    participant USER as User
+**BotOS.** `bots.stop()` waits until no chat reply or scheduled job is running, or until the time is up. Then it stops the bots. A chat message that arrives during the wait is still handled, so a busy bot can use the whole time.
 
-    OS->>GW: SIGTERM
-    GW->>IN: Stop accepting new messages
-    Note over IN: Rejects any new incoming requests
-    GW->>TURN: Allow to complete (up to drain_timeout)
-    TURN-->>USER: Response delivered
-    TURN-->>GW: Turn complete
-    GW-->>OS: Clean exit (code 0)
-```
+**Gateway.** On SIGTERM or Ctrl+C the gateway tells its WebSocket clients that it is stopping, then closes their connections with code `1012`, which means "service restart". Turns already running for those clients get up to `drain_timeout` seconds to finish. The session is kept, so a client can reconnect to it later and read the answer. See [Gateway Client](/features/gateway-client).
 
-The drain phase uses `DrainTimeoutPolicy` from `praisonaiagents.gateway.protocols`. If the timeout elapses before all turns finish, the process exits forcefully but still attempts to flush any queued outbound messages.
+A config reload is different: it can also stop the runs of people you removed. See [Gateway Config Reload](/features/gateway-config-reload#revoked-access-cancels-in-flight-runs).
 
 ---
 
-## Behaviour Table
+## Drain Notice for WebSocket Clients
 
-| Scenario | Within drain window | After drain timeout |
-|----------|--------------------|--------------------|
-| In-flight turn (started before signal) | Runs to completion | Force-killed |
-| New inbound message (after signal) | Rejected / queued for next instance | Rejected |
-| Queued outbound message | Flushed | Best-effort |
-| In-flight scheduled job (started before signal) | Runs to completion | Cancelled; lease kept — another instance recovers it after the 300 s lease expires |
-| New scheduled job due during drain | Deferred — the poller stops claiming new jobs | Deferred to the next instance |
+Before a planned stop closes the connections, each client gets one `gateway_draining` event:
+
+```json
+{
+  "type": "gateway_draining",
+  "data": {"reason": "shutdown"},
+  "event_id": "e0abfb15-3842-41e8-8f8d-24a6e9f1bae7",
+  "timestamp": 1798144993.2
+}
+```
+
+Use it to show "restarting" instead of an error. `GatewayClient` gives you the event and then reconnects by itself:
+
+```python
+import asyncio
+import os
+from praisonai.gateway import GatewayClient
+
+async def main():
+    client = GatewayClient(
+        url="ws://localhost:8765/ws",
+        agent_id="assistant",
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
+    )
+    await client.connect()
+
+    async for event in client.events():
+        if event.type == "gateway_draining":
+            print("Gateway is stopping:", event.data["data"]["reason"])
+
+asyncio.run(main())
+```
+
+- The gateway waits up to 1 second for the notice to reach slow clients.
+- If you use [operator scopes](/features/gateway-operator-scopes), only clients with the `read` scope get the notice.
+- A crash or a forced kill sends no notice, so still handle a plain disconnect.
 
 ---
 
 ## In-flight Scheduled Jobs
 
-Graceful drain treats a running scheduled job the same as a running chat turn — it waits for it, up to `drain_timeout`.
+`BotOS` counts a running scheduled job in the same way as a chat reply, and uses the same `drain_timeout`.
 
-```python
-from praisonaiagents import Agent
-from praisonai.bots.botos import BotOS
-
-agent = Agent(
-    name="nightly-digest",
-    instructions="Summarise yesterday's incidents at 03:00 UTC.",
-    model="gpt-6-luna",
-)
-
-bots = BotOS(agent=agent, drain_timeout=120)  # digest P99 ≈ 90 s
-bots.run()
-# SIGTERM during a digest now waits up to 120 s for it to finish
-```
-
-```mermaid
-sequenceDiagram
-    participant OS as Operating System
-    participant GW as Gateway (drain)
-    participant SCH as Scheduler
-    participant JOB as Scheduled Job
-
-    SCH->>JOB: Start job (in-flight count +1)
-    OS->>GW: SIGTERM
-    GW->>SCH: Stop claiming new jobs
-    GW->>GW: Wait while in-flight count > 0
-    JOB-->>SCH: Job finished (in-flight count −1)
-    GW-->>OS: Clean exit
-```
-
-Once drain starts, the scheduler claims no new jobs. Jobs already claimed atomically in the current batch still finish; on stores without atomic claims, the rest of the batch is left for the next instance.
-
-<Note>
-When the drain budget runs out while a scheduled job is still running, the job is cancelled but **its lease is not released**. After the lease expires (300 s), another gateway instance recovers the job and runs it — it is not silently lost.
-</Note>
-
-No new setting is needed: `drain_timeout` is the single budget shared by chat turns and scheduled jobs.
+- New jobs are not started once the drain begins.
+- A job still running when the time is up is cancelled. Its lease is kept for up to 300 seconds, then another instance that shares the same job store can run it.
 
 ---
 
 ## Shutdown Log Line
 
-When the drain window expires with work still in flight, BotOS logs one warning line that splits the abandoned work into chat turns and scheduled runs.
+If work is still running when the time is up, `BotOS` logs one warning:
 
 ```text
-WARNING BotOS: drain timeout — 3 turn(s) abandoned (agent_turns=2, scheduled_runs=1): <reason>
-```
-
-```mermaid
-graph LR
-    TOTAL[⏱️ N abandoned] --> SPLIT{Breakdown}
-    SPLIT --> AGENTS[💬 agent_turns=X<br/>user-visible drop]
-    SPLIT --> SCHED[⏰ scheduled_runs=Y<br/>lease recovers]
-
-    classDef total fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef split fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef agents fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef sched fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class TOTAL total
-    class SPLIT split
-    class AGENTS agents
-    class SCHED sched
+BotOS: drain timeout — 3 turn(s) abandoned (agent_turns=2, scheduled_runs=1): <reason>
 ```
 
 | Field | Meaning |
 |-------|---------|
-| *N* `turn(s) abandoned` | Total work still running when the window expired. Equals the integer returned by `BotOS.drain()`. |
-| `agent_turns=X` | Interactive chat turns among the total — each is a response a user did not receive. |
-| `scheduled_runs=Y` | Scheduled-job runs among the total. `X + Y = N`. |
-
-<Note>
-A non-zero `scheduled_runs` count is usually self-healing through lease recovery (see [In-flight Scheduled Jobs](#in-flight-scheduled-jobs)). A non-zero `agent_turns` count means at least one user was cut off — treat it as a hard signal.
-</Note>
+| `3 turn(s) abandoned` | All work that did not finish |
+| `agent_turns` | Chat replies that did not finish. These users got no answer |
+| `scheduled_runs` | Scheduled jobs that did not finish |
 
 ---
 
-## Configuration Precedence
+## Configuration
 
-When multiple sources specify `drain_timeout`, the most specific wins:
+| Where | Example | Notes |
+|-------|---------|-------|
+| Stop call | `await bots.stop(drain_timeout=10)` | Wins over the constructor |
+| `BotOS` | `BotOS(..., drain_timeout=30)` | |
+| Command line | `--drain-timeout 30` | Wins over the YAML file |
+| YAML | `gateway.drain_timeout: 30` | Must be under `gateway:` |
+| Python gateway | `GatewayConfig(drain_timeout=30)` | Used when neither the command line nor the YAML file sets it |
 
-| Source | Precedence |
-|--------|-----------|
-| `bots.stop(drain_timeout=N)` call | Highest |
-| `BotOS(drain_timeout=N)` constructor | High |
-| `--drain-timeout N` CLI flag | Medium-high — overrides YAML / config |
-| `gateway.drain_timeout` in YAML | Medium |
-| `GatewayConfig(drain_timeout=N)` **(new)** | Low — used only when no CLI flag and no YAML key |
-| Default (`reliability` unset) | Lowest — 5 s drain window applied; use `reliability="off"` for immediate exit |
-
-The `GatewayConfig(drain_timeout=…)` field is consulted only when there is no CLI flag and no YAML key. The `start_with_config` fallback checks `"drain_timeout" not in gw_cfg` before reading the field, so an explicit `drain_timeout: null` in the loaded config (a `gateway.yaml` file or an in-memory dict) wins over the field.
-
-When `drain_timeout` is `0`, the gateway exits immediately on SIGTERM without draining. When `drain_timeout` is `None` (and no `reliability` preset is set), a 5-second drain window is applied by the default posture — use `reliability="off"` to restore immediate-teardown behaviour.
+**Default:** 5 seconds. With `reliability: production` it is 15 seconds. `0` or `reliability="off"` turns the wait off. See [Gateway Reliability](/features/gateway-reliability).
 
 ---
-
-<Note>
-Want to turn on graceful drain with a single switch alongside inbound admission control? See [Gateway Reliability Presets](/features/gateway-reliability).
-</Note>
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Set drain_timeout in Kubernetes or container deployments">
-
-Container orchestrators send SIGTERM before force-killing a pod. Set `drain_timeout` to slightly less than the `terminationGracePeriodSeconds` in your pod spec:
-
-```yaml
-# kubernetes deployment
-terminationGracePeriodSeconds: 60
-
-# gateway.yaml
-drain_timeout: 50
-```
-
-This gives the gateway 50 seconds to finish turns and 10 seconds of buffer for the process to exit cleanly.
+<Accordion title="Leave room before your platform kills the process">
+Kubernetes, Docker and systemd send SIGTERM and later force the process to stop. Set `drain_timeout` a little lower than that limit. For example, use `50` when `terminationGracePeriodSeconds` is `60`.
 </Accordion>
 
-<Accordion title="Keep the timeout proportional to your P99 turn latency">
-
-If your agent typically responds in 5 seconds and your P99 is 20 seconds, set `drain_timeout: 25`. A timeout much larger than your P99 adds unnecessary shutdown delay without benefit.
+<Accordion title="Size it for your slowest normal work">
+If a chat reply takes up to 20 seconds and a scheduled job up to 90, use about `120` with `BotOS`.
 </Accordion>
 
-<Accordion title="Cross-link with gateway-scale-to-zero">
-
-Graceful drain is especially important for scale-to-zero deployments. Combine it with the existing scale-to-zero feature to ensure scale-down events don't interrupt active users.
-</Accordion>
-
-<Accordion title="Pair drain_timeout with the shutdown-phase deadline">
-
-`drain_timeout` bounds how long the gateway *waits* for in-flight turns; it does **not** bound how long a wedged teardown step (adapter `disconnect()`, WebSocket drain, ledger/DB close) can hang after the wait window ends. For that, enable the loop watchdog and set `gateway.watchdog.shutdown_grace` (or pass `grace=…` to `stop()`) — a wedged teardown then self-exits with an all-thread stack dump and exit code 75 at `drain_timeout + shutdown_grace`, instead of sitting silent until systemd's `TimeoutStopSec` reaches `SIGKILL`. Added in [PR #5084](https://github.com/MervinPraison/PraisonAI/pull/5084) / issue [#5079](https://github.com/MervinPraison/PraisonAI/issues/5079). See [Loop Watchdog → Shutdown-phase deadline mode](/features/gateway-loop-watchdog#shutdown-phase-deadline-mode).
-
-Scheduled jobs count toward `drain_timeout` the same way an in-flight chat turn does.
-</Accordion>
-
-<Accordion title="Size drain_timeout for whichever is slower — chat turns or scheduled jobs">
-
-`drain_timeout` is one budget shared by chat turns and scheduled jobs. If your longest scheduled job takes 90 s and your P99 chat turn is 20 s, size for the larger one (for example, `drain_timeout: 120`). Use the `agent_turns` vs `scheduled_runs` breakdown in the [drain-timeout warning](#shutdown-log-line) to see which one is pressuring the budget.
+<Accordion title="Protect against a stop that hangs">
+`drain_timeout` limits the wait for running work, not the closing steps that follow. The gateway's loop watchdog can end a stop that hangs. See [Shutdown-phase deadline mode](/features/gateway-loop-watchdog#shutdown-phase-deadline-mode).
 </Accordion>
 </AccordionGroup>
 
@@ -345,16 +213,16 @@ Scheduled jobs count toward `drain_timeout` the same way an in-flight chat turn 
 ## Related
 
 <CardGroup cols={2}>
-<Card title="Gateway Scale to Zero" icon="moon" href="/features/gateway-scale-to-zero">
-  Scale the gateway down when idle and back up on demand
-</Card>
 <Card title="Gateway Drain Trigger" icon="power-off" href="/features/gateway-drain-trigger">
-  Port-less external drain signal for hosted deployments
+  Start a drain without sending a signal
 </Card>
-<Card icon="stethoscope" href="/features/gateway-loop-watchdog">
-  Detect a wedged loop *and* bound a wedged shutdown with a diagnostic self-exit.
+<Card title="Gateway Config Reload" icon="rotate" href="/features/gateway-config-reload">
+  Change the config without a restart
 </Card>
-<Card icon="hourglass-start" href="/features/gateway-startup-watchdog">
-  The front-rung sibling — bound a wedged *pre-loop startup* with the same diagnostic self-exit.
+<Card title="Gateway Reliability" icon="shield" href="/features/gateway-reliability">
+  Set drain and load limits with one switch
+</Card>
+<Card title="Gateway Scale to Zero" icon="moon" href="/features/gateway-scale-to-zero">
+  Stop the gateway when it is idle
 </Card>
 </CardGroup>

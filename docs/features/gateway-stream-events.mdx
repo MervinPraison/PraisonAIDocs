@@ -1,20 +1,11 @@
 ---
 title: "Gateway Stream Events"
 sidebarTitle: "Stream Events"
-description: "Live progress events the gateway forwards over WebSocket after a client negotiates streaming"
+description: "Show text, tools and plans in your app while the agent works"
 icon: "waveform-lines"
 ---
 
-The gateway relays ten structured progress events to WebSocket clients once they negotiate the `streaming` capability, so UIs can paint reasoning, tool progress, model fallbacks, retries, live todos, tool results, and the final answer as they arrive.
-
-```python
-from praisonaiagents import Agent
-
-agent = Agent(name="stream-agent", instructions="Answer while streaming reasoning and tool progress.")
-agent.start("Look up the weather in Paris and explain your reasoning.")
-```
-
-The agent emits token, reasoning, and tool events; the gateway forwards each to the WS client, which distinguishes a provisional `accepted` ack from the `final` answer.
+While an agent works, the gateway can send your app small progress events: pieces of text, tool calls, retries and more. Your app gets them over WebSocket, before the final answer.
 
 ```mermaid
 graph LR
@@ -46,121 +37,118 @@ graph LR
 
 <Steps>
 
-<Step title="Open a streaming client">
+<Step title="Run an agent that streams">
+
+Text arrives in pieces only when the agent itself streams. Set `output="stream"`:
+
 ```python
 import asyncio
-from praisonai.gateway import GatewayClient
+import os
+from praisonaiagents import Agent
+from praisonaiagents.gateway import GatewayConfig
+from praisonai.gateway import WebSocketGateway
 
 async def main():
-    client = GatewayClient(
-        url="ws://localhost:8765",
-        agent_id="assistant",
-        capabilities=["streaming"],   # advertise streaming in hello
-    )
-    await client.connect()
+    gateway = WebSocketGateway(config=GatewayConfig(auth_token=os.environ["GATEWAY_AUTH_TOKEN"]))
+    agent = Agent(name="assistant", instructions="Help users.", output="stream")
+    gateway.register_agent(agent, agent_id="assistant")
+    await gateway.start()
 
 asyncio.run(main())
 ```
+
+<Note>
+Agents that you define in `gateway.yaml` have no setting for this today. For them you get tool results and the final answer, but no pieces of text.
+</Note>
+
 </Step>
 
-<Step title="Print each event type">
+<Step title="Read the events">
+
 ```python
 import asyncio
+import os
 from praisonai.gateway import GatewayClient
 
 async def main():
     client = GatewayClient(
-        url="ws://localhost:8765",
+        url="ws://localhost:8765/ws",
         agent_id="assistant",
-        capabilities=["streaming"],
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
     )
     await client.connect()
+    await client.send("Tell me a short story.", queue=True)
 
     async for event in client.events():
-        if event.type == "reasoning_stream":
-            print("[reasoning]", event.data)
-        elif event.type == "tool_progress_stream":
-            print("[tool]", event.data)
-        elif event.type == "model_fallback_stream":
-            md = event.data["metadata"]
-            print(f"[fallback] {md['from_model']} → {md['to_model']} ({md['reason_category']})")
-        elif event.type == "retry_stream":
-            md = event.data["metadata"]
-            print(f"[retry] attempt {md['attempt']}/{md['max_attempts']} in {md['delay']}s")
-        elif event.type == "todo_stream":
-            print("[todos]", event.data["metadata"]["todos"])
+        if event.type == "response":
+            if event.data["status"] == "final":
+                print("\n[answer]", event.data["content"])
+                break
+            continue
+
+        data = event.data.get("data", {})
+        if event.type == "token_stream":
+            print(data["content"], end="", flush=True)
         elif event.type == "tool_result_stream":
-            print("[result]", event.data["tool_call"])
-        elif event.type == "stream_error":
-            print("[error]", event.data)
-        elif event.type == "stream_end":
-            print("[done]")
-        else:
-            print(event.type, event.data)
+            print("\n[tool]", data["tool_call"]["name"])
+        elif event.type == "retry_stream":
+            print("\n[retry]", data["metadata"])
+
+    await client.disconnect()
 
 asyncio.run(main())
 ```
+
+The details of a progress event are in `event.data["data"]`. A `response` has its fields directly in `event.data`.
+
 </Step>
 
 </Steps>
+
+<Warning>
+- The first piece of text of an answer is not sent as a `token_stream` event today. When the `final` response arrives, replace the text you showed with its `content`.
+- Do not stop at `stream_end`. It is sent after every model call, so an agent that uses a tool sends it more than once. Stop at the `final` response.
+</Warning>
 
 ---
 
 ## Event Vocabulary
 
-Each streaming event maps to an `EventType` in `praisonaiagents.gateway.protocols` and is advertised in `hello_ok.features["events"]` when the client negotiates `streaming`.
+Every row shows what is in `event.data["data"]`. All of them also have a `session_id`.
 
-TypeScript SDK users: the equivalent typed enum is [`GatewayEventType`](/js/advanced/gateway#gateway-event-types) in `praisonai-ts/src/gateway`, kept in lockstep with Python.
+| Event | Fields | When you get it |
+|-------|--------|-----------------|
+| `token_stream` | `content` | A piece of the answer |
+| `reasoning_stream` | `content` | A piece of the model's thinking, if the model shares it |
+| `tool_call_stream` | `tool_call` | The model asks for a tool |
+| `tool_progress_stream` | `content`, `metadata` | A tool reports progress |
+| `tool_result_stream` | `tool_call`, `metadata` | A tool is done. `tool_call` has the name, arguments, id and result |
+| `model_fallback_stream` | `metadata`: `from_model`, `to_model`, `reason_category`, `fallback_index` | The model failed and a backup model took over |
+| `retry_stream` | `metadata`: `attempt`, `max_attempts`, `delay`, `reason` | The agent waits before it tries again |
+| `todo_stream` | `metadata`: `todos` | The agent changed its plan. `todos` is the full list |
+| `stream_error` | `error` | Something went wrong while streaming |
+| `stream_end` | | One model call is done |
 
-| Event | Wire type | Payload | When it fires |
-|-------|-----------|---------|---------------|
-| `TOKEN_STREAM` | `token_stream` | text delta | LLM token deltas |
-| `TOOL_CALL_STREAM` | `tool_call_stream` | tool call frame | Tool call streamed to client |
-| `REASONING_STREAM` | `reasoning_stream` | `DELTA_TEXT` with `is_reasoning=True` | Model emits reasoning/thinking |
-| `TOOL_PROGRESS_STREAM` | `tool_progress_stream` | tool progress frame | Tool reports in-flight progress |
-| `MODEL_FALLBACK_STREAM` | `model_fallback_stream` | `metadata: { from_model, to_model, reason_category, fallback_index }` | Primary model failed; agent switched to a backup |
-| `RETRY_STREAM` | `retry_stream` | `metadata: { attempt, max_attempts, delay, reason }` | Backing off before retrying a rate-limited / transient failure |
-| `TODO_STREAM` | `todo_stream` | `metadata: { todos: [...] }` — full ordered list | Agent updates its plan / todo list |
-| `TOOL_RESULT_STREAM` | `tool_result_stream` | `tool_call: {...}`, `metadata: {...}` | A tool execution completed with a result |
-| `STREAM_ERROR` | `stream_error` | error frame | Streaming pipeline hits an error |
-| `STREAM_END` | `stream_end` | terminal marker | Stream completes |
+A client gets these events when it asks for the `streaming` capability. `GatewayClient` does that by default. In TypeScript the names are in [`GatewayEventType`](/js/advanced/gateway#gateway-event-types).
 
-### What each new event means to a live UI
+### Ideas for your screen
 
-- **`model_fallback_stream`** — the primary model went down and the agent switched to a backup mid-turn. Render a "switched to backup model" banner instead of leaving the token stream frozen. `metadata.from_model` is the model that failed, `metadata.to_model` is now serving the turn, `metadata.reason_category` classifies the failure (`rate_limit`, `unavailable`, `error`), and `metadata.fallback_index` is the 0-based position in the fallback chain.
-- **`retry_stream`** — the agent is backing off before retrying a rate-limited or transient failure. Render a countdown ("retrying in 3s… attempt 2/5") so the pause reads as progress, not a freeze. `metadata.attempt` / `metadata.max_attempts` drive the counter, `metadata.delay` is seconds until the next attempt, and `metadata.reason` is a short human string.
-- **`todo_stream`** — the agent mutated its plan. `metadata.todos` is the full ordered list (each item carries its status and text), so re-render the whole checklist from it.
-- **`tool_result_stream`** — a tool finished with a result. `tool_call` carries the name, args, id, and result — render a tool result card; `metadata` holds any extra context.
-
-<Note>
-`reasoning_stream`, `tool_progress_stream`, `stream_error`, and the four newer events — `model_fallback_stream`, `retry_stream`, `todo_stream`, and `tool_result_stream` — are additive. Existing `token_stream` consumers keep working unchanged — gate each new event on `client.supports_event(...)` so a legacy gateway that never advertises them degrades silently.
-</Note>
-
-<Note>
-`reasoning_stream` now fires for **async** agent runs on OpenAI Responses-API reasoning models too, matching the sync path. Gateway consumers of async runs on these models will start seeing this signal where they previously did not.
-</Note>
+- **`model_fallback_stream`**: show "switched to a backup model".
+- **`retry_stream`**: show "trying again in 3 s, attempt 2 of 5" from `delay`, `attempt` and `max_attempts`.
+- **`todo_stream`**: draw the whole checklist again from `todos`.
+- **`tool_result_stream`**: show a card with the tool name and result.
 
 ---
 
-## Backpressure Behaviour
+## Slow Clients
 
-Under buffer pressure, three stream events can be shed instead of evicting the slow `/ws` client:
-
-| Event | Delivery class | Notes |
-|-------|----------------|-------|
-| `token_stream` | Droppable (when sequenced) | Shed if `seq` / `sequence` present and buffer full |
-| `reasoning_stream` | Droppable (when sequenced) | Shed if `seq` / `sequence` present and buffer full |
-| `tool_progress_stream` | Droppable (when sequenced) | Shed if `seq` / `sequence` present and buffer full |
-| `tool_call_stream` | **Reliable** | Fragments are assembled by the client; slow consumer still evicted |
-| `stream_end`, `stream_error`, `model_fallback_stream`, `retry_stream`, `todo_stream`, `tool_result_stream` | Reliable | Slow consumer evicted if buffer full |
-
-A shed frame never reaches the wire. The client detects the missing sequence number and resyncs from its last cursor, so the stream self-heals. See [Gateway Flow Control](/features/gateway-flow-control) for the per-client ceilings and the eviction path.
+If your app reads too slowly, the gateway may skip some `token_stream`, `reasoning_stream` and `tool_progress_stream` events. The client notices the gap and asks for the missing events again. The other events are never skipped: if they do not fit, the gateway closes the connection and the client connects again. See [Gateway Flow Control](/features/gateway-flow-control).
 
 ---
 
 ## Response Frame States
 
-Every WebSocket response frame carries a `status`: a provisional `accepted` ack arrives first, then the real answer as `final` with a structured `outcome`.
+Each message gets two `response` events: `accepted` first, then `final` with the answer.
 
 ```mermaid
 graph LR
@@ -175,16 +163,12 @@ graph LR
 
 | `status` | `outcome` present? | Meaning | Client action |
 |----------|-------------------|---------|---------------|
-| `accepted` | no | Provisional ack ("queued") | Show spinner / typing indicator |
-| `final` | yes (`ok` \| `error` \| `rejected`); `outcome.error` is added when `outcome.status == "error"` | Real answer with completion state | Render text + reflect outcome |
-
-<Warning>
-Never treat `type: "response"` alone as "done". Check `status: "final"` and read `outcome.status` before clearing the spinner. When `outcome.status == "error"`, read `outcome.error.code` before deciding to retry.
-</Warning>
+| `accepted` | no | The gateway got your message | Show that the agent is working |
+| `final` | yes (`ok` \| `error` \| `rejected`); `outcome.error` is added when `outcome.status == "error"` | The answer | Show the text and check `outcome` |
 
 ### Typed `outcome.error` on failed turns
 
-A failed turn adds a machine-readable `error` object to `outcome`.
+If the turn failed, `outcome` has an `error`:
 
 ```json
 {
@@ -214,162 +198,20 @@ See [Gateway Turn Error Codes](/features/gateway-turn-error-codes) for the full 
 
 ---
 
-## User Interaction Flow
-
-A streaming UI paints each event as it arrives — reasoning bubble, then a tool progress chip, then the final answer.
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant UI
-    participant Gateway
-    participant Agent
-
-    User->>UI: send message
-    UI->>Gateway: message
-    Gateway-->>UI: response (status=accepted)
-    UI-->>User: show spinner
-    Agent->>Gateway: reasoning delta
-    Gateway-->>UI: reasoning_stream
-    UI-->>User: paint reasoning bubble
-    Agent->>Gateway: tool progress
-    Gateway-->>UI: tool_progress_stream
-    UI-->>User: show tool chip
-    Gateway-->>UI: stream_end
-    Gateway-->>UI: response (status=final, outcome)
-    UI-->>User: render answer, clear chip
-```
-
-When the primary model fails mid-turn, `model_fallback_stream` and `retry_stream` fill the visible-progress gap so the token stream never looks frozen.
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant UI
-    participant Gateway
-    participant Agent
-
-    Agent->>Gateway: token deltas
-    Gateway-->>UI: token_stream
-    UI-->>User: paint tokens
-    Agent->>Gateway: primary model down
-    Gateway-->>UI: model_fallback_stream (gpt-6-luna → claude)
-    UI-->>User: "switched to backup model" banner
-    Agent->>Gateway: rate limited, backing off
-    Gateway-->>UI: retry_stream (attempt 2/5, delay 3s)
-    UI-->>User: "retrying in 3s…" countdown
-    Agent->>Gateway: token deltas resume
-    Gateway-->>UI: token_stream
-    UI-->>User: tokens resume
-```
-
----
-
-## Common Patterns
-
-<Tabs>
-
-<Tab title="Reasoning Inline with Answer">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(url="ws://localhost:8765", agent_id="assistant", capabilities=["streaming"])
-    await client.connect()
-
-    reasoning, answer = [], []
-    async for event in client.events():
-        if event.type == "reasoning_stream":
-            reasoning.append(event.data.get("text", ""))
-        elif event.type == "token_stream":
-            answer.append(event.data.get("text", ""))
-        elif event.type == "stream_end":
-            print("Reasoning:", "".join(reasoning))
-            print("Answer:", "".join(answer))
-            break
-
-asyncio.run(main())
-```
-</Tab>
-
-<Tab title="Tool Progress Chip">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(url="ws://localhost:8765", agent_id="assistant", capabilities=["streaming"])
-    await client.connect()
-
-    async for event in client.events():
-        if event.type == "tool_progress_stream":
-            show_chip(event.data)          # display in-flight tool progress
-        elif event.type == "stream_end":
-            clear_chip()                   # remove the chip when the stream ends
-            break
-
-asyncio.run(main())
-```
-</Tab>
-
-<Tab title="Backup-Model Banner">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(url="ws://localhost:8765", agent_id="assistant", capabilities=["streaming"])
-    await client.connect()
-
-    async for event in client.events():
-        if event.type == "model_fallback_stream":
-            md = event.data["metadata"]
-            show_banner(f"Switched to {md['to_model']} ({md['reason_category']})")
-        elif event.type == "stream_end":
-            break
-
-asyncio.run(main())
-```
-</Tab>
-
-<Tab title="Live Todo / Plan Progress">
-```python
-import asyncio
-from praisonai.gateway import GatewayClient
-
-async def main():
-    client = GatewayClient(url="ws://localhost:8765", agent_id="assistant", capabilities=["streaming"])
-    await client.connect()
-
-    async for event in client.events():
-        if event.type == "todo_stream":
-            render_checklist(event.data["metadata"]["todos"])  # full ordered list
-        elif event.type == "stream_end":
-            break
-
-asyncio.run(main())
-```
-</Tab>
-
-</Tabs>
-
----
-
 ## Best Practices
 
 <AccordionGroup>
 
-<Accordion title="Gate rendering on client.supports_event(...)">
-Wrap new-event rendering in `client.supports_event("reasoning_stream")` and `client.supports_event("tool_progress_stream")` so legacy gateways — which never advertise these events — degrade silently instead of breaking.
+<Accordion title="Check that the gateway can send an event">
+Once you are connected, `client.supports_event("reasoning_stream")` tells you if this gateway knows the event.
 </Accordion>
 
-<Accordion title="Treat stream_error as a soft signal">
-A `stream_error` frame does not end the run. The gateway may still deliver a `final` response with `outcome.status="error"`. Surface the error but keep listening until `stream_end` / `final`.
+<Accordion title="Keep reading after stream_error">
+A `stream_error` does not end the turn. The `final` response still comes, and its `outcome` tells you if the turn failed.
 </Accordion>
 
-<Accordion title="Never assume type: response means done">
-Both the provisional ack and the real answer share `type: "response"`. Branch on `status`: show a spinner on `accepted`, render only on `final`, and read `outcome.status` for the completion state.
+<Accordion title="Ignore events you do not know">
+Newer gateways can send more event types.
 </Accordion>
 
 </AccordionGroup>
@@ -390,5 +232,8 @@ Both the provisional ack and the real answer share `type: "response"`. Branch on
   </Card>
   <Card title="Session Protocol" icon="messages" href="/features/session-protocol">
     How sessions carry these events
+  </Card>
+  <Card title="Gateway Graceful Drain" icon="circle-stop" href="/features/gateway-graceful-drain#drain-notice-for-websocket-clients">
+    The `gateway_draining` event before a planned stop
   </Card>
 </CardGroup>

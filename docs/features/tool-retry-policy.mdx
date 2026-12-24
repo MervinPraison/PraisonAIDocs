@@ -8,7 +8,8 @@ icon: "rotate"
 Tool retry automatically re-runs a failing tool with exponential backoff so transient errors don't break your agent.
 
 ```python
-from praisonaiagents import Agent, tool, ToolConfig
+from praisonaiagents import Agent, tool
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 @tool
@@ -25,7 +26,11 @@ agent = Agent(
 agent.start("Find information about renewable energy")
 ```
 
-The user asks for web research; RetryPolicy re-runs retryable tool errors with backoff before surfacing a failure.
+The user asks for web research; a timeout, rate limit or connection error is retried with a growing delay.
+
+<Note>
+**Only these three error types are retried by default.** Any other error, such as `RuntimeError("something broke")`, is classified as `unknown`: the tool runs once and the model gets the error message. To retry those as well, add `"unknown"` to `retry_on`.
+</Note>
 
 ```mermaid
 graph LR
@@ -33,7 +38,7 @@ graph LR
     Try -->|Success| Done[✅ Return]
     Try -->|Retryable Error| Backoff[⏱️ Wait + Backoff]
     Backoff --> Try
-    Try -->|Non-Retryable / Max Attempts| Fail[❌ Raise]
+    Try -->|Other error / Max Attempts| Fail[❌ Error goes to the model]
 
     classDef callNode fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -53,7 +58,8 @@ graph LR
 Enable retry for all tools with safe defaults:
 
 ```python
-from praisonaiagents import Agent, ToolConfig
+from praisonaiagents import Agent
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 agent = Agent(
@@ -71,7 +77,8 @@ agent.start("Find information about renewable energy")
 Configure specific retry behavior:
 
 ```python
-from praisonaiagents import Agent, ToolConfig
+from praisonaiagents import Agent
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 agent = Agent(
@@ -95,7 +102,8 @@ agent = Agent(
 Different tools may need different retry strategies:
 
 ```python
-from praisonaiagents import Agent, tool, ToolConfig
+from praisonaiagents import Agent, tool
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 @tool(retry_policy=RetryPolicy(max_attempts=5, backoff_factor=3.0))
@@ -141,14 +149,15 @@ sequenceDiagram
 | Step | What happens |
 |---|---|
 | 1 | Agent calls tool via `_execute_tool_with_circuit_breaker` (sync) or `execute_tool_async` (async) |
-| 2 | On error — a returned error string **or a raised exception** — `_classify_error_type` tags it: `timeout`, `rate_limit`, `connection_error`, or `unknown`. On the async path the flattened error dict carries the framework's private `_praison_retryable` verdict, which the retry loop reads and then strips before returning — so it never reaches the model nor collides with a tool's own `retryable` field |
+| 2 | On error (a returned error dict or a raised exception), the error text is matched to a type: `timeout`, `rate_limit`, `connection_error`, or `unknown` |
 | 3 | `_effective_tool_retry_policy` resolves the one active policy (per-tool > agent `ToolConfig` > translated `ExecutionConfig`) — both retry loops share it |
-| 4 | If `policy.should_retry(error_type, attempt)` is true, wait `policy.get_delay_ms(attempt)` ms and retry |
-| 5 | `HookEvent.ON_RETRY` fires before each retry with the new `OnRetryInput` fields |
+| 4 | If the error type is in `retry_on` and attempts remain, wait and retry. An `unknown` error is not retried |
+| 5 | `HookEvent.ON_RETRY` fires before each retry |
+| 6 | When no attempts remain, or the error is not retryable, the model receives the error as the tool's result and the run continues |
 
 An error is tagged `rate_limit` when its message contains either `"rate…limit"` or `"too many requests"` — the latter catches HTTP 429 responses whose bodies use the standard phrasing without the word "limit":
 
-`connection_error` matches the substring `"connect"` in the message **or** the exception type name, so both `ConnectionError` and httpx-style `ConnectError` (even with an empty message) are retried.
+`connection_error` matches `connect` or `network` in the message, so `RuntimeError("cannot connect")` is retried. A raised `TimeoutError`, `ConnectionError`, `requests.ConnectionError` or `httpx` timeout is retried whatever its message says, as long as it has one.
 
 <Note>
 Since PR [#5849](https://github.com/MervinPraison/PraisonAI/pull/5849), remote MCP tools (`HTTPStreamMCPTool`, `SSEMCPTool`, `WebSocketMCPTool`) also join this loop: their failures are structured dicts with `"mcp_error": True`. See [MCP](/features/mcp#transport-level-failures-on-remote-mcp-tools).
@@ -178,11 +187,12 @@ Fixed in PR #4141. Before that release, `agent.achat(...)` would silently **not*
 **Renamed tools keep their safety declarations — fixed in PR [#7071](https://github.com/MervinPraison/PraisonAI/pull/7071)** (issue [#7070](https://github.com/MervinPraison/PraisonAI/issues/7070)). Before #7071, the sync path looked up `restart_safe`, `idempotent`, and per-tool `retry_policy` by the Python function name instead of the advertised `@tool(name=...)`, so `@tool(name="charge_card", restart_safe=False)` was still retried up to `max_attempts` times. All three lookups now use the advertised name, exactly like tool dispatch. See [Renamed tools](#renamed-tools).
 </Note>
 
-A tool that exhausts its per-tool retries raises `ToolExecutionError`, which propagates directly out of `agent.chat()` / `agent.start()` (fix in PR #4252) and `agent.achat()` (fix in PR #6109). It is **not** routed through the LLM error classifier — so a tool message that looks like a rate limit (e.g. `"429 too many requests"`) does **not** trigger an LLM backoff `time.sleep` or a redundant model call. The per-tool retry wrapper (`max_attempts`) is what governs tool-error retries; `retry` / `RetryBackoffConfig` are LLM-error-driven and never fire on a tool failure. See [Error Handling → Tool Failure Behavior](/features/error-handling#tool-failure-behavior).
+When a tool raises and no attempts remain, the model receives the error message as the tool's result, and `chat()` or `achat()` carries on. The `retry` option of `Agent` (`RetryBackoffConfig`) is separate: it covers failed model calls, not tools.
 
 ```python
 import asyncio
-from praisonaiagents import Agent, ToolConfig
+from praisonaiagents import Agent
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 calls = []
@@ -190,7 +200,7 @@ calls = []
 def flaky():
     """Simulate a transient failure."""
     calls.append(1)
-    raise RuntimeError("temporary glitch")
+    raise ConnectionError("temporary glitch")
 
 agent = Agent(
     instructions="Use the flaky tool.",
@@ -198,20 +208,22 @@ agent = Agent(
     tool_config=ToolConfig(retry_policy=RetryPolicy(max_attempts=3, initial_delay_ms=0)),
 )
 
-# Sync path — retries 3 times
-try: agent.execute_tool("flaky", {})
-except Exception: pass
+# Sync path: runs 3 times, then returns the error
+print(agent.execute_tool("flaky", {}))
+assert len(calls) == 3
 
-# Async path — also retries 3 times (parity restored in PR #4141)
-try: asyncio.run(agent.execute_tool_async("flaky", {}))
-except Exception: pass
+calls.clear()
+# Async path: also runs 3 times
+print(asyncio.run(agent.execute_tool_async("flaky", {})))
+assert len(calls) == 3
 ```
 
-The veto is now honoured on both paths too (PR #4299) — a declared-unsafe tool runs exactly once whether called sync or async:
+A tool declared `restart_safe=False` runs exactly once on both paths, even for a connection error:
 
 ```python
 import asyncio
-from praisonaiagents import Agent, tool, ToolConfig
+from praisonaiagents import Agent, tool
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 calls = []
@@ -220,7 +232,7 @@ calls = []
 def charge_card(amount: str) -> str:
     """Charge a card — must never be silently re-driven."""
     calls.append(amount)
-    raise RuntimeError("gateway 502")
+    raise ConnectionError("gateway unreachable")
 
 agent = Agent(
     instructions="Charge the customer.",
@@ -228,44 +240,24 @@ agent = Agent(
     tool_config=ToolConfig(retry_policy=RetryPolicy(max_attempts=3, initial_delay_ms=0)),
 )
 
-# Sync path — runs once (was already correct)
-try: agent.execute_tool("charge_card", {"amount": "100"})
-except Exception: pass
+# Sync path: runs once
+agent.execute_tool("charge_card", {"amount": "100"})
 assert len(calls) == 1
 
 calls.clear()
-# Async path — also runs once (fixed in PR #4299)
-try: asyncio.run(agent.execute_tool_async("charge_card", {"amount": "100"}))
-except Exception: pass
+# Async path: also runs once
+asyncio.run(agent.execute_tool_async("charge_card", {"amount": "100"}))
 assert len(calls) == 1
 ```
 
-Both paths share the same terminal rule for raised exceptions:
+What happens when the tool raises, with the default `retry_on`:
 
 | Exception raised by tool | Retried? |
 |---|---|
-| `ValueError`, `TypeError`, `AttributeError`, `LookupError` (incl. `KeyError` / `IndexError`), `FileNotFoundError`, `FileExistsError`, `IsADirectoryError`, `NotADirectoryError`, `PermissionError` | terminal — caller errors ([PR #6073](https://github.com/MervinPraison/PraisonAI/pull/6073) added the lookup and file-path types) |
-| `ToolExecutionError(is_retryable=False)` (e.g. Loop Guard HALT) | terminal — explicit verdict honoured |
-| `ToolExecutionError(is_retryable=True)` | retried up to `max_attempts` |
-| Any other exception (e.g. `RuntimeError`, network error) | retried up to `max_attempts` |
-
-On the async path a raised exception is flattened into an error dict carrying the private `_praison_retryable` verdict, then the retry loop honours it and strips it. Once retries stop, the raised exception surfaces as `ToolExecutionError` (PR #6109) — a tool that **returned** an error dict is still handed to the model:
-
-```mermaid
-graph LR
-    Raise[Tool raises] --> Flatten["Flatten to error dict + <code>_praison_retryable</code> verdict (private, stripped on return)"]
-    Flatten --> Decide{Retry?}
-    Decide -->|retryable=true & attempts left| Backoff[Backoff]
-    Backoff --> Raise
-    Decide -->|retryable=false / max reached| Return[Raise ToolExecutionError]
-
-    classDef err fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef proc fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Raise,Return err
-    class Flatten,Decide,Backoff proc
-```
+| `ValueError`, `TypeError`, `AttributeError`, `LookupError` (incl. `KeyError` / `IndexError`), `FileNotFoundError`, `FileExistsError`, `IsADirectoryError`, `NotADirectoryError`, `PermissionError` | No: these are mistakes in the call |
+| `TimeoutError`, `ConnectionError`, and `requests` or `httpx` timeouts | Yes, up to `max_attempts` |
+| Any exception whose message names a timeout, a rate limit or a connection problem | Yes, up to `max_attempts` |
+| Anything else (e.g. `RuntimeError("glitch")`, a plain `OSError`) | No: runs once, unless `retry_on` contains `"unknown"` |
 
 ---
 
@@ -343,7 +335,8 @@ The outer loop's own wall-clock timeout (`_outer_timeout`) is now gated on the t
 The effective `RetryPolicy` is the **one budget** for tool-body runs. `RetryPolicy.max_attempts` genuinely caps how many times a tool runs, and the `ExecutionConfig` spelling (`max_retry_limit` / `retry_*`) is translated into that same policy in one place.
 
 ```python
-from praisonaiagents import Agent, tool, ToolConfig
+from praisonaiagents import Agent, tool
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 @tool
@@ -368,7 +361,7 @@ Set `RetryPolicy(max_attempts=1)` for **non-idempotent** tools — a payment, an
 `ExecutionConfig.retry_*` and `ToolConfig(retry_policy=...)` are **two spellings of one budget**, not two separate loops. See [Tool Retry & Backoff](/features/tool-retry-backoff) and [ExecutionConfig](/configuration/execution-config) for the `ExecutionConfig` spelling.
 </Note>
 
-How many times a failing tool body actually runs:
+How many times the tool body runs when it keeps failing with a retryable error, such as `ConnectionError`:
 
 | Configuration | Tool-body runs |
 |---|---|
@@ -430,7 +423,8 @@ def uses_agent_or_default():
 
 **Agent-level (medium priority):**
 ```python
-from praisonaiagents import Agent, ToolConfig
+from praisonaiagents import Agent
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 agent = Agent(tool_config=ToolConfig(retry_policy=RetryPolicy(max_attempts=3)))
@@ -468,7 +462,8 @@ await agent.execute_tool_async(
 The name the model calls is the name that counts. `restart_safe`, `idempotent`, and `retry_policy` on a renamed tool are honoured exactly as on a plainly-named one, on both sync and async paths (sync fixed in PR [#7071](https://github.com/MervinPraison/PraisonAI/pull/7071)).
 
 ```python
-from praisonaiagents import Agent, tool, ToolConfig
+from praisonaiagents import Agent, tool
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 @tool(name="charge_card", restart_safe=False)
@@ -521,14 +516,15 @@ graph TB
 | `max_attempts` | `int` | `3` | Total attempts including the first try |
 | `initial_delay_ms` | `int` | `1000` | Delay before first retry, in milliseconds |
 | `backoff_factor` | `float` | `2.0` | Multiplier applied to delay per attempt |
-| `retry_on` | `set[str]` | `{"timeout","rate_limit","connection_error"}` | Error types that trigger a retry. `rate_limit` matches messages containing `"rate…limit"` **or** `"too many requests"` |
+| `retry_on` | `set[str]` | `{"timeout","rate_limit","connection_error"}` | Error types that trigger a retry. Add `"unknown"` to retry every other error. `rate_limit` matches messages containing `"rate…limit"` **or** `"too many requests"` |
 | `jitter` | `bool` | `False` | Add randomized jitter to delays |
 | `jitter_factor` | `float` | `0.25` | Jitter range as fraction of delay (±25%) |
 | `max_delay_ms` | `int` | `30000` | **Hard ceiling** on the delay between retries. Applied *after* jitter, so no wait ever exceeds this value ([PR #5050](https://github.com/MervinPraison/PraisonAI/pull/5050)). |
 
 **Non-retryable error types** (always short-circuit):
 - `approval_denied`, `permission_denied`, `approval_error`, `circuit_open`, **`loop_blocked`**
-- Python exceptions from tool code: `ValueError`, `TypeError`, `AttributeError`, `LookupError` (incl. `KeyError` / `IndexError`), `FileNotFoundError`, `FileExistsError`, `IsADirectoryError`, `NotADirectoryError`, `PermissionError` — terminal on both sync and async paths. A bare `OSError` is still retryable.
+- `unknown` errors, unless you add `"unknown"` to `retry_on`
+- Python exceptions that mean a wrong call: `ValueError`, `TypeError`, `AttributeError`, `LookupError` (incl. `KeyError` / `IndexError`), `FileNotFoundError`, `FileExistsError`, `IsADirectoryError`, `NotADirectoryError`, `PermissionError`.
 - Argument-binding errors (missing/extra parameters resolved from the schema) are terminal — they never retry regardless of policy.
 
 <Tip>
@@ -542,7 +538,8 @@ A `loop_blocked` result comes from [Loop Guard](/features/loop-guard). Bumping `
 ### Per-tool override for unreliable API
 
 ```python
-from praisonaiagents import Agent, ToolConfig
+from praisonaiagents import Agent
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.tools import RetryPolicy
 
 @tool(retry_policy=RetryPolicy(
@@ -603,7 +600,8 @@ If the retry backend isn't available (the CLI accepted the flags but the runtime
 Monitor retry attempts with hooks:
 
 ```python
-from praisonaiagents import Agent, ToolConfig
+from praisonaiagents import Agent
+from praisonaiagents.config import ToolConfig
 from praisonaiagents.hooks import add_hook, HookEvent, HookResult, OnRetryInput
 from praisonaiagents.tools import RetryPolicy
 
@@ -626,7 +624,7 @@ agent = Agent(
 - `max_attempts`: Maximum attempts configured
 - `delay_ms`: Delay before this retry in milliseconds
 - `error_type`: Classified error type (`timeout`, `rate_limit`, etc.)
-- `error`: Original exception object
+- `error`: The error message, as text
 
 ---
 
@@ -642,11 +640,11 @@ Without jitter, multiple agents retrying simultaneously create a "thundering her
 </Accordion>
 
 <Accordion title="Set narrower retry_on for expensive tools">
-Don't retry LLM tools on `connection_error` if every attempt costs money. Use specific error types that indicate transient failures.
+If every attempt costs money, retry fewer error types and fewer times. A raised `TimeoutError` or `ConnectionError` is retried even when `retry_on` leaves it out, so `max_attempts` is the setting that limits the cost.
 ```python
 expensive_llm_tool_policy = RetryPolicy(
     max_attempts=2,
-    retry_on={"timeout"}  # Only timeout, not connection errors
+    retry_on={"timeout"},
 )
 ```
 </Accordion>

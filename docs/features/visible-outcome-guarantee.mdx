@@ -1,29 +1,19 @@
 ---
 title: "Visible-Outcome Guarantee"
 sidebarTitle: "Visible-Outcome Guarantee"
-description: "Every inbound turn ends in a visible reply or a deliberate, recorded silence — never a blank."
+description: "Your bot sends a short fallback message when an agent finishes without any text"
 icon: "eye"
 ---
 
-Every inbound message ends in one of two recorded states: a visible reply, or a deliberate silence — a blank or placeholder final is never dropped.
-
-<Note>
-To make this guarantee hold across a crash in the **send window**, run `BotSessionManager(defer_journal_completion=True)`. It keeps the inbound entry pending until the reply is durably delivered, so a crash between agent-done and send re-drives the turn instead of settling the inbound with no visible outcome. See [Inbound Journal → Defer completion until reply is delivered](/features/inbound-journal#defer-completion-until-reply-is-delivered-opt-in).
-</Note>
-
-<Note>
-For turns that **fail** (expired auth, missing key, rate limit, budget, doom-loop), [`render_failure_reply`](/features/failure-reply) is the failure-path counterpart of `classify_final` — it maps the failure to a visible, actionable reply.
-</Note>
+When an agent finishes without any text, your bot sends a short fallback message, so the user is not left waiting for a reply.
 
 ```mermaid
 graph LR
     subgraph "Visible-Outcome Guarantee"
-        A[🤖 Agent Final] --> B{🔍 classify_final}
-        B -->|silence| S[🤫 NO_REPLY — suppress]
-        B -->|empty| F[💬 empty_final_message]
-        B -->|text| T[✅ Deliver as-is]
-        F --> D[📤 Adapter]
-        T --> D
+        A[🤖 Agent reply] --> B{🔍 What is it?}
+        B -->|Text| T[✅ Sent as it is]
+        B -->|Empty| F[💬 Fallback message sent]
+        B -->|NO_REPLY and<br/>allow_silence on| S[🤫 Nothing sent]
     end
 
     classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
@@ -34,31 +24,36 @@ graph LR
     class A input
     class B process
     class S silence
-    class F,T,D result
+    class F,T result
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="It's on by default">
-The guarantee is always active — you don't enable it. A normal agent already benefits:
+<Step title="It is always on">
+There is nothing to enable. If this agent returns an empty reply, the user sees `Task completed — no message to show.`
 
 ```python
 from praisonaiagents import Agent
+from praisonai.bots import Bot
 
 agent = Agent(
     name="Support Bot",
     instructions="Answer the user's question.",
 )
+
+bot = Bot("telegram", agent=agent)
+bot.run()
 ```
 </Step>
 
-<Step title="Customise the fallback sentence">
-Set `empty_final_message` in `BotConfig.metadata` to change the sentence shown when a turn produces no visible text:
+<Step title="Change the fallback message">
+Set `empty_final_message` in the bot's `metadata`:
 
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.bots import BotConfig
+from praisonai.bots import Bot
 
 agent = Agent(
     name="Support Bot",
@@ -66,63 +61,54 @@ agent = Agent(
 )
 
 config = BotConfig(
-    metadata={"empty_final_message": "I'm on it — no message this turn."}
+    token="YOUR_BOT_TOKEN",
+    metadata={"empty_final_message": "All done. I have nothing to add."},
 )
+
+bot = Bot("telegram", agent=agent, token="YOUR_BOT_TOKEN", config=config)
+bot.run()
 ```
 </Step>
 </Steps>
-
-<Note>
-Before this guarantee, three real bugs could each end an inbound turn with no reply: **Slack** silently dropped a blank send, **Telegram** parked an empty send in the DLQ, and **any adapter** could leak a raw `[tool_calls: search_web]` placeholder to the user.
-
-Since PraisonAI [PR #8109](https://github.com/MervinPraison/PraisonAI/pull/8109), the native OpenAI tool loop no longer produces that placeholder when `max_iter` cuts a run short — it returns a real answer instead. The backstop is still needed for every other source of an empty final.
-</Note>
 
 ---
 
 ## How It Works
 
-Classification and substitution happen once, at `fire_message_sending()` — the single delivery funnel every adapter shares — so no adapter re-decides "blank" differently.
+The bot checks every agent reply just before it is sent:
 
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Funnel as fire_message_sending()
-    participant Classify as classify_final
-    participant Adapter as Slack / Telegram / Discord / …
+| Agent reply | What the user sees |
+|---|---|
+| Normal text | The reply |
+| Empty, only spaces, or a raw `[tool_calls: ...]` placeholder | The fallback message |
+| Exactly `NO_REPLY`, `[SILENT]` or `SILENT`, with `allow_silence=True` | Nothing |
 
-    Agent->>Funnel: final reply
-    Funnel->>Classify: classify_final(content)
-    alt silence (NO_REPLY / [SILENT])
-        Classify-->>Funnel: "silence"
-        Funnel-->>Adapter: suppress send (deliberate)
-    else empty (blank / whitespace / [tool_calls: …])
-        Classify-->>Funnel: "empty"
-        Funnel->>Funnel: substitute empty_final_message
-        Funnel-->>Adapter: deliver fallback sentence
-    else text
-        Classify-->>Funnel: "text"
-        Funnel-->>Adapter: deliver as-is
-    end
-```
+<Warning>
+`allow_silence` is off by default. While it is off, `NO_REPLY` is sent to the user as ordinary text. See [Intentional Silence](/features/bot-intentional-silence).
+</Warning>
 
-A blank, whitespace-only, or `[tool_calls: …]` final is treated as **empty, not silence** and substituted with the fallback. A blank reply is never confused with a deliberate `NO_REPLY`.
+This applies to Telegram, Slack, Discord, WhatsApp, Signal, Email, AgentMail and the local terminal channel.
 
-<Note>
-On the channel `send_message` contract, the typed [`SendResult.status`](/features/bot-platform-adapter#branching-on-delivery-outcome) (`"sent" | "failed" | "queued" | "duplicate"`) is the machine-checkable expression of this guarantee — every send resolves to one of four named outcomes, so a silent drop is unrepresentable rather than merely discouraged.
-</Note>
+It covers empty replies only:
 
-| Outcome | What the user sees |
-|---------|--------------------|
-| Visible reply | The agent's real message, delivered as-is |
-| Fallback | The `empty_final_message` sentence (empty/placeholder final) |
-| Deliberate silence | Nothing — `NO_REPLY` / `[SILENT]` suppresses the send on purpose |
+- For turns that fail, such as an expired key or a rate limit, see [Failure Reply](/features/failure-reply).
+- To resend a reply after a crash, see [Inbound Journal](/features/inbound-journal#defer-completion-until-reply-is-delivered-opt-in).
 
 ---
 
-## classify_final
+## Configuration Options
 
-`classify_final` is the single decision the bot layer uses to tell a real reply, an empty final, and a deliberate silence apart.
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `metadata["empty_final_message"]` | `str` | `"Task completed — no message to show."` | Message sent in place of an empty reply |
+
+<Note>
+Set this in Python. `BotConfig` has no `empty_final_message` argument, and bot YAML files do not pass this setting to the bot.
+</Note>
+
+### Check a reply yourself
+
+`classify_final` shows how a reply would be treated:
 
 ```python
 from praisonaiagents.bots import classify_final
@@ -134,69 +120,19 @@ classify_final("[tool_calls: search_web]")  # "empty"
 classify_final("Here is your answer.")      # "text"
 ```
 
-| Return | Meaning | Trigger |
-|--------|---------|---------|
-| `"silence"` | Deliberate no-reply — send is suppressed on purpose | Exact `NO_REPLY` or `[SILENT]` marker |
-| `"empty"` | Blank / whitespace / raw `[tool_calls: …]` placeholder — fallback substituted | Everything not covered by the other two |
-| `"text"` | Real user-facing content — delivered as-is | Non-empty content that is not a silence token |
-
----
-
-## Configuration Options
-
-The fallback sentence is the only knob. Precedence: direct attribute > metadata > default.
-
-| Option | Type | Default | Where to set | Description |
-|--------|------|---------|--------------|-------------|
-| `empty_final_message` | `str` | `"Task completed — no message to show."` | `BotConfig.empty_final_message` **or** `BotConfig.metadata["empty_final_message"]` **or** YAML `metadata.empty_final_message` | Sentence delivered when an inbound turn produces an empty/placeholder final that is *not* intentional silence. |
-
-<CodeGroup>
-```python Direct attribute
-from praisonaiagents.bots import BotConfig
-
-# Programmatic callers can set the attribute directly
-config = BotConfig(empty_final_message="I'm on it — no message this turn.")
-```
-
-```python Metadata seam
-from praisonaiagents.bots import BotConfig
-
-# YAML-friendly seam — no new typed knob needed
-config = BotConfig(metadata={"empty_final_message": "I'm on it — no message this turn."})
-```
-
-```yaml bot.yaml
-metadata:
-  empty_final_message: "I'm on it — no message this turn."
-```
-</CodeGroup>
-
-<Info>
-**Operator visibility.** Every substitution is logged at `INFO` on the wrapper logger with the platform name:
-
-```
-Empty-final resolution: substituted fallback for a blank/placeholder reply on <platform> (visible-outcome guarantee)
-```
-
-Repeated hits usually mean an agent prompt or tool graph is finishing without composing a reply.
-</Info>
-
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Keep the fallback short and platform-agnostic">
-The same sentence may ship on Slack, Telegram, Discord, WhatsApp, email, or AgentMail. Avoid platform-specific formatting or references.
+<Accordion title="Keep the fallback short and plain">
+The same message is used on every platform, so avoid formatting that only one of them supports.
 </Accordion>
 <Accordion title="Use NO_REPLY when you want silence">
-To make the bot say nothing on purpose, return the exact `NO_REPLY` / `[SILENT]` token — see [Intentional Silence](/features/bot-intentional-silence). Returning whitespace will **not** silence the bot; it still substitutes the fallback.
+Turn on `allow_silence` and have the agent return exactly `NO_REPLY`. An empty reply does not keep the bot silent, because the fallback is sent instead.
 </Accordion>
-<Accordion title="Watch the INFO log for repeated substitutions">
-Frequent `"Empty-final resolution: substituted fallback…"` lines signal an agent finishing without a reply. Treat it as a prompt/tool-graph smell, not a delivery problem.
-</Accordion>
-<Accordion title="Prefer the metadata form in bot.yaml">
-`metadata.empty_final_message` is the declared seam for platform-agnostic extras and needs no code change — set it in YAML rather than adding a typed knob.
+<Accordion title="Watch the log for repeated fallbacks">
+Each fallback writes an `INFO` log line that starts with `Empty-final resolution: substituted fallback`. If you see many, the agent often finishes without an answer. Improve its instructions, or check whether it runs out of steps with [Step Budget](/features/max-steps).
 </Accordion>
 </AccordionGroup>
 
@@ -206,22 +142,15 @@ Frequent `"Empty-final resolution: substituted fallback…"` lines signal an age
 
 <CardGroup cols={2}>
 <Card title="Intentional Silence" icon="volume-xmark" href="/features/bot-intentional-silence">
-  Deliberate `NO_REPLY` / `[SILENT]` — suppress the send on purpose
+  Let the agent choose not to reply
 </Card>
-<Card title="Bot Gateway" icon="tower-broadcast" href="/features/bot-gateway">
-  Where the visible-outcome guarantee is enforced
+<Card title="Failure Reply" icon="triangle-exclamation" href="/features/failure-reply">
+  Clear messages when a turn fails
 </Card>
 <Card title="Inbound Journal" icon="book" href="/features/inbound-journal">
-  Crash-replay — the other half of "no inbound ends without a recorded outcome"
+  Recover messages after a crash
 </Card>
-<Card title="Channel Descriptor" icon="plug" href="/features/channel-descriptor">
-  Declare per-channel config, prompt hints, and setup in one place
-</Card>
-<Card icon="triangle-exclamation" href="/features/failure-reply">
-  Every failed turn ends in a visible, actionable reply keyed by failure class
+<Card title="Bot Gateway" icon="tower-broadcast" href="/features/bot-gateway">
+  Run bots on several platforms
 </Card>
 </CardGroup>
-
-<Note>
-Introduced in [PraisonAI PR #3622](https://github.com/MervinPraison/PraisonAI/pull/3622) (fixes [#3621](https://github.com/MervinPraison/PraisonAI/issues/3621)).
-</Note>

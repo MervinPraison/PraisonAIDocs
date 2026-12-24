@@ -1,254 +1,151 @@
 ---
 title: "Telegram Durable Approval"
 sidebarTitle: "Telegram Durable Approval"
-description: "Durable, actor-authorised Allow/Deny buttons on Telegram that survive a bot restart"
+description: "Ask for Allow or Deny on Telegram before an agent runs a risky tool, and keep a saved record"
 icon: "shield-check"
 ---
 
-Set `approval="presentation"` on your Agent and run a Telegram bot — Allow/Deny buttons render on chat, resolve against a SQLite store, and survive a restart. It works the same in standalone (`Bot("telegram", ...)`) and gateway mode.
+Your Telegram bot can send an Allow / Deny card before the agent runs a risky tool, and save each request to a SQLite file.
 
 ```mermaid
 graph LR
-    subgraph "Telegram Durable Approval"
-        Agent[🤖 Agent] --> Backend[🔒 ApprovalBackend]
-        Backend --> Store[(💾 SQLite Store)]
-        Backend --> Tap[👆 Allow / Deny]
-        Tap --> Decision[✅ Resolved]
-    end
+    Agent[🤖 Agent wants a risky tool] --> Card[👆 Allow / Deny card]
+    Agent --> Store[(💾 SQLite file)]
+    Card -->|Allow| Run[✅ Tool runs]
+    Card -->|Deny or no answer| Stop[❌ Tool does not run]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef tap fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef decision fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
     classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
 
-    class Agent agent
-    class Backend process
-    class Tap tap
-    class Decision decision
+    class Agent,Stop agent
+    class Card tap
+    class Run ok
     class Store store
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="Auto-wire from the agent">
-Set `approval="presentation"` on the Agent — the bot wires the durable backend to the chat on `start()`. No `register_approval_backend()` call needed.
-
-```python
-from praisonaiagents import Agent
-from praisonai.bots import Bot
-
-agent = Agent(
-    name="Ops",
-    instructions="Ask before destructive tools.",
-    approval="presentation",   # durable + actor-authorised
-    tools=["execute_command"],
-)
-
-bot = Bot("telegram", agent=agent)
-bot.run()
+<Step title="Install and set your keys">
+```bash
+pip install "praisonai[bot]"
+export OPENAI_API_KEY=your-openai-key
+export TELEGRAM_BOT_TOKEN=your-bot-token
 ```
-
-The bot detects the backend on the agent and connects it to the chat automatically. Unknown decision values (anything outside `allow`, `deny`, `always`) are rejected before reaching the backend — fail closed.
 </Step>
 
-<Step title="Manual wire (advanced)">
-Wire a backend you constructed separately — for tests or custom bootstrap where the backend is built by hand.
+<Step title="Create the bot">
+Replace `12345` with your own numeric Telegram user ID. In a private chat, your chat ID is the same number.
 
 ```python
 from praisonaiagents import Agent
-from praisonai.bots import Bot, PresentationApprovalBackend, ApprovalStore
+from praisonaiagents.bots import BotConfig
+from praisonai.bots import ApprovalStore, Bot, PresentationApprovalBackend
 
 backend = PresentationApprovalBackend(
     store=ApprovalStore(path="~/.praisonai/state/approvals.sqlite"),
-    allowed_actors={"12345"},
+    allowed_actors={"12345"},  # who may tap Allow or Deny
+    target="12345",            # the chat that receives the card
 )
-
-agent = Agent(name="Ops", instructions="Ask before destructive tools.")
-bot = Bot("telegram", agent=agent)
-bot.register_approval_backend(backend, target="chat-1")
-bot.run()
-```
-
-`register_approval_backend` gives the backend the channel renderer and target, then enables the `/approve` callback route.
-</Step>
-</Steps>
-
----
-
-## How It Works
-
-An agent tool call persists to the store, renders Allow/Deny buttons, and unblocks only when an authorised tap resolves the approval ID.
-
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Backend as ApprovalBackend
-    participant Telegram
-    participant User
-    participant Store as SQLite
-
-    Agent->>Backend: risky tool call
-    Backend->>Store: persist(approval_id)
-    Backend->>Telegram: render Allow / Deny
-    Telegram->>User: 🔒 approval card
-    User->>Telegram: tap Allow
-    Telegram->>Backend: _handle_approve_callback
-    Backend->>Store: resolve(approval_id)
-    Backend-->>Agent: unblock (approved)
-```
-
-Each decision binds to an unguessable `approval_id`, not a message id — so a late tap after a redeploy still resolves against the SQLite store instead of falling through as an unhandled callback.
-
----
-
-## Gateway mode
-
-The same `approval="presentation"` setting works when Telegram runs under the [gateway](/features/bot-gateway) — no extra wiring. The gateway's Telegram channel handles inline-button taps itself, so pairing Approve/Deny and tool-approval taps resolve against the SQLite store without a second `getUpdates` poller on the token.
-
-```python
-from praisonaiagents import Agent
 
 agent = Agent(
     name="Ops",
-    instructions="Ask before destructive tools.",
-    approval="presentation",
+    instructions="Help with server tasks.",
     tools=["execute_command"],
+    approval=backend,
 )
-# Run this agent under the gateway with your usual gateway.yaml.
-```
 
-Gateway Telegram also forwards chat and message IDs with each turn, so duplicate-message dedup, `session_scope: per_chat`, and `/new` behave the same as standalone. A turn waiting on an approval no longer blocks the tap that resolves it.
-
-<Note>
-Before [PraisonAI #6102](https://github.com/MervinPraison/PraisonAI/pull/6102), gateway Telegram channels silently dropped inline-button taps, and `allow_shell: true` started a second `getUpdates` poller (409 Conflict errors, user messages lost during an approval). If you see "Approve/Deny does nothing", `409 Conflict: terminated by other getUpdates request`, or missing messages during a tool approval, upgrade `praisonai-bot` — no config change required.
-</Note>
-
----
-
-## What the user sees
-
-The whole point of the feature — a non-developer only ever sees two buttons and a result.
-
-```mermaid
-graph TB
-    Card[🔒 Tool-approval card arrives] --> Buttons{Two inline buttons}
-    Buttons -->|tap Allow| Approved[✅ Approved]
-    Buttons -->|tap Deny| Denied[❌ Denied]
-    Buttons -->|nobody taps in time| TimedOut[⌛ Timed out — not run]
-    Buttons -->|unauthorised tap / superseded turn| Failed[⚠️ Could not be processed]
-    Card -->|card text exceeds 4096 chars| TooLong[⚠️ Deny-only card]
-
-    classDef card fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef buttons fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef timeout fill:#808080,stroke:#7C90A0,color:#fff
-    classDef bad fill:#EF4444,stroke:#7C90A0,color:#fff
-    classDef warn fill:#6366F1,stroke:#7C90A0,color:#fff
-
-    class Card card
-    class Buttons buttons
-    class Approved ok
-    class TimedOut timeout
-    class Denied,Failed bad
-    class TooLong warn
-```
-
-The original message updates in place to one of four outcomes:
-
-- **✅ Approved** — an authorised reviewer tapped Allow and the tool ran.
-- **❌ Denied** — an authorised reviewer tapped Deny and the tool did not run.
-- **⌛ Timed out — not run** — nobody tapped before the deadline. The agent gets a fail-closed DENY, so the tool did **not** run.
-- **⚠️ Approval could not be processed** — the tap was unauthorised, or the originating turn was `/stop`ped or superseded while the card was still open.
-
-If the full card (including the tool arguments) does not fit Telegram's 4096-character limit, it arrives as:
-
-- **⚠️ Approval disabled — review elsewhere** — only a Deny button is shown, with the note *"Action too long to display in full on this channel; approval is disabled and the request is denied by default. Review it in full elsewhere."* The reviewer can only deny or ignore the card. See [Full-argument review, or Deny-only](/features/approval-secure-backend#full-argument-review-or-deny-only).
-
-<Note>
-Before [PraisonAI #7082](https://github.com/MervinPraison/PraisonAI/pull/7082), `praisonai-bot` silently cut tool arguments to 500 characters before rendering, so this Deny-only fallback never triggered: the card always looked short enough and Allow stayed enabled on a clipped card. The fix removed the pre-clip, so the channel-limit rule now applies as designed.
-</Note>
-
-<Note>
-**Why "timed out" is distinct from "denied".** Before [PR #5916](https://github.com/MervinPraison/PraisonAI/pull/5916), an unanswered card was edited to "❌ Denied", so an operator could not tell "a reviewer said no" from "nobody saw it in time". Both outcomes still fail closed — only the card text differs.
-</Note>
-
-<Note>
-If the originating turn was `/stop`ped or superseded while the Allow / Deny card was still open, the tap is dropped **fail-closed** by the core registry. The card updates to a "no longer applicable" state and the decision recorded is `ApprovalDecision(approved=False, reason="Turn no longer live (stopped or superseded)")` — no `session`/`always` grant is persisted for the abandoned turn.
-</Note>
-
-### Superseded turns
-
-A reviewer can tap Allow minutes or hours after the card first appears. If the user cancelled the run (or a new turn took over) in the meantime, that late tap must not fire the tool. The core SDK enforces exactly this since [PraisonAI #4950](https://github.com/MervinPraison/PraisonAI/pull/4950), so it applies to *every* backend on this page — not just the durable Telegram one:
-
-- The tool does not run.
-- No `session`/`always` grant is persisted for the abandoned turn.
-- The returned decision carries `reason="Turn no longer live (stopped or superseded)"`.
-
-See [Approval Turn Liveness](/features/gateway-approval-turn-liveness) and [Approval Protocol → Live-Authority Binding](/features/approval-protocol#live-authority-binding).
-
----
-
-## Configuration Options
-
-Backend construction lives on the secure-backend page — this page only wires it to Telegram.
-
-<CardGroup cols={2}>
-<Card title="Secure Approval Backend" icon="code" href="/features/approval-secure-backend">
-  `PresentationApprovalBackend` constructor args (store, allowed_actors, timeout)
-</Card>
-<Card title="Durable Approvals" icon="database" href="/features/durable-approvals">
-  The SQLite `ApprovalStore` schema behind the durable path
-</Card>
-</CardGroup>
-
----
-
-## Common Patterns
-
-**Auto-wire from agent (default).** Set `approval="presentation"` on the Agent and run the bot — nothing else. This is the Quick Start path.
-
-```python
-agent = Agent(name="Ops", instructions="Ask first.", approval="presentation")
-bot = Bot("telegram", agent=agent)
+bot = Bot(
+    "telegram",
+    agent=agent,
+    config=BotConfig(allowed_users=["12345"], streaming=True),
+)
 bot.run()
 ```
+</Step>
 
-**Manual wire with explicit target.** Address approval buttons to a specific chat.
+<Step title="Try it">
+Send your bot "Show the disk space". It replies with an approval card. Tap **Allow** and the command runs.
+</Step>
+</Steps>
 
-```python
-bot.register_approval_backend(backend, target="chat-1")
+<Warning>
+Three settings are easy to miss:
+
+- **`streaming=True` is required.** With streaming off (the default), the card shows "✅ Approved" after a tap, but the tool does not run.
+- **`target` is required.** Without it no card is sent, and the request is denied when it times out.
+- **`approval="presentation"` and `approval="secure"` do not work here.** `Agent` raises an error for them, and `Bot` ignores them. Pass the backend object to `Agent`.
+</Warning>
+
+---
+
+## What the User Sees
+
+The card changes to show the result of the tap.
+
+| Text | Meaning |
+|---|---|
+| ✅ Approved | An allowed person tapped Allow |
+| ❌ Denied | An allowed person tapped Deny. The tool does not run |
+| ⚠️ Approval could not be processed | The request expired, was already answered, or this person may not decide |
+
+If nobody taps in time (5 minutes by default), the tool does not run. The card is not updated, and a later tap shows the "could not be processed" text.
+
+If the card is too long for one Telegram message (4096 characters), it has only a Deny button. See [Full-argument review, or Deny-only](/features/approval-secure-backend#full-argument-review-or-deny-only).
+
+If the turn was stopped with `/stop` or replaced by a newer message, a late tap does not run the tool. See [Approval Turn Liveness](/features/gateway-approval-turn-liveness).
+
+---
+
+## After a Restart
+
+The bot reloads unanswered requests from the SQLite file when it starts, so their buttons still work.
+
+<Warning>
+A tap after a restart only records the decision. The agent that asked is gone, so **no tool runs**. Ask the agent again.
+</Warning>
+
+A restart does not give a request more time: it keeps its original deadline.
+
+---
+
+## Gateway Mode
+
+In `gateway.yaml` you do not create a backend. Turn on shell access for the channel and ask before each command:
+
+```yaml
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["12345"]
+    allow_shell: true
+    auto_approve_shell: false
+    approval_mode: channel
+    approval_channel: "12345"      # chat that receives the card
+    approval_users: ["12345"]      # who may tap
+    streaming:
+      mode: draft                  # needed for the tap to reach the agent
 ```
 
-**Restart drill.** Restart the bot; a late Allow tap on a message sent before the restart still resolves. `rehydrate_approvals()` runs automatically on `start()` and returns the restored count.
-
-```python
-restored = await bot.rehydrate_approvals()
-print(f"Restored {restored} pending approvals")
-```
+These requests are **not** saved to disk, so a restart drops them. To save them, use `approval_mode: gateway` and answer from the terminal. See [Gateway Approval Durability](/features/gateway-approval-durability).
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Set PRAISONAI_APPROVAL_ACTORS">
-The backend is fail-closed — set the actor allowlist so only your approvers can resolve a tap. Without it, no actor is authorised.
+<Accordion title="Always list who may decide">
+Set `allowed_actors` to numeric Telegram user IDs, such as `"12345"`. Do not add a `telegram:` prefix. These people must also be allowed to use the bot (`allowed_users`).
 </Accordion>
 
-<Accordion title="One transport per backend">
-Do not pass an already-wired backend from Slack to Telegram. When a backend already owns a sender, the coupling guard leaves it untouched so it never renders on one transport while addressing another.
-
-In the gateway, shell-routed agent clones reuse the channel's wired backend only when the target chat matches and the approver set is the same or narrower. Otherwise the clone keeps its own backend.
+<Accordion title="Use one backend per bot">
+Do not share one backend object between a Telegram bot and a bot on another platform.
 </Accordion>
 
-<Accordion title="Prefer the auto-wire path">
-Reserve `register_approval_backend()` for tests or custom bootstrap. In normal deployments, `approval="presentation"` on the Agent is enough.
-</Accordion>
-
-<Accordion title="Log the rehydrated count on startup">
-`start()` logs how many approvals were restored. Watch that number to catch a broken deploy where pending approvals never come back.
+<Accordion title="Only Telegram has these buttons">
+`PresentationApprovalBackend` connects itself only to Telegram bots. For Slack or Discord, use `SlackApproval` or `DiscordApproval`. See [Durable Chat-Native Backends](/features/durable-approvals#durable-chat-native-backends).
 </Accordion>
 </AccordionGroup>
 
@@ -258,24 +155,15 @@ Reserve `register_approval_backend()` for tests or custom bootstrap. In normal d
 
 <CardGroup cols={2}>
 <Card title="Durable Approvals" icon="database" href="/features/durable-approvals">
-  The SQLite store behind the durable path
-</Card>
-<Card title="Telegram Durable Callback Store" icon="database" href="/features/telegram-durable-callback-store">
-  Long button values that survive a restart on Telegram
+  The SQLite store behind this page
 </Card>
 <Card title="Secure Approval Backend" icon="shield-check" href="/features/approval-secure-backend">
-  The `PresentationApprovalBackend` this page wires
+  All `PresentationApprovalBackend` options
 </Card>
 <Card title="Gateway Approval Durability" icon="plug" href="/features/gateway-approval-durability">
-  The gateway sibling of this transport wiring
-</Card>
-<Card title="Messaging Bots" icon="robot" href="/features/messaging-bots">
-  Deploy agents to chat channels
+  Save approvals in the gateway
 </Card>
 <Card title="Approval Turn Liveness" icon="hourglass-end" href="/features/gateway-approval-turn-liveness">
-  A tap on a `/stop`ped or superseded turn is dropped fail-closed
-</Card>
-<Card title="Live-Authority Binding" icon="shield-check" href="/features/approval-protocol#live-authority-binding">
-  Why a late tap on a stopped turn is dropped fail-closed
+  Why a late tap on a stopped turn does nothing
 </Card>
 </CardGroup>

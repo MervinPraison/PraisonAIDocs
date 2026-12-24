@@ -1,163 +1,136 @@
 ---
 title: "Gateway & Control Plane"
 sidebarTitle: "Gateway"
-description: "Unified gateway and control plane architecture for PraisonAI integrations"
+description: "Run your agents and chat channels from one long-running server"
 icon: "network-wired"
 ---
 
-<Note>
-The heavy gateway implementation (`WebSocketGateway`) lives in the **`praisonai_bot.gateway`** package. `praisonaiagents.gateway` holds only protocols and lightweight utilities. `praisonai serve gateway` and `from praisonai.gateway import WebSocketGateway` still work exactly as documented here via re-export shims; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
-</Note>
-
-Agents can connect through a unified gateway providing single-entry access to multi-agent coordination, tools, and streaming events.
+The gateway is one server that runs your agents, connects them to chat channels such as Telegram and Slack, and serves WebSocket clients.
 
 ```mermaid
 graph LR
-    subgraph "Gateway Architecture"
-        Agent[🤖 Agent] --> Gateway[🌐 Gateway]
-        Gateway --> Services[⚙️ Services]
-        Services --> Output[📊 Results]
-    end
-    
+    Chat[💬 Chat channels] --> Gateway[🚪 Gateway]
+    Client[💻 WebSocket clients] --> Gateway
+    Gateway --> Agent[🤖 Your agents]
+    Agent --> Gateway
+
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef gateway fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef services fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef output fill:#8B0000,stroke:#7C90A0,color:#fff
-    
-    class Agent agent
+
+    class Agent,Chat,Client agent
     class Gateway gateway
-    class Services services
-    class Output output
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="Simple Agent Gateway">
-Deploy an agent through the unified gateway:
-
-```python
-from praisonaiagents import Agent
-
-# Gateway enables unified access
-agent = Agent(
-    name="Gateway Agent",
-    instructions="Connect through unified gateway",
-    gateway=True
-)
-
-agent.start("Process through gateway")
+<Step title="Install and set your keys">
+```bash
+pip install "praisonai[bot]"
+export OPENAI_API_KEY=your-openai-key
+export TELEGRAM_BOT_TOKEN=your-bot-token
 ```
 </Step>
 
-<Step title="Multi-Service Gateway">
-Configure agents with full gateway capabilities:
+<Step title="Write gateway.yaml">
+Replace `12345` with your own Telegram user ID.
 
-```python
-from praisonaiagents import Agent, GatewayConfig
+```yaml
+agents:
+  assistant:
+    instructions: You are a helpful assistant.
+    model: gpt-6-luna
 
-agent = Agent(
-    name="Gateway Agent",
-    instructions="Multi-service coordination",
-    gateway=GatewayConfig(
-        unified=True,
-        services=["agents", "mcp", "a2a", "a2u"]
-    )
-)
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["12345"]
 ```
+</Step>
+
+<Step title="Start it">
+```bash
+praisonai gateway start --config gateway.yaml
+```
+
+Send your bot a message. Stop the gateway with Ctrl+C.
 </Step>
 </Steps>
 
----
+### From Python
 
-## How It Works
+Register your own `Agent` objects when you do not need chat channels. Clients connect to `ws://127.0.0.1:8765/ws`.
 
-Agents connect to services through gateway routing:
+```python
+import asyncio
+import os
+from praisonaiagents import Agent
+from praisonaiagents.gateway import GatewayConfig
+from praisonai.gateway import WebSocketGateway
 
-```mermaid
-sequenceDiagram
-    participant Agent
-    participant Gateway
-    participant Services
-    
-    Agent->>Gateway: Request
-    Gateway->>Services: Route
-    Services-->>Gateway: Response
-    Gateway-->>Agent: Result
+async def main():
+    gateway = WebSocketGateway(
+        config=GatewayConfig(auth_token=os.environ["GATEWAY_AUTH_TOKEN"])
+    )
+    agent = Agent(name="assistant", instructions="Help users.")
+    gateway.register_agent(agent, agent_id="assistant")
+    await gateway.start()
+
+asyncio.run(main())
 ```
 
-| Component | Purpose | Agent Access |
-|-----------|---------|---------------|
-| **Gateway** | Single entry point | `gateway=True` |
-| **Unified** | All services combined | Default mode |
-| **Services** | Independent scaling | Service-specific |
+To connect to it, see [Gateway Client](/features/gateway-client).
 
+---
 
-<Tip>
-For bot gateways, use the one-line **`reliability="production"`** preset on `BotOS`, gateway YAML, or `praisonai gateway start --reliability production` instead of tuning drain and admission separately. See [Gateway Reliability](/features/gateway-reliability).
-</Tip>
+## Reliability
+
+Add `--reliability production` to limit how many turns run at once and how long a stop waits. See [Gateway Reliability](/features/gateway-reliability).
+
+<Warning>
+When you stop `praisonai gateway start`, it does not wait for replies on chat channels or for scheduled jobs. They are cut off. Only turns from WebSocket clients and inbound hooks get time to finish. See [Graceful Drain](/features/gateway-graceful-drain).
+</Warning>
 
 ## Hot Reload
 
-Edit `gateway.yaml` while the gateway is running — file watch (with optional `watchdog`) and `SIGHUP` share the same diff-driven reload path, with drain-coordinated channel restarts. Three timing/logging keys (`gateway.logging.level`, `gateway.drain_timeout`, `gateway.reload_drain_timeout`) are **hot-applied in place** — no channel restart at all — see [Hot-Apply (no restart)](/features/gateway-hot-reload#hot-apply-no-restart). Rotating `gateway.auth_token` in the same reload also revokes any live sessions on the old secret — see [Gateway Credential Rotation](/features/gateway-credential-rotation). See [Gateway Config Reload](/features/gateway-config-reload).
+Save `gateway.yaml` while the gateway runs and it applies the change, restarting only the channels that need it.
 
-<Note>
-**Event-loop watchdog (separate from filesystem watching).** The `watchdog` above is the Python package that watches `gateway.yaml` on disk. A different, opt-in **event-loop** watchdog catches a wedged asyncio loop and restarts the process — enable it with `gateway.watchdog.enabled: true` (or `--watchdog`). See [Event-Loop Watchdog](/features/gateway-loop-watchdog#using-it-from-the-gateway).
-</Note>
+- `gateway.drain_timeout` and `gateway.reload_drain_timeout` apply without a channel restart. They change how long the next reload waits. The wait on shutdown changes only after a restart of the gateway.
+- Changing `gateway.auth_token` disconnects clients that used the old token. See [Rotating the shared secret](#rotating-the-shared-secret).
 
-For proactive/scheduled outbound delivery routing — including friendly alias targets like `"family"` or `"ops"` — see [Friendly Aliases for Scheduled Delivery](/features/proactive-delivery#friendly-aliases-for-scheduled-delivery).
+See [Gateway Hot Reload](/features/gateway-hot-reload).
 
-To declare recurring agent → channel deliveries directly in `gateway.yaml` (with matching `praisonai gateway schedule add | list | remove` CLI), see [Gateway Schedules](/features/gateway-schedules).
+## Scheduled Messages
 
-<Note>
-Scheduled jobs fire at most once across gateway workers by default. When multiple workers each run a `ScheduleRunner` polling the shared `config.yaml`, the default `ConfigYamlScheduleStore` claims each due job atomically — no duplicate fires without swapping the store. As of PraisonAI #3266 the gateway scheduler tick, the wrapper's schedules bridge, and agent-tool writes all resolve through `praisonaiagents.scheduler.get_default_store()` so a job scheduled by an agent inside a bot conversation actually fires on the same tick loop. See [Multi-process safety](/features/async-scheduler#multi-process-safety-at-most-once).
-</Note>
+Declare jobs that run an agent and send the result to a channel. See [Gateway Schedules](/features/gateway-schedules) and [Proactive Delivery](/features/proactive-delivery).
 
-<Note>
-The gateway's scheduled delivery now routes **threaded** sends through the shared resilient `DeliveryRouter` (durable dedup, rate limiter, dead-target registry) via the same `platform:channel:thread` token — the old `_ThreadBindingBot` workaround is gone. The gateway's dead-target registry is backed by the shared SQLite `dead_targets` table in `~/.praisonai/state/delivery_control.sqlite` (falling back to the node-local JSON sidecar only if the SQLite store can't be constructed). See [Scheduler Delivery → Thread semantics](/features/scheduler-delivery#thread-semantics-per-platform) and [Dead-Target Registry](/features/dead-target-registry).
-
-The gateway outbox handles ordered, retryable *queuing*. **Dedup** itself is now the shared `SqliteIdempotencyStore` at `~/.praisonai/state/delivery.db` — the same store the lightweight `AgentScheduler` and out-of-process tick use — so effectively-once delivery no longer depends on the gateway being up. See [Restart-safe delivery](/features/scheduler-delivery#restart-safe-delivery). To inspect, retry, or purge individual outbox entries, use the [Outbox Operator CLI](/features/outbox-operator-cli) — `praisonai gateway outbox list|stats|retry|purge`.
-
-The same durable store now also backs the **inbound operator-request path** (the client → gateway `message` frame): a resend carrying the same `request_id` runs the turn exactly once. See [Gateway Client → Exactly-Once Send](/features/gateway-client#exactly-once-send-queue-and-flush).
-</Note>
+- Several gateway processes that share one schedule store run each due job at most once. See [Multi-process safety](/features/async-agent-scheduler#multi-process-safety-at-most-once).
+- Failed messages wait in a queue on disk. List, retry or delete them with `praisonai gateway outbox`. See [Outbox Operator CLI](/features/outbox-operator-cli).
 
 ### Voice notes
 
 Voice messages sent to your gateway bot are transcribed automatically on
-Telegram, Slack, WhatsApp, Discord, and Signal — no code changes required. Configure the
+Telegram, Slack, WhatsApp, Discord, and Signal. Configure the
 `stt:` block under each channel to force a language or opt out. See
-[Voice Notes (Speech-to-Text)](/features/gateway-stt).
+[Voice Notes (Speech-to-Text)](/features/gateway-voice-notes).
 
 The bot can also **speak back** on Telegram, Slack, and Discord. Configure an
 opt-in `voice:` block under the channel to have the agent's reply delivered as
-audio — the outbound mirror of `stt:`. See
+audio. See
 [Voice Reply (Text-to-Speech)](/features/gateway-voice-reply).
 
 ---
 
 ## Authentication
 
-Authentication posture changes automatically based on the bind interface.
+WebSocket clients always need a token. HTTP routes need it too when the gateway is reachable from other computers.
 
-```mermaid
-graph LR
-    Check{🔍 Interface}
-    Check -->|127.0.0.1| Local[🟢 Permissive<br/>No token required]
-    Check -->|0.0.0.0| External[🔒 Strict<br/>Token required]
+| Gateway listens on | WebSocket | HTTP routes |
+|---|---|---|
+| This computer only (`127.0.0.1`, the default) | Token needed | Open to programs on this computer |
+| Other addresses (`0.0.0.0`, a network IP) | Token needed | Token needed |
 
-    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef permissive fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef strict fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Check decision
-    class Local permissive
-    class External strict
-```
-
-| Interface | Mode | Auth Required |
-|-----------|------|---------------|
-| **Loopback** (`127.0.0.1`, `localhost`, `::1`) | Permissive | No |
-| **External** (`0.0.0.0`, LAN IPs, public IPs) | Strict | Yes |
+Set your own token with `GATEWAY_AUTH_TOKEN` or `gateway.auth_token`. If you set none, `praisonai gateway start` creates one and saves it in `~/.praisonai/.env`. A gateway that you start from Python makes a temporary one.
 
 <Card title="Bind-Aware Authentication" icon="shield" href="/features/gateway-bind-aware-auth">
   Complete authentication security guide
@@ -167,9 +140,9 @@ Failed operator-token attempts are rate-limited (10 per 60 s per source): HTTP r
 
 ### Rotating the shared secret
 
-Change `gateway.auth_token` in the running `gateway.yaml` and hot-reload — every already-connected session that authenticated under the old secret is force-closed with WebSocket close code `4001` and reason `credentials_rotated`. New connections use the new secret. Defaults on; opt out with `gateway.revoke_on_secret_rotation: false`. See [Gateway Credential Rotation](/features/gateway-credential-rotation) for the full behaviour matrix.
+Change `gateway.auth_token` in `gateway.yaml` while the gateway runs. Clients that connected with the old token are disconnected with close code `4001` and reason `credentials_rotated`. New connections need the new token. See [Gateway Credential Rotation](/features/gateway-credential-rotation).
 
-The auto-generated per-install HMAC secret (`~/.praisonai/gateway/.gateway_secret`, mode `0600`) is stored and permission-remediated separately from `gateway.auth_token`. Both the pairing codes and the inline Approve/Deny callback buttons sign with this **same** secret, so both survive gateway restarts by default — no operator action required. Set `PRAISONAI_CALLBACK_SECRET` to a shared value only when running the gateway on multiple hosts/replicas. See [Bot Pairing → Secret Management](/features/bot-pairing#secret-management) for pairing codes and [Interactive Bot Actions](/features/interactive-bot-actions) for the callback-button flow.
+Pairing codes and Approve / Deny buttons use a different secret, stored in `~/.praisonai/gateway/.gateway_secret`. It survives restarts, so you do not need to do anything. See [Bot Pairing → Secret Management](/features/bot-pairing#secret-management).
 
 ### Rejecting weak / placeholder secrets
 
@@ -181,9 +154,10 @@ A gateway bound to an external interface refuses to start if `auth_token` is a w
 
 ### Pre-auth edge protections
 
-Two guards protect internet-exposed gateway deployments by default: a per-IP connection budget (`preauth_max_connections_per_ip=32`) that caps unauthenticated WebSocket slots before auth runs, and a per-connection flood guard (`max_unauthorized_frames=10`) that closes connections sending too many unauthorized frames. Loopback clients are always exempt. Both are disabled by setting the option to `0`.
+Two limits protect a public gateway by default. Connections from this computer are exempt.
 
-- Gateway commands are gated by content provenance — see [Control-Trust Provenance](/features/bot-control-trust).
+- `preauth_max_connections_per_ip` (32): connections from one address that have not logged in yet.
+- `max_unauthorized_frames` (10): messages without permission before the connection is closed.
 
 <Card title="Gateway Edge Protections" icon="shield-halved" href="/features/gateway-edge-protections">
   Per-IP connection budget, unauthorized-frame flood guard, and WebSocket close codes 4028 / 4029
@@ -191,7 +165,7 @@ Two guards protect internet-exposed gateway deployments by default: a per-IP con
 
 ### Trusted proxies
 
-Behind a reverse proxy or tunnel, set `gateway.trusted_proxies` so per-IP rate-limits and the operator id key on the *real* client instead of the proxy peer. The resolver walks `X-Forwarded-For` only across declared trusted hops and fails closed for anything unattributable. Empty (default) keeps the raw-peer behaviour.
+Behind a reverse proxy or tunnel, list the proxy addresses in `gateway.trusted_proxies`. The gateway then applies its limits to the real client address instead of the proxy.
 
 <Card title="Trusted Proxies" icon="shield-halved" href="/features/gateway-trusted-proxies">
   Real-client-IP resolution behind nginx, Cloudflare, or a loopback tunnel
@@ -209,20 +183,33 @@ New WebSocket clients should send a `hello` frame to negotiate protocol version,
 
 ### Handling connect errors
 
-A rejected handshake carries a structured `code` and `next_step`, so a client can tell a terminal failure (revoked token, unpaired device, unsupported protocol) from a transient one (rate limit) instead of probing-by-failure. The bundled client classifies each rejection with the shared `is_recoverable(code)` helper: terminal codes stop the reconnect loop and fire `on_reconnect_paused(code, next_step)`; transient codes back off and retry, honouring any server `retry_after_seconds` as a lower bound.
+A refused connection carries a `code` and a `next_step`. `GatewayClient` stops retrying when a retry cannot help, for example for an unknown agent, and calls `on_reconnect_paused`.
 
 ```python
-from praisonai_bot.gateway.client import GatewayClient
-from praisonaiagents.gateway import ConnectErrorCode
+import asyncio
+import os
+from praisonai.gateway import GatewayClient
 
-client = GatewayClient(url="wss://gateway.example.com/ws", agent_id="my-agent")
+async def main():
+    client = GatewayClient(
+        url="ws://127.0.0.1:8765/ws",
+        agent_id="assistant",
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
+        max_reconnect_attempts=3,
+    )
+    client.on_reconnect_paused = lambda code, next_step: print(
+        f"Cannot connect: {code.value}, next step: {next_step}"
+    )
+    await client.connect()
+    await asyncio.sleep(5)
+    if client.is_connected:
+        print("Connected")
+    await client.disconnect()
 
-def on_paused(code: ConnectErrorCode, next_step):
-    print(f"Reconnect paused: {code.value} — next: {next_step}")
-
-client.on_reconnect_paused = on_paused
-await client.connect()
+asyncio.run(main())
 ```
+
+A wrong token does not call `on_reconnect_paused`; the client keeps trying until `max_reconnect_attempts`.
 
 <Card title="Gateway Client — Terminal vs Transient Errors" icon="plug" href="/features/gateway-client#terminal-vs-transient-connect-errors">
   Connect-error classification, `on_reconnect_paused`, and the recoverable-code table
@@ -230,65 +217,54 @@ await client.connect()
 
 ---
 
-## Configuration Options
+## Python Options
 
-<Card title="Gateway Configuration" icon="code" href="/sdk/reference/typescript/classes/GatewayConfig">
-  Python gateway configuration options
-</Card>
-
-| Service | Default Port | Protocol | Agent Access |
-|---------|--------------|----------|---------------|
-| **unified** | 8765 | HTTP + WS | Default gateway |
-| **agents** | 8000 | HTTP/REST | Direct API calls |
-| **mcp** | 8080 | HTTP/SSE | Tool protocols |
-| **a2a** | 8001 | JSON-RPC | Agent communication |
-| **a2u** | 8002 | SSE | Event streams |
-| **openai** | 8765 | HTTP + SSE | OpenAI API compatibility |
-
-**Edge protection fields** (available on `GatewayConfig` and `gateway.yaml`):
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `preauth_max_connections_per_ip` | `int` | `32` | Max concurrent unauthenticated WS connections per source IP. `0` disables. Loopback exempt. |
-| `max_unauthorized_frames` | `int` | `10` | Close the connection after N unauthorized frames. `0` disables. |
-| `revoke_on_secret_rotation` | `bool` | `true` | Force-close live sessions when `auth_token` is rotated via config reload. `false` adopts the new secret for new connections only. See [Gateway Credential Rotation](/features/gateway-credential-rotation). |
-| `api.openai` | `bool` | `false` | When on, mounts `/v1/chat/completions`, `/v1/responses` (with **background/async runs**, `GET /v1/responses/{id}`, `POST /v1/responses/{id}/cancel`, and **client `Idempotency-Key` support for safe retries**), and `/v1/models` on the same port and auth. See [Gateway API Endpoints](/features/gateway-api-endpoints). |
-| `api.mcp` | `bool` | `false` | When on, mounts an MCP JSON-RPC endpoint at `/mcp` on the same port and auth. See [Gateway API Endpoints](/features/gateway-api-endpoints). |
-
-### Python-first surface (parity with CLI/YAML)
-
-A Python embedder can express the graceful-drain and event-loop-watchdog knobs directly on `GatewayConfig` — no CLI flag and no YAML key required.
+Set gateway options on `GatewayConfig` when you start the gateway from Python.
 
 ```python
 from praisonaiagents.gateway import GatewayConfig
 
 config = GatewayConfig(
-    drain_timeout=20,        # bounded drain on shutdown (seconds)
-    watchdog=True,           # event-loop watchdog on
-    watchdog_timeout=30,     # loop-stall budget before self-exit (seconds)
+    drain_timeout=20,        # wait up to 20 s for running turns on shutdown
+    watchdog=True,           # restart if the server hangs
+    watchdog_timeout=30,     # seconds it may hang first
 )
 ```
 
-| Field | Type | Default | Validation |
-|-------|------|---------|------------|
-| `drain_timeout` | `Optional[float]` | `None` | `>= 0` — `None`/`0` disables the drain window. |
-| `watchdog` | `bool` | `False` | Opt-in event-loop liveness watchdog. |
-| `watchdog_timeout` | `Optional[float]` | `None` | `> 0` when set — leave unset for the default budget. |
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `drain_timeout` | `None` | Seconds to wait on shutdown. `None` uses the reliability preset (5 seconds by default). `0` does not wait |
+| `watchdog` | `False` | End the process when its event loop hangs, so that your service manager restarts it |
+| `watchdog_timeout` | `None` | Seconds the loop may hang. `None` uses the built-in limit |
+| `max_concurrent_runs_per_scope` | `0` | Limit per tenant inside `max_concurrent_runs`. `0` means no limit |
 
-Precedence is unchanged: **CLI flag > explicit YAML (block *or* scalar, incl. `watchdog: false`) > `GatewayConfig` field > default**. An explicit `gateway.watchdog: false` in YAML is honoured and is not re-enabled by `GatewayConfig(watchdog=True)`. See [Graceful Drain](/features/gateway-graceful-drain) and [Event-Loop Watchdog](/features/gateway-loop-watchdog) for the per-knob detail.
+On the command line use `--drain-timeout`, `--watchdog` and `--watchdog-timeout`. In `gateway.yaml` only `drain_timeout` works: the other three keys are rejected and the gateway does not start. See [Event-Loop Watchdog](/features/gateway-loop-watchdog).
+
+### Other PraisonAI servers
+
+These are separate commands, not part of the gateway.
+
+| Command | Default port | For |
+|---------|--------------|-----|
+| `praisonai serve unified` | 8765 | One HTTP server with every provider |
+| `praisonai serve agents` | 8000 | Agents as a REST API |
+| `praisonai serve mcp --transport sse` | 8080 | MCP tools |
+| `praisonai serve a2a` | 8001 | Agent-to-agent protocol |
+| `praisonai serve a2u` | 8002 | Event stream for user interfaces |
+| `praisonai serve openai` | 8765 | OpenAI-compatible API |
 
 ---
 
 ## Gateway YAML Configuration
 
-The `gateway.yaml` schema accepts three optional top-level blocks alongside `channels` and `agents`. All three are optional and ignored when not present.
+Next to `agents` and `channels`, `gateway.yaml` accepts the optional blocks below.
 
 <Tip>
-Run a `gateway.yaml` from Python with `asyncio.run(WebSocketGateway().start_with_config("gateway.yaml"))` (`from praisonai_bot import WebSocketGateway`). `start_with_config()` also accepts an in-memory dict with the same shape — see [Run with channels from Python](/features/standalone-bot-gateway#run-with-channels-from-python). Do not pass it to `BotOS.from_config()` — that raises `ValueError` (see [BotOS YAML vs Gateway YAML](/features/botos#botos-yaml-vs-gateway-yaml)).
+Run a `gateway.yaml` from Python with `asyncio.run(WebSocketGateway().start_with_config("gateway.yaml"))`. See [Run with channels from Python](/features/standalone-bot-gateway#run-with-channels-from-python). Do not pass this file to `BotOS.from_config()`: it uses a [different format](/features/botos#botos-yaml-vs-gateway-yaml).
 </Tip>
 
 <Note>
-Since PraisonAI [PR #3079](https://github.com/MervinPraison/PraisonAI/pull/3079), the `gateway:` and `hooks:` blocks are validated field-by-field at load time. Unknown keys (`drain_timout`), wrong types (`reload_drain_timeout: "quick"`), out-of-range values (`port: 99999`), and invalid `overflow_policy` values are rejected with a friendly, field-named error instead of running silently with the default.
+A misspelled key or a wrong value inside `gateway:` or `hooks:` stops the gateway from starting, with a message that names the key. A misspelled top-level block is ignored, so check those names yourself.
 </Note>
 
 <Tip>
@@ -297,15 +273,15 @@ Split `gateway.yaml` into a shared base and small per-environment overrides with
 
 ### `gateway:` block
 
-Global gateway settings — reliability preset, drain timeout, health monitor:
+Settings for the whole gateway:
 
 ```yaml
 gateway:
   reliability: production    # "production" | "default" | "off"
-  drain_timeout: 15          # seconds to wait for in-flight turns on shutdown
+  drain_timeout: 15          # seconds to wait for WebSocket and hook turns on shutdown
 
 channels:
-  local: {}                  # chat from your own terminal — no token
+  local: {}                  # chat from your own terminal, no token
   telegram:
     platform: telegram
     token: ${TELEGRAM_BOT_TOKEN}
@@ -315,10 +291,9 @@ channels:
   discord:
     platform: discord
     token: ${DISCORD_BOT_TOKEN}
-    stt: true                # Discord voice notes are transcribed too (default on)
+    stt:
+      enabled: false         # leave voice notes on this channel alone
 ```
-
-Inbound voice notes on Telegram, Slack, WhatsApp, Discord, and Signal are transcribed automatically — see [Voice Notes](/features/gateway-voice-notes).
 
 ### Local terminal channel
 
@@ -332,7 +307,7 @@ Beyond `${ENV_VAR}`, `token` (and `app_token` / `verify_token`) accept a `{ sour
 Discord and Slack channels are auto-discovered on every refresh — your bot can address a channel before anyone messages it. See [Channel Directory](/features/gateway-channel-directory).
 </Tip>
 
-The `gateway:` block validates every knob below. Extra keys are rejected (`extra="forbid"`), so a typo like `drain_timout` fails at load with a field-named error instead of silently running with the default.
+All keys are optional. `None` means that the built-in default applies.
 
 | Option | Type | Default | Notes |
 |--------|------|---------|-------|
@@ -354,17 +329,15 @@ The `gateway:` block validates every knob below. Extra keys are rejected (`extra
 | `max_buffered_bytes` | `int` | `None` | ≥ 0 |
 | `max_queued_frames` | `int` | `None` | ≥ 0 |
 | `max_concurrent_runs` | `int` | `None` | ≥ 0 — admission control. |
-| `max_concurrent_runs_per_scope` | `int` | `None` | ≥ 0 — per-tenant sub-limit within `max_concurrent_runs`. See [Per-tenant fairness](/features/gateway-admission-control#per-tenant-fairness). |
 | `queue_depth` | `int` | `None` | ≥ 0 — admission control. |
 | `admission` | `dict` | `None` | Share `per_user_per_minute` across workers on one host: `{ store: { backend: sqlite, path: <local path> } }` or shorthand `{ store: <local path> }`. Unknown keys reject at startup and on reload. See [Shared Budget Across Workers](/features/gateway-rate-limit#shared-budget-across-workers). |
 | `overflow_policy` | `str` | `None` | Exactly one of `"reject"`, `"queue"`, `"shed_oldest"`. |
 | `preauth_max_connections_per_ip` | `int` | `None` | ≥ 0 — see [Pre-auth edge protections](#pre-auth-edge-protections). |
 | `max_unauthorized_frames` | `int` | `None` | ≥ 0 — same. |
 | `trusted_proxies` | `list[str]` | `[]` | CIDRs/IPs of trusted upstream proxies for real-client-IP resolution — see [Trusted Proxies](/features/gateway-trusted-proxies). |
-| `drain_timeout` | `float` | `None` | ≥ 0 seconds. |
-| `reload_drain_timeout` | `float` | `None` | ≥ 0 seconds — drain window applied on config reload. |
-| `watchdog` | `bool` **or** `dict` | `None` | Enable the event-loop watchdog. Scalar `true`/`false` or a block with `enabled`, `liveness_interval`, `liveness_strikes`. See [Event-Loop Watchdog](/features/gateway-loop-watchdog). |
-| `watchdog_timeout` | `float` | `None` | `> 0` seconds — loop-stall budget before self-exit. Matches the CLI `--watchdog-timeout` flag. |
+| `drain_timeout` | `float` | `None` | ≥ 0 seconds. Longest wait on shutdown for WebSocket and hook turns, not for chat channels. |
+| `reload_drain_timeout` | `float` | `None` | ≥ 0 seconds. Longest wait when a config reload restarts a channel. |
+| `per_turn_timeout` | `float` | `None` | ≥ 0 seconds. Longest time for one turn. |
 | `reliability` | `str` | `None` | See [Gateway Reliability](/features/gateway-reliability). |
 | `durable_runs` | `bool` | auto (true when session store is durable) | Auto-enabled when a durable session store is present (the default). Explicit `false` or `gateway.reliability: "off"` opts back out. Accepts env-substituted string forms. Per-agent `durable` overrides. See [Gateway Durable Runs](/features/gateway-durable-runs). |
 | `api` | `dict` | `None` | See the [`api:` block](#api-block) below. |
@@ -390,7 +363,7 @@ Both surfaces are opt-in and off by default. See [Gateway API Endpoints](/featur
 
 ### `health:` block
 
-Nest a `health:` block under `gateway:` to configure the worker health monitor. Extra keys are rejected (`extra="forbid"`):
+Checks each channel and restarts it when it stops working:
 
 ```yaml
 gateway:
@@ -444,9 +417,9 @@ hooks:
 | `signature_header` | `str` | `None` | no | Header carrying the signature. Auto-defaults to `X-Hub-Signature-256` when `secret` is set. |
 | `signature_algo` | `str` | `"sha256"` | no | HMAC digest name. |
 | `signature_prefix` | `str` | `None` | no | Optional signature prefix, e.g. `sha256=`. |
-| `signature_scheme` | `str` | `"hmac_hex"` | no | How the provider signs — `"hmac_hex"` (default, hex HMAC of the body), `"hmac_base64"` (base64 HMAC of the body), `"hmac_timestamped"` (hex HMAC of `"{timestamp}.{body}"`), or `"structured"` (Stripe-style `t=…,v1=…` composite header; any `v1` may match). Invalid values raise `ValueError`. |
+| `signature_scheme` | `str` | `"hmac_hex"` | no | How the provider signs — `"hmac_hex"` (default, hex HMAC of the body), `"hmac_base64"` (base64 HMAC of the body), `"hmac_timestamped"` (hex HMAC of `"{timestamp}.{body}"`), or `"structured"` (Stripe-style `t=…,v1=…` composite header; any `v1` may match). |
 | `timestamp_header` | `str` | `None` | no | Header carrying the provider timestamp (unix seconds). Only valid with `hmac_timestamped` or `structured`; required for `hmac_timestamped`. For `structured`, the `t=` component is read from the signature header when omitted. |
-| `signature_tolerance_seconds` | `int` | `300` | no | Replay window for timestamped and structured schemes — a request outside `±` this many seconds is rejected before any agent runs. `0` disables the freshness check (not recommended). Negative values raise `ValueError`. |
+| `signature_tolerance_seconds` | `int` | `300` | no | Replay window for timestamped and structured schemes — a request outside `±` this many seconds is rejected before any agent runs. `0` disables the freshness check (not recommended). |
 | `events` | `list[str]` | `None` | no | Allow-list of event types. Unmatched deliveries are ack'd (200) with no LLM turn. A string is coerced to a list. |
 | `event_header` | `str` | `None` | no | Header carrying the event type (e.g. `X-GitHub-Event`); when omitted the event is read from the payload as a dotted path (default `"event"`). |
 | `deliver_only` | `bool` | `false` | no | Deliver the rendered `message` straight through `deliver_to` with no LLM turn. Requires `deliver_to`. |
@@ -498,175 +471,69 @@ agents:
 
 See [Gateway MCP Servers](/features/gateway-mcp-servers) for hot-reload, pool shutdown, failure modes, and tool-name namespacing.
 
-### `BotOS.from_config` and tool names
-
-`BotOS.from_config("botos.yaml")` now routes tool names through the standard `ToolResolver` chain:
-
-1. Local `tools.py` in the working directory
-2. Wrapper `ToolRegistry`
-3. `praisonaiagents` built-in tools
-4. `praisonai-tools` package
-5. Installed plugins
-
-This means a YAML bot referencing a `praisonai-tools` symbol or a local `tools.py` function just works — no ad-hoc `importlib` lookup required:
-
-```yaml
-# botos.yaml
-agent:
-  name: assistant
-  instructions: You are a helpful assistant.
-  tools:
-    - web_search          # resolved via praisonai-tools
-    - my_custom_tool      # resolved from local tools.py
-platforms:
-  telegram:
-    token: ${TELEGRAM_BOT_TOKEN}
-```
-
-```python
-from praisonai.bots import BotOS
-
-botos = BotOS.from_config("botos.yaml")
-botos.run()
-```
-
 ---
 
 ## Gateway Agent Defaults
 
-Gateway agents loaded from YAML use chat-optimised defaults that differ from the Python SDK.
+Agents in `gateway.yaml` start with these defaults, chosen for quick chat replies.
 
 | YAML key | Gateway default | Why |
 |---|---|---|
-| `reflection` | `false` | Chat channels need sub-second replies; self-reflection adds ~8x latency on short prompts |
+| `reflection` | `false` | Checking its own answer makes the agent slower |
 | `tool_choice` | `null` (auto) | Let the LLM decide when to call tools |
-| `allow_delegation` | `false` | Prevents cross-agent routing unless explicitly opted in |
+| `allow_delegation` | `false` | Agents do not hand work to each other unless you allow it |
 
 ```yaml
 agents:
   assistant:
     instructions: "You are a helpful AI assistant."
     model: gpt-6-luna
-    reflection: true   # opt-in: enables self-critique, ~8x slower
+    reflection: true   # check its own answer, slower
 ```
-
-<Note>
-Changed in PraisonAI v4.6.26: gateway agents now default to `reflection: false`. Previous versions defaulted to `true`. See [PR #1485](https://github.com/MervinPraison/PraisonAI/pull/1485).
-</Note>
 
 ---
 
 ## Per-Agent Approval Isolation
 
-"Allow always" grants persist across gateway restart and default to being scoped to the approving agent, so one agent's approval never authorises another. Grants live in a durable SQLite store at `~/.praisonai/state/gateway/approvals.sqlite`.
+"Allow always" choices are saved to disk and apply only to the agent that asked, so one agent's approval does not cover another. See [Gateway Scoped Approvals](/features/gateway-scoped-approvals).
 
-<Card title="Gateway Scoped Approvals" icon="user-lock" href="/features/gateway-scoped-approvals">
-  Durable, agent-scoped allow-always grants, resolver scoping options, and the `/api/approval/allow-list` endpoint
-</Card>
+- A request that nobody answers in time is denied, and the tool does not run.
+- To keep waiting requests after a crash, set `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1`. See [Gateway Approval Durability](/features/gateway-approval-durability).
+- To let new chat users in, use `praisonai gateway pair`. See [Bot Pairing](/features/bot-pairing#via-praisonai-gateway-pair).
 
-Unanswered approvals fail closed and say so: the Slack / Telegram / Discord card edits to **"⌛ Timed out — not run"**, and a `GatewayApprovalBackend` you build yourself with `notify_url` sends a follow-up `"timed_out"` POST (the auto-wired default has no `notify_url`, so it sends none). See [Timeout feedback on the card](/features/durable-approvals#timeout-feedback-on-the-card) and [GatewayApprovalBackend webhook payload](/features/approval-protocol#gatewayapprovalbackend-webhook-payload).
+### Separate approval queues in Python
 
-Gateway also supports isolated exec approval managers for multi-tenant environments where agents must not share approval state.
-
-```mermaid
-graph LR
-    subgraph "Approval Isolation"
-        A[🤖 Agent A] --> B[📋 Manager A]
-        C[🤖 Agent B] --> D[📋 Manager B]
-        B --> E[✅ Isolated Approvals A]
-        D --> F[✅ Isolated Approvals B]
-    end
-    
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef manager fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef approvals fill:#10B981,stroke:#7C90A0,color:#fff
-    
-    class A,C agent
-    class B,D manager
-    class E,F approvals
-```
-
-### Default vs Per-Agent Managers
-
-| Manager Type | Use Case | Approval Sharing |
-|-------------|----------|------------------|
-| **Default** | CLI, single-agent setups | Shared process-wide |
-| **Per-Agent** | Multi-tenant gateways | Isolated per instance |
-
-```python
-from praisonai.gateway.exec_approval import (
-    get_default_exec_approval_manager,
-    create_exec_approval_manager
-)
-
-# Default manager - shared across all agents
-default_manager = get_default_exec_approval_manager(ttl=300.0)
-
-# Per-agent manager - isolated approval state
-agent1_manager = create_exec_approval_manager(ttl=120.0)
-agent2_manager = create_exec_approval_manager(ttl=180.0)
-```
-
-### Multi-Agent Gateway with Isolation
+All agents in one process share one queue of waiting requests. Give an agent its own `manager` when tenants must not share one:
 
 ```python
 from praisonaiagents import Agent
+from praisonai.gateway import GatewayApprovalBackend
 from praisonai.gateway.exec_approval import create_exec_approval_manager
 
-class IsolatedGateway:
-    def __init__(self):
-        self.agents = {}
-        
-    def add_agent(self, name, instructions, approval_ttl=300):
-        # Each agent gets isolated approval manager
-        manager = create_exec_approval_manager(ttl=approval_ttl)
-        
-        agent = Agent(
-            name=name,
-            instructions=instructions,
-            exec_approval_manager=manager,
-            gateway=True
-        )
-        
-        self.agents[name] = {"agent": agent, "manager": manager}
-        return agent
-        
-    def get_pending_approvals(self, agent_name):
-        if agent_name in self.agents:
-            manager = self.agents[agent_name]["manager"]
-            return manager.list_pending()
-        return []
+tenant_a = create_exec_approval_manager(ttl=180)   # requests expire after 180 s
+tenant_b = create_exec_approval_manager(ttl=600)
 
-# Usage
-gateway = IsolatedGateway()
-
-# Tenant A agent
-tenant_a = gateway.add_agent(
-    "TenantA_Assistant", 
-    "Help tenant A users",
-    approval_ttl=180  # 3 minutes
+agent_a = Agent(
+    name="TenantA",
+    instructions="Help tenant A.",
+    tools=["execute_command"],
+    approval=GatewayApprovalBackend(manager=tenant_a),
+)
+agent_b = Agent(
+    name="TenantB",
+    instructions="Help tenant B.",
+    tools=["execute_command"],
+    approval=GatewayApprovalBackend(manager=tenant_b),
 )
 
-# Tenant B agent  
-tenant_b = gateway.add_agent(
-    "TenantB_Assistant",
-    "Help tenant B users", 
-    approval_ttl=600  # 10 minutes
-)
-
-# Isolated approval queues
-pending_a = gateway.get_pending_approvals("TenantA_Assistant")
-pending_b = gateway.get_pending_approvals("TenantB_Assistant")
+print(tenant_a.list_pending())   # only tenant A's requests
 ```
 
-<Note>
-The `ttl` parameter controls how long approval requests wait before auto-expiring (default: 5 minutes). 
-The `get_exec_approval_manager()` function is preserved as a backward-compatible alias for `get_default_exec_approval_manager()`.
-</Note>
+The gateway's HTTP routes and the `praisonai gateway approvals` command show only the shared queue. Answer requests in your own manager from your code: `tenant_a.resolve(request_id, Resolution(approved=True))`. Import `Resolution` from the same module.
 
 ### Allow-list endpoint
 
-`GET/POST/DELETE /api/approval/allow-list` manages allow-always grants. `POST` and `DELETE` accept an optional `agent_id`; `GET` returns a `grants` view alongside the legacy `allow_list`.
+`GET`, `POST` and `DELETE` on `/api/approval/allow-list` read and change the "allow always" list. `POST` and `DELETE` accept an optional `agent_id`.
 
 ```json
 {
@@ -677,22 +544,22 @@ The `get_exec_approval_manager()` function is preserved as a backward-compatible
 }
 ```
 
-Omitting `agent_id` on `POST`/`DELETE` targets a legacy any-agent grant; supplying it scopes to that agent. See [Gateway Scoped Approvals](/features/gateway-scoped-approvals) for full curl examples.
+Without `agent_id`, the entry applies to every agent. See [Gateway Scoped Approvals](/features/gateway-scoped-approvals) for full curl examples.
 
 ---
 
 ## Gateway lifecycle predicates
 
-Core SDK exports three pure predicates for gateway lifecycle decisions. Each is side-effect free and testable in isolation; the wrapper owns the actual teardown.
+Use these when you write your own gateway or tests. They only return an answer; they do not stop anything.
 
 | Symbol | Purpose | Documentation |
 |--------|---------|---------------|
 | `ScaleToZeroPolicy` | Quiesce when idle; wake on next inbound | [Scale to Zero](/features/gateway-scale-to-zero) |
 | `DrainTimeoutPolicy` | Bounded wait for in-flight turns on shutdown | [Session Continuity](/features/gateway-session-continuity) |
-| `DrainMarkerPolicy` + `current_epoch()` | Port-less, restart-safe external drain signal | [Drain Trigger](/features/gateway-drain-trigger) |
-| `classify_exit_reason` + `FatalConfigError` | Supervisor-friendly sysexits exit codes (0 / 75 / 78) | [Gateway Exit Codes](/features/gateway-exit-codes) |
+| `DrainMarkerPolicy` + `current_epoch()` | Ask a running gateway to refuse new turns, with a file | [Drain Trigger](/features/gateway-drain-trigger) |
+| `classify_exit_reason` + `FatalConfigError` | Exit codes for service managers (0, 75, 78) | [Gateway Exit Codes](/features/gateway-exit-codes) |
 | `assert_gateway_secret_strong` + `is_weak_secret` + `WeakGatewaySecretError` + `KNOWN_WEAK_SECRETS` | Reject known-weak/placeholder shared secrets | [Weak Secret Guard](/features/gateway-bind-aware-auth#weak-placeholder-secret-guard) |
-| `ThreadResult` + `ThreadStatus` | Typed outcome of `create_thread` — open a native thread/topic, never raises | [Gateway Threads](/features/gateway-threads) |
+| `ThreadResult` + `ThreadStatus` | Result of opening a chat thread | [Gateway Threads](/features/gateway-threads) |
 
 ```python
 from praisonaiagents.gateway import (
@@ -711,7 +578,7 @@ from praisonaiagents.gateway import (
 
 ### Python API — repair and provisioning
 
-The same detect → repair → re-validate lifecycle behind `praisonai gateway doctor --fix` and the interactive `praisonai onboard` wizard is available as a typed Python API — call it from a management script or notebook instead of shelling out to the CLI.
+Do the work of `praisonai gateway doctor --fix` and `praisonai onboard` from a script.
 
 ```python
 from praisonai_bot import (
@@ -721,10 +588,10 @@ from praisonai_bot import (
 )
 ```
 
-| Function | One-liner |
-|----------|-----------|
-| `repair_gateway_config(config_path, *, fix=False, dry_run=False)` | Detect → repair → re-validate a config; returns a `GatewayRepairResult`. |
-| `provision_gateway_config(*, platform, token, agents=None, config_path=None)` | Write `bot.yaml` + persist the channel token to `~/.praisonai/.env`; returns the config `Path`. |
+| Function | What it does |
+|----------|--------------|
+| `repair_gateway_config(config_path, *, fix=False, dry_run=False)` | Check a config, repair it if `fix=True`, and check it again. |
+| `provision_gateway_config(*, platform, token, agents=None, config_path=None)` | Write `bot.yaml`, save the channel token in `~/.praisonai/.env`, and return the config path. |
 
 **Repair from a management script**
 
@@ -756,93 +623,35 @@ path = provision_gateway_config(
 print(path)   # ~/.praisonai/bot.yaml
 ```
 
-`provision_gateway_config` is fail-closed: an empty `token` or unsupported `platform` raises `ValueError` and writes nothing.
+An empty `token` or an unknown `platform` raises `ValueError`, and nothing is written.
 
-<Note>
-**Python vs CLI.** Use the CLI (`praisonai gateway doctor --fix`, `praisonai onboard`) interactively; use these functions from CI, installers, and tests where you want a typed result to assert on. Both surfaces run the same helpers. Full reference: [Gateway Admin API](/features/gateway-admin-api).
-</Note>
+See [Gateway Admin API](/features/gateway-admin-api) for the full reference.
 
 ---
 
 ## Kanban Dispatcher
 
-**Kanban dispatcher (v4.6.x):** Worker file descriptors are now released as soon as the subprocess starts (fixes a slow leak under sustained dispatch). `release_claim` failures are logged with full stack traces instead of being silently swallowed — orphaned `claimed` tasks now leave a clear log trail for triage. `KeyboardInterrupt` / `SystemExit` / asyncio cancellation propagate cleanly through dispatcher shutdown.
+The gateway can start workers for tasks on a [Kanban board](/features/kanban), each in its own git worktree.
 
-**Kanban dispatcher (off-loop git):** Every git command the dispatcher runs — `worktree add`, `merge --no-ff`, `commit`, `status`, `worktree remove` — now runs in a worker thread, off the gateway event loop. A slow git step no longer freezes chats, WebSocket pings or health probes.
-
-- **Serialised per gateway process.** A single in-process lock, shared by every dispatcher, lets only one blocking git section run at a time, so two dispatchers in the same process never run `git merge` concurrently. Running dispatchers in separate processes against one repo? Serialise at the repo level yourself (file lock, dedicated worker host).
-- **Shutdown stops the whole worker group.** On POSIX, workers start in their own session. Shutdown sends `SIGTERM` to each worker's process group, waits up to 5 s for all of them together, then `SIGKILL`s the group — so shells, dev servers and test runners a worker spawned don't outlive the gateway. Windows is unchanged.
-- **Cancel during worktree prep is clean.** If the dispatcher stops while `git worktree add` is running, it waits for git to finish, removes the unused worktree and `kanban/<task_id>` branch, closes the run as `failed` and releases the claim so a retry starts fresh.
-- Every git command the dispatcher runs is now bounded by `PRAISONAI_KANBAN_GIT_TIMEOUT` (default 300 s). A hung git operation returns `returncode=124` with a diagnosis in stderr instead of stalling the event loop. See [Gateway Subprocess Guard](/features/gateway-subprocess-guard).
-
----
-
-## Common Patterns
-
-### Single Gateway Deployment
-```python
-from praisonaiagents import Agent
-
-# Simple unified gateway
-agent = Agent(
-    name="Gateway Agent",
-    gateway=True,  # Enables unified gateway
-)
-
-# CLI deployment
-# praisonai serve unified --port 8765
-```
-
-<Tip>
-You can run several gateways on one host only if each has its own `HOME` (its own `~/.praisonai` state) and its own bot tokens — a different port alone is refused. See [Run a second, isolated gateway](/features/gateway-cli#run-a-second-isolated-gateway).
-</Tip>
-
-### Multi-Agent Gateway
-```python
-from praisonaiagents import Agent, Task, PraisonAIAgents
-
-agents = [
-    Agent(name="Researcher", gateway=True),
-    Agent(name="Writer", gateway=True),
-]
-
-# Multi-agent coordination through gateway
-tasks = [Task(description="Research topic", agent=agents[0])]
-crew = PraisonAIAgents(agents=agents, tasks=tasks)
-```
-
-### Development Gateway
-```python
-from praisonaiagents import Agent
-
-agent = Agent(
-    name="Dev Agent",
-    gateway=True,
-    debug=True  # Development features
-)
-
-# CLI: praisonai serve unified --reload
-```
+- Stopping the gateway stops the workers and the programs they started. They get up to 5 seconds to close first. On Windows, programs that a worker started can keep running.
+- Each git command may take up to 300 seconds. Change it with `PRAISONAI_KANBAN_GIT_TIMEOUT`. See [Gateway Subprocess Guard](/features/gateway-subprocess-guard).
+- Merges run one at a time inside one gateway. If you run several gateways on the same repository, make sure that only one of them merges.
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Start with Unified Gateway">
-Use `praisonai serve unified` for simplicity. Agents connect automatically without configuration.
+<Accordion title="List who may use each channel">
+Set `allowed_users` with platform user IDs. See [Channel security](/features/bot-gateway#channel-security).
 </Accordion>
 
-<Accordion title="Development vs Production">
-Enable `--reload` for development. Use separate services for production scaling.
+<Accordion title="Check the config before you deploy">
+Run `praisonai gateway doctor --config gateway.yaml`. It checks the file and every channel token.
 </Accordion>
 
-<Accordion title="Service Discovery">
-All servers expose `/__praisonai__/discovery` for endpoint discovery. Agents can auto-discover capabilities.
-</Accordion>
-
-<Accordion title="Port Planning">
-Reserve port 8765 for unified gateway. Use default ports for service-specific deployments.
+<Accordion title="Run several gateways on one computer">
+Give each its own `HOME` and its own bot tokens. A different port alone is refused. See [Run a second, isolated gateway](/features/gateway-cli#run-a-second-isolated-gateway).
 </Accordion>
 </AccordionGroup>
 
@@ -850,7 +659,7 @@ Reserve port 8765 for unified gateway. Use default ports for service-specific de
 
 ## Exit Codes & Supervisor Integration
 
-`praisonai serve gateway` uses sysexits-based exit codes so process supervisors can distinguish a transient failure (restart) from a fatal misconfiguration (stop and fix).
+The exit code tells your service manager whether a restart can help.
 
 ```mermaid
 graph LR
@@ -884,11 +693,13 @@ graph LR
 | Missing or malformed `--agents` file | 78 |
 | Missing required dependencies | 78 |
 | `auth_token` is a known-weak/placeholder value on an external bind (see [Weak Secret Guard](/features/gateway-bind-aware-auth#weak-placeholder-secret-guard)) | 78 |
-| Any `FatalConfigError` raised explicitly | 78 |
+| Your own code raises `FatalConfigError` | 78 |
 | Network blip at startup | 75 |
 | Recoverable platform error | 75 |
 
 ### systemd Unit
+
+`praisonai gateway install` writes a service for you. To write your own:
 
 ```ini
 [Unit]
@@ -896,11 +707,11 @@ Description=PraisonAI Gateway
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/praisonai serve gateway
+ExecStart=/usr/local/bin/praisonai gateway start --config /etc/praisonai/gateway.yaml
 Restart=on-failure
 RestartSec=5
 
-# Stop the crash-loop on fatal config — fix the config and start manually
+# Do not restart on a bad config: fix it and start again
 RestartPreventExitStatus=78
 
 [Install]
@@ -916,18 +727,18 @@ spec:
   containers:
     - name: praisonai-gateway
       image: praisonai:latest
-      command: ["praisonai", "serve", "gateway"]
+      command: ["praisonai", "gateway", "start", "--config", "/config/gateway.yaml"]
   restartPolicy: OnFailure
 ```
 
-For Kubernetes, use a wrapper script that maps exit code 78 to success (`exit 0`) to prevent the pod from restarting on fatal config:
+`OnFailure` also restarts on code 78. To prevent that, start the gateway from a script that turns 78 into 0:
 
 ```bash
 #!/bin/sh
-praisonai serve gateway "$@"
+praisonai gateway start "$@"
 code=$?
 if [ $code -eq 78 ]; then
-  echo "Fatal config error — not restarting (code 78)" >&2
+  echo "Fatal config error, not restarting (code 78)" >&2
   exit 0
 fi
 exit $code
@@ -937,145 +748,36 @@ exit $code
 
 ## In-Place Code Updates and `/model`
 
-When a running gateway's code changes on disk (via `git pull`, `pip install -U`, or an auto-update on a durable volume), the first-use lazy import triggered by a `/model` switch can hit a code mismatch and crash with a cryptic `ImportError`. The code-skew guard refuses with a clear message instead.
-
-### How It Works
-
-At startup, the gateway captures a fingerprint of the installed code (git SHA + newest `.py` mtime). Before each `/model` switch it compares this to the current on-disk fingerprint:
-
-```mermaid
-graph LR
-    Boot[🚀 Gateway Boot] --> Capture[📸 Capture boot\nfingerprint]
-    Capture --> Running[🏃 Running]
-    Running -->|/model switch| Compare{Fingerprints\nmatch?}
-    Compare -->|yes| Switch[✅ Switch model]
-    Compare -->|no| Warn[⚠️ Refuse with\nrestart message]
-
-    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class Boot,Running agent
-    class Capture,Compare process
-    class Switch ok
-    class Warn warn
-```
-
-### User-Facing Message
-
-When skew is detected, the user sees:
+If you update PraisonAI while the gateway runs, `/model` refuses to switch models and asks for a restart:
 
 ```
-⚠️ Gateway code changed on disk since it started (<boot-short> → <disk-short>). Restart the gateway to apply updates before switching models.
+⚠️ Gateway code changed on disk since it started (<old> → <new>). Restart the gateway to apply updates before switching models.
 ```
 
-Where `<boot-short>` and `<disk-short>` are 7-character shortened fingerprints (e.g. git SHAs or `mtime:` suffixes).
-
-### Fail-Open
-
-The guard is **best-effort and fail-open**: if the fingerprint cannot be determined (no git, unreadable directory), the guard returns `None` and the `/model` switch proceeds normally. Normal operation is never blocked by the guard itself.
-
-### Opt-Out
-
-Disable the guard for a session manager:
-
-```python
-session_manager.code_skew_guard = False
-```
+Restart the gateway after each update. See [Code Skew Guard](/features/gateway-code-skew-guard).
 
 ---
 
 ## Threads / Topics
 
-Open a new thread under a chat so a delegated subtask has its own scoped conversation instead of flooding the shared channel.
-
-```mermaid
-graph LR
-    subgraph "Thread Creation"
-        A[👥 Parent Chat] --> B[🧵 create_thread]
-        B --> C{Supports threads?}
-        C -->|Yes| D[🆕 New Thread]
-        C -->|No| E[📢 Parent Fallback]
-        D --> F[✉️ send subtask]
-        E --> F
-    end
-
-    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef output fill:#8B0000,stroke:#7C90A0,color:#fff
-
-    class A input
-    class B,C process
-    class D,E,F output
-```
-
-The running gateway registers an `OutboundMessengerProtocol` into the per-turn context. Resolve it with `get_outbound_messenger()`, open a thread, then route the subtask into it — falling back to the parent target when the platform can't thread.
+A tool can open a new thread under a chat, so that a side task does not fill the main conversation. This works while the gateway is running a turn.
 
 ```python
 from praisonaiagents.session.context import get_outbound_messenger
 
-async def handoff():
+async def start_research(topic: str) -> str:
+    """Open a thread and post the first message there."""
+    parent = "telegram:-1001234567890"
     messenger = get_outbound_messenger()
-    res = await messenger.create_thread("telegram:12345", name="research")
-    target = f"telegram:12345:{res.thread_id}" if res.ok else "telegram:12345"
-    await messenger.send(target, "starting research...")
+    if messenger is None:
+        return "No chat channel is available."
+    res = await messenger.create_thread(parent, name=topic)
+    target = f"{parent}:{res.thread_id}" if res.ok else parent
+    await messenger.send(target, f"Starting research on {topic}...")
+    return "Started."
 ```
 
-### How It Works
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Agent
-    participant Messenger
-    participant Adapter
-
-    User->>Agent: delegate subtask
-    Agent->>Messenger: create_thread(target, name)
-    Messenger->>Adapter: open native thread/topic
-    Adapter-->>Messenger: thread_id
-    Messenger-->>Agent: ThreadResult(status="ok", thread_id=…)
-    Agent->>Messenger: send("<target>:<thread_id>", subtask)
-```
-
-### `ThreadResult`
-
-`create_thread(target, name) -> ThreadResult` **never raises** — a channel that cannot thread returns a typed `unsupported` outcome and the caller falls back to the parent target. Exported from `praisonaiagents.gateway` as `ThreadResult` and `ThreadStatus`.
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `status` | `Literal["ok", "unsupported", "failed", "no_route"]` | Outcome; drives fallback logic |
-| `target` | `str` | Resolved parent target the thread was opened under |
-| `thread_id` | `str` | New thread/topic id (populated only when `status == "ok"`) |
-| `detail` | `Optional[str]` | Model-readable explanation |
-| `.ok` | `bool` (property) | `status == "ok"` |
-| `.as_dict()` | `dict` | Serializable form for tool return values |
-
-`ThreadStatus` is a closed set of four values:
-
-- `ok` — a new thread/topic was opened; `thread_id` carries its id.
-- `unsupported` — the channel has no `supports_threads` capability.
-- `failed` — the transport rejected the attempt (topics mode off, or missing permission).
-- `no_route` — the target could not be resolved to a reachable channel.
-
-### Fallback Pattern
-
-Compose the routed target from the result — never wrap the call in `try/except`, it always resolves to a typed outcome:
-
-```python
-res = await messenger.create_thread(parent, name="subtask")
-target = f"{parent}:{res.thread_id}" if res.ok else parent
-await messenger.send(target, subtask_output)
-```
-
-### Capabilities: `supports_threads`
-
-Threading is gated on the channel's `PlatformCapabilities.supports_threads`, which defaults to `False` — so unaware adapters degrade to `unsupported`, safe by default. Adapters that can open native threads must set `supports_threads=True`.
-
-<Note>
-Native thread implementations for Telegram / Discord / Slack live in the `praisonai-bot` wrapper. This page documents the protocol surface agents call; per-adapter conformance is tracked separately. See [Gateway Threads](/features/gateway-threads) for the adapter-authoring guide and per-platform support table.
-</Note>
+`create_thread` does not raise. If the chat cannot have threads, `res.ok` is `False` and `res.status` says why, so you can use the parent chat instead. See [Gateway Threads](/features/gateway-threads).
 
 ---
 

@@ -25,7 +25,7 @@ graph LR
 ```
 
 <Info>
-**Mode matters**: Autonomous loops use `mode="iterative"`. This is the default for `level="full_auto"`. With `autonomy=True` (default level), mode is `"caller"` (single chat) — set `mode="iterative"` explicitly or use `level="full_auto"` to enable loops.
+**Mode matters.** Only `mode="iterative"` loops. It is the default for `level="full_auto"`. With `autonomy=True`, or a dict that sets neither, the agent answers once (`mode="caller"`), and `completion_promise` and `max_iterations` have no effect.
 </Info>
 
 ```python
@@ -146,7 +146,7 @@ result = agent.start("Refactor the auth module")
 </CodeGroup>
 
 <Tip>
-**Unified API**: When `mode="iterative"`, `agent.start()` automatically runs the autonomous loop with **16 default tools** (file ops, shell, web search, ast-grep) via the `AUTONOMY_PROFILE`. No need to call `run_autonomous()` separately!
+**Unified API**: When `mode="iterative"`, `agent.start()` automatically runs the autonomous loop with a set of default tools for files, shell, web search and code search.
 </Tip>
 </Step>
 <Step title="With Configuration">
@@ -292,10 +292,13 @@ graph TB
 ### Using Config Dict
 
 ```python
+from praisonaiagents import Agent
+
 agent = Agent(
     name="worker",
     instructions="Complete the task",
     autonomy={
+        "mode": "iterative",
         "max_iterations": 30,
         "completion_promise": "FINISHED",
         "clear_context": True,
@@ -377,12 +380,12 @@ To control the wording yourself, put the tag directly in `instructions` or the p
 ## Result Object
 
 ```python
-result = agent.start(prompt)  # when autonomy=True
+result = agent.start("Build a calculator")  # agent created with autonomy
 
 # Available fields
 result.success          # bool - Task completed successfully
 result.output           # str - Final response
-result.completion_reason # str - "tool_completion", "promise", "caller_mode", "max_iterations", "doom_loop", "timeout", "error"
+result.completion_reason # str - why the run ended, see Completion Reasons below
 result.iterations       # int - Number of iterations executed
 result.duration_seconds # float - Total execution time
 result.started_at       # str - ISO 8601 timestamp when execution started
@@ -440,6 +443,42 @@ On expiry the result has `success=False`, `output="Task timed out"`, and `comple
 <Note>
 In caller mode, sync `start()` stops the run cooperatively through an internal `cancel_token`. If you pass your own `cancel_token=`, it wins and `timeout=` is ignored. Async `astart()` cancels the inner `achat()` task and waits for its cleanup before returning.
 </Note>
+
+## Cancel Token
+
+A cancel token stops a run from outside, for example from a "Stop" button. Pass it to `astart()`:
+
+```python
+import asyncio
+from praisonaiagents import Agent
+from praisonaiagents.agent import InterruptController
+
+async def main():
+    agent = Agent(
+        name="Agent",
+        instructions="Help with tasks",
+        autonomy={"mode": "iterative"},
+    )
+    cancel = InterruptController()
+    task = asyncio.create_task(agent.astart("do the work", cancel_token=cancel))
+    await asyncio.sleep(2)
+    cancel.request("user pressed stop")
+    result = await task
+    print(result.completion_reason)  # interrupted
+    print(result.output)             # Task interrupted: user pressed stop
+
+asyncio.run(main())
+```
+
+The result has `success=False`, and `output` ends with the reason you gave to `request()`.
+
+| How you run it | How to stop it | What you get |
+|------|-------------|--------------|
+| `astart()`, iterative mode | `cancel_token=` | A result with `completion_reason="interrupted"` |
+| `start()`, iterative mode | Set `agent.interrupt_controller = cancel` before you start. `cancel_token=` is not used here | The same result |
+| Caller mode | `cancel_token=` | An `InterruptedError`, and no result |
+
+The bot gateway uses this when a [config reload removes a user's access](/features/gateway-config-reload#revoked-access-cancels-in-flight-runs).
 
 ## How Completion Detection Works
 
@@ -506,6 +545,9 @@ graph TB
   <Accordion title="promise">
     Agent output contained the configured promise tag (`<promise>TEXT</promise>`). When `completion_promise` is set, this is the **only** way the run returns `success=True` (apart from the goal judge's `goal_met`). Configured verification hooks must pass first.
   </Accordion>
+  <Accordion title="goal_met">
+    The goal judge decided that the goal is reached. This happens when you run a goal with `run_goal()`.
+  </Accordion>
   <Accordion title="goal">
     Agent output contained completion keywords like "task completed" or "done". **Not emitted when `completion_promise` is set.**
   </Accordion>
@@ -523,6 +565,9 @@ graph TB
   </Accordion>
   <Accordion title="timeout">
     Execution exceeded the configured timeout. Applies to both caller and iterative modes — see [Timeout](#timeout).
+  </Accordion>
+  <Accordion title="interrupted">
+    The run was stopped from outside. See [Cancel Token](#cancel-token).
   </Accordion>
   <Accordion title="needs_help">
     Doom loop recovery exhausted — task needs human guidance.
@@ -588,12 +633,13 @@ async def main():
         name="async_worker",
         instructions="Complete the task. Output <promise>DONE</promise> when finished.",
         autonomy={
+            "mode": "iterative",
             "max_iterations": 10,
             "completion_promise": "DONE",
         }
     )
     
-    # astart() automatically uses autonomous loop when autonomy=True
+    # astart() runs the loop because mode is iterative
     result = await agent.astart("Build a calculator")
     
     print(f"Success: {result.success}")
@@ -610,12 +656,12 @@ async def main():
     agent1 = Agent(
         name="researcher", 
         instructions="Research the topic", 
-        autonomy={"completion_promise": "DONE"}
+        autonomy={"mode": "iterative", "completion_promise": "DONE"}
     )
     agent2 = Agent(
         name="writer", 
         instructions="Write content", 
-        autonomy={"completion_promise": "DONE"}
+        autonomy={"mode": "iterative", "completion_promise": "DONE"}
     )
     
     # Run both agents concurrently with unified API
@@ -632,36 +678,12 @@ asyncio.run(main())
 </CodeGroup>
 
 <Note>
-When `autonomy=True`, `astart()` automatically routes to the async autonomous loop, enabling true concurrent execution of multiple agents.
+In iterative mode, `astart()` runs the async loop, so several agents can work at the same time.
 </Note>
 
 ## Memory Integration
 
 Autonomous loops automatically save sessions between iterations when memory is enabled. This ensures progress is persisted even if the loop is interrupted.
-
-On the async loop (`run_autonomous_async`), the save is offloaded to a worker thread — matching the goal-completion-judge offload — so a slow file-lock + JSON write can't stall other async agents sharing the event loop. The sync loop (`run_autonomous`) writes inline as before.
-
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant L as LLM
-    participant W as Worker Thread
-    participant M as Memory/Session
-
-    loop Each Iteration (run_autonomous_async)
-        A->>L: Send prompt
-        L->>A: Response
-        A->>W: to_thread(_auto_save_session)
-        W->>M: FileLock + JSON write
-        M-->>W: saved
-        W-->>A: loop stays responsive
-        A->>A: Check completion
-    end
-```
-
-<Note>
-As of [PR #5258](https://github.com/MervinPraison/PraisonAI/pull/5258), each iteration's `_auto_save_session()` on the async loop (`run_autonomous_async`), plus `astart` and `_adelegate_to_backend`, is dispatched via `asyncio.to_thread`. Concurrent async agents sharing the process-wide session store no longer stall each other on the auto-save write. See [Async Safety](/features/async-safety#what-runs-off-the-event-loop).
-</Note>
 
 ```python
 from praisonaiagents import Agent, MemoryConfig
@@ -670,20 +692,18 @@ agent = Agent(
     name="persistent_worker",
     instructions="Work on the task. Output <promise>DONE</promise> when finished.",
     autonomy={
+        "mode": "iterative",
         "completion_promise": "DONE",
         "max_iterations": 20,
     },
     memory=MemoryConfig(auto_save="project_session"),
 )
 
-# Unified API — start() handles everything!
 result = agent.start("Refactor the auth module")
 # Session is auto-saved after every iteration
 ```
 
-<Note>
-`_auto_save_session()` is a no-op when memory or auto_save is not configured, so there is zero overhead for agents without memory.
-</Note>
+Nothing is saved when `memory` or `auto_save` is not set. The async loop saves in a background thread. See [Async Safety](/features/async-safety#what-runs-off-the-event-loop).
 
 ## Example: Self-Improving Code
 
@@ -701,14 +721,13 @@ agent = Agent(
     5. If no more improvements needed, output <promise>OPTIMIZED</promise>
     """,
     autonomy={
+        "mode": "iterative",
         "max_iterations": 10,
         "completion_promise": "OPTIMIZED",
         "clear_context": True,
     },
-    tools=[read_file, write_file, run_tests]
 )
 
-# Just call start() - autonomy config handles everything!
 result = agent.start("Optimize the performance of src/utils.py")
 
 if result.success:
@@ -733,7 +752,7 @@ else:
     Doom-loop detection halts an agent that repeats the same unproductive action. Leave it enabled for long-running tasks; it's the safety net that turns a runaway loop into a clean `completion_reason` you can inspect.
   </Accordion>
 
-  <Accordion title="Check the RunOutcome, don't assume success">
+  <Accordion title="Check the result, don't assume success">
     `start()` returns a result with `success`, `iterations`, and `completion_reason`. Branch on `result.success` and log `completion_reason` so a limit-reached run is handled distinctly from genuine completion.
   </Accordion>
 </AccordionGroup>
