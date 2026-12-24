@@ -5,16 +5,16 @@ description: "Handle errors gracefully in your agents"
 icon: "triangle-exclamation"
 ---
 
-Handle errors gracefully to build robust agent applications.
+Every fallible call returns `praisonai::Result<T>`, whose `Error` tells you *why* it failed and whether trying again is safe.
 
 ```mermaid
 graph LR
     subgraph "Error Handling"
         A[🤖 Agent] --> E{Error?}
-        E --> |Yes| H[🛠️ Handle]
         E --> |No| S[✅ Success]
-        H --> R[🔄 Retry]
-        H --> F[📝 Log]
+        E --> |Yes| K[🔍 Inspect kind]
+        K --> R[🔄 Retry if safe]
+        K --> P[📦 Use partial run]
     end
     
     classDef agent fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -22,71 +22,104 @@ graph LR
     classDef success fill:#10B981,stroke:#7C90A0,color:#fff
     
     class A agent
-    class E,H,R,F error
+    class E,K,R,P error
     class S success
 ```
+
+<Note>
+Upgrading from 0.4? `Error::Llm` model failures are now `Error::LlmFailure`, and `Error` is `#[non_exhaustive]`. See [Upgrading to 0.5](/rust/migration-0.5).
+</Note>
 
 ## Quick Start
 
 <Steps>
-<Step title="Handle Errors">
+<Step title="Match the error">
 ```rust
-use praisonai::Agent;
+use praisonai::{Agent, Error};
 
-let agent = Agent::new()
-    .name("Assistant")
-    .build()?;
+let agent = Agent::new().name("Assistant").build()?;
 
 match agent.chat("Hello").await {
-    Ok(response) => println!("{}", response),
-    Err(e) => println!("Error: {}", e),
+    Ok(answer) => println!("{answer}"),
+    Err(Error::LlmFailure(failure)) => eprintln!("model failed: {:?}", failure.kind),
+    Err(Error::MaxIterations(run)) => eprintln!("gave up after {} calls", run.iterations),
+    Err(Error::Unsupported(what)) => eprintln!("not available in Rust: {what}"),
+    Err(e) => eprintln!("error: {e}"), // required: Error is #[non_exhaustive]
 }
 ```
 </Step>
 
-<Step title="With Retries">
+<Step title="Retry only when safe">
 ```rust
-use praisonai::{Agent, ExecutionConfig};
-
-let config = ExecutionConfig::new()
-    .max_retries(3);
-
-let agent = Agent::new()
-    .name("Reliable Bot")
-    .execution(config)
-    .build()?;
+if let Err(e) = agent.chat("Book a flight").await {
+    if e.has_effects() {
+        // Tools already ran — repeating could book twice
+        eprintln!("not retrying: {e}");
+    } else if e.is_retryable() {
+        // Rate limit, server error, timeout, lost connection
+    }
+}
 ```
 </Step>
 </Steps>
 
 ---
 
-## Error Types
+## Error Variants
 
-| Error | Cause | Solution |
-|-------|-------|----------|
-| `ApiError` | API call failed | Check API key, retry |
-| `TimeoutError` | Request too slow | Increase timeout |
-| `ToolError` | Tool execution failed | Check tool logic |
-| `ConfigError` | Invalid configuration | Check config values |
+| Variant | When |
+|---------|------|
+| `LlmFailure(Box<LlmFailure>)` | A model call failed, with a typed `kind` |
+| `MaxIterations(Box<RunOutput>)` | The model was still calling tools at `max_iterations`; holds what was done |
+| `RunInterrupted { source, run }` | A run failed, panicked or timed out **after** a tool started |
+| `Unsupported(String)` | The API exists but has no working implementation in Rust |
+| `AgentFailures(Vec<AgentFailure>)` | Agents of a team or flow failed |
+| `Handoff(HandoffError)` | A handoff was refused or timed out |
+| `Config(String)` | `build()` refused invalid settings |
+| `Tool`, `Llm`, `Memory`, `Workflow`, `Embedding`, `Serialization`, `Yaml`, `Http`, `Io`, `WithContext` | Other failures |
+
+`Error` is `#[non_exhaustive]`: new variants may arrive in minor releases, so every `match` needs a `_` arm.
+
+### `LlmErrorKind`
+
+`failure.kind` is one of `Authentication`, `PermissionDenied`, `NotFound`, `InvalidRequest`, `ContextLength`, `RateLimited`, `QuotaExceeded`, `Server`, `Timeout`, `Connection`, `InvalidResponse`, `ContentFilter`, `Refusal`. `LlmFailure` also carries `status`, `code`, `retry_after` and `request_id`.
 
 ---
 
-## Common Patterns
+## Helpers
 
-### Graceful Fallback
+| Method | Returns |
+|--------|---------|
+| `e.llm_failure()` | The typed model failure, looking through context and a single failed agent |
+| `e.partial_run()` | What the run had done (`RunOutput`) when it failed |
+| `e.handoff_error()` | The refusal or timeout of a handoff, in either form |
+| `e.has_effects()` | Whether any tool started — repeating may repeat its effects |
+| `e.is_retryable()` | Whether the same model call can succeed again; never true when `has_effects()` |
+| `e.with_context("..")` | Wrap with context |
 
 ```rust
-let response = agent.chat("Question").await
-    .unwrap_or_else(|_| "Sorry, I encountered an error.".to_string());
+if let Some(failure) = err.llm_failure() {
+    if let Some(wait) = failure.retry_after {
+        tokio::time::sleep(wait).await;
+    }
+}
 ```
 
-### Logging Errors
+---
+
+## Partial Results from Teams
+
+A team or flow with a failed agent returns an error. Use `execute()` instead of `start()` to keep what the other agents did:
 
 ```rust
-if let Err(e) = agent.chat("Question").await {
-    log::error!("Agent error: {}", e);
-    // Handle gracefully
+let run = team.execute("Research and write").await;
+
+for step in &run.context.results {
+    println!("{}: success={} {}", step.agent, step.success, step.output);
+}
+
+if let Err(e) = run.outcome {
+    eprintln!("team failed: {e}");
 }
 ```
 
@@ -95,16 +128,14 @@ if let Err(e) = agent.chat("Question").await {
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Always handle errors">
-    Never use unwrap() in production code.
+  <Accordion title="Check has_effects() before repeating a prompt">
+    A run that failed after tools started is never retried for you, so payments or emails are not repeated.
   </Accordion>
-  
-  <Accordion title="Set appropriate retries">
-    3 retries is usually enough for transient failures.
+  <Accordion title="Branch on kind, not on message text">
+    Use `llm_failure()` and `LlmErrorKind` instead of parsing strings.
   </Accordion>
-  
-  <Accordion title="Log errors for debugging">
-    Keep detailed logs to diagnose issues later.
+  <Accordion title="Always add a _ arm">
+    `Error` and `LlmErrorKind` are `#[non_exhaustive]`.
   </Accordion>
 </AccordionGroup>
 
@@ -113,10 +144,10 @@ if let Err(e) = agent.chat("Question").await {
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Execution" icon="play" href="/rust/execution">
-    Execution limits
+  <Card title="Retry" icon="rotate" href="/rust/retry">
+    Automatic retries
   </Card>
-  <Card title="Callbacks" icon="phone" href="/rust/callbacks">
-    Error callbacks
+  <Card title="Upgrading to 0.5" icon="arrow-up" href="/rust/migration-0.5">
+    Breaking changes
   </Card>
 </CardGroup>

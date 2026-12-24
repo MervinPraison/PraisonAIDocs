@@ -5,14 +5,14 @@ description: "Stream LLM responses in real-time for better user experience"
 icon: "stream"
 ---
 
-Display AI responses as they generate, creating a natural chat experience.
+`agent.execute_stream(prompt)` runs the agent and yields text and tool events as they happen, over real server-sent events (SSE).
 
 ```mermaid
 graph LR
     subgraph "Streaming Response"
         U[💬 User] --> A[🤖 Agent]
-        A --> S[⚡ Stream]
-        S --> |word by word| D[📺 Display]
+        A --> G[🛡️ Guardrails]
+        G --> |TextDelta / Tool events| D[📺 Display]
     end
     
     classDef user fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -20,36 +20,42 @@ graph LR
     classDef output fill:#10B981,stroke:#7C90A0,color:#fff
     
     class U user
-    class A,S agent
+    class A,G agent
     class D output
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="Enable Streaming">
+<Step title="Stream an answer">
 ```rust
-use praisonai::Agent;
+use futures::StreamExt;
+use praisonai::{Agent, AgentEvent};
 
-let agent = Agent::new()
-    .name("Assistant")
-    .instructions("You are helpful")
-    .stream(true)  // Enable streaming
-    .build()?;
+let agent = Agent::simple("Be brief")?;
 
-agent.chat("Tell me a story").await?;
-// Response appears word by word
+let mut events = agent.execute_stream("Tell me a story");
+while let Some(event) = events.next().await {
+    match event? {
+        AgentEvent::TextDelta(text) => print!("{text}"),
+        AgentEvent::Completed(output) => println!("\n{:?}", output.usage),
+        _ => {}
+    }
+}
 ```
 </Step>
 
-<Step title="Disable Streaming">
+<Step title="Follow tool calls">
 ```rust
-use praisonai::Agent;
-
-let agent = Agent::new()
-    .name("Assistant")
-    .stream(false)  // Wait for complete response
-    .build()?;
+while let Some(event) = events.next().await {
+    match event? {
+        AgentEvent::TextDelta(text) => print!("{text}"),
+        AgentEvent::ToolStarted { id, name, .. } => println!("\n→ {name} ({id})"),
+        AgentEvent::ToolFinished(record) => println!("← {} ok={}", record.id, record.result.success),
+        AgentEvent::Completed(_) => break,
+        _ => {}
+    }
+}
 ```
 </Step>
 </Steps>
@@ -64,33 +70,36 @@ sequenceDiagram
     participant Agent
     participant LLM
     
-    User->>Agent: chat("question")
-    Agent->>LLM: Request (stream=true)
-    loop Each token
-        LLM-->>Agent: StreamEvent::DeltaText
-        Agent-->>User: Display token
+    User->>Agent: execute_stream("question")
+    Agent->>LLM: Request (SSE)
+    loop Each chunk
+        LLM-->>Agent: text / tool-call fragment
+        Agent-->>User: AgentEvent::TextDelta
     end
-    LLM-->>Agent: StreamEvent::StreamEnd
-    Agent-->>User: Complete
+    Agent-->>User: ToolStarted / ToolFinished
+    Agent-->>User: AgentEvent::Completed(RunOutput)
 ```
+
+- The run is the same as `execute()`. It starts when the stream is first polled, advances only while you read it, and is **cancelled when the stream is dropped**.
+- A successful stream always ends with `AgentEvent::Completed(RunOutput)`; a failed one ends with an `Err`.
+- `chat()` and `execute()` never stream — nobody would see the pieces.
 
 ---
 
-## Stream Events
-
-Events emitted during streaming.
+## Agent Events
 
 | Event | Description |
 |-------|-------------|
-| `RequestStart` | API call initiated |
-| `HeadersReceived` | HTTP headers arrived |
-| `FirstToken` | First content (TTFT marker) |
-| `DeltaText` | Text content chunk |
-| `DeltaToolCall` | Tool call in progress |
-| `ToolCallEnd` | Tool call complete |
-| `LastToken` | Final content chunk |
-| `StreamEnd` | Stream completed |
-| `Error` | Error occurred |
+| `TextDelta(String)` | More text from the model |
+| `ToolStarted { id, name, arguments }` | A tool is about to run. Tools of one reply can run at once, so match by `id` |
+| `ToolFinished(ToolCallRecord)` | A tool call is settled. Calls rejected without running have no `ToolStarted` |
+| `Completed(RunOutput)` | The run succeeded — always the last event |
+
+---
+
+## Guardrails Check Streamed Text
+
+Nothing is shown or stored before it passes your checks. With an output guardrail, a policy, or a hook on `AfterLlm` or `AfterAgent`, text arrives **in one piece** once it passed them, instead of token by token.
 
 ---
 
@@ -98,19 +107,26 @@ Events emitted during streaming.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `stream` | `bool` | `true` | Enable response streaming |
+| `.stream(bool)` | `bool` | `true` | Whether `execute_stream` asks the provider to stream. When off, each model reply arrives as one `TextDelta` — use it for endpoints that cannot stream |
+| `LlmConfig::stream_idle_timeout` | `Duration` | 300 s | Longest silence between two chunks |
+
+```rust
+let agent = Agent::new()
+    .name("Assistant")
+    .stream(false) // endpoint without SSE support
+    .build()?;
+```
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Enable for chat interfaces">
-    Streaming provides immediate feedback, improving perceived performance.
+  <Accordion title="Keep reading the stream">
+    The run only advances while the stream is polled; dropping it cancels the run and its tools.
   </Accordion>
-  
-  <Accordion title="Disable for batch processing">
-    When processing many requests, disable streaming for efficiency.
+  <Accordion title="Use execute() for batch work">
+    It returns the same `RunOutput` without per-event handling.
   </Accordion>
 </AccordionGroup>
 
@@ -120,9 +136,9 @@ Events emitted during streaming.
 
 <CardGroup cols={2}>
   <Card title="Agent" icon="robot" href="/rust/agent">
-    Agent configuration
+    Run entry points
   </Card>
-  <Card title="Callbacks" icon="phone" href="/rust/callbacks">
-    Handle stream events
+  <Card title="Guardrails" icon="shield" href="/rust/guardrails">
+    Checks before display
   </Card>
 </CardGroup>
