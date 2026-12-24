@@ -183,6 +183,56 @@ The drain phase uses `DrainTimeoutPolicy` from `praisonaiagents.gateway.protocol
 
 ---
 
+## Drain Notice for WebSocket Clients
+
+Before the gateway closes client sockets, it broadcasts a `gateway_draining` event so clients can tell a planned restart apart from a crash.
+
+```mermaid
+sequenceDiagram
+    participant OP as Operator
+    participant GW as Gateway
+    participant C as WebSocket Client
+
+    OP->>GW: SIGTERM / SIGINT / stop()
+    GW->>C: gateway_draining {"reason": "shutdown"}
+    Note over GW: waits up to 1 s for queued frames to go out
+    GW->>C: close (code 1012, Service Restart)
+    C->>GW: reconnect on its usual backoff
+```
+
+The event is sent on all three shutdown paths: `stop(drain_timeout=…)`, SIGTERM, and SIGINT (Ctrl-C).
+
+```json
+{"type": "gateway_draining", "data": {"reason": "shutdown"}}
+```
+
+Read it from a client with `GatewayClient` — the client passes the frame through, so the reason sits under `event.data["data"]`:
+
+```python
+import asyncio
+from praisonai.gateway import GatewayClient
+
+async def main():
+    client = GatewayClient(url="ws://localhost:8765/ws", agent_id="my-agent")
+    await client.connect()
+    async for event in client.events():
+        if event.type == "gateway_draining":
+            print("planned shutdown:", event.data["data"]["reason"])  # "shutdown"
+            break
+
+asyncio.run(main())
+```
+
+<Note>
+**Known limits**
+
+- Shutdown can take up to 1 second longer if a client is not reading its socket or its buffer is already full.
+- When operator scopes are configured, only clients holding the `read` scope receive the event.
+- There is no resume hint — clients reconnect with their normal backoff.
+</Note>
+
+---
+
 ## Behaviour Table
 
 | Scenario | Within drain window | After drain timeout |
@@ -192,6 +242,7 @@ The drain phase uses `DrainTimeoutPolicy` from `praisonaiagents.gateway.protocol
 | Queued outbound message | Flushed | Best-effort |
 | In-flight scheduled job (started before signal) | Runs to completion | Cancelled; lease kept — another instance recovers it after the 300 s lease expires |
 | New scheduled job due during drain | Deferred — the poller stops claiming new jobs | Deferred to the next instance |
+| Client-visible WebSocket signal | One `gateway_draining` event, then close code 1012 (Service Restart) | Same |
 
 ---
 
