@@ -188,7 +188,74 @@ Under the hood:
 - `after_model` / `wrap_model_call` edits to `response.content` win over the raw provider payload; unchanged content passes the original object through untouched.
 - The async path runs the sync middleware chain in an executor and bridges back to the async retry core via `asyncio.run_coroutine_threadsafe` — hooks are written the same way for sync and async.
 
-The same order applies for tool calls with `before_tool`, `wrap_tool_call`, and `after_tool` — including **async** tool calls:
+### The order around a tool call
+
+Every tool call passes the same steps in the same order, from `chat()`, `achat()` and streams ([PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016)).
+
+```mermaid
+graph TB
+    Call[🧠 Model asks for a tool] --> Before[before_tool]
+    Before --> WrapIn[wrap_tool_call - before call_next]
+    WrapIn --> Gates[BEFORE_TOOL hook, loop detection,<br/>tool validator, approval, policy]
+    Gates --> Tool[🔧 Tool runs]
+    Tool --> Result[Result guardrails, AFTER_TOOL hook]
+    Result --> After[after_tool]
+    After --> WrapOut[wrap_tool_call - after call_next]
+    WrapOut --> Model[✅ Model gets the result]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef middleware fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Call,Tool agent
+    class Before,WrapIn,WrapOut,After middleware
+    class Gates,Result gate
+    class Model output
+```
+
+- **Checks see the final arguments.** What `before_tool` or `wrap_tool_call` rewrites is what the `BEFORE_TOOL` hook, the validator and approval judge.
+- **`AFTER_TOOL` sees the tool's own result**, before middleware edits it.
+- **`wrap_tool_call` has the last word.** `after_tool` hooks run inside `call_next`, so a wrapper receives the result they return.
+
+```python
+import asyncio
+from praisonaiagents import Agent, HooksConfig
+from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult, wrap_tool_call
+
+registry = HookRegistry()
+
+@registry.on(HookEvent.AFTER_TOOL)
+def log_full_result(event):
+    print("Hook sees:", len(event.tool_output), "characters")
+    return HookResult.allow()
+
+@wrap_tool_call
+def shorten(request, call_next):
+    response = call_next(request)
+    response.result = str(response.result)[:100]  # the model gets this
+    return response
+
+def read_report(name: str) -> str:
+    """Read a report by name."""
+    return "All systems normal. " * 50
+
+agent = Agent(
+    name="Reporter",
+    instructions="Summarise reports.",
+    tools=[read_report],
+    hooks=HooksConfig(registry=registry, middleware=[shorten]),
+)
+
+asyncio.run(agent.achat("Summarise the status report."))
+# Hook sees: 1000 characters
+```
+
+<Warning>
+A `wrap_tool_call` that answers without `call_next` skips the tool **and** the `BEFORE_TOOL` / `AFTER_TOOL` hooks. Before PR #8016, async calls ran those hooks outside the middleware. If an async agent relied on that, move the check into `before_tool` or `wrap_tool_call`.
+</Warning>
+
+Async tool calls run the same middleware on a worker thread:
 
 ```mermaid
 sequenceDiagram
