@@ -84,14 +84,12 @@ praisonai session start my-feature
 
 ## How It Works
 
-Right after the run records usage, a post-run hook checks for the first exchange. If the session has no title yet, the hook hands the model request to a **detached background process** and the shell prompt comes back right after the answer. The title lands a moment later.
-
-**Background path (default on `praisonai run`, `chat`, `code`):**
+After the answer, `praisonai run` and `praisonai code --print` ask a small model for a title in a background process. Your prompt returns at once and the title appears a moment later. If no background process can start, the title is made before the command exits.
 
 ```mermaid
 sequenceDiagram
     participant User
-    participant Run as praisonai run/chat/code
+    participant Run as praisonai run
     participant Hook as maybe_auto_title_session
     participant BG as Detached process
     participant Store as Session Store
@@ -106,60 +104,16 @@ sequenceDiagram
     BG->>Store: save title (skipped if renamed or deleted)
 ```
 
-**Foreground fallback** (used only when no background process can start — a frozen binary, no `sys.executable`, or the OS refuses to start one):
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Run as praisonai run/chat/code
-    participant Hook as maybe_auto_title_session
-    participant Store as Session Store
-    participant TitleGen as generate_title_async
-
-    User->>Run: prompt
-    Run-->>User: assistant reply
-    Run->>Hook: accumulate_session_usage() then hook
-    Hook->>Store: get_chat_history()
-    alt first user↔assistant pair present AND no existing title
-        Hook->>TitleGen: (user_msg, assistant_msg, primary_model)
-        TitleGen-->>Hook: "Debug Python Import Error"
-        Hook->>Store: save title
-    else no-op — skipped silently
-        Hook-->>Run: return None
-    end
-    Run-->>User: shell prompt returns
-```
-
-```mermaid
-gantt
-    title praisonai "say hi" — when the prompt returns
-    dateFormat X
-    axisFormat %s
-    section CLI
-    Answer, then prompt returns :done, a, 0, 3
-    section Background process
-    Title request               :active, t, 3, 5
-```
-
-On the real OpenAI service (`gpt-6-luna`, fast path off), `praisonai "say hi"` went from **5.7 s → 3.9 s** until the prompt returned, with the title still saved every time.
-
-The hook fires on the CLI post-run boundary of `praisonai run`, `praisonai chat`, and `praisonai code` — right after `accumulate_session_usage()`. It reuses the SDK's `generate_title_async` and writes to the same `metadata["title"]` field that `session rename` writes and `session list` reads.
-
-```python
-from praisonai_code.cli.state.project_sessions import maybe_auto_title_session
-
-# What praisonai run / chat / code call after each turn.
-maybe_auto_title_session("sess-abc", background=True)  # returns None; a detached process does the work
-```
+The hook fires on the CLI post-run boundary of `praisonai run` and `praisonai code --print` — right after `accumulate_session_usage()`. It reuses the SDK's `generate_title_async` and writes to the same `metadata["title"]` field that `session rename` writes and `session list` reads.
 
 | Behaviour | Detail |
 |-----------|--------|
 | Precondition | Fires only after the first `user` → `assistant` pair lands in `store.get_chat_history()`. Before that, `session list` shows the fallback (id / agent name / message snippet). |
 | No-op on existing title | An existing `metadata["title"]` (set by `session rename` or `--title`) is never overwritten. Whitespace-only titles are treated as unset. |
-| Background by default | On `run` / `chat` / `code` the model request runs in a detached process, so the command exits right after its answer. Until the title lands, `session list` shows the usual untitled fallback. |
+| Background by default | On `run` and `code --print` the model request runs in a detached process, so the command exits right after its answer. Until the title lands, `session list` shows the usual untitled fallback. |
 | Worktree-safe | The background process runs in the session folder, not the working directory, so it still succeeds when a `--worktree` folder is removed on exit. |
 | Non-blocking | When the caller is already inside an event loop (e.g. the TUI), generation runs on a one-shot worker thread so it never blocks the run. |
-| Safe under races | The title check and write share the writers' lock, so a concurrent `session rename` is never clobbered and a deleted session is never brought back. See [Race safety](#race-safety). |
+| Safe under races | The title check and write share the writers' lock, so a concurrent `session rename` is never clobbered and a deleted session is never brought back. See [If the session changes meanwhile](#if-the-session-changes-meanwhile). |
 | Works in any context | The sync `generate_title()` runs through `run_coroutine_from_any_context`, so it returns a real title with or without a running event loop. |
 | Client route eligibility | Used when the model has no `provider/` prefix, litellm's data file lists it as an openai chat model, `litellm` isn't already imported, and an OpenAI key or base URL is set. All other models fall back to the `LLM` wrapper. |
 | Best-effort | Any failure (import, model error, timeout, persistence) silently degrades to the existing id / agent-name / snippet fallback. The run is never blocked or errored. |
@@ -229,7 +183,7 @@ The auto-title path has no user-facing knobs — these signals govern it.
 | Signal | Where it comes from | Effect |
 |--------|---------------------|--------|
 | First user↔assistant pair | `store.get_chat_history()` | Required precondition — hook no-ops before this |
-| `background=True` | Passed by `praisonai run` / `chat` / `code` | Title is made in a detached process; falls back to the foreground when none can start |
+| `background=True` | Passed by `praisonai run` and `praisonai code --print` | Title is made in a detached process; falls back to the foreground when none can start |
 | `metadata["title"]` | Set by `--title` or `session rename` | If non-empty, auto-title is skipped |
 | `metadata["model"]` | Persisted session model | Passed as `primary_model` to `generate_title_async` for auxiliary-model resolution |
 | `defaults.small_model` (config) | `~/.praisonai/config.yaml` | Preferred title-generation model |
@@ -250,34 +204,18 @@ title = await generate_title_async(
 # -> "Debug Python Import Error"
 ```
 
-`resolve_title_model` is the public name for the same resolution order. The CLI uses it to pick the title model up front, before starting the background process:
-
-```python
-from praisonaiagents.session.title import generate_title_async, resolve_title_model
-
-model = resolve_title_model(None, primary_model="gpt-4o")
-title = await generate_title_async("Debug my imports", "Sure, paste the traceback", llm_model=model)
-```
-
 ---
 
-## Race safety
+## If the session changes meanwhile
 
 The title request can take a second or two. Anything that happens to the session meanwhile wins over the generated title.
 
 | While the title is being generated… | Result |
 |---|---|
 | You run `session delete` | The session is not brought back. |
-| You run `session rename` | Your title wins — the check and the write happen under the same writers' lock. |
-| You run `praisonai run --continue` | Saving the title does not change the session's "last used" time, so `--continue` still picks the same session. History is not trimmed by the title write. |
+| You run `session rename` | Your title wins. |
+| You run `praisonai run --continue` | It still resumes the same session. |
 | The machine or container stops | The session stays untitled and earns a title on its next turn. |
-
-<Accordion title="How the background process stays safe">
-- It inherits the CLI's import path (zip apps and wrapper scripts keep working), with relative entries made absolute.
-- It cannot import a stray `json.py` or `linecache.py` from your working directory.
-- It sets `LITELLM_MODE=PRODUCTION`, so litellm does not load an unrelated `.env` file from above the session folder.
-- On POSIX it runs in a new session; on Windows it starts with no console window.
-</Accordion>
 
 ---
 
@@ -293,11 +231,11 @@ An explicit title is never overwritten by the auto-title path. Use `praisonai se
 </Accordion>
 
 <Accordion title="Auto-title never blocks a run">
-On `run` / `chat` / `code` the title is made in a background process, so the prompt returns right after the answer. A slow or unavailable model degrades silently to the id / agent-name fallback.
+On `run` and `code --print` the title is made in a background process, so the prompt returns right after the answer. A slow or unavailable model degrades silently to the id / agent-name fallback.
 </Accordion>
 
 <Accordion title="Legacy sessions get titled on the next turn">
-Sessions created before this fix that already have content but no title will earn one on their next `run` / `chat` / `code` turn.
+Sessions created before this fix that already have content but no title will earn one on their next `run` or `code --print` turn.
 </Accordion>
 </AccordionGroup>
 
