@@ -143,6 +143,7 @@ Two spurious `Responses API failed, falling back to Chat Completions: …` WARNI
 
 - **Orphan tool outputs no longer 400.** If your history contains a `role="tool"` message whose `tool_call_id` has no matching assistant `function_call` in the same payload — e.g. history trimming dropped the assistant turn, or a user turn follows a tool round from an earlier session — the client now **drops** that `function_call_output` before sending. Before #5682 the Responses API rejected the payload with `No tool call found for function call output with call_id …` and the client logged a fallback WARNING for every such turn.
 - **Sync callers no longer see "Event loop is closed".** The cached `AsyncOpenAI` instance is rebuilt whenever the running loop differs from the one it was bound to (the common case for sync `agent.chat()` / `agent.start()` which bridge into the async path via a fresh `asyncio.run` per call). Before #5682 the stale httpx transport raised `Event loop is closed` on reuse and the client logged a fallback WARNING for every turn.
+  - **Updated in [PR #8131](https://github.com/MervinPraison/PraisonAI/pull/8131):** instead of dropping and rebuilding the client on each loop change, each loop now keeps its own `AsyncOpenAI`. Same promise — no `Event loop is closed` on reuse — while threaded callers also reuse sockets across turns.
 
 ```python
 # export OPENAI_API_KEY=...
@@ -169,6 +170,8 @@ The fallback **mechanism** is unchanged — on a real Responses failure the clie
 <Note>
 **Follow-up in [PR #5859](https://github.com/MervinPraison/PraisonAI/pull/5859) (merged 2026-10-16).** After #5682 rebinds the client on each sync turn, the *previous* loop's `AsyncOpenAI` is eventually garbage-collected. Before #5859 that GC fired `httpx.AsyncClient.aclose()` on whichever loop was running — raising `RuntimeError: Event loop is closed` and logging `Task exception was never retrieved` at ERROR level. The cached client is now built with `openai.DefaultAsyncHttpxClient()` (same timeouts, limits, redirects) so no cross-loop `aclose` task is scheduled from `__del__`.
 
+Since [PR #8131](https://github.com/MervinPraison/PraisonAI/pull/8131), a loop's `AsyncOpenAI` is normally closed by that loop when it shuts down (`asyncio.run` exit). It is only garbage-collected if its thread ended without shutting the loop down. The `DefaultAsyncHttpxClient()` choice from #5859 is kept.
+
 Sync `OpenAIClient.close()` also changed: it used to call `AsyncOpenAI.close()` without awaiting it (closing nothing). It now closes the sync client and drops the async client reference. Use `await client.aclose()` or `await agent.aclose()` for async teardown.
 </Note>
 
@@ -188,13 +191,18 @@ sequenceDiagram
     participant Stale as Stale AsyncOpenAI
 
     Sync->>ExecLoop: start new sync turn
-    ExecLoop->>GC: previous client dropped
-    GC->>Stale: __del__
     alt Before #5859
+        ExecLoop->>GC: previous client dropped
+        GC->>Stale: __del__
         Stale->>ExecLoop: create_task(aclose())
         ExecLoop--xStale: RuntimeError: Event loop is closed
     else After #5859
+        ExecLoop->>GC: previous client dropped
+        GC->>Stale: __del__
         Stale-->>GC: no cross-loop task scheduled
+    else After #8131
+        ExecLoop->>Stale: loop shutdown awaits client.close()
+        Stale-->>ExecLoop: closed on its own loop
     end
 ```
 
