@@ -109,7 +109,58 @@ The wrap-up message works on a local copy of the conversation, so it never leaks
 | `"error"` | A terminal LLM failure (`chat()` / `achat()` returned `None`). Set in every catch-all `except` on the chat path as of [PR #5764](https://github.com/MervinPraison/PraisonAI/pull/5764). Reset to `"completed"` at the start of the next turn. |
 | `"content_filtered"` / `"refused"` / `"length_truncated"` | The provider blocked, refused, or truncated the response — see [Run Outcome → Provider block outcomes](/features/run-outcome#provider-block-outcomes) |
 
+<Note>
+**Known asymmetry.** When one reply asks for more tool calls than `max_tool_calls_per_turn` allows, the extra calls are skipped and the model then answers. The native OpenAI route reports `"max_steps"` for that turn; the LiteLLM route still reports `"completed"`.
+</Note>
+
 A `"max_steps"` result is **sticky** and is never downgraded by a later provider block; a provider block/refusal recorded on a run that *did not* hit `max_steps` surfaces as `content_filtered` / `refused` / `length_truncated` instead of `completed`.
+
+### On streams
+
+Streamed turns follow the same step budget as `chat()` and `achat()`.
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+def search_web(query: str) -> str:
+    """Search the web."""
+    return f"Results for {query}"
+
+agent = Agent(
+    instructions="Research assistant",
+    tools=[search_web],
+    execution=ExecutionConfig(max_steps=5, max_tool_calls_per_turn=3),
+)
+
+for chunk in agent.start("Compare three vector databases", stream=True):
+    print(chunk, end="")
+
+print(agent.last_stop_reason)  # "max_steps" if a limit cut this turn
+```
+
+```mermaid
+graph LR
+    A[🔧 Stream asks for tools] --> B{Limit reached?}
+    B -->|max_steps| C[📝 One closing request for an answer]
+    B -->|max_tool_calls_per_turn| D[⏭️ Extra calls get a<br/>'limit reached' tool reply]
+    D --> C
+    C --> E[✅ Final text +<br/>last_stop_reason = max_steps]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#2E8B57,stroke:#7C90A0,color:#fff
+    class A,B agent
+    class C,D tool
+    class E result
+```
+
+- **LiteLLM stream at `max_steps`:** asks the model once more for an answer, the same wrap-up `chat()` uses. Before, it ran one more tool round and could end without any text.
+- **Native stream and `max_tool_calls_per_turn`:** runs only the calls that fit. Each skipped call gets a `tool` reply of `"Tool call limit reached (<N> calls); '<name>' was not run."`, so every `tool_call_id` is answered.
+- **`last_stop_reason`:** a stream cut by a limit reports `"max_steps"`. A stream never keeps the reason left over from the turn before.
+
+<Note>
+Stream step limits arrived in PraisonAI [PR #8091](https://github.com/MervinPraison/PraisonAI/pull/8091).
+</Note>
 
 ---
 
@@ -216,6 +267,10 @@ Two helpers resolve the effective values:
 
 <Note>
 Safe to read on any agent, including LiteLLM-only ones — reading `agent.last_stop_reason` never lazily creates the OpenAI client. Returns `"completed"` by default when no run has finished yet. A terminal LLM failure sets `last_stop_reason = "error"` and `chat()` returns `None` — the attribute is the only observable signal when the raised exception is swallowed by the display helper. Hitting `max_tool_calls_per_turn` sets `last_stop_reason = "max_steps"` in the sync, async and Responses-API tool loops, and — as of PraisonAI [PR #7817](https://github.com/MervinPraison/PraisonAI/pull/7817) — in the native (Chat Completions) OpenAI tool loop too (before PraisonAI [PR #6203](https://github.com/MervinPraison/PraisonAI/pull/6203) the sync Responses-API branch did not apply the cap at all).
+</Note>
+
+<Note>
+**Cost tracking.** The closing request sent after a tool limit now fires `llm_start`, like every other request. On the Responses API its usage is counted **once** (it was counted twice before). If that closing request goes over budget, the turn ends with `BudgetExceededError`. It is not reported as a failed final answer. Since PraisonAI [PR #8091](https://github.com/MervinPraison/PraisonAI/pull/8091).
 </Note>
 
 ---
