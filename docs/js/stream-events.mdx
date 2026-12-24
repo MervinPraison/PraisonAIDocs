@@ -5,7 +5,7 @@ description: "Consume structured text and tool events from agent.streamEvents()"
 icon: "wave-pulse"
 ---
 
-`agent.streamEvents()` yields a typed union — text tokens, tool calls, tool results, and terminal events — in the exact order the agent produced them, so a UI can *show* tool activity instead of inferring it from prose.
+`agent.streamEvents()` yields a typed union — text tokens, tool calls, tool results, and terminal events — in the order they happen, so a UI can *show* tool activity instead of inferring it from prose.
 
 ```mermaid
 graph LR
@@ -65,11 +65,12 @@ for await (const event of agent.streamEvents('What is the weather in Paris?')) {
 
 ## The Event Union
 
-`streamEvents()` yields the `AgentEvent` discriminated union — five variants, keyed on `type`.
+`streamEvents()` yields the `AgentEvent` union, keyed on `type`. Ignore types you do not know: new ones may be added.
 
 | Variant | Fields | Emitted when |
 |---------|--------|--------------|
-| `text` | `delta: string` | The model emits a token. |
+| `text` | `delta: string`, `provisional?: true` | The model emits a token. `provisional` text may still be withdrawn by a `retry`. |
+| `retry` | `reason: string`, `text: string` | A guardrail rejected the answer, or reflection improved it. Replace what you show with `text`; a new answer follows. |
 | `tool_call` | `callId: string`, `name: string`, `args: Record<string, unknown>` | A tool is *about to* run. Announced **before** it runs so a UI can render a call-in-progress row. |
 | `tool_result` | `callId: string`, `name: string`, `ok: boolean`, `output: string` | A tool finished, threw, or was denied by the approval gate. |
 | `finish` | `text: string` | The run completed. |
@@ -85,18 +86,23 @@ for await (const event of agent.streamEvents('What is the weather in Paris?')) {
 
 `callId` is the provider's id for the invocation and is the only key that may pair a `tool_result` to its `tool_call`.
 
-Matching by position holds only while exactly one call is in flight, and silently attributes the wrong output the moment that stops being true.
+Tools that the model asks for in one reply [run together](/js/tool-config#tools-that-run-together), so their results can arrive in another order.
 
 ```typescript
+import { Agent } from 'praisonai';
+
+const getWeather = (city: string) => `Weather in ${city}: 22°C`;
+const agent = new Agent({ instructions: 'You report the weather', tools: [getWeather] });
+
 const inFlight = new Map<string, { name: string; args: unknown }>();
 
-for await (const event of agent.streamEvents(prompt)) {
+for await (const event of agent.streamEvents('Compare Paris and Rome')) {
   if (event.type === 'tool_call') {
     inFlight.set(event.callId, { name: event.name, args: event.args });
   } else if (event.type === 'tool_result') {
     const call = inFlight.get(event.callId);
     inFlight.delete(event.callId);
-    renderRow(call!, event);
+    console.log(call?.name, call?.args, event.ok, event.output);
   }
 }
 ```
@@ -109,14 +115,12 @@ Structured events share the same queue as the text, which keeps a tool call in i
 
 On a separate channel a call could arrive before the sentence introducing it, and a reader cannot tell a reordered transcript from a model that genuinely said things in that order.
 
-```typescript
-// A transcript rendered in event order reads exactly as it happened:
-//
-//   Checking.                 ← text
-//   → getWeather({"city":"Paris"})   ← tool_call
-//     ✓ Weather in Paris: 22°C, sunny  ← tool_result
-//   It is 22°C and sunny in Paris.   ← text
-//   [done]                    ← finish
+```text
+Checking.                            ← text
+→ getWeather({"city":"Paris"})       ← tool_call
+  ✓ Weather in Paris: 22°C, sunny    ← tool_result
+It is 22°C and sunny in Paris.       ← text
+[done]                               ← finish
 ```
 
 ---
@@ -142,26 +146,40 @@ graph TB
     class Stream,Events answer
 ```
 
-`stream()` filters on `type === 'text'` internally, so widening the `AgentEvent` union does not affect it — text-only consumers are unaffected by this change.
+With reflection or guardrail retries, `stream()` waits and gives only the final answer. `streamEvents()` shows the text live, and a `retry` event tells you to drop it.
 
 ---
 
-## Upgrading an Exhaustive `switch`
+## Show a Text That May Be Replaced
 
-Widening a union is source-breaking for an exhaustive `switch`.
-
-A consumer that handled `text`/`finish`/`error` and treated everything else as an error will now see `tool_call`/`tool_result` on the default branch. Add cases (or ignore the new variants explicitly) before upgrading.
+Handle `retry` when the agent has guardrails with `maxGuardrailRetries`, or `reflection`:
 
 ```typescript
-for await (const event of agent.streamEvents(prompt)) {
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'Answer in one short sentence',
+  guardrails: (answer: string) => answer.length < 400,
+  maxGuardrailRetries: 2,
+});
+
+let shown = '';
+for await (const event of agent.streamEvents('Why is the sky blue?')) {
   switch (event.type) {
-    case 'text':   process.stdout.write(event.delta); break;
-    case 'finish': done(event.text); break;
-    case 'error':  fail(event.error); break;
-    default:       /* tool_call, tool_result — ignore or handle */ break;
+    case 'text':   shown += event.delta; break;
+    case 'retry':  shown = event.text; break; // drop the rejected answer
+    case 'finish': console.log(shown); break;
+    case 'error':  console.error(event.error); break;
+    default:       break; // tool_call, tool_result and types added later
   }
 }
 ```
+
+---
+
+## Stream a Whole Team
+
+`team.streamEvents()` gives the same events for a team. Each one also names its `agent` and `task`. See [Watch and Stop a Team](/js/agent-team#watch-and-stop-a-team).
 
 ---
 
@@ -170,12 +188,15 @@ for await (const event of agent.streamEvents(prompt)) {
 Pass an `AbortSignal` through `AgentStreamOptions.signal` to stop generation when the user leaves the screen.
 
 ```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a storyteller' });
 const controller = new AbortController();
 
 // Later, when the user navigates away:
 // controller.abort();
 
-for await (const event of agent.streamEvents(prompt, { signal: controller.signal })) {
+for await (const event of agent.streamEvents('Tell me a story', { signal: controller.signal })) {
   if (event.type === 'text') process.stdout.write(event.delta);
 }
 ```
