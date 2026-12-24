@@ -1,0 +1,190 @@
+---
+title: "Turn Interrupts"
+sidebarTitle: "Turn Interrupts"
+description: "What an agent turn returns or raises when its time limit or a cancel stops it"
+icon: "hand"
+---
+
+When a time limit or a cancel stops an agent's turn, the turn ends right away, without an answer. The OpenAI client route raises `InterruptedError` and the LiteLLM route returns a `"Task interrupted: …"` notice.
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+agent = Agent(
+    instructions="Answer briefly.",
+    execution=ExecutionConfig(max_execution_time=30),
+)
+
+try:
+    print(agent.start("Explain quantum computing."))
+except InterruptedError as stop:
+    print("Turn stopped:", stop)
+
+print(agent.last_stop_reason)  # "completed", "timeout" or "cancelled"
+```
+
+```mermaid
+graph LR
+    Turn[🤖 Agent turn] --> Stop{⏰ Limit or 🛑 cancel}
+    Stop -->|OpenAI client route| Raise[⚠️ raises InterruptedError]
+    Stop -->|LiteLLM route| Text[📝 returns Task interrupted: timeout]
+    Raise --> Reason[📬 last_stop_reason]
+    Text --> Reason
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Turn agent
+    class Stop decision
+    class Raise,Text process
+    class Reason result
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Set a time limit and handle the stop">
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+agent = Agent(
+    instructions="Research the topic.",
+    execution=ExecutionConfig(max_execution_time=20),
+)
+
+try:
+    reply = agent.start("Summarise today's AI news.")
+except InterruptedError:
+    reply = None
+
+if agent.last_stop_reason == "timeout":
+    print("Out of time")
+```
+
+</Step>
+
+<Step title="Cancel a turn from another thread">
+
+```python
+import threading
+from praisonaiagents import Agent
+from praisonaiagents.agent import InterruptController
+
+controller = InterruptController()
+agent = Agent(instructions="Write a long essay.", interrupt_controller=controller)
+
+threading.Timer(2, controller.request, args=("user",)).start()
+
+try:
+    agent.start("Write about the history of computing.")
+except InterruptedError:
+    pass
+
+print(agent.last_stop_reason)  # "cancelled"
+```
+
+</Step>
+</Steps>
+
+---
+
+## Which route am I on?
+
+```mermaid
+graph TB
+    Q{How is the model named?}
+    Q -->|"gpt-4o-mini style, OpenAI client"| O[Raises InterruptedError]
+    Q -->|"provider/model via LiteLLM"| L[Returns the notice text]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef pick fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Q q
+    class O,L pick
+```
+
+| Route | On limit | On cancel | `last_stop_reason` |
+|---|---|---|---|
+| OpenAI client | raises `InterruptedError` | raises `InterruptedError` | `"timeout"` / `"cancelled"` |
+| LiteLLM | returns `"Task interrupted: timeout"` | returns `"Task interrupted: <reason>"` | `"timeout"` / `"cancelled"` |
+
+`chat()`, `achat()`, `start()`, `astart()` and streams all set `last_stop_reason`. A LiteLLM stream adds the notice as a separate paragraph. On the OpenAI client route, `last_stop_reason` describes only the agent's own turn — an agent that answered normally no longer reports `cancelled` because its handoff target ran out of time.
+
+---
+
+## Where the stop reaches
+
+| Step | What happens |
+|---|---|
+| Model request, stream read | Stopped in flight; the stream is closed |
+| Retry wait, rate-limiter wait | Stopped in flight |
+| Tool | Gets at most the time the turn has left; no new tool body or retry starts after the limit |
+| Approval question | Waiting counts towards the limit; a late "yes" is discarded |
+| Handoff target, subagent, agent-as-tool | Inherits the caller's remaining time |
+| Background work (`aspawn_sub_agent()`, background runner) | Does **not** inherit the limit; cancelling it through its runner still stops it |
+
+---
+
+## A stopped turn is not run again
+
+Core code never re-runs a stopped turn, because its tools may already have run.
+
+| Surface | What you see |
+|---|---|
+| Tools, handoffs, subagents | The caller sees a failure, not a partial answer |
+| Team tasks, workflow steps | Not retried (including `max_retries`); the team goes on as the task's `on_error` says. A cancel still stops the whole team |
+| `start_for_each()` / `astart_for_each()` | The item counts as failed; `on_error="fail_fast"` raises it |
+| `run_autonomous()` | `completion_reason="timeout"`, not `error` |
+| Interactive CLI, `start()` in a terminal | The prompt is not sent again; a cancel shows `Task interrupted: user` |
+| Bots and gateway | The user is told the turn ran out of time or was cancelled; the gateway sends code `timeout` or `cancelled` with `retryable: false` |
+| Schedulers | Counts as one failed run, not retried |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Branch on last_stop_reason">
+Read `agent.last_stop_reason` instead of parsing the reply — it is the same on both routes.
+</Accordion>
+
+<Accordion title="LiteLLM callers outside core see text">
+A bot, the CLI, or your own code on the LiteLLM route gets `"Task interrupted: timeout"` as the answer, and `output_file` saves it. Teams, workflows, handoffs, subagents and schedulers do treat it as a failure.
+</Accordion>
+
+<Accordion title="HTTP servers">
+A server that turns exceptions into status 500 answers 500 for a turn out of time on the OpenAI client route. Catch `InterruptedError` to return a clearer status.
+</Accordion>
+
+<Accordion title="Left-behind sync tools">
+Python cannot kill a thread. A sync tool still running when the turn stops runs to its end; only its result is dropped. Make long tools [cooperative](/features/cooperative-tool-cancellation).
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Execution Time Caps" icon="clock" href="/features/execution-time-caps">
+  Set `max_execution_time` per turn
+</Card>
+<Card title="Cooperative Cancellation" icon="circle-stop" href="/features/cooperative-tool-cancellation">
+  Stop a running tool body
+</Card>
+<Card title="Tool Timeouts" icon="hourglass" href="/features/tool-timeout">
+  Per-tool timeout and the turn's time left
+</Card>
+<Card title="LLM Timeouts" icon="clock" href="/features/llm-timeouts">
+  Per-request timeouts
+</Card>
+<Card title="Approval Protocol" icon="check" href="/features/approval-protocol">
+  Approval waits count towards the limit
+</Card>
+<Card title="Agent Run Outcomes" icon="flag-checkered" href="/features/agent-run-outcomes">
+  Every stop reason
+</Card>
+</CardGroup>
