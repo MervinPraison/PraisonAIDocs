@@ -1,0 +1,215 @@
+---
+title: "Chat Completions Fallback for Custom Servers"
+sidebarTitle: "Chat Completions Fallback"
+description: "Responses-API models on a custom base_url fall back to /chat/completions when the server has no /responses"
+icon: "shuffle"
+---
+
+When a Responses-API-capable model is pointed at a custom `base_url` that only speaks `/chat/completions`, PraisonAI tries `/responses` first, falls back on 404/405, and remembers the server for later turns.
+
+```mermaid
+graph LR
+    subgraph "Chat Completions Fallback"
+        A[🤖 Agent<br/>gpt-4o-mini<br/>base_url=custom] --> R[📡 /v1/responses]
+        R -->|200| OK[✅ Answer]
+        R -->|404 or 405| C[💬 /v1/chat/completions]
+        C --> OK2[✅ Answer]
+        C -.remembered.-> M[(🗂️ Remembered servers)]
+        A2[🔁 Later turns] --> M
+        M --> C2[💬 /v1/chat/completions]
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef route fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,A2 agent
+    class R,C,C2 route
+    class M store
+    class OK,OK2 ok
+```
+
+<Info>
+Added in PraisonAI PR [#8117](https://github.com/MervinPraison/PraisonAI/pull/8117). Before it, a Responses-API model such as `gpt-4o-mini` on vLLM, LM Studio, llama.cpp or a gateway failed with a 404 or 405 on `/v1/responses`. This applies to the LLM route, which is used when `litellm` is installed.
+</Info>
+
+## Quick Start
+
+<Steps>
+<Step title="Point the agent at your server">
+Nothing to turn on. Use the model and `base_url` as usual:
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Assistant",
+    instructions="Answer briefly",
+    model="gpt-4o-mini",                  # supports the Responses API
+    base_url="http://localhost:8000/v1",  # vLLM / LM Studio / gateway
+    api_key="x",
+)
+agent.start("Hi")
+```
+</Step>
+
+<Step title="First turn falls back, later turns go straight to chat">
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Assistant",
+    instructions="Answer briefly",
+    model="gpt-4o-mini",
+    base_url="http://localhost:8000/v1",
+    api_key="x",
+)
+agent.chat("Say hello")  # /responses → 404 → /chat/completions (two requests)
+agent.chat("Say again")  # /chat/completions (one request)
+```
+
+The switch is logged once at `INFO`:
+
+```
+http://localhost:8000/v1 has no Responses API; using Chat Completions from now on
+```
+
+The logged address has no user, password or query string, so keys in the URL are not written to the log.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant LLM as praisonaiagents.llm
+    participant Server as Custom /v1
+
+    User->>Agent: chat("Hi")
+    Agent->>LLM: get_response(...)
+    LLM->>Server: POST /v1/responses
+    Server-->>LLM: 404 (no route)
+    Note over LLM: Remember server;<br/>rename options;<br/>repeat the step.
+    LLM->>Server: POST /v1/chat/completions
+    Server-->>LLM: 200 {choices: [...]}
+    LLM-->>Agent: "hello"
+    Agent-->>User: "hello"
+
+    User->>Agent: chat("Again")
+    Agent->>LLM: get_response(...)
+    LLM->>Server: POST /v1/chat/completions
+    Server-->>LLM: 200 {choices: [...]}
+    LLM-->>Agent: "hello"
+    Agent-->>User: "hello"
+```
+
+The fallback works for sync, async and streaming calls (`agent.chat`, `agent.achat`, `agent.start(stream=True)`, `agent.iter_stream`). The repeated step uses the normal Chat Completions path, so:
+
+- streamed answers still arrive piece by piece,
+- images, files, structured output and token details work as usual,
+- tool turns, hooks and rate limits behave as on any Chat Completions turn.
+
+### When fallback fires and when it does not
+
+| Situation | Falls back to `/chat/completions`? |
+|---|---|
+| Custom `base_url` answers 404 or 405 on `/responses` | Yes |
+| LiteLLM wraps a 405 inside a 400 | Yes |
+| Host is `api.openai.com`, `*.openai.azure.com`, `*.services.ai.azure.com` or `*.cognitiveservices.azure.com` | No — real error |
+| Caller passed `previous_response_id` | No — real error (Chat Completions cannot load the earlier turns) |
+| Wrong model name on a custom server (404) | Yes — then the chat request shows the real error |
+| 500 or any other status | No — real error |
+| Later turn on a remembered server | Skips `/responses` entirely |
+
+### Options are renamed for Chat Completions
+
+Options you spelled the Responses way are renamed on the fallback turn and on later turns:
+
+| You pass (Responses way) | Chat Completions receives |
+|---|---|
+| `max_output_tokens=10` | `max_tokens=10` |
+| `text={"format": {"type": "json_object"}}` | `response_format={"type": "json_object"}` |
+| `text={"format": {"type": "json_schema", "name": "City", "schema": {...}, "strict": True}}` | `response_format={"type": "json_schema", "json_schema": {"name": "City", "schema": {...}, "strict": True}}` |
+| `tool_choice={"type": "function", "name": "lookup"}` | `tool_choice={"type": "function", "function": {"name": "lookup"}}` |
+
+---
+
+## User Interaction Flow
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant VLLM as vLLM (localhost:8000)
+
+    User->>Agent: agent.chat("Hello")
+    Agent->>VLLM: POST /v1/responses
+    VLLM-->>Agent: 404 Not Found
+    Note over Agent: Remember http://localhost:8000/v1 as "no /responses"
+    Agent->>VLLM: POST /v1/chat/completions
+    VLLM-->>Agent: 200 { choices:[{message:{content:"Hi"}}] }
+    Agent-->>User: "Hi"
+
+    User->>Agent: agent.chat("Again")
+    Agent->>VLLM: POST /v1/chat/completions
+    VLLM-->>Agent: 200 { choices:[{message:{content:"Hi"}}] }
+    Agent-->>User: "Hi"
+```
+
+---
+
+## Known Limits
+
+<AccordionGroup>
+<Accordion title="The memory lasts as long as the LLM instance">
+Remembered servers live on the `LLM` instance. A new `LLM`, or a new `Agent` that builds one, tries `/responses` once again.
+</Accordion>
+
+<Accordion title="Two requests on the first turn">
+The first turn sends `/v1/responses`, then `/v1/chat/completions`. Both count against the rate limiter, and `wrap_model_call` hooks run around both, so an error-handling hook sees the first one fail. A hook cannot answer or retry in place of the fallback.
+</Accordion>
+
+<Accordion title="Per-call base URLs are remembered separately">
+When a failover profile or subscription login sends a call to its own `base_url`, that call is checked against its own address. A server the instance remembered does not cover a different per-call address, so that call tries `/responses` once.
+</Accordion>
+
+<Accordion title="A wrong model name also switches the server">
+On a custom server, a 404 for an unknown model also marks the server as having no `/responses`. The Chat Completions request that follows shows the real error.
+</Accordion>
+
+<Accordion title="achat(stream=True) sends no stream events">
+After the fallback, `achat(stream=True)` returns the full answer but sends no stream events. The async Chat Completions loop sends none for any model today; sync calls do send them.
+</Accordion>
+
+<Accordion title="Async reasoning steps with tools">
+`get_response_async(reasoning_steps=True, tools=...)` on the Chat Completions path does not send the tools. This is the same for any Chat Completions model today.
+</Accordion>
+
+<Accordion title="Streamed token usage">
+Streamed Chat Completions calls with `return_token_usage=True` return zero counts. This is the same for any Chat Completions model today.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="OpenAI-Compatible Endpoints" icon="plug" href="/models/openai-compatible">
+  Point an agent at any /v1 host.
+</Card>
+<Card title="OpenAI" icon="robot" href="/models/openai">
+  Responses API routing for OpenAI models.
+</Card>
+<Card title="Local Models" icon="server" href="/features/local-models">
+  Ollama, LM Studio, vLLM and llama.cpp.
+</Card>
+<Card title="Model Fallback" icon="life-ring" href="/features/model-fallback">
+  Switch to another model when one fails.
+</Card>
+</CardGroup>
