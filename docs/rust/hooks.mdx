@@ -11,10 +11,10 @@ Hooks intercept and modify agent behavior at various lifecycle points - before/a
 graph TB
     subgraph "Hook Lifecycle"
         I[🚀 Init] --> A[🤖 BeforeAgent]
-        A --> L[💭 BeforeLLM]
+        A --> L[💭 BeforeLlm]
         L --> T[🔧 BeforeTool]
         T --> T2[✅ AfterTool]
-        T2 --> L2[📝 AfterLLM]
+        T2 --> L2[📝 AfterLlm]
         L2 --> A2[✨ AfterAgent]
     end
     
@@ -33,7 +33,7 @@ let mut registry = HookRegistry::new();
 
 // Add a logging hook
 registry.add_hook(HookEvent::BeforeTool, |input: &HookInput| {
-    println!("[{}] Event: {:?}", input.session_id, input.event);
+    println!("[{}] Event: {}", input.session_id, input.event_name);
     HookResult::allow()
 });
 ```
@@ -63,7 +63,7 @@ use praisonai::{HookRegistry, HookEvent, HookInput, HookResult};
 
 let mut registry = HookRegistry::new();
 
-// Only match file-related tools
+// Only match file-related tools (`*` is a wildcard; patterns with regex syntax are regexes)
 registry.add_hook_with_matcher(
     HookEvent::BeforeTool,
     "file_*",  // Glob pattern
@@ -74,7 +74,51 @@ registry.add_hook_with_matcher(
 );
 ```
 </Step>
+
+<Step title="Connect Hooks to an Agent">
+```rust
+use std::sync::Arc;
+use praisonai::{Agent, HookRegistry, HookEvent, HookResult};
+
+let mut registry = HookRegistry::new();
+registry.add_hook(HookEvent::BeforeTool, |input| {
+    if input.tool_name.as_deref() == Some("delete_file") {
+        return HookResult::deny("Dangerous tool blocked");
+    }
+    HookResult::allow()
+});
+
+let agent = Agent::new()
+    .instructions("You manage files")
+    .hooks(Arc::new(registry))
+    .build()?;
+```
+Call `.hooks(..)` again to add more registries; they run in the order added.
+</Step>
 </Steps>
+
+---
+
+## Hooks in the Agent Loop
+
+Since 0.5.0 hooks are connected to the agent loop. What a hook's `Deny` / `Block` does depends on the event:
+
+| Event | Fires | A refusal |
+|-------|-------|-----------|
+| `BeforeAgent` | Once, on the prompt | Ends the run |
+| `BeforeLlm` | Before each model call | Ends the run |
+| `AfterLlm` | On the text of each reply | Ends the run |
+| `BeforeTool` | Before each tool call | Is told to the model |
+| `AfterTool` | After each tool that ran | Withholds the result |
+| `AfterAgent` | Once, on the accepted answer | Ends the run |
+| `OnError` | When the run failed | Has no effect |
+
+- Hooks run in the order added; each sees the input as changed by the ones before it. `Deny` and `Block` stop the chain; `Ask` does not — a later hook may still deny, and the agent's [approver](/rust/approval) is asked about the final input.
+- On the before/after events a hook that panics, fails or times out (default 60 s, `HookRegistry::with_timeout`) counts as a `Deny` — hooks **fail closed**. On observe-only events the failure is logged and the chain goes on.
+- Changes to the prompt, the answer, and a tool's arguments and result are what is used and stored. Changes to the messages of `BeforeLlm` apply to that one call, never to the history.
+- `additional_context` on the tool events is added to what the model reads as the tool result; elsewhere it is ignored.
+- `SessionStart`, `SessionEnd`, `OnRetry`, `OnInit` and `OnShutdown` are never fired by an agent — `.hooks(..)` logs a warning if the registry has hooks on them.
+- With a [policy](/rust/policy) on the agent, hook notes, calls a hook refused, and prompts or answers a hook replaced are also checked by the policy, which runs after all hooks.
 
 ---
 
@@ -118,8 +162,8 @@ pub enum HookEvent {
     AfterTool,
     BeforeAgent,
     AfterAgent,
-    BeforeLLM,
-    AfterLLM,
+    BeforeLlm,
+    AfterLlm,
     SessionStart,
     SessionEnd,
     OnError,
@@ -135,8 +179,8 @@ pub enum HookEvent {
 | `AfterTool` | After tool execution |
 | `BeforeAgent` | Before agent processes message |
 | `AfterAgent` | After agent processes message |
-| `BeforeLLM` | Before LLM call |
-| `AfterLLM` | After LLM call |
+| `BeforeLlm` | Before LLM call |
+| `AfterLlm` | After LLM call |
 | `SessionStart` | New session begins |
 | `SessionEnd` | Session ends |
 | `OnError` | Error occurred |
@@ -152,8 +196,9 @@ Data provided to hooks.
 
 ```rust
 pub struct HookInput {
-    pub event: HookEvent,
     pub session_id: String,
+    pub event_name: String,
+    pub timestamp: String,   // ISO 8601
     pub agent_name: Option<String>,
     pub tool_name: Option<String>,
     pub tool_args: Option<Value>,
@@ -173,6 +218,7 @@ pub struct HookInput {
 | `with_message(msg)` | `fn with_message(self, impl Into<String>) -> Self` | Set message |
 | `with_error(err)` | `fn with_error(self, impl Into<String>) -> Self` | Set error |
 | `with_extra(key, value)` | `fn with_extra(self, impl Into<String>, Value) -> Self` | Add extra data |
+| `with_tool_result(result)` | `fn with_tool_result(self, Value) -> Self` | Set the tool's result (for `AfterTool`) |
 
 ---
 
@@ -271,6 +317,8 @@ pub struct HookRegistry {
 | `new()` | `fn new() -> Self` | Create empty registry |
 | `add_hook(event, func)` | `fn add_hook(&mut self, HookEvent, impl Fn) -> &mut Self` | Add a hook |
 | `add_hook_with_matcher(event, matcher, func)` | `fn add_hook_with_matcher(&mut self, HookEvent, impl Into<String>, impl Fn) -> &mut Self` | Add hook with matcher |
+| `add_async_hook(event, hook)` | `fn add_async_hook(&mut self, HookEvent, impl Hook) -> &mut Self` | Add an async hook |
+| `with_timeout(d)` | `fn with_timeout(self, Duration) -> Self` | Time each hook may take (default 60 s) |
 | `add_definition(hook)` | `fn add_definition(&mut self, HookDefinition) -> &mut Self` | Add hook definition |
 | `remove_hook(id)` | `fn remove_hook(&mut self, &str) -> bool` | Remove hook by ID |
 | `enable_hook(id)` | `fn enable_hook(&mut self, &str) -> bool` | Enable hook |
@@ -312,8 +360,8 @@ registry.add_hook(HookEvent::BeforeTool, move |_input: &HookInput| {
     Only subscribe to events you need - reduces overhead and improves performance.
   </Accordion>
   
-  <Accordion title="Use priority for ordering">
-    Hooks with higher priority run first. Use for security checks before logging.
+  <Accordion title="Order hooks deliberately">
+    Hooks run in the order they were added. Add security checks before logging hooks.
   </Accordion>
   
   <Accordion title="Keep hooks fast">

@@ -7,9 +7,9 @@ icon: "database"
 
 RAG (Retrieval-Augmented Generation) enhances agents with external knowledge.
 
-<Warning>
-`RAG::query` is not yet implemented in the Rust SDK — calling it returns an `Error::Config` (`"RAG::query is not implemented..."`). The surrounding types (chunking, context packing, citations, retrieval configuration) are real and usable, and knowledge-backed agents via `Agent::knowledge(KnowledgeConfig)` still work. Track full retrieval support in [PraisonAI#4944](https://github.com/MervinPraison/PraisonAI/pull/4944).
-</Warning>
+<Note>
+Since 0.5.0, RAG over [Knowledge](/rust/knowledge) is real: `RAG::aquery` retrieves chunks, asks the model and returns the answer with citations. The blocking `RAG::query` still returns `Error::Unsupported` — it has no knowledge base or model to use. See [Upgrading to 0.5](/rust/migration-0.5).
+</Note>
 
 ```mermaid
 graph LR
@@ -32,37 +32,109 @@ graph LR
 ## Quick Start
 
 <Steps>
-<Step title="Set Up RAG">
+<Step title="Answer From Your Documents">
 ```rust
-use praisonai::{Agent, KnowledgeConfig};
+use praisonai::{Knowledge, LlmConfig, OpenAiProvider, RAG};
 
-let config = KnowledgeConfig::new()
-    .source("docs/")
-    .chunk_size(1000)
-    .retrieval_k(5);
+let mut knowledge = Knowledge::new().build()?;
+knowledge.add_file("handbook.md")?;
 
-let agent = Agent::new()
-    .name("RAG Bot")
-    .knowledge(config)
-    .build()?;
+let rag = RAG::new().build()?;
+let llm = OpenAiProvider::new(LlmConfig::new(&rag.model));
 
-agent.chat("Answer based on documents").await?;
+let result = rag.aquery("How long do refunds take?", &knowledge, &llm).await?;
+println!("{}", result.answer);
+for citation in &result.citations {
+    println!("{} {}", citation.id, citation.source);
+}
 ```
+</Step>
+
+<Step title="Search by Meaning">
+```rust
+use std::sync::Arc;
+use praisonai::{EmbeddingAgent, Knowledge};
+
+let mut knowledge = Knowledge::new()
+    .embedding_provider(Arc::new(EmbeddingAgent::simple()?))
+    .build()?;
+knowledge.add_file("handbook.md")?;
+knowledge.index().await?; // embed before querying
+```
+Pass this `knowledge` to `rag.aquery(..)` as above.
 </Step>
 </Steps>
 
 ---
 
-## RAG Components
+## How It Works
 
-| Component | Description | Status |
-|-----------|-------------|--------|
-| Loader | Load documents | ✅ documented |
-| Chunker | Split into chunks | ✅ documented |
-| Embedder | Create vectors | ✅ documented |
-| Retriever | Find relevant chunks | ✅ documented |
-| Reranker | Improve relevance | ✅ documented |
-| Query pipeline (`RAG::query`) | End-to-end retrieval + generation | ⚠️ not implemented — returns `Err` |
+```mermaid
+sequenceDiagram
+    participant App
+    participant RAG
+    participant Knowledge
+    participant LLM
+
+    App->>RAG: aquery(question, &knowledge, &llm)
+    RAG->>Knowledge: retrieve(question, top_k)
+    Knowledge-->>RAG: chunks with scores
+    RAG->>LLM: numbered context + question
+    LLM-->>RAG: answer citing [1], [2]
+    RAG-->>App: RAGResult (answer, citations, context)
+```
+
+When nothing relevant is found, the model is not called: the answer is `NO_CONTEXT_ANSWER` and `context.chunks` is empty.
+
+---
+
+## RAGConfig
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `top_k` | `usize` | `5` | Most chunks to retrieve |
+| `score_threshold` | `f32` | `0.0` | Drop chunks scoring below this |
+| `max_context_tokens` | `usize` | `4096` | Best chunks that fit are sent to the model |
+| `citations_mode` | `CitationsMode` | `Inline` | `Inline`, `Footnote` (sources listed after the answer) or `None` |
+| `strategy` | `RetrievalStrategy` | `Similarity` | `Similarity` or `Hybrid` (the knowledge base must be hybrid too); others are `Error::Unsupported` |
+| `compress` | `bool` | `false` | Not implemented: `true` makes querying an error |
+| `rerank` | `bool` | `false` | No effect yet — chunks are always sorted by score |
+
+```rust
+use praisonai::{RAG, RAGConfig};
+
+let rag = RAG::new()
+    .config(RAGConfig::new().top_k(3).score_threshold(0.3))
+    .build()?;
+```
+
+<Warning>
+Changed in 0.5.0: the default `score_threshold` went from `0.7` to `0.0`, as in the Python SDK. Scores of different embedding models are not comparable, and relevant text often scores only 0.3 to 0.6. Set it explicitly if you relied on the old cut-off.
+</Warning>
+
+---
+
+## AutoRagAgent
+
+`AutoRagAgent` indexes a set of text files and answers from them.
+
+```rust
+use praisonai::{AutoRagAgent, OpenAiProvider, LlmConfig, SpecializedAutoRagConfig};
+
+let mut agent = AutoRagAgent::new(SpecializedAutoRagConfig {
+    embedding_model: Some("text-embedding-3-small".into()),
+    ..Default::default()
+});
+agent.add_source("handbook.md");
+agent.aindex().await?;
+
+let llm = OpenAiProvider::new(LlmConfig::new("gpt-6-luna"));
+let result = agent.answer("How long do refunds take?", &llm).await?;
+```
+
+<Note>
+`AutoRagAgent::aindex` needs a Tokio runtime. The blocking `index()` and `query()` return an error inside an async runtime when an `embedding_model` is set — await `aindex` / `aquery` there instead.
+</Note>
 
 ---
 

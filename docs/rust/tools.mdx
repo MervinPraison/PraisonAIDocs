@@ -40,7 +40,7 @@ fn search(query: String) -> String {
 let agent = Agent::new()
     .name("Researcher")
     .instructions("Use the search tool when asked")
-    .tool(search)
+    .tool(SearchTool) // #[tool] on `search` generates `SearchTool`
     .build()?;
 
 let response = agent.chat("Search for Rust programming").await?;
@@ -140,7 +140,8 @@ pub struct ToolRegistry {
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `new()` | `fn new() -> Self` | Create empty registry |
-| `register(tool)` | `fn register(&mut self, impl Tool + 'static)` | Add a tool |
+| `register(tool)` | `fn register(&mut self, impl Tool + 'static)` | Add a tool; one with the same name is replaced (a warning is logged) |
+| `try_register(tool)` | `fn try_register(&mut self, impl Tool + 'static) -> Result<()>` | Add a tool; error on a duplicate name or a name providers refuse |
 | `get(name)` | `fn get(&self, &str) -> Option<Arc<dyn Tool>>` | Get tool by name |
 | `has(name)` | `fn has(&self, &str) -> bool` | Check if tool exists |
 | `list()` | `fn list(&self) -> Vec<&str>` | List all tool names |
@@ -190,6 +191,16 @@ pub struct ToolDefinition {
 
 ### Using #[tool] Macro (Recommended)
 
+`#[tool]` keeps your function callable and adds a unit struct named after it: `greet` → `GreetTool`. Pass that struct to `.tool(..)`.
+
+| Attribute | Description |
+|-----------|-------------|
+| `description` | What the tool does, for the model. Defaults to the doc comment |
+| `name` | Tool name (default: function name). 1–64 ASCII letters, digits, `_` or `-` |
+| `crate` | Path of the `praisonai` crate, if renamed or re-exported |
+
+Parameters can be any `Deserialize` type, plus `&str`, `&[T]` and `&T`. `Option<T>` parameters may be left out by the model; all others are required. A doc comment on a parameter becomes its description. Return any `Serialize` type, or a `Result` of one.
+
 ```rust
 use praisonai::tool;
 
@@ -209,6 +220,12 @@ fn add(a: i32, b: i32) -> i32 {
 #[tool(description = "Fetch weather data")]
 async fn get_weather(city: String) -> String {
     format!("Weather in {}: Sunny", city)
+}
+
+// Fallible tool: `Err` is reported to the model as a failed call
+#[tool(description = "Read a text file")]
+fn read_file(path: String) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
 }
 ```
 
@@ -238,7 +255,7 @@ let tool = FunctionTool::new(
 ### Implementing Tool Trait
 
 ```rust
-use praisonai::{Tool, async_trait};
+use praisonai::{Result, Tool, async_trait};
 use serde_json::{Value, json};
 
 struct MyTool;
@@ -290,13 +307,49 @@ fn get_time() -> String {
 let agent = Agent::new()
     .name("MultiTool Agent")
     .instructions("Use available tools to help the user")
-    .tool(web_search)
-    .tool(calculate)
-    .tool(get_time)
+    .tool(WebSearchTool)
+    .tool(CalculateTool)
+    .tool(GetTimeTool)
     .build()?;
 
 let response = agent.chat("What time is it and search for today's weather").await?;
 ```
+
+---
+
+## How Tool Calls Run
+
+The agent runs every tool the model asks for in one loop, the same for `chat`, `execute` and `execute_stream`.
+
+```rust
+use std::time::Duration;
+use praisonai::Agent;
+
+let agent = Agent::new()
+    .instructions("Use the search tool when asked")
+    .tool(SearchTool)
+    .max_parallel_tools(5)                 // default 5; use 1 to run them in order
+    .tool_timeout(Duration::from_secs(30)) // default: no limit
+    .build()?;
+```
+
+| Situation | What happens |
+|-----------|--------------|
+| Several tool calls in one reply | Run at the same time, up to `max_parallel_tools` (default `5`) |
+| A tool takes longer than `tool_timeout` | The model is told about the timeout and the run goes on |
+| A tool panics | Turned into a tool error the model sees (only where panics unwind, not with `panic = "abort"`) |
+| A `#[tool]` function returns `Err` | A **failed** call, reported to the model as an error |
+| Arguments are not a JSON object (including the literal `null`) or not valid JSON | Tool is **not run**; the model is asked to call it again |
+| The reply was cut off while calling tools | **None** of its tools are run |
+| Two tools share a name | `build()` returns an error |
+
+<Warning>
+Changed in 0.5.0: a `#[tool]` function returning `Err` used to count as a success with `{"Err": ..}`, and a call with arguments `null` used to run the tool. See [Upgrading to 0.5](/rust/migration-0.5).
+</Warning>
+
+<Note>
+`tool_timeout` stops a tool at its next `.await`. A tool that blocks its thread cannot be stopped, so keep non-`async` tools short.
+</Note>
 
 ---
 
@@ -312,7 +365,7 @@ let response = agent.chat("What time is it and search for today's weather").awai
   </Accordion>
   
   <Accordion title="Handle errors gracefully">
-    Return meaningful error messages that help the agent recover.
+    Return `Result<T, E>` from a `#[tool]` function. An `Err` is reported to the model as a failed call, so a clear message helps the agent recover.
   </Accordion>
   
   <Accordion title="Keep tools focused">

@@ -34,7 +34,7 @@ let handoff = Handoff::new("CodeReviewer")
 
 // The handoff is represented as a tool to the LLM
 println!("Tool name: {}", handoff.get_tool_name());
-// Output: "transfer_to_code_reviewer"
+// Tool name: transfer_to_codereviewer
 ```
 </Step>
 
@@ -55,18 +55,28 @@ let handoff = Handoff::new("Specialist")
 ```
 </Step>
 
-<Step title="Execute a Handoff">
+<Step title="Give the Handoff to an Agent">
 ```rust
-use praisonai::{Handoff, HandoffInputData, HandoffResult};
+use std::sync::Arc;
+use praisonai::{Agent, Handoff};
 
-let handoff = Handoff::new("Specialist");
+let billing = Arc::new(Agent::new().name("billing").instructions("You handle invoices").build()?);
+let triage = Arc::new(Agent::new().name("triage").instructions("Route customer requests").build()?);
 
-// Create input data for the handoff
-let input = HandoffInputData::new("Process this request");
+// Bind the handoff to its target, then offer it to triage as a tool
+let handoff = Handoff::new("billing").bind(billing)?;
+triage.add_tool(handoff.to_tool(&triage)?).await;
 
-// Execute the handoff (returns HandoffResult)
-let result: HandoffResult = handoff.execute(input).await?;
-println!("Result: {}", result.response);
+// The model of `triage` can now call `transfer_to_billing`
+let answer = triage.chat("I was charged twice this month").await?;
+```
+</Step>
+
+<Step title="Hand Off Directly">
+```rust
+// Run a bound handoff yourself, without the model deciding
+let result = handoff.execute(&triage, "Refund invoice #42").await?;
+println!("{:?}", result.response);
 ```
 </Step>
 </Steps>
@@ -143,11 +153,11 @@ pub struct HandoffConfig {
 | `max_context_tokens` | `usize` | `4000` | Max tokens in context |
 | `max_context_messages` | `usize` | `10` | Max messages in context |
 | `preserve_system` | `bool` | `true` | Keep system messages |
-| `timeout_seconds` | `f64` | `300.0` | Execution timeout |
-| `max_concurrent` | `usize` | `3` | Max concurrent handoffs |
+| `timeout_seconds` | `f64` | `300.0` | Timeout, waiting for a free slot included (`0` = none) |
+| `max_concurrent` | `usize` | `3` | Max concurrent handoffs (`0` = unlimited) |
 | `detect_cycles` | `bool` | `true` | Enable cycle detection |
 | `max_depth` | `usize` | `10` | Max handoff chain depth |
-| `async_mode` | `bool` | `false` | Enable async execution |
+| `async_mode` | `bool` | `false` | Accepted for compatibility; has no effect (handoffs are always async) |
 
 ### Builder Methods
 
@@ -167,10 +177,10 @@ Controls how context is shared during handoffs.
 
 ```rust
 pub enum ContextPolicy {
-    Full,           // Share entire conversation
-    Summary,        // Summarize conversation (default)
-    LastN,          // Last N messages only
-    Custom(String), // Custom handling
+    Full,     // Share the history, as far as it fits max_context_tokens
+    Summary,  // First user message + last three messages (default; no model call)
+    None,     // No context sharing
+    LastN,    // Last max_context_messages messages
 }
 ```
 
@@ -178,8 +188,10 @@ pub enum ContextPolicy {
 |--------|----------|
 | `Full` | When specialist needs complete history |
 | `Summary` | Default - reduces tokens, maintains context |
+| `None` | Target needs only the task |
 | `LastN` | Recent context only, good for long conversations |
-| `Custom` | Special formatting or filtering |
+
+For custom filtering use `BoundHandoff::input_filter(..)` (see `HandoffFilters` for ready-made ones).
 
 ---
 
@@ -239,6 +251,41 @@ let config = HandoffConfig::new()
 
 // Prevents A -> B -> C -> D -> E -> F (would be blocked at F)
 ```
+
+---
+
+## Errors
+
+| Situation | Error |
+|-----------|-------|
+| Cycle, too many handoffs in a row, or timeout | `Error::Handoff(HandoffError::..)` |
+| Target timed out or panicked **after its tools started** | `Error::RunInterrupted` — says which tools had run, so you do not repeat their effects unaware |
+| Target's own error | Keeps its type, with context added |
+
+`Error::handoff_error()` finds the handoff refusal or timeout in either form:
+
+```rust
+use praisonai::HandoffError;
+
+match handoff.execute(&triage, "Refund invoice #42").await {
+    Ok(result) => println!("{:?}", result.response),
+    Err(e) => match e.handoff_error() {
+        Some(HandoffError::Timeout { timeout_ms }) => eprintln!("timed out after {timeout_ms} ms"),
+        _ => eprintln!("handoff failed: {e}"),
+    },
+}
+```
+
+When the model calls a handoff tool and it fails, the model is told why and can go on.
+
+---
+
+## Known Limits
+
+- Handoff targets follow their **own** policy and approvals, not the caller's.
+- Two agents handing off to each other through a full `max_concurrent` wait until the handoff timeout (default 300 s).
+- A bound handoff keeps its target alive, so two agents that hold handoffs to each other stay in memory until the process ends.
+- The target remembers the tasks it was handed. Build it with `.memory(false)` if every handoff should start fresh.
 
 ---
 
