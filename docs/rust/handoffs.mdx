@@ -93,7 +93,7 @@ sequenceDiagram
     
     User->>AgentA: "Review this code"
     AgentA->>AgentA: Decide to handoff
-    AgentA->>AgentB: transfer_to_specialist(context)
+    AgentA->>AgentB: transfer_to_specialist(task)
     AgentB->>AgentB: Process task
     AgentB-->>AgentA: HandoffResult
     AgentA-->>User: "Review complete: ..."
@@ -103,7 +103,7 @@ sequenceDiagram
 
 ## Handoff
 
-Main struct for defining agent-to-agent transfers.
+Describes a transfer to a named agent. Bind it to that agent before you use it.
 
 ```rust
 pub struct Handoff {
@@ -123,7 +123,41 @@ pub struct Handoff {
 | `tool_description(desc)` | `fn tool_description(self, impl Into<String>) -> Self` | Override description |
 | `config(cfg)` | `fn config(self, HandoffConfig) -> Self` | Set configuration |
 | `get_tool_name()` | `fn get_tool_name(&self) -> String` | Get resolved tool name |
-| `check_safety(source, chain)` | `fn check_safety(&self, &str, &HandoffChain) -> Result<()>` | Verify safety |
+| `get_tool_description()` | `fn get_tool_description(&self) -> String` | Get resolved description |
+| `bind(agent)` | `fn bind(self, Arc<Agent>) -> Result<BoundHandoff>` | Join it to its target. The agent must have the handoff's target name |
+| `resolve(agents)` | `fn resolve(self, &[Arc<Agent>]) -> Result<BoundHandoff>` | Find the target by name in a list, then bind |
+| `check_safety(source, chain)` | `fn check_safety(&self, &str, &HandoffChain) -> Result<()>` | Check for a cycle and the depth limit; every handoff that runs does this itself |
+
+---
+
+## BoundHandoff
+
+A handoff that can run. `bind` and `resolve` return it.
+
+| Method | Description |
+|--------|-------------|
+| `to_tool(&source)` | Make the tool for `source`; add it with `source.add_tool(..)` |
+| `execute(&source, task).await` | Run the handoff yourself; returns a `HandoffResult` |
+| `input_filter(f)` | Change what the target receives, after the context policy. Several filters run in the order you add them. A filter that panics stops the handoff |
+| `on_handoff(f)` | Be told about each handoff just before the target runs |
+| `target()` | The target agent |
+
+```rust
+use praisonai::{Handoff, HandoffFilters};
+
+let handoff = Handoff::new("billing")
+    .bind(billing)?
+    .input_filter(HandoffFilters::remove_all_tools)
+    .on_handoff(|data| println!("from {:?}, depth {}", data.source_agent, data.handoff_depth));
+```
+
+| Ready-made filter | Effect |
+|-------------------|--------|
+| `HandoffFilters::remove_all_tools` | Leave out tool calls and tool results |
+| `HandoffFilters::keep_last_n(n)` | Keep the last `n` messages |
+| `HandoffFilters::remove_system_messages` | Leave out system messages |
+
+Your own filter gets a `HandoffInputData` and returns it: the messages are in `messages`, the task is `context["task"]`.
 
 ---
 
@@ -150,13 +184,13 @@ pub struct HandoffConfig {
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `context_policy` | `ContextPolicy` | `Summary` | How to share context |
-| `max_context_tokens` | `usize` | `4000` | Max tokens in context |
-| `max_context_messages` | `usize` | `10` | Max messages in context |
-| `preserve_system` | `bool` | `true` | Keep system messages |
+| `max_context_tokens` | `usize` | `4000` | Max tokens (estimated) of history to share; older messages are left out first |
+| `max_context_messages` | `usize` | `10` | Max messages for `LastN` |
+| `preserve_system` | `bool` | `true` | Always keep system messages, even beyond the limits |
 | `timeout_seconds` | `f64` | `300.0` | Timeout, waiting for a free slot included (`0` = none) |
-| `max_concurrent` | `usize` | `3` | Max concurrent handoffs (`0` = unlimited) |
+| `max_concurrent` | `usize` | `3` | Max concurrent runs of one bound handoff and its clones (`0` = unlimited) |
 | `detect_cycles` | `bool` | `true` | Enable cycle detection |
-| `max_depth` | `usize` | `10` | Max handoff chain depth |
+| `max_depth` | `usize` | `10` | Max handoffs in a row (at least 1) |
 | `async_mode` | `bool` | `false` | Accepted for compatibility; has no effect (handoffs are always async) |
 
 ### Builder Methods
@@ -165,9 +199,13 @@ pub struct HandoffConfig {
 |--------|-----------|-------------|
 | `new()` | `fn new() -> Self` | Create with defaults |
 | `context_policy(policy)` | `fn context_policy(self, ContextPolicy) -> Self` | Set policy |
-| `max_depth(n)` | `fn max_depth(self, usize) -> Self` | Set max depth |
-| `detect_cycles(b)` | `fn detect_cycles(self, bool) -> Self` | Enable/disable |
+| `max_context_tokens(n)` | `fn max_context_tokens(self, usize) -> Self` | Set token limit |
+| `max_context_messages(n)` | `fn max_context_messages(self, usize) -> Self` | Set message limit for `LastN` |
+| `preserve_system(b)` | `fn preserve_system(self, bool) -> Self` | Keep system messages or not |
 | `timeout_seconds(t)` | `fn timeout_seconds(self, f64) -> Self` | Set timeout |
+| `max_concurrent(n)` | `fn max_concurrent(self, usize) -> Self` | Set concurrency limit |
+| `detect_cycles(b)` | `fn detect_cycles(self, bool) -> Self` | Enable/disable |
+| `max_depth(n)` | `fn max_depth(self, usize) -> Self` | Set max depth |
 
 ---
 
@@ -191,13 +229,21 @@ pub enum ContextPolicy {
 | `None` | Target needs only the task |
 | `LastN` | Recent context only, good for long conversations |
 
-For custom filtering use `BoundHandoff::input_filter(..)` (see `HandoffFilters` for ready-made ones).
+### What the Target Sees
+
+The target gets the task and the messages that the policy selects from the source agent's stored history. The model's reasoning is left out first, so it does not use up `max_context_tokens`.
+
+<Note>
+A turn that is still running is not in the history yet. When the model calls the handoff tool, the target sees the user's current message only if the model puts it into the task. When you call `execute`, put everything that matters into the task.
+</Note>
+
+To filter further, use [`input_filter`](#boundhandoff).
 
 ---
 
 ## HandoffResult
 
-Result returned from handoff execution.
+What `execute` returns when the target has answered: `success` is then `true` and `response` is set. A handoff that fails returns an `Err` instead, see [Errors](#errors).
 
 ```rust
 pub struct HandoffResult {
@@ -225,6 +271,7 @@ pub struct HandoffResult {
 | `with_target(agent)` | `fn with_target(self, impl Into<String>) -> Self` | Set target agent |
 | `with_source(agent)` | `fn with_source(self, impl Into<String>) -> Self` | Set source agent |
 | `with_duration(seconds)` | `fn with_duration(self, f64) -> Self` | Set duration |
+| `with_depth(depth)` | `fn with_depth(self, usize) -> Self` | Set handoff depth |
 
 ---
 
@@ -238,7 +285,7 @@ Prevents infinite loops between agents.
 let config = HandoffConfig::new()
     .detect_cycles(true);
 
-// A -> B -> A would be detected and blocked
+// A -> B -> A is refused, and so is a handoff to oneself
 ```
 
 ### Depth Limits
@@ -249,7 +296,7 @@ Limits how deep handoff chains can go.
 let config = HandoffConfig::new()
     .max_depth(5);
 
-// Prevents A -> B -> C -> D -> E -> F (would be blocked at F)
+// A -> B -> C -> D -> E -> F is allowed (5 handoffs); one more is refused
 ```
 
 ---
@@ -259,10 +306,11 @@ let config = HandoffConfig::new()
 | Situation | Error |
 |-----------|-------|
 | Cycle, too many handoffs in a row, or timeout | `Error::Handoff(HandoffError::..)` |
-| Target timed out or panicked **after its tools started** | `Error::RunInterrupted` — says which tools had run, so you do not repeat their effects unaware |
-| Target's own error | Keeps its type, with context added |
+| Target timed out, panicked or failed **after its tools started** | `Error::RunInterrupted`, possibly with context added. It says which tools had run, so you do not repeat their effects unaware |
+| Target's own error | Keeps its type, with context added (`Error::WithContext`) |
+| `bind` or `resolve`: no such agent, two agents with that name, or settings that cannot work | `Error::Handoff(..)` with `HandoffError::AgentNotFound` or `HandoffError::InvalidConfig` |
 
-`Error::handoff_error()` finds the handoff refusal or timeout in either form:
+`handoff_error()` finds the refusal or timeout in all these forms. `has_effects()` tells you whether tools had already run:
 
 ```rust
 use praisonai::HandoffError;
@@ -270,6 +318,7 @@ use praisonai::HandoffError;
 match handoff.execute(&triage, "Refund invoice #42").await {
     Ok(result) => println!("{:?}", result.response),
     Err(e) => match e.handoff_error() {
+        _ if e.has_effects() => eprintln!("tools had already run, check before you retry: {e}"),
         Some(HandoffError::Timeout { timeout_ms }) => eprintln!("timed out after {timeout_ms} ms"),
         _ => eprintln!("handoff failed: {e}"),
     },
@@ -283,7 +332,8 @@ When the model calls a handoff tool and it fails, the model is told why and can 
 ## Known Limits
 
 - Handoff targets follow their **own** policy and approvals, not the caller's.
-- Two agents handing off to each other through a full `max_concurrent` wait until the handoff timeout (default 300 s).
+- The handoff timeout also runs while the target waits for a [human approval](/rust/approval). Raise `timeout_seconds` if people need longer than 300 s.
+- Runs that overlap and hand off in a circle (A to B, B to C, C to A) can wait for each other when `max_concurrent` is full, until the handoff timeout.
 - A bound handoff keeps its target alive, so two agents that hold handoffs to each other stay in memory until the process ends.
 - The target remembers the tasks it was handed. Build it with `.memory(false)` if every handoff should start fresh.
 
@@ -305,7 +355,7 @@ When the model calls a handoff tool and it fails, the model is told why and can 
   </Accordion>
   
   <Accordion title="Use descriptive tool names">
-    Override tool names to make LLM decisions clearer: `transfer_to_code_reviewer`.
+    Set `tool_name(..)` and `tool_description(..)` to make the model's choice clearer, for example `transfer_to_code_reviewer`. Without it, an agent name with punctuation, non-ASCII letters or great length gives a tool name that ends in a hash.
   </Accordion>
 </AccordionGroup>
 
@@ -316,6 +366,9 @@ When the model calls a handoff tool and it fails, the model is told why and can 
 <CardGroup cols={2}>
   <Card title="Agent-Team" icon="users" href="/rust/agent-team">
     Team orchestration
+  </Card>
+  <Card title="Agent as Tool" icon="wrench" href="/rust/agent-as-tool">
+    Call an agent like any other tool
   </Card>
   <Card title="Workflows" icon="sitemap" href="/rust/workflows">
     Workflow patterns

@@ -41,22 +41,27 @@ let agent = Agent::new().name("Assistant").build()?;
 
 match agent.chat("Hello").await {
     Ok(answer) => println!("{answer}"),
-    Err(Error::LlmFailure(failure)) => eprintln!("model failed: {:?}", failure.kind),
-    Err(Error::MaxIterations(run)) => eprintln!("gave up after {} calls", run.iterations),
+    Err(Error::MaxIterations(run)) => eprintln!("gave up after {} model calls", run.iterations),
     Err(Error::Unsupported(what)) => eprintln!("not available in Rust: {what}"),
-    Err(e) => eprintln!("error: {e}"), // required: Error is #[non_exhaustive]
+    Err(e) => match e.llm_failure() {
+        Some(failure) => eprintln!("model failed: {:?}", failure.kind),
+        None => eprintln!("error: {e}"),
+    },
 }
 ```
+
+Use `llm_failure()` rather than matching `Error::LlmFailure`: if a tool had already run, the same failure arrives as `Error::RunInterrupted`.
 </Step>
 
 <Step title="Retry only when safe">
 ```rust
 if let Err(e) = agent.chat("Book a flight").await {
     if e.has_effects() {
-        // Tools already ran — repeating could book twice
+        // Tools already ran, so repeating could book twice
         eprintln!("not retrying: {e}");
     } else if e.is_retryable() {
-        // Rate limit, server error, timeout, lost connection
+        // Rate limit, server error, timeout, lost connection.
+        // The call was already retried: wait before you try again.
     }
 }
 ```
@@ -69,21 +74,44 @@ if let Err(e) = agent.chat("Book a flight").await {
 
 | Variant | When |
 |---------|------|
-| `LlmFailure(Box<LlmFailure>)` | A model call failed, with a typed `kind` |
+| `LlmFailure(Box<LlmFailure>)` | A model call failed before any tool started, with a typed `kind` |
 | `MaxIterations(Box<RunOutput>)` | The model was still calling tools at `max_iterations`; holds what was done |
 | `InvalidOutput { problem, run }` | The run ended without an answer that matches its [output schema](/rust/structured-output); `run` holds what was done |
 | `RunInterrupted { source, run }` | A run failed, panicked or timed out **after** a tool started |
 | `Unsupported(String)` | The API exists but has no working implementation in Rust |
+| `Agent(String)` | A guardrail or hook ended the run, or another agent error |
 | `AgentFailures(Vec<AgentFailure>)` | Agents of a team or flow failed |
 | `Handoff(HandoffError)` | A handoff was refused or timed out |
-| `Config(String)` | `build()` refused invalid settings |
+| `Config(String)` | Invalid settings, usually refused by `build()` |
 | `Tool`, `Llm`, `Memory`, `Workflow`, `Embedding`, `Serialization`, `Yaml`, `Http`, `Io`, `WithContext` | Other failures |
 
 `Error` is `#[non_exhaustive]`: new variants may arrive in minor releases, so every `match` needs a `_` arm.
 
+<Note>
+Some servers send an `error` field with every good reply, such as `{"error": {"code": 0, "message": ""}}`. If all its values are empty, `null` or zero, it is not an error. A reply or stream event with `"type": "error"` always is.
+</Note>
+
 ### `LlmErrorKind`
 
-`failure.kind` is one of `Authentication`, `PermissionDenied`, `NotFound`, `InvalidRequest`, `ContextLength`, `RateLimited`, `QuotaExceeded`, `Server`, `Timeout`, `Connection`, `InvalidResponse`, `ContentFilter`, `Refusal`. `LlmFailure` also carries `status`, `code`, `retry_after` and `request_id`.
+`failure.kind` tells you what to do:
+
+| Kind | Meaning | [Retried](/rust/retry) |
+|------|---------|---------|
+| `RateLimited` | HTTP 429, or the code `slow_down` with any status | ✅ |
+| `Server` | HTTP 5xx, 408 or 409 | ✅ |
+| `Timeout` | No answer within the configured time | ✅ |
+| `Connection` | The connection failed or was cut | ✅ |
+| `QuotaExceeded` | No credits or quota left; also sent as HTTP 429 | ❌ |
+| `Authentication` | Missing or rejected key | ❌ |
+| `PermissionDenied` | The key may not do this | ❌ |
+| `NotFound` | Unknown model or endpoint | ❌ |
+| `InvalidRequest` | The provider rejected the request | ❌ |
+| `ContextLength` | The conversation is too long for the model | ❌ |
+| `InvalidResponse` | The reply cannot be used | ❌ |
+| `ContentFilter` | The provider's content filter or a policy stopped it | ❌ |
+| `Refusal` | The model refused to answer | ❌ |
+
+`LlmFailure` also carries `message`, `status`, `code`, `retry_after` and `request_id`.
 
 ---
 
@@ -94,7 +122,7 @@ if let Err(e) = agent.chat("Book a flight").await {
 | `e.llm_failure()` | The typed model failure, looking through context and a single failed agent |
 | `e.partial_run()` | What the run had done (`RunOutput`) when it failed |
 | `e.handoff_error()` | The refusal or timeout of a handoff, in either form |
-| `e.has_effects()` | Whether any tool started — repeating may repeat its effects |
+| `e.has_effects()` | Whether any tool started, so that repeating may repeat its effects |
 | `e.is_retryable()` | Whether the same model call can succeed again; never true when `has_effects()` |
 | `e.with_context("..")` | Wrap with context |
 

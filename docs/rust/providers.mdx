@@ -11,17 +11,17 @@ The model name picks the API: add `anthropic/` or `gemini/` and the agent talks 
 use praisonai::Agent;
 
 let claude = Agent::new().model("anthropic/claude-opus-5-6").build()?; // Anthropic Messages API
-let gemini = Agent::new().model("gemini/gemini-3.5-flash").build()?;   // Google generateContent
-let openai = Agent::new().model("gpt-6-luna").build()?;                // OpenAI (no prefix)
+let gemini = Agent::new().model("gemini/gemini-3.8-flash").build()?;   // Google generateContent
+let openai = Agent::new().model("gpt-6-luna").build()?;                // OpenAI Responses API (no prefix)
 ```
 
 ```mermaid
 graph LR
     A[🤖 Agent] --> R{🔀 Router}
-    R -->|base URL set| O[🔌 OpenAI-compatible server]
+    R -->|base URL of another server| O[🔌 OpenAI-compatible server]
     R -->|anthropic/| AN[🟣 Anthropic native]
     R -->|gemini/ or google/| G[🔵 Gemini native]
-    R -->|anything else| O
+    R -->|gpt-6-luna and others| OA[🟢 OpenAI]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef router fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -31,7 +31,7 @@ graph LR
     class A agent
     class R router
     class O provider
-    class AN,G native
+    class AN,G,OA native
 ```
 
 ## Quick Start
@@ -62,7 +62,7 @@ export GOOGLE_API_KEY="..."            # gemini/... or google/... (or GEMINI_API
 </Step>
 
 <Step title="Send every model to a gateway">
-A base URL sends every model — including `anthropic/…` and `gemini/…` — to that OpenAI-compatible server, which routes by prefix itself.
+A base URL sends every model, also `anthropic/…` and `gemini/…`, to that OpenAI-compatible server. The server gets the model name unchanged.
 
 ```bash
 export OPENAI_BASE_URL="http://localhost:4000/v1"   # e.g. LiteLLM
@@ -75,6 +75,8 @@ let agent = Agent::new()
     .llm_config(LlmConfig::new("anthropic/claude-sonnet-5-6").base_url("http://localhost:4000/v1"))
     .build()?;
 ```
+
+Without an `api_key`, that server gets your `OPENAI_API_KEY`. Set the server's own key with `.api_key("...")`, or `.api_key("")` to send none.
 </Step>
 </Steps>
 
@@ -85,54 +87,82 @@ let agent = Agent::new()
 | Model string starts with | Provider | Key env | Base URL env |
 |---|---|---|---|
 | `anthropic/` | `AnthropicProvider` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` |
-| `gemini/` or `google/` | `GeminiProvider` | `GOOGLE_API_KEY`, else `GEMINI_API_KEY` | — |
-| anything else, or any model with a base URL set | `OpenAiProvider` | `OPENAI_API_KEY` | `OPENAI_BASE_URL` (fallback `OPENAI_API_BASE`) |
+| `gemini/` or `google/` | `GeminiProvider` | `GOOGLE_API_KEY`, else `GEMINI_API_KEY` | None |
+| `gpt-6`, `gpt-5`, `gpt-4.1`, `gpt-4o`, `o3`, `o4` and other OpenAI models | `OpenAiResponsesProvider` (Responses API) | `OPENAI_API_KEY` | `OPENAI_BASE_URL`, else `OPENAI_API_BASE` |
+| anything else, or any model with the base URL of another server | `OpenAiProvider` (Chat Completions) | `OPENAI_API_KEY` | `OPENAI_BASE_URL`, else `OPENAI_API_BASE` |
+
+At OpenAI, these also use Chat Completions: search and audio models (`gpt-5-search-api`, `gpt-audio-1.5`), `gpt-3.5-turbo`, names the SDK does not know, and any request with `max_tokens` below 16.
 
 <Note>
-An explicit `api_key` goes to the vendor the prefix names. Change the key and the model together. The native providers never read OpenAI's environment variables.
+- Write the prefix: `claude-opus-5-6` without `anthropic/` goes to OpenAI.
+- Without a base URL, other prefixes such as `ollama/` or `azure/` fail at the first call.
+- An explicit `api_key` goes to the vendor the prefix names. Change the key and the model together. The native providers never read OpenAI's environment variables.
 </Note>
 
 ### Which provider will the SDK pick?
 
 ```mermaid
 graph TB
-    Q1{Base URL set?<br/>LlmConfig::base_url or OPENAI_BASE_URL} -->|Yes| O[OpenAiProvider<br/>at that server]
+    Q1{Base URL set?<br/>LlmConfig::base_url or OPENAI_BASE_URL} -->|Another server| O[OpenAiProvider<br/>Chat Completions at that server]
+    Q1 -->|api.openai.com| Q3{Model with Responses API,<br/>max_tokens unset or 16+?}
     Q1 -->|No| Q2{Model prefix?}
     Q2 -->|anthropic/| AN[AnthropicProvider]
     Q2 -->|gemini/ or google/| G[GeminiProvider]
-    Q2 -->|none or other| OA[OpenAiProvider<br/>api.openai.com]
+    Q2 -->|none or other| Q3
+    Q3 -->|Yes| OR[OpenAiResponsesProvider<br/>Responses API]
+    Q3 -->|No| OA[OpenAiProvider<br/>Chat Completions at OpenAI]
 
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class Q1,Q2 question
-    class O,AN,G,OA result
+    class Q1,Q2,Q3 question
+    class O,AN,G,OA,OR result
 ```
+
+`praisonai::llm::provider_for(config)` applies this rule and returns the provider an agent would pick.
 
 ---
 
 ## Provider Notes
 
 <AccordionGroup>
+  <Accordion title="OpenAI (Responses API)">
+    - Models from GPT-5.4 on can reason and use tools in the same request, and keep their reasoning between the tool calls of a turn.
+    - `gpt-6-luna` reasons at effort `medium` by default, also with tools. `.reasoning_effort("none")` is faster and uses fewer tokens. Setting a temperature turns reasoning off too.
+    - Reasoning counts towards `max_tokens`. If a small limit is used up, the run ends with finish reason `length` and an empty text.
+    - A restricted API key needs write permission for Responses (`api.responses.write`).
+    - Every request holds the whole conversation and is sent with `store: false`. By default OpenAI still keeps logs to detect abuse, for up to 30 days.
+    - OpenAI's built-in tools, such as web search, are not offered.
+  </Accordion>
+
   <Accordion title="Anthropic (Claude)">
     - Thinking blocks are kept across the tool loop, streamed or not.
+    - `reasoning_effort` is sent as Claude's effort, with adaptive thinking.
     - The API takes no temperature: leave it unset. A temperature you set is an error, except `1.0`, which the API uses anyway.
     - `max_tokens` defaults to 64,000 when streaming and 21,333 otherwise, unless `LlmConfig::max_tokens` is set. Thinking counts towards it.
     - Claude cannot hold to some JSON Schema keywords, such as `minimum`. Such [structured output](/rust/structured-output) schemas are asked for in the instructions and still checked locally.
-    - `ANTHROPIC_BASE_URL` is used when no base URL is set in `LlmConfig`.
+    - `ANTHROPIC_BASE_URL` changes the address of Anthropic's own API, with or without a final `/v1`. It does not count as a base URL for the rule above.
   </Accordion>
 
   <Accordion title="Gemini">
     - Thought signatures are kept across the tool loop, streamed or not.
     - A temperature is sent only if you set one.
     - An output schema together with tools needs Gemini 3 or later.
-    - Answers beyond 65,536 tokens are not continued: they fail with `LlmErrorKind::InvalidResponse`.
+    - Gemini 3 and later cannot turn thinking off: `reasoning_effort("none")` is an error. Use `"minimal"` or `"low"`, depending on the model.
+    - An answer longer than Gemini gives for one request (about 64K tokens streamed, 32K otherwise) fails with `LlmErrorKind::InvalidResponse`. Set `max_tokens` to 65,536 or less to get it cut there instead.
   </Accordion>
 
-  <Accordion title="OpenAI-compatible">
-    OpenAI itself, and anything with a base URL: Ollama, LM Studio, LiteLLM or any gateway. Only OpenAI itself needs a key.
+  <Accordion title="OpenAI-compatible servers">
+    - Ollama, LM Studio, LiteLLM, Azure or any gateway get Chat Completions, whatever the model is called.
+    - The key is optional: only OpenAI itself needs one.
+    - `gpt-6-luna` does not reason beside tools there, unless you set `reasoning_effort`.
+    - If the server offers the Responses API, use [`OpenAiResponsesProvider`](#explicit-provider-construction).
   </Accordion>
 </AccordionGroup>
+
+<Note>
+If you store conversations yourself, keep the `extra_content` of tool calls. It holds the reasoning that OpenAI, Claude and Gemini need back. Agent memory and [sessions](/rust/sessions) keep it for you.
+</Note>
 
 ---
 
@@ -145,10 +175,29 @@ use praisonai::{Agent, AnthropicProvider, GeminiProvider, LlmConfig};
 use std::sync::Arc;
 
 let claude = AnthropicProvider::new(LlmConfig::new("claude-opus-5-6"));
-let gemini = GeminiProvider::new(LlmConfig::new("gemini-3.5-flash"));
+let gemini = GeminiProvider::new(LlmConfig::new("gemini-3.8-flash"));
 
 let agent = Agent::new().llm_provider(Arc::new(claude)).build()?;
 ```
+
+Do the same to choose between OpenAI's two APIs:
+
+```rust
+use praisonai::{Agent, LlmConfig, OpenAiProvider, OpenAiResponsesProvider};
+use std::sync::Arc;
+
+// Always Chat Completions, also at OpenAI
+let chat = OpenAiProvider::new(LlmConfig::new("gpt-6-luna"));
+
+// Always Responses, for a gateway that has this API
+let responses = OpenAiResponsesProvider::new(
+    LlmConfig::new("gpt-6-luna").base_url("https://gateway.example.com/v1"),
+);
+
+let agent = Agent::new().llm_provider(Arc::new(chat)).build()?;
+```
+
+The provider brings its own model and connection settings: `.model(..)`, `.api_key(..)`, `.base_url(..)` and the sampling options of the agent are then not used.
 
 ---
 
@@ -158,13 +207,52 @@ let agent = Agent::new().llm_provider(Arc::new(claude)).build()?;
 A redirect to another host, port or scheme is refused, and the error names the new address. Configure a gateway that redirects `http` → `https` with its `https` address.
 </Warning>
 
-Retries also respect `x-should-retry: false`, and a retry-after delay in a Google-style error body is honoured on OpenAI-compatible servers too.
+A failed call is not repeated if the server answers with `x-should-retry: false`. [Retries](/rust/retry) wait as long as a `Retry-After` header asks, or the `RetryInfo` in a Google-style error body. If that is more than 60 seconds, the call fails at once and the error holds `retry_after`.
 
 ---
 
 ## Custom Providers
 
-Implement `LlmProvider` for any other API. Existing providers keep working: the new `respond`, `respond_events` and `supports_output_schema` methods have default implementations. By default a provider does not enforce schemas, so the agent asks for the JSON in the instructions and checks it locally.
+Implement `LlmProvider` for any other API. Three methods are required; this example also needs the `futures` crate.
+
+```rust
+use futures::Stream;
+use praisonai::{async_trait, Agent, LlmProvider, LlmResponse, Message, Result, ToolDefinition};
+use std::sync::Arc;
+
+struct MyApi;
+
+#[async_trait]
+impl LlmProvider for MyApi {
+    async fn chat(&self, messages: &[Message], _tools: Option<&[ToolDefinition]>) -> Result<LlmResponse> {
+        // Call your API here.
+        let prompt = messages.last().map_or("", |message| &message.content);
+        Ok(LlmResponse { content: format!("You said: {prompt}"), ..Default::default() })
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<Box<dyn Stream<Item = Result<String>> + Send + Unpin>> {
+        let reply = self.chat(messages, tools).await?;
+        Ok(Box::new(futures::stream::iter([Ok(reply.content)])))
+    }
+
+    fn model(&self) -> &str {
+        "my-model"
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let agent = Agent::new().llm_provider(Arc::new(MyApi)).build()?;
+    println!("{}", agent.chat("Hello").await?);
+    Ok(())
+}
+```
+
+Providers written for 0.4.0 keep working: `chat_events`, `respond`, `respond_events` and `supports_output_schema` have defaults. By default a provider does not enforce schemas, so the agent asks for the JSON in the instructions and checks it locally. If your `chat` calls `respond`, implement `respond` too: its default calls `chat`.
 
 ---
 

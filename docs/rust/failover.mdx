@@ -35,16 +35,16 @@ graph LR
 
 ```rust
 use praisonai::{
-    Agent, AnthropicProvider, FailoverProvider, GeminiProvider, LlmConfig, OpenAiProvider,
+    llm::provider_for, Agent, AnthropicProvider, FailoverProvider, GeminiProvider, LlmConfig,
 };
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> praisonai::Result<()> {
     let models = FailoverProvider::new(vec![
-        Arc::new(OpenAiProvider::new(LlmConfig::new("gpt-6-luna").max_retries(0))),
+        provider_for(LlmConfig::new("gpt-6-luna").max_retries(0)),
         Arc::new(AnthropicProvider::new(LlmConfig::new("claude-sonnet-5-6").max_retries(0))),
-        Arc::new(GeminiProvider::new(LlmConfig::new("gemini-3.5-flash").max_retries(0))),
+        Arc::new(GeminiProvider::new(LlmConfig::new("gemini-3.8-flash").max_retries(0))),
     ])?;
     let agent = Agent::new().llm_provider(Arc::new(models)).build()?;
     println!("{}", agent.chat("Hello!").await?);
@@ -53,11 +53,13 @@ async fn main() -> praisonai::Result<()> {
 ```
 
 Each provider reads its own key: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` or `GEMINI_API_KEY`.
+
+`provider_for` picks the API as an agent does: the Responses API for OpenAI's own models at OpenAI, Chat Completions for other servers.
 </Step>
 
 <Step title="Fall back to a local model">
 ```rust
-use praisonai::{Agent, FailoverProvider, LlmConfig, OpenAiProvider};
+use praisonai::{llm::provider_for, Agent, FailoverProvider, LlmConfig};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -65,9 +67,9 @@ async fn main() -> praisonai::Result<()> {
     let main = LlmConfig::new("gpt-6-luna").max_retries(0);
     let local = LlmConfig::new("llama3.2").base_url("http://localhost:11434/v1");
     let models = FailoverProvider::new(vec![
-        Arc::new(OpenAiProvider::new(main)),
+        provider_for(main),
         // An empty key: do not send OPENAI_API_KEY to this server.
-        Arc::new(OpenAiProvider::new(local.api_key("").max_retries(0))),
+        provider_for(local.api_key("").max_retries(0)),
     ])?;
     let agent = Agent::new().llm_provider(Arc::new(models)).build()?;
     println!("{}", agent.chat("Hello!").await?);
@@ -91,6 +93,8 @@ let agent = Agent::new()
     .llm_provider(Arc::new(provider))
     .build()?;
 ```
+
+The lowest `priority` is asked first. Give each profile its own name: a second profile with the same name replaces the first. A profile for another vendor also needs its own model, for example `.model("claude-sonnet-5-6")`.
 </Step>
 </Steps>
 
@@ -104,11 +108,16 @@ Build each provider with `.max_retries(0)`: retries inside a provider multiply w
 
 | Provider in the list | Base URL used |
 |----------------------|---------------|
-| `OpenAiProvider` | Its `LlmConfig::base_url`, else `OPENAI_BASE_URL` |
+| `provider_for(config)` | As in an agent's own [routing](/rust/providers): with a base URL, also from `OPENAI_BASE_URL`, every model goes to that server |
+| `OpenAiProvider` (Chat Completions), `OpenAiResponsesProvider` (Responses API) | Its `LlmConfig::base_url`, else `OPENAI_BASE_URL`, else OpenAI's API |
 | `AnthropicProvider` | Its `LlmConfig::base_url`, else `ANTHROPIC_BASE_URL`, else Anthropic's API |
 | `GeminiProvider` | Its `LlmConfig::base_url`, else Google's API |
 
-Unlike an agent's own [routing](/rust/providers), `OPENAI_BASE_URL` never sends Claude or Gemini profiles to a gateway. With `FailoverProvider::from_profiles`, an `openai`, `anthropic` or `gemini` (or `google`) profile without a base URL uses its own API; `OPENAI_BASE_URL` is for `openai` profiles only, and any other provider needs a base URL.
+`FailoverProvider::from_profiles` uses the base URL of the profile, else that of the `LlmConfig` you pass, which then counts for every profile without its own. Without either:
+
+- `openai` profiles use `OPENAI_BASE_URL`, else OpenAI's API, where OpenAI's own models use the Responses API. For Chat Completions, pass `OpenAiProvider`s to `FailoverProvider::new`.
+- `anthropic` and `gemini` (or `google`) profiles use their vendor's own API. `OPENAI_BASE_URL` does not apply to them.
+- Any other provider is refused with `Error::Config`, so its key is never sent to OpenAI.
 
 ---
 
@@ -119,17 +128,23 @@ Unlike an agent's own [routing](/rust/providers), `OPENAI_BASE_URL` never sends 
 | Rate limit, quota, server error, timeout, lost connection | ✅ Yes |
 | Rejected key, missing permission, unknown model, unusable reply | ✅ Yes |
 | Untyped errors (`Error::Llm`, `Error::Http`, `Error::Io`) | ✅ Yes |
-| Invalid request, context length, content filter, refusal | ❌ No — returned at once |
-| Every provider failed | Retries those that may recover, then returns the error |
+| Invalid request, context length, content filter, refusal | ❌ No, returned at once |
 
-A provider that failed is put in **cooldown**: for as long as its `Retry-After` asked, else `cooldown_on_rate_limit` (60 s) or `cooldown_on_error` (30 s). Providers in cooldown are asked only after all others failed.
+When every provider failed, those with a rate limit, server error or lost connection are asked again after a delay, up to `max_retries` times. A provider that timed out, or asks for a wait of more than 60 seconds, is not. The final error names every attempt, and `llm_failure()` gives the last one.
+
+A provider that failed is put in **cooldown**: for as long as its `Retry-After` asked, else for `cooldown_on_rate_limit` (rate limit or quota) or `cooldown_on_error`. Providers in cooldown are asked only after all others failed.
 
 ---
 
 ## Configuration
 
 ```rust
-use praisonai::{FailoverConfig, FailoverProvider};
+use praisonai::{llm::provider_for, FailoverConfig, FailoverProvider, LlmConfig};
+
+let providers = vec![
+    provider_for(LlmConfig::new("gpt-6-luna").max_retries(0)),
+    provider_for(LlmConfig::new("anthropic/claude-sonnet-5-6").max_retries(0)),
+];
 
 let config = FailoverConfig::new()
     .max_retries(3)            // rounds through all providers after every one failed
@@ -138,23 +153,38 @@ let config = FailoverConfig::new()
     .max_retry_delay(60.0)
     .cooldown_on_rate_limit(60.0)
     .cooldown_on_error(30.0)
-    .rotate_on_success(false); // equal-priority profiles take turns when true
+    .rotate_on_success(false); // for profiles, see below
 
 let provider = FailoverProvider::with_config(providers, config)?;
-println!("{:?}", provider.status());
+println!("{} available", provider.status().available_profiles);
 ```
+
+With profiles, pass the config to `FailoverManager::new(config)`.
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `max_retries` | `3` | Rounds through all providers after each one failed in a way that can pass |
 | `retry_delay` | `1.0` | Base delay before such a round (seconds) |
-| `exponential_backoff` | `true` | Grow the delay each round |
+| `exponential_backoff` | `true` | Double the delay each round |
 | `max_retry_delay` | `60.0` | Longest delay (seconds) |
-| `cooldown_on_rate_limit` | `60.0` | Cooldown after a rate limit (seconds) |
+| `cooldown_on_rate_limit` | `60.0` | Cooldown after a rate limit or used-up quota (seconds) |
 | `cooldown_on_error` | `30.0` | Cooldown after other errors (seconds) |
-| `rotate_on_success` | `false` | Equal-priority profiles take turns |
+| `rotate_on_success` | `false` | Profiles of equal `priority` take turns. Providers in a list never do: their order is their priority |
 
 Negative or non-number times are refused with `Error::Config`.
+
+### Hear about a switch
+
+```rust
+use praisonai::FailoverManager;
+
+let mut manager = FailoverManager::default();
+manager.on_failover(Box::new(|from, to| {
+    eprintln!("{} failed, asking {}", from.name, to.name);
+}));
+```
+
+Add the profiles, then pass the manager to `FailoverProvider::from_profiles`.
 
 ---
 
@@ -168,10 +198,7 @@ Negative or non-number times are refused with `Error::Config`.
     Prompts are sized by it, so a backup with a smaller context window can fail with `ContextLength`.
   </Accordion>
   <Accordion title="Retries multiply">
-    Build providers with `LlmConfig::max_retries(0)` (`from_profiles` does this for you). A silent server costs its full `LlmConfig::timeout` (10 min by default) before the next one is asked — set a shorter one.
-  </Accordion>
-  <Accordion title="Profiles of other vendors need a base URL">
-    `from_profiles` accepts `openai`, `anthropic`, `gemini` and `google` profiles as they are. It refuses a profile for any other provider without `base_url`, so its key is never sent to OpenAI.
+    Build providers with `LlmConfig::max_retries(0)` (`from_profiles` does this for you). A silent server costs its full `LlmConfig::timeout` (10 min by default) before the next one is asked. Set a shorter one.
   </Accordion>
 </AccordionGroup>
 

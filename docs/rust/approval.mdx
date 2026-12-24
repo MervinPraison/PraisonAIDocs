@@ -13,7 +13,7 @@ graph LR
         A[🤖 Agent] --> R[❓ Request]
         R --> H[👤 Human]
         H --> |Approve| E[✅ Execute]
-        H --> |Deny| S[🛑 Stop]
+        H --> |Deny| S[🛑 Refused]
     end
     
     classDef agent fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -46,22 +46,25 @@ let agent = Agent::new()
     .instructions("You manage files")
     .tool(DeleteFileTool) // from `#[tool] fn delete_file(..)`
     .require_approval("delete_file", RiskLevel::High)
+    .max_parallel_tools(1) // one question at a time
     .build()?;
 ```
 </Step>
 
 <Step title="Use Your Own Approver">
 ```rust
-use async_trait::async_trait;
-use praisonai::{Agent, ApprovalDecision, ApprovalRequest, Approver, RiskLevel};
+use praisonai::{async_trait, Agent, ApprovalDecision, ApprovalRequest, Approver, RiskLevel};
 
 struct Reviewer;
 
 #[async_trait]
 impl Approver for Reviewer {
     async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
-        // request.notes holds hook / policy notes attached to this call
-        if request.notes.is_empty() { ApprovalDecision::Approve } else { ApprovalDecision::Deny }
+        // `event` is None when the question is whether the tool may run
+        let may_run = request.event.is_none()
+            && request.notes.is_empty()
+            && request.arguments["path"] == "/tmp/report.txt";
+        if may_run { ApprovalDecision::Approve } else { ApprovalDecision::Deny }
     }
 }
 
@@ -97,7 +100,7 @@ The model is told that the call was refused, and goes on. See [Hooks](/rust/hook
 </Steps>
 
 <Warning>
-**Deny by default (0.5.0).** Without an `.approver(..)` the callback set with `register_approval_callback` decides; without that callback, every call that needs approval is **denied**. A callback that panics also denies. See [Upgrading to 0.5](/rust/migration-0.5).
+**Deny by default.** Without an `.approver(..)` the callback set with `register_approval_callback` decides; without that callback, every call that needs approval is **denied**. A callback that panics also denies. See [Upgrading to 0.5](/rust/migration-0.5).
 </Warning>
 
 ---
@@ -106,13 +109,17 @@ The model is told that the call was refused, and goes on. See [Hooks](/rust/hook
 
 | Rule | Behaviour |
 |------|-----------|
-| `require_approval(name, risk)` | Name must match exactly; the tool may be added later |
+| `require_approval(name, risk)` | Name must match exactly; the tool may be added later. `build` refuses an empty name and patterns such as `delete_*` |
+| Hook or [policy](/rust/policy) that asks (`HookResult::ask(..)`, `PolicyAction::RequireApproval`) | Goes to the same approver, with risk level `High` or above |
 | No approver and no callback | Denied |
-| `ApproveAll` | Later calls of the same tool up to that risk level are approved without asking; riskier calls are asked again |
-| `DenyAll` | Later calls of the same tool are always denied |
-| Tool replaced with `agent.add_tool(..)` | An earlier "approve all" for that name ends — the new tool is asked about again. A "deny all" stands |
-| Request has `notes` | Asked every time — never answered by an earlier "approve all", and its answer never becomes one |
-| Tool results | A separate question from the call; approving the call does not approve its result |
+| `Approve`, `Deny` | Only this call |
+| `ApproveAll` | This agent's later calls of the same tool up to that risk level are approved without asking; riskier calls are asked again |
+| `DenyAll` | This agent's later calls of the same tool are always denied |
+| Tool replaced with `agent.add_tool(..)` | An earlier "approve all" for that name ends, and the new tool is asked about again. A "deny all" stands |
+| Request has `notes` | An earlier "approve all" does not answer it, and its answer never becomes one. A "deny all" still denies it |
+| Tool results | A separate question, if a hook or policy asks about them; approving the call does not approve its result |
+| `.tool_timeout(..)` | Does not run while the approver decides |
+| Handoff targets, team workers, agents used as tools | Each follows its **own** rules and approver, not the caller's |
 
 ### `ApprovalRequest`
 
@@ -132,7 +139,7 @@ The global callback has no parameter for notes, so `CallbackApprover` asks about
 </Note>
 
 <Note>
-The approver may be asked about several calls at once, because tools run in parallel. Use `.max_parallel_tools(1)` to avoid that.
+The approver may be asked about several calls at once, because tools run in parallel. Use `.max_parallel_tools(1)` to avoid that. Runs that overlap, and agents that share a callback, can still ask at the same time.
 </Note>
 
 ---
@@ -186,18 +193,19 @@ pub struct AutonomyConfig {
 | Method | Description |
 |--------|-------------|
 | `new()` | Create with defaults (approval required) |
-| `level(AutonomyLevel)` | Set autonomy level |
-| `no_approval()` | Disable approval requirement |
-| `max_actions(usize)` | Set max actions before pause |
-| `allow_tool(name)` | Add tool to allowed list |
-| `block_tool(name)` | Add tool to blocked list |
+| `level(AutonomyLevel)` | Set `level` |
+| `no_approval()` | Set `require_approval` to `false` |
+| `full_auto()` | Set `level` to `FullAuto` and `require_approval` to `false` |
+| `max_actions(usize)` | Set `max_actions` |
+| `allow_tool(name)` | Add a name to `allowed_tools` |
+| `block_tool(name)` | Add a name to `blocked_tools` |
 
 ### Configuration Options
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `require_approval` | `bool` | `true` | Require approval for actions |
-| `level` | `AutonomyLevel` | `Default` | Autonomy level |
+| `level` | `AutonomyLevel` | `Suggest` | `Suggest`, `AutoEdit` or `FullAuto` |
 | `max_actions` | `Option<usize>` | `None` | Max actions before pause |
 | `allowed_tools` | `Vec<String>` | `[]` | Tools allowed autonomously |
 | `blocked_tools` | `Vec<String>` | `[]` | Tools never run autonomously |
@@ -223,6 +231,9 @@ pub struct AutonomyConfig {
 <CardGroup cols={2}>
   <Card title="Autonomy" icon="robot" href="/rust/autonomy">
     Autonomy levels
+  </Card>
+  <Card title="Policy" icon="scale-balanced" href="/rust/policy">
+    Rules that block, redact or ask
   </Card>
   <Card title="Guardrails" icon="shield" href="/rust/guardrails">
     Safety validation
