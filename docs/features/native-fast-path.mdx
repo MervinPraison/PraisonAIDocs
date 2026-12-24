@@ -233,6 +233,34 @@ Non-streaming Responses calls on the default OpenAI route (`/v1/responses`, no `
 When one of these calls is cancelled or interrupted (for example by Ctrl+C), its connection closes at once and the request is never resent. A `start(timeout=...)` limit is different: it is checked between steps, so a request already in flight runs until the reply arrives or the transport's own timeout fires. Either way, a request that already reached the server may still be processed and billed by the provider.
 </Warning>
 
+### Refused endpoints fail fast
+
+If nothing is listening at the model address — a local server you forgot to start, a dead port, a stale `base_url` — the fast path fails in about 2 seconds instead of retrying for the full retry budget. This matches the behaviour with the flag off, so turning `PRAISONAI_NATIVE=1` on adds no waiting time when your endpoint is down.
+
+```mermaid
+graph LR
+    R[📝 Request] --> C{🔌 Connect}
+    C -->|Refused| F[⚡ Fail fast<br/>~2s]
+    C -->|Timed out / DNS / reset| T[🔄 Retry]
+    C -->|OK| OK[✅ Response]
+
+    classDef req fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef path fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class R req
+    class C check
+    class F,T path
+    class OK ok
+```
+
+Other network faults (DNS failures, timeouts, resets, hosts that are unreachable rather than refused) are still retried as before.
+
+<Note>
+See [PraisonAI PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005). Applies on Python 3.11+ on Linux and macOS; Windows and Python 3.10 already behaved this way.
+</Note>
+
 ---
 
 ## What Changes for Callers
@@ -244,6 +272,49 @@ When one of these calls is cancelled or interrupted (for example by Ctrl+C), its
 - Errors, retry waits and printed responses still come from the installed `openai` SDK (imported only when an error happens).
 - A proxy that answers `CONNECT` with a malformed reply is retried like any connection error, then raises `openai.APIConnectionError`. Its socket is closed each time. This applies to direct sync calls and `agent.start()`.
 - On the sync-bridge route each warm call pays one `asyncio.to_thread` handoff: about +0.2 to +0.5 ms per later call, against a first call that is about 60 ms faster.
+- A **refused connection** (nothing listening at `base_url`) fails in about 2 seconds, matching the SDK path. Previously the fast path retried for the full budget (~50 s).
+
+---
+
+## Works with Tracing and Mocks
+
+When a tracing or mocking tool has patched the `openai` SDK or its HTTP client, those requests go through the SDK so the tool sees them. In most cases the fast path comes back once the patch is removed. You do not need to turn `PRAISONAI_NATIVE` off.
+
+```mermaid
+graph LR
+    A[🤖 Agent] --> C{🔍 SDK patched?}
+    C -->|No| F[⚡ Fast transport]
+    C -->|Yes: tracer or mock| S[📦 openai SDK]
+    S --> T[🔍 Tool sees request]
+    F --> R[✅ Response]
+    T --> R
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef tool fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class C check
+    class F,S proc
+    class T tool
+    class R ok
+```
+
+| Tool | Purpose |
+|---|---|
+| [Arize Phoenix](/observability/arize-phoenix) / OpenInference | LLM tracing |
+| OpenTelemetry `opentelemetry-instrumentation-httpx` | HTTP tracing |
+| [`respx`](https://lundberg.github.io/respx/) | httpx mocking |
+| [`vcrpy`](https://vcrpy.readthedocs.io/) (sync) | Record and replay |
+| `ddtrace`, New Relic, other `wrapt` import hooks | APM. The SDK is used while their hook waits for `openai` to load |
+
+The tools in the first four rows were run for real with the flag on. Mocks, `wrapt` proxies, decorators and replaced classes added in tests are detected the same way.
+
+<Note>
+Traced or mocked requests go through the SDK, so they lose the speed-up. Calls with no patch still take the fast path and still don't import `openai`. If something else has already loaded `openai`, the check adds about 6–12 µs per request. Calls made while another thread is still importing `openai` also use the SDK, so concurrent first calls keep their traces.
+</Note>
 
 ---
 
@@ -347,7 +418,7 @@ Code that checks `isinstance(resp, ChatCompletion)` or `isinstance(resp, Respons
 </Accordion>
 
 <Accordion title="Set retry policy with the usual env vars">
-`OPENAI_MAX_RETRIES` and `OPENAI_TIMEOUT` apply on both routes, so retry behaviour stays the same with the flag on or off.
+`OPENAI_MAX_RETRIES` and `OPENAI_TIMEOUT` apply on both routes, so retry behaviour stays the same with the flag on or off. This includes refused connections: from [PR #8005](https://github.com/MervinPraison/PraisonAI/pull/8005) a dead endpoint fails in about 2 seconds on both routes instead of retrying for the full budget.
 </Accordion>
 
 <Accordion title="Update request audits">
