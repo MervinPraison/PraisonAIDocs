@@ -19,7 +19,7 @@ from praisonaiagents import Agent
 agent = Agent(name="gateway-agent", instructions="Answer questions.")
 ```
 
-The gateway relays a `message_abort` event to clients when a turn is cancelled, so a custom client can render the turn as "cancelled" instead of hanging or leaking a raw traceback.
+A stopped turn still ends with its normal final `response` frame, so a custom client can show it as cancelled instead of hanging. See [Terminal turn message](#terminal-turn-message).
 
 ```mermaid
 graph LR
@@ -34,7 +34,7 @@ graph LR
     IC --> A[Agent turn]
     Q --> C["pending_cancelled: N"]
     A --> Fin["turn_aborted: true"]
-    Fin --> F[message_abort frame]
+    Fin --> F[final response frame]
     C --> R[reply payload]
     F --> R
 
@@ -113,7 +113,7 @@ graph TB
     {"type": "abort", "reason": "user"}
     ```
 
-    `reason` is optional (defaults to `"user"`) and is echoed back in the terminal turn message.
+    `reason` is optional (defaults to `"user"`) and is part of the [terminal turn message](#terminal-turn-message).
   </Step>
   <Step title="Set a per-turn wall-clock ceiling">
     Set a wall-clock ceiling per turn in the gateway config. `0` (default) disables the timeout — behaviour is byte-identical to earlier releases.
@@ -125,14 +125,14 @@ graph TB
 
     A timed-out turn's terminal response is `"Turn cancelled: exceeded per-turn timeout."`.
   </Step>
-  <Step title="Render the message_abort event on the client">
-    When the gateway cancels a turn it emits a `message_abort` event; treat it as a terminal outcome for that turn.
+  <Step title="Show a stopped turn on the client">
+    Read the error code and the text of the final `response` frame.
 
     ```python
-    from praisonaiagents.gateway.protocols import EventType
-
-    if event["type"] == EventType.MESSAGE_ABORT.value:  # "message_abort"
-        mark_turn_cancelled(event)
+    def was_cut(frame):
+        error = frame.get("outcome", {}).get("error") or {}
+        forced = str(frame.get("content", "")).startswith("Turn cancelled:")
+        return forced or error.get("code") in ("timeout", "cancelled")
     ```
   </Step>
 </Steps>
@@ -211,7 +211,7 @@ An unknown or malformed `scope` never escalates to `SESSION` — it falls back t
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `reason` | `string` | `"user"` | Echoed back in the terminal turn message. |
+| `reason` | `string` | `"user"` | Part of the [terminal turn message](#terminal-turn-message). |
 | `scope` | `"turn"` \| `"session"` | `"turn"` | `"session"` also drains the queued backlog; absent/unknown → `"turn"`. |
 
 <Note>
@@ -271,27 +271,23 @@ The reply carries the `StopResult` fields alongside `type` and `session_id`.
 
 ### Terminal turn message
 
-The turn's own response (delivered on the normal `message` channel) is a typed string:
+The turn ends with a `response` frame whose `status` is `"final"`. What it says depends on how the turn ended:
 
-| Reason | Response text |
-|--------|---------------|
-| Per-turn timeout expired | `"Turn cancelled: exceeded per-turn timeout."` |
-| User abort (chat `/stop` or WS `abort`) | `"Turn cancelled: user."` |
-| Any other reason string | `"Turn cancelled: <reason>."` |
+| How the turn ended | `outcome` | `content` |
+|--------|---------------|---|
+| The agent stopped within 5 seconds of an abort | `status: "error"`, `error.code: "cancelled"` | `"Error: ..."` |
+| The agent reached its own [`max_execution_time`](/features/execution-time-caps#on-the-gateway) | `status: "error"`, `error.code: "timeout"` | `"Error: ..."` |
+| The agent did not stop in time after an abort | `status: "ok"` | `"Turn cancelled: <reason>."` |
+| `per_turn_timeout` expired | `status: "ok"` | `"Turn cancelled: exceeded per-turn timeout."` |
+| The agent finished before it saw the abort | `status: "ok"` | The normal answer |
+
+An abort `reason` that ends in `timeout` gives the code `timeout`. See [Gateway Turn Error Codes](/features/gateway-turn-error-codes) for the full frame.
 
 ---
 
 ## The `message_abort` event
 
-`EventType.MESSAGE_ABORT` is defined in `praisonaiagents/gateway/protocols.py` and serialises to the wire string `"message_abort"`.
-
-| Enum member | Wire value | Meaning |
-|-------------|-----------|---------|
-| `EventType.MESSAGE_ABORT` | `"message_abort"` | The currently-driving turn on the session was cancelled; the client should treat it as terminal. |
-
-<Note>
-Because `EventType` is a `str` `Enum`, `EventType.MESSAGE_ABORT == "message_abort"` compares `True`, so clients can match on the raw string without importing the enum.
-</Note>
+`message_abort` (`EventType.MESSAGE_ABORT`) is another name for the `abort` frame that a client sends. The gateway lists it in `hello_ok` but does not send it, so do not wait for it. Read the final `response` frame instead.
 
 ---
 
@@ -310,8 +306,9 @@ sequenceDiagram
     Gateway->>Controller: request() (cooperative)
     Controller->>Agent: stop at next checkpoint
     Note over Agent: unwinds ≤ 5s (grace)
-    Agent-->>Gateway: "Turn cancelled: user."
-    Gateway-->>Client: message_abort + reply
+    Gateway-->>Client: aborted
+    Agent-->>Gateway: stopped
+    Gateway-->>Client: final response (outcome.error.code: cancelled)
 ```
 
 <AccordionGroup>
@@ -356,12 +353,12 @@ Real scenarios this page lets you pattern-match to:
 
 | Scenario | Trigger | Outcome |
 |----------|---------|---------|
-| Telegram user stuck in a slow tool call | User types `/stop` | Controller fires, turn unwinds in ~5s, user sees `"Turn cancelled: user."` |
+| Telegram user stuck in a slow tool call | User types `/stop` | Controller fires and the turn stops at its next checkpoint, or is forced to stop after 5s |
 | Operator dashboard spots a runaway turn | WS client (WRITE scope) sends `{"type": "abort", "reason": "operator-timeout"}` | Gateway replies `{"type": "aborted", "session_id": "..."}`; next turn resumes |
 | Ops set a hard ceiling | `gateway.per_turn_timeout: 120.0` | A wedged turn auto-cancels after 2 minutes with `"Turn cancelled: exceeded per-turn timeout."` |
 | One `Agent` serves ten users | User A hits `/stop` | User B's parallel turn keeps running — controllers are per-turn, not per-agent |
 | User fires 3 follow-ups, then wants everything stopped | User types `/stop all` (or `/cancel`) | Current turn cancels, 3 queued messages drop, reply shows `pending_cancelled: 3` |
-| Operator dashboard revokes an entire session's plan | WS `{"type":"abort","scope":"session","reason":"operator-timeout"}` | Same drain, plus the explicit reason echoed in the terminal turn message |
+| Operator dashboard revokes an entire session's plan | WS `{"type":"abort","scope":"session","reason":"operator-timeout"}` | Same drain, plus the reason in the [terminal turn message](#terminal-turn-message) |
 | User cancels while queue is running but no active turn | `/stop all` | `turn_aborted: false`, `pending_cancelled: N`, backlog is now empty |
 
 ---
