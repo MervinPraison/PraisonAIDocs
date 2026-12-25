@@ -9,22 +9,23 @@ Check an agent's answer before anyone sees it.
 
 ```mermaid
 graph LR
-    Agent[Agent] --> Guard[Guardrails]
-    Guard --> Safe([Safe Output])
+    Agent[🤖 Agent] --> Guard{🛡️ Guardrails}
+    Guard -->|accepted| Safe[✅ Answer]
+    Guard -->|rejected, with the reason| Agent
+    Guard -->|still rejected after 3 retries| Err[❌ Error]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class Agent,Guard agent
-    class Safe tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
-
+    class Agent,Err agent
+    class Guard check
+    class Safe result
 ```
 
-Guardrails check each answer an Agent gives. When a check rejects an answer, `chat()` throws and the answer is not returned. Set `maxGuardrailRetries` to let the model try again first.
+A rejected answer goes back to the model with the reason, up to 3 times. When the last one is rejected too, `chat()` throws.
 
-For guarding a single tool's arguments or results, see [Per-Tool Guardrails](/js/per-tool-guardrails).
+For the arguments or results of a single tool, see [Per-Tool Guardrails](/js/per-tool-guardrails).
 
 ## Quick Start
 
@@ -38,6 +39,7 @@ import { Agent, builtinGuardrails } from 'praisonai';
 const agent = new Agent({
   name: 'Safe Agent',
   instructions: 'You are a helpful assistant.',
+  llm: 'gpt-6-luna',
   guardrails: [
     builtinGuardrails.maxLength(2000),
     builtinGuardrails.blockedWords(['confidential', 'internal-only'])
@@ -56,6 +58,7 @@ import { Agent } from 'praisonai';
 
 const agent = new Agent({
   instructions: 'You are a helpful assistant.',
+  llm: 'gpt-6-luna',
   guardrails: (answer: string) =>
     answer.includes('http') ? [false, 'Do not include links.'] : true
 });
@@ -71,14 +74,15 @@ const response = await agent.chat('Help me with my project');
 
 ## What You Can Pass
 
-`guardrails` takes one of these, or a list of them. They run in order.
+`guardrails` takes one of these, or a list of them. They run in order. An object with nothing to check throws when the agent is made.
 
 | Value | What it does |
 |-------|--------------|
 | A function | Return `true` to accept, `false` or `[false, 'reason']` to reject, `[true, 'new text']` to replace the answer |
 | `builtinGuardrails.…` or `guardrail({ ... })` | A named check; `onFail` decides what a failure does |
 | A sentence, such as `'Be polite'` | A model judges the answer against that rule: one extra model call per answer |
-| An `LLMGuardrail` | The same, with your own judge model and threshold |
+| An [`LLMGuardrail`](/js/llm-guardrail) | The same, with your own judge model and threshold |
+| `{ validator, maxRetries, onFail }` | A check with its own settings, [below](#choose-what-a-rejection-does) |
 
 <Note>
 Agent guardrails check **answers**, not questions. To check what a user sends, see [Check the Input First](#check-the-input-first).
@@ -93,16 +97,17 @@ import { Agent } from 'praisonai';
 
 const agent = new Agent({
   instructions: 'You are a support agent.',
+  llm: 'gpt-6-luna',
   guardrails: 'The answer must be polite and must not promise a refund.'
 });
 
 const response = await agent.chat('I want my money back');
 ```
 
-The judge uses the agent's own model, key and base URL.
+The judge uses the agent's own model, key and base URL. Its calls are not part of the agent's [budget](/js/budget) or `costSummary`.
 
 <Warning>
-The answer is blocked when the judge says no, and also when the judge cannot be reached or gives no clear verdict. To let answers through in that last case, build the guardrail yourself with `onError: 'warn'`:
+The answer is rejected when the judge says no, and also when the judge cannot be reached or gives no clear verdict. To let answers through in that last case, build the guardrail yourself with `onError: 'warn'`:
 </Warning>
 
 ```typescript
@@ -124,19 +129,89 @@ A rule only accepts or rejects. Names such as `'pii:redact'` are not built-in po
 
 ## Let the Model Try Again
 
-With `maxGuardrailRetries`, a rejected answer goes back to the model together with the reason, in the same conversation. Tools that already ran do not run again. When the retries are used up, `chat()` throws.
+A retry is one more request in the same conversation, so a guardrail can cost up to 4 requests per answer. Tools that already ran do not run again.
+
+| `maxGuardrailRetries` | Effect |
+|---|---|
+| not set | 3 retries |
+| `0` | Throw at the first rejection |
+| `n` | At most `n` retries |
 
 ```typescript
 import { Agent, builtinGuardrails } from 'praisonai';
 
 const agent = new Agent({
   instructions: 'You are a helpful assistant.',
+  llm: 'gpt-6-luna',
   guardrails: builtinGuardrails.maxLength(500),
-  maxGuardrailRetries: 2
+  maxGuardrailRetries: 1
 });
 
 const response = await agent.chat('Explain how tides work');
 ```
+
+<Note>
+Version 1.12.0 threw at once unless you set `maxGuardrailRetries`. Set it to `0` to keep that.
+</Note>
+
+The reason you give is what the model reads, so say what to change: `[false, 'Name the source.']` works better than `false`.
+
+---
+
+## Choose What a Rejection Does
+
+Give an object to set the retries and the outcome in one place.
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You write product texts.',
+  llm: 'gpt-6-luna',
+  guardrails: {
+    validator: (answer: string) => answer.length <= 400 || [false, 'Use at most 400 characters.'],
+    llmValidator: 'No comparison with other brands.',
+    maxRetries: 2,
+    onFail: 'retry'
+  }
+});
+
+const response = await agent.chat('Describe our lamp');
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `validator`, `validators` | | One check function, or several |
+| `llmValidator` | | A rule in words, judged by a model |
+| `maxRetries` | `3` | How often to ask again. `maxGuardrailRetries` on the agent wins |
+| `onFail` | `'retry'` | `'retry'` asks again, then throws. `'raise'` throws at once. `'warn'` and `'skip'` log a warning and keep the answer |
+
+With several entries in a list, the highest number of retries counts for all of them.
+
+---
+
+## Streaming
+
+`stream()` holds the text back until the answer is accepted, when a rejected one could be asked again. `streamEvents()` stays live and says so:
+
+```typescript
+import { Agent, builtinGuardrails } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You are a helpful assistant.',
+  llm: 'gpt-6-luna',
+  guardrails: builtinGuardrails.maxLength(500)
+});
+
+let shown = '';
+for await (const event of agent.streamEvents('Explain how tides work')) {
+  if (event.type === 'text') shown += event.delta;  // event.provisional: it may be withdrawn
+  if (event.type === 'retry') shown = event.text;   // rejected: go back to this text
+}
+console.log(shown);
+```
+
+With `maxGuardrailRetries: 0`, `stream()` is live too, and throws at the end when the answer is rejected.
 
 ---
 
@@ -207,16 +282,17 @@ import { Agent, builtinGuardrails } from 'praisonai';
 const agent = new Agent({
   name: 'JSON Agent',
   instructions: 'Always respond with valid JSON.',
-  guardrails: builtinGuardrails.validJson(),
-  maxGuardrailRetries: 1
+  guardrails: builtinGuardrails.validJson()
 });
 
 try {
   console.log(JSON.parse(await agent.chat('List 3 colors as JSON')));
 } catch (error) {
-  console.log('No valid JSON after two tries:', (error as Error).message);
+  console.log('No valid JSON after four tries:', (error as Error).message);
 }
 ```
+
+For an answer that must fit a schema, use [structured output](/js/structured-output) instead.
 
 ---
 
@@ -280,6 +356,8 @@ const agent = new Agent({
 });
 ```
 
+---
+
 ## Built-in Guardrails
 
 | Guardrail | Description |
@@ -288,16 +366,36 @@ const agent = new Agent({
 | `minLength(n)` | Block content under n characters |
 | `blockedWords([...])` | Block specific words |
 | `requiredWords([...])` | Require specific words |
-| `pattern(regex, match)` | Match or block regex patterns |
+| `pattern(regex, mustMatch)` | Require a pattern, or block it with `false`. Leave the `g` flag off |
 | `validJson()` | Ensure valid JSON output |
+
+---
 
 ## Failure Modes
 
+`onFail` of `guardrail({ ... })`:
+
 | Mode | Behavior |
 |------|----------|
-| `block` (default) | Throw, or first ask the model again when `maxGuardrailRetries` is set |
+| `block` (default) | Ask the model again, then throw |
 | `warn` | Log a warning and return the answer |
 | `modify` | Return `modifiedContent` instead |
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Put cheap checks first">
+    Checks run in order and stop at the first rejection. A length check before a model's judgement saves the judge's call.
+  </Accordion>
+  <Accordion title="Catch the error">
+    `chat()` throws when no answer was accepted. Decide what your user sees then.
+  </Accordion>
+  <Accordion title="Do not count on a word list">
+    `blockedWords` compares parts of words without regard to case: `pass` also blocks `passenger`.
+  </Accordion>
+</AccordionGroup>
+
+---
 
 ## Related
 
