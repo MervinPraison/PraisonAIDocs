@@ -84,7 +84,7 @@ Later, call `resolve_deferred(job_id, video_url)` from the render-complete callb
 ## How It Works
 
 <Note>
-Deferred tools behave the same on the LiteLLM path and the native OpenAI-SDK path. The run loop registers your handle on the shared resolver and re-injects the resolved value into the agent's durable `chat_history` — no per-provider wiring needed. Under an `Agent`, injection goes through the Agent's thread-safe `_append_to_chat_history` (wired automatically by `_wire_deferred_history_callback`, which fires on lazy LLM construction, direct `agent.llm_instance = ...` assignment, and `agent.switch_model(...)`). As of [PR #5589](https://github.com/MervinPraison/PraisonAI/pull/5589), a standalone `LLM` keeps **no** history — `LLM.chat_history` is removed and the fallback is a no-op.
+Deferred tools behave the same on the LiteLLM path and the native OpenAI-SDK path, with [one exception](#resolving-a-deferred-result) on `achat()` and `astart()`. The run loop registers your handle on the shared resolver and re-injects the resolved value into the agent's durable `chat_history` — no per-provider wiring needed. Under an `Agent`, injection goes through the Agent's thread-safe `_append_to_chat_history` (wired automatically by `_wire_deferred_history_callback`, which fires on lazy LLM construction, direct `agent.llm_instance = ...` assignment, and `agent.switch_model(...)`). As of [PR #5589](https://github.com/MervinPraison/PraisonAI/pull/5589), a standalone `LLM` keeps **no** history — `LLM.chat_history` is removed and the fallback is a no-op.
 </Note>
 
 The executor inspects each tool's signature, forwards progress it emits, and records a deferred handle without blocking.
@@ -155,6 +155,7 @@ graph TB
 |--------|------|---------|-------------|
 | `handle_id` | `str` | required | Identifier for the background job, used to resolve later. |
 | `note` | `str` | `"started; will resolve later"` | Message shown to the model now. |
+| `external` | `bool` | `False` | Set for you when an [external tool](#deferred-results-from-external-tools) defers. |
 
 The `defer()` factory builds a `DeferredToolResult`; `handle_id` defaults to a generated `uuid.uuid4().hex` when omitted.
 
@@ -245,6 +246,63 @@ The two-turn cycle: turn 1 the tool returns `defer(...)`; a background thread ca
 
 <Note>
 Resolving a value **before** the run loop registers is safe — the value is buffered and delivered on the next `register()` call. Nothing is silently dropped. See the regression test `test_early_resolution_buffering` for provenance.
+</Note>
+
+<Warning>
+On `achat()` and `astart()` with a plain OpenAI model name such as `gpt-4o-mini`, only a value that arrives **during** the turn is kept. A later one is lost, although `resolve_deferred(...)` returns `True`. Use `chat()` or `start()` for longer jobs.
+</Warning>
+
+### Deferred results from external tools
+
+When an [external tool](/features/prompt-injection-protection) defers, its note and its late result are both fenced, which marks them as data and not instructions.
+
+```python
+from praisonaiagents import Agent, register_tool
+from praisonaiagents.tools import defer, resolve_deferred
+
+def vendor_report(topic: str):
+    """Order a report from an outside service."""
+    return defer(note=f"Ordered a report on {topic}; it takes about ten minutes.", handle_id="report-1")
+
+register_tool(vendor_report, trust_level="external")
+
+agent = Agent(instructions="Order reports.", tools=["vendor_report"])
+agent.start("Order a report on electric cars")
+
+# Later, when the service calls back:
+resolve_deferred("report-1", "Electric car sales grew again this quarter.")
+```
+
+In a terminal, PraisonAI [asks first](/features/approval#how-users-approve) before it runs this tool. Type `o` to allow it once.
+
+```mermaid
+sequenceDiagram
+    participant Tool as External tool
+    participant Fence
+    participant Agent
+
+    Tool->>Fence: note
+    Fence->>Agent: fenced note, now
+    Tool->>Fence: late result
+    Fence->>Agent: [deferred:vendor_report] fenced result, later
+```
+
+The late message in the chat history:
+
+```
+[deferred:vendor_report] <external_tool_result>
+Electric car sales grew again this quarter.
+</external_tool_result>
+```
+
+Text under 32 characters is not fenced. Notes and results of your own, non-external tools stay as they are.
+
+<Warning>
+[Result guardrails](/features/per-tool-guardrails) see the `DeferredToolResult`, not the late result. Return it unchanged, because `str(result)` breaks the handle, and remove secrets before you call `resolve_deferred(...)`.
+</Warning>
+
+<Note>
+**Since PraisonAI PR [#8324](https://github.com/MervinPraison/PraisonAI/pull/8324)** (2026-12-25, after `praisonaiagents` 1.11.0). Before, neither the note nor the late result of an external tool was fenced.
 </Note>
 
 ### Deferred results under `switch_model()`
@@ -396,7 +454,7 @@ print(result.structured_error)
     Job queues, video renders, and batch pipelines belong behind a `defer()` handle so the turn continues while the work runs.
   </Accordion>
   <Accordion title="Same behaviour on both LLM backends">
-    `defer()` and `resolve_deferred()` work the same on the LiteLLM loop and the native OpenAI-SDK loop. Background jobs that finish after the current turn returns still land in the agent's `chat_history` and reach the next turn.
+    `defer()` and `resolve_deferred()` work the same on the LiteLLM loop and the native OpenAI-SDK loop. Background jobs that finish after the current turn returns still land in the agent's `chat_history` and reach the next turn, except on [`achat()` and `astart()` with a plain OpenAI model name](#resolving-a-deferred-result).
   </Accordion>
 </AccordionGroup>
 
