@@ -1,0 +1,203 @@
+---
+title: "CLI Process Lifecycle"
+sidebarTitle: "CLI Process Lifecycle"
+description: "When a backend CLI or a shell command is cut short, PraisonAI ends every process it started"
+icon: "power-off"
+---
+
+When a backend CLI or a shell command is cut short, PraisonAI ends every process it has started, not just the top-level one.
+
+```mermaid
+graph LR
+    Agent[🤖 Agent]:::agent --> CLI[🖥️ CLI - session leader]:::process
+    CLI --> C1[⚙️ child 1]:::process
+    CLI --> C2[⚙️ child 2]:::process
+    CLI --> C3[⚙️ child 3]:::process
+    Deadline[⏰ deadline or cancel]:::warn -->|kill whole group| CLI
+    Deadline -.-> C1
+    Deadline -.-> C2
+    Deadline -.-> C3
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+```
+
+## Quick Start
+
+<Steps>
+<Step title="It just works with the default timeout">
+
+A backend CLI gets 5 minutes (`timeout_ms=300000`). If it runs past that, the CLI **and everything it has started** are ended. Nothing keeps running after the agent returns.
+
+```python
+from praisonai import Agent
+
+agent = Agent(name="Coder", cli_backend="claude-code")
+agent.start("Refactor utils.py")
+```
+
+</Step>
+
+<Step title="Set your own time limit">
+
+Use `timeout_ms` in `overrides`. With a 1 s limit, the agent returns after about 1 s, even if the CLI started a child that would have run for 8 s.
+
+```python
+from praisonai import Agent
+
+agent = Agent(
+    name="Coder",
+    cli_backend={"id": "claude-code", "overrides": {"timeout_ms": 1000}},
+)
+agent.start("Run the full test suite")
+```
+
+```yaml
+roles:
+  coder:
+    role: Test runner
+    goal: Run the tests
+    backstory: Careful engineer
+    cli_backend:
+      id: claude-code
+      overrides:
+        timeout_ms: 1000
+```
+
+</Step>
+
+<Step title="Stop a stream early">
+
+Leave the `async for` loop and the Claude CLI is torn down with its children.
+
+```python
+import asyncio
+from praisonai.cli_backends import resolve_cli_backend
+
+async def main():
+    backend = resolve_cli_backend("claude-code")
+    async for delta in backend.stream("Explain this repo"):
+        print(delta.content)
+        break  # the CLI and its children are ended here
+
+asyncio.run(main())
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+The CLI is started in a session of its own (`start_new_session=True`), so it leads its own process group. A timeout, a cancellation, a closed stream or program exit kills that group.
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant CLI as Backend CLI
+    participant Child as Child (8 s)
+
+    Agent->>CLI: start (own process group)
+    CLI->>Child: spawn
+    Note over Agent: timeout_ms = 1000
+    Agent->>CLI: ⛔ timeout — kill group
+    CLI--xChild: killed with the group
+    Agent-->>Agent: returns at ~1.0 s
+```
+
+| Trigger | What happens |
+|---|---|
+| `timeout_ms` reached | The whole group is killed. The agent no longer waits for children that outlive the CLI. |
+| Cancellation | The same: the whole group is killed. |
+| Claude stream | Sending the prompt, reading each line and reading the error output share one `timeout_ms` deadline. A silent `claude` is cut at the deadline. |
+| Stream closed early | The CLI is torn down. |
+| Program exit | Backend CLIs still running are killed by an `atexit` sweep. |
+
+Backend CLIs and prompt-template commands have no controlling terminal, so they cannot read from `/dev/tty`.
+
+---
+
+## When It Applies
+
+| Feature | Covered |
+|---|---|
+| `claude-code` backend | ✅ |
+| `codex-cli` backend | ✅ |
+| `gemini-cli` backend | ✅ |
+| `grok-cli` backend | ✅ |
+| Prompt-template `` !`command` `` | ✅ A timed-out command ends with everything it spawned. A failed one no longer waits for a child holding its error output. |
+| `shell_exec` tool in `praisonai code` | ✅ Ctrl-C ends the command. Output that is not text is returned decoded with replacement characters, not raised. |
+| Interactive `!cmd` shell escape | ⚠️ Keeps the terminal on purpose (so `!sudo …` can ask for a password); only the shell itself is killed. |
+
+---
+
+## Platform Notes
+
+<Note>
+**POSIX:** the command starts with `start_new_session=True` and is ended with `os.killpg(..., SIGKILL)`.
+
+**Windows:** there are no process groups, so the process-tree kill of the shell tool is used. A second cancellation waits for the pipes to close.
+</Note>
+
+<Warning>
+Because a backend CLI runs in its own session, closing the terminal window no longer ends it directly — it runs until it finishes, hits `timeout_ms`, or the program exits.
+</Warning>
+
+---
+
+## Edge Cases
+
+<AccordionGroup>
+<Accordion title="Cancelled in the first moment">
+If the cancellation lands before the CLI has forked its children, the CLI is ended, but a child that was already being spawned is not.
+</Accordion>
+
+<Accordion title="A shell_exec child that runs setsid">
+A child that moved to a session of its own keeps running (as before), but it holds up the tool call for at most one extra second, instead of its whole lifetime.
+</Accordion>
+
+<Accordion title="Program exit">
+Any backend CLI still running when the interpreter exits is killed by the `atexit` sweep, even if a daemon thread was waiting for it.
+</Accordion>
+
+<Accordion title="Synchronous call inside a running event loop">
+The first Ctrl-C takes effect only when the CLI ends or times out. A second Ctrl-C ends the call and the CLI together.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## For Package Authors
+
+Three helpers are public in `praisonaiagents.utils.process`. They expect a process started with `start_new_session=True`.
+
+```python
+from praisonaiagents.utils.process import kill_tree, end_process, end_async_process
+```
+
+| Helper | What it does |
+|---|---|
+| `kill_tree(process)` | Kills a `subprocess.Popen` or `asyncio` process and its children, without waiting. Skips a collected pid that may now belong to another process. |
+| `end_process(process)` | Sync. Kills the tree and returns the `(stdout, stderr)` it left, waiting at most 1 s for the pipes. |
+| `end_async_process(process)` | Async. Kills the tree and closes the pipes; tolerates a second cancellation. |
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Cooperative Tool Cancellation" icon="circle-stop" href="/features/cooperative-tool-cancellation">
+  Stop a running tool on /stop or Ctrl-C
+</Card>
+<Card title="CLI Backend Protocol" icon="plug" href="/features/cli-backend-protocol">
+  Configure backend CLIs and `timeout_ms`
+</Card>
+<Card title="Execution Time Caps" icon="clock" href="/features/execution-time-caps">
+  Bound a whole agent turn
+</Card>
+<Card title="Shell Modes" icon="terminal" href="/features/praison-shell">
+  How `praisonai code` runs shell commands
+</Card>
+</CardGroup>
