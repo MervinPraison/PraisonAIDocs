@@ -217,7 +217,7 @@ sequenceDiagram
 | Pending tool batch short-circuits on Stop | ✅ | ✅ (since PR #5081) |
 | Follow-up completion request skipped on Stop | ✅ | ✅ (since PR #5081) |
 | Fallback loop (Anthropic / Gemini / Ollama with tools) honours Stop | ✅ | ✅ (since PR #5081) |
-| Stop ends a silent request of a [custom LLM object](/features/model-parameter#custom-llm-objects) | ❌ The turn waits for the answer | ✅ (since PR #8185) |
+| Stop ends a silent request of a [custom LLM object](/features/model-parameter#custom-llm-objects) | ✅ (since PR #8284) | ✅ (since PR #8185) |
 | Closing `iter_stream()` early ends the turn at once | — | ✅ (since PR #8185) |
 | Stop or time limit ends the wait for a [rate limiter](/features/rate-limiter) | ✅ | ✅ (since PR #8210) |
 
@@ -249,15 +249,54 @@ for chunk in agent.start("Find the largest file under /var/log and summarise it"
 
 ### Custom LLM objects
 
-Since [PR #8185](https://github.com/MervinPraison/PraisonAI/pull/8185), a cancel or a time limit also stops the stream of a [custom LLM object](/features/model-parameter#custom-llm-objects), including an `LLM` subclass with its own `get_response_stream`, even while it sends nothing. Before, such a stream was not stopped while the turn read it.
+Since [PR #8284](https://github.com/MervinPraison/PraisonAI/pull/8284), a cancel or a time limit also ends `chat()` and `achat()` on a [custom LLM object](/features/model-parameter#custom-llm-objects), even while it sends nothing. Its stream has stopped the same way since [PR #8185](https://github.com/MervinPraison/PraisonAI/pull/8185). Both include an `LLM` subclass with its own request methods.
 
-- **What you get:** the stream ends with `"Task interrupted: <reason>"`. An `InterruptedError` that your object raises itself still reaches you as an error.
-- **Where it runs:** with a cancel token, an `interrupt_controller` or a time limit set, the whole stream runs and is closed on one separate thread. A SQLite connection opened inside `get_response_stream` works; one opened on your thread does not. With none of them set, the stream runs on your thread.
-- **What goes on:** Python cannot stop a blocked call. It is left behind in the background until it returns, and then starts no more tools.
+```mermaid
+graph LR
+    Chat[📝 chat / achat / stream] --> Custom[🧩 Your LLM object]
+    Custom --> Deadline{⏰ Time up<br/>or cancelled?}
+    Deadline -->|No| Reply[✅ Answer]
+    Deadline -->|Yes| Stop[🛑 Task interrupted: reason]
 
-<Warning>
-`chat()` and `achat()` on a custom LLM object still wait for its answer, and return it. `agent.last_stop_reason` then says `"cancelled"` or `"timeout"`.
-</Warning>
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Chat input
+    class Custom process
+    class Deadline decision
+    class Stop stop
+    class Reply result
+```
+
+```python
+import time
+from praisonaiagents import Agent, ExecutionConfig
+
+class SlowBackend:
+    model = "slow"
+
+    def get_response(self, prompt, **kwargs):
+        time.sleep(20)  # longer than the turn may take
+        return "late answer"
+
+agent = Agent(
+    name="Helper",
+    instructions="Answer briefly.",
+    llm=SlowBackend(),
+    execution=ExecutionConfig(max_execution_time=2),
+)
+
+print(agent.chat("Hello"))     # Task interrupted: timeout
+print(agent.last_stop_reason)  # timeout
+```
+
+- **What you get:** the reply, or the last chunk of a stream, is `"Task interrupted: <reason>"`: `timeout` when the time is up, else the reason given for the cancel. `agent.last_stop_reason` is `"timeout"` or `"cancelled"`. An `InterruptedError` that your object raises itself is still treated as its own error.
+- **Where it runs:** with a cancel token, an `interrupt_controller` or a time limit set, `get_response()` runs on a separate thread, and so do the tools it calls through `execute_tool_fn`. A stream runs and is closed on one separate thread too. A SQLite connection opened inside the call works; one opened on your thread does not. With none of them set, everything runs on your thread.
+- **What goes on:** `get_response_async()` is cancelled. Python cannot stop a blocked `get_response()` or stream: it is left behind in the background until it returns. It starts no more tools of the agent, even after the next turn has begun, because its own turn stays marked as stopped.
+- **After a rejected answer:** when a [guardrail](/features/guardrails) makes `achat()` ask again, that request now obeys the same cancel token and time limit, as in `chat()`.
 
 A stream cut by a cancel or a time limit is recorded as `"cancelled"` in [traces](/features/streaming#trace-coverage-for-streamed-turns) and [durable runs](/features/durable-tool-runs#run-outcomes), on every model.
 
