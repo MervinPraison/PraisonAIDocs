@@ -224,7 +224,7 @@ The fallback contract:
 | `max_tokens`, `top_p`, and anything else the concrete `chat()` doesn't declare | Filtered out via `inspect.signature(self.chat)` so `chat()` never raises `TypeError`. Subclasses that declare `**kwargs` receive everything. |
 | The original streaming exception | Preserved as `exc.__cause__` on any raised fallback error. |
 | Double fallback | Prevented — the fallback method sets `_praisonai_stream_fallback_exhausted = True` on any raised exception, and the outer `except` in `_start_stream_impl` re-raises rather than running the fallback a second time. |
-| Error after the first yielded chunk **or** after a local tool started | Surfaced — the fallback is skipped. If a local tool ran on the OpenAI path, `chat_history` keeps the `user → assistant → tool` turns; if only text was yielded, history is rolled back as before. |
+| Error after the first yielded chunk **or** after a local tool started | Surfaced — the fallback is skipped, unless the server only [refuses to stream](#server-refuses-to-stream). If a local tool ran on the OpenAI path, `chat_history` keeps the `user → assistant → tool` turns; if only text was yielded, history is rolled back as before. |
 | Whitespace in fallback chunks | Preserved. The simulated stream splits the answer into whitespace-aware tokens, so newlines, blank lines and indentation survive and Markdown lists, code blocks and ASCII diagrams arrive intact. `RAG`'s streaming fallback (`_stream_generate`, used when the LLM can't stream) does the same. Before PraisonAI [PR #7902](https://github.com/MervinPraison/PraisonAI/pull/7902) both paths used `split()` and flattened all whitespace to single spaces. |
 | Reasoning models (o-series, GPT-5, GPT-6) on the sync OpenAI path | No longer hit this fallback. Since PR #7902 the initial request **and** the post-tool follow-up request are normalised for reasoning models before they are sent, so they stream natively instead of failing on `temperature` / `max_tokens`. See [Reasoning Effort](/features/reasoning-effort#streaming). |
 
@@ -272,7 +272,7 @@ except Exception as e:
 | Gemini reply is empty but finished normally | A valid empty answer, not an error |
 | OpenAI chat stream ends after text with no end marker (a `finish_reason`, or a last chunk with usage) | Raises on `api.openai.com`; only a warning on compatible servers that never send one |
 | Responses API stream ends after text without its closing event, or the response is `failed` / `cancelled` | Raises |
-| Follow-up reply after tools fails | Raises — the tool turn is never replayed |
+| Follow-up reply after tools fails | Raises, and the tools do not run again. If the server only [refuses to stream](#server-refuses-to-stream), that request is sent again without streaming |
 | Tool-call arguments are valid JSON but not an object | Sent back to the model as a tool error |
 
 If the agent has tools and the connection dropped after the request was sent, it raises instead of asking again, because a tool may already have run.
@@ -313,6 +313,17 @@ graph TB
 | Log | One `INFO` line per model per LLM instance: `OpenAI organization is not verified for streaming on <model>; falling back to non-streaming response. To enable streaming, verify at https://platform.openai.com/settings/organization/general` |
 
 Verify your organisation at [platform.openai.com/settings/organization/general](https://platform.openai.com/settings/organization/general) to restore token-by-token streaming.
+
+### Server refuses to stream
+
+Some servers answer a request but not as a stream. The agent then sends that request again without streaming, and the turn goes on. You get the reply in one piece, and tools that already ran do not run again. There is nothing to set.
+
+| Status | Sent again without streaming |
+|---|---|
+| `405`, `406`, `415`, `501` | Always |
+| `400`, `422` | Only if the error message has a word that starts with "stream" |
+
+This works with `start(stream=True)`, `iter_stream()` and `achat(stream=True)` on every model. If your server always refuses, use `chat()` to avoid the extra requests.
 
 ### Internal helpers
 
@@ -657,6 +668,7 @@ for chunk in agent.iter_stream("Which of our products is cheapest?"):
 
 - A reply that asks for more tools than the turn has left runs the ones that fit.
 - A turn that ends at either limit sets `agent.last_stop_reason` to `"max_steps"`. One exception: when a `provider/model` agent skips the extra calls of one reply and the model then answers, the reason is `"completed"`.
+- If the last request brings no answer either, the last chunk is `"Reached the step limit before finishing this task."`. On plain OpenAI models, the stream raises instead if that reply was refused or blocked by a content filter.
 - With `message_steering=True`, guidance sent with [`agent.steer()`](/features/message-steering) while a tool runs reaches the next request of the stream.
 - The `llm_start` and `tool_call` [display callbacks](/features/display-callbacks#streaming-coverage) fire for every round, not only the first.
 
