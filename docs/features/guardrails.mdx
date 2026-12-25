@@ -672,10 +672,10 @@ asyncio.run(main())
 ## Validator Model
 
 <Note>
-**LLM-based guardrails inherit your configured LLM.** When `guardrails` is a string, PraisonAI resolves the underlying LLM by preferring `agent.llm_instance` over `agent.llm`. The guardrail LLM therefore inherits the `api_key`, `base_url`, and any custom `client` you passed to the agent — previously the string form silently discarded these overrides because `agent.llm` is always a bare model-name string.
+**A text guardrail asks the server of the agent it checks.** `Agent(guardrails="…")`, `Task(guardrails="…")` and a workflow step's `guardrails: "…"` use the agent's model, endpoint and key, including a key passed as `Agent(api_key="…")` and a model that a flow or team sets on its agents.
 </Note>
 
-LLM-based guardrails run on the auxiliary `small_model` when it is configured — the agent's primary model still handles user-facing work.
+When `small_model` is configured, it checks the answers of agents created with a plain model name, while the agent's own model still writes them.
 
 ```mermaid
 graph LR
@@ -712,11 +712,63 @@ agent = Agent(
 agent.start("Announce our new espresso machine")
 ```
 
-**Precedence (highest → lowest):**
+### Which model runs the check
 
-1. An explicit `llm_instance` on the guardrail (e.g. a fully configured LLM object with `api_key`/`base_url`) always wins — never rerouted.
-2. Otherwise, a bare primary model-name string is passed through `get_small_model(primary_model=<primary>, fallback=<primary>)`.
-3. When `small_model` is unset, the primary model is used — behaviour is byte-identical to earlier releases.
+The agent's setup and `small_model` decide where the check goes.
+
+```mermaid
+graph TB
+    Start["🛡️ Text guardrail runs"] --> Q1{"Agent has its own LLM?<br/>base_url=, provider/model or LLM instance"}
+    Q1 -->|Yes| A["✅ That LLM, with its endpoint and key"]
+    Q1 -->|No| Q2{"small_model set?"}
+    Q2 -->|No| B["✅ Agent's model,<br/>on the agent's endpoint and key"]
+    Q2 -->|Yes| Q3{"LiteLLM knows the name?"}
+    Q3 -->|Yes| C["✅ small_model, at its provider"]
+    Q3 -->|No| D["✅ small_model,<br/>on the agent's endpoint and key"]
+
+    classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Q1,Q2,Q3 question
+    class A,B,C,D answer
+```
+
+| Agent | `small_model` | The guardrail asks |
+|---|---|---|
+| Created with `base_url=`, a `provider/model` name or an `LLM` instance | Not used | The agent's own LLM, with its endpoint and key |
+| Plain model name | Not set | The agent's model, on the agent's endpoint and key |
+| Plain model name | Known to LiteLLM, such as `anthropic/claude-haiku-4-5` | `small_model` at its provider, with that provider's key |
+| Plain model name | An OpenAI model, such as `gpt-4o-mini` | `small_model` with the agent's key, at `OPENAI_BASE_URL` when that is set |
+| Plain model name | Unknown to LiteLLM, such as `llama3.1` | `small_model`, on the agent's endpoint and key |
+
+Responses API models such as `gpt-5-pro` are still asked at the Responses API. Agents that run on an external `backend`, `cli_backend` or `runtime` ask the model by name through LiteLLM, with the provider key from your environment.
+
+### Compatible server (Ollama, vLLM, LM Studio)
+
+Point `OPENAI_BASE_URL` at your server and the guardrail follows the agent there.
+
+```python
+import os
+from praisonaiagents import Agent
+
+os.environ["OPENAI_BASE_URL"] = "http://localhost:11434/v1"  # Ollama
+os.environ["OPENAI_API_KEY"] = "ollama"  # any non-empty text
+
+agent = Agent(
+    instructions="Write a short product blurb.",
+    model="llama3.1",
+    guardrails="Must be professional and include a call to action",
+)
+agent.start("Announce our new espresso machine")
+```
+
+For vLLM, LM Studio or LocalAI, change the URL and the model name.
+
+<Warning>
+With `OPENAI_BASE_URL` set to your own server, an OpenAI `small_model` such as `gpt-4o-mini` is also asked there. Use a model your server has, or leave `small_model` unset.
+</Warning>
 
 Applies to both `Agent(guardrails=...)` and `Task(guardrails=...)` when the guardrail is a natural-language string. Callable validators are not affected — they run in-process without an LLM.
 
@@ -724,6 +776,10 @@ See [Configuration File → Cheap auxiliary model for internal calls](/features/
 
 <Note>
 **Since PraisonAI PR #3632**, the guardrail's in-flow validation path (`validate_input` / `validate_output` / `validate_tool_call`) recognises the SDK's `LLM.get_response(prompt=..., verbose=False, markdown=False, stream=False)` interface directly. Guardrails configured as a string model name or a bare `LLM(model=...)` instance now validate through the documented protocol methods. If you were carrying a workaround that wrapped the LLM to expose `complete` / `invoke` / `__call__`, you no longer need it.
+</Note>
+
+<Note>
+**Since PraisonAI PR [#8259](https://github.com/MervinPraison/PraisonAI/pull/8259)** (merged 2026-12-25), text guardrails work with a plain model name on a compatible server. Earlier releases failed with `LLM Provider NOT provided` and rejected every answer. For agents created with a plain model name, checking with the agent's own model no longer needs LiteLLM, and the check no longer prints its prompt and verdict.
 </Note>
 
 ---
@@ -735,6 +791,8 @@ YAML `guardrails:` is only honoured on `framework: praisonai`. On `crewai` or `a
 </Note>
 
 An LLM guardrail with no configured LLM — or an LLM of an unsupported type — **blocks** the output rather than silently allowing it. The guardrail is a security gate; a gate that can't run must not open.
+
+This applies when you build an `LLMGuardrail` yourself without `llm=`; with `guardrails="…"`, the agent supplies the model for you.
 
 ```python
 from praisonaiagents import Agent
@@ -1318,7 +1376,7 @@ result = agent.start("Write a description for our premium coffee mug")
 ```
 
 <Note>
-LLM guardrail validation uses your configured `small_model` when the guardrail is a natural-language string (no explicit `LLM` instance passed). See [Auxiliary / Small Model Resolution](/features/config-file#auxiliary--small-model-resolution).
+A text guardrail uses your configured `small_model` when the agent was created with a plain model name. See [Which model runs the check](/features/guardrails#which-model-runs-the-check).
 </Note>
 
 ### Chaining Guardrails
