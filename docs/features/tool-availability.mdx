@@ -5,7 +5,7 @@ description: "Hide tools from the LLM when environment dependencies are missing"
 icon: "toggle-on"
 ---
 
-Tool availability gating filters unavailable tools at schema-build time, preventing the LLM from hallucinating calls to tools that can't run.
+A tool with an availability check is offered to the model only while the check passes, so the model cannot call a tool that cannot run.
 
 ```python
 import os
@@ -19,17 +19,26 @@ def search_web(query: str) -> str:
 
 agent = Agent(name="Researcher", tools=[search_web])
 agent.start("Research quantum computing")
-# Tool hidden if the key is missing. Once the key is set, a subsequent transient
-# probe failure within 30 s keeps the tool available (last-good).
+# The model does not see search_web while SERP_API_KEY is missing.
 ```
 
 
 
 The user requests work that needs a gated tool; unavailable tools are hidden from the schema so the model cannot call them.
 
+**An agent runs the check before every request to the model.** The tool appears as soon as the check passes, also in the middle of a conversation. This includes tools passed by name. The check returns `(bool, reason)` or a plain bool. If it raises, the tool is hidden for that request. The reason is logged at `INFO` level.
+
+If `tool_choice` names a tool that is not offered, `"auto"` is sent and a warning is logged. If no tool is left, `tool_choice` is not sent.
+
+<Note>
+Up to PraisonAI 4.10.0, an agent did not run the checks of the tools in `tools=[...]`. Only `list_available_tools()` did.
+</Note>
+
+`list_available_tools()` lists the registered tools that can run now. It remembers each result for 30 seconds:
+
 ```mermaid
 sequenceDiagram
-    participant Agent
+    participant Agent as list_available_tools()
     participant Registry
     participant Probe
 
@@ -148,27 +157,23 @@ class DatabaseTool(BaseTool):
 ```mermaid
 sequenceDiagram
     participant Agent
-    participant Registry
     participant Tool
     participant LLM
     
-    Agent->>Registry: Get available tools
-    Registry->>Tool: check_availability()
-    Tool-->>Registry: (is_available, reason)
+    Agent->>Tool: check_availability()
+    Tool-->>Agent: (is_available, reason)
     alt Available
-        Registry->>LLM: Include in schema
+        Agent->>LLM: Request with the tool
         LLM->>Tool: Call tool
     else Unavailable
-        Registry-->>Agent: Skip tool (hidden)
-        Note over LLM: Tool not visible to LLM
+        Agent->>LLM: Request without the tool
     end
 ```
 
-| Phase | Behavior | Performance |
-|-------|----------|-------------|
-| **Schema Build** | Availability checks run once | Zero runtime cost |
-| **Tool Execution** | Only available tools included | Probes cached 30 s; no per-call overhead |
-| **LLM Interaction** | Only sees usable tools | Prevents hallucination |
+| Who checks | When | Cached |
+|------------|------|--------|
+| An agent, for the tools in `tools=[...]` | Before every request to the model | No |
+| `list_available_tools()`, for registered tools | When you call it | 30 seconds per tool |
 
 ---
 
@@ -253,6 +258,8 @@ if hasattr(web_tool, 'check_availability'):
 ---
 
 ## Availability Rules
+
+These rules are for `list_available_tools()`. An agent only uses the result of the check it just ran.
 
 ### Behavior Patterns
 
@@ -339,7 +346,7 @@ register_tool(simple_function)
 
 ## Availability Caching
 
-Availability checks are cached per-tool for **30 seconds** so probes aren't re-run on every schema build.
+`list_available_tools()` caches each check for **30 seconds**. An agent does not cache: it runs the checks of its tools before every request.
 
 | State | TTL | Behaviour |
 |---|---|---|
@@ -356,7 +363,7 @@ The TTL and grace window are internal defaults (both 30 s) on `ToolRegistry` and
 - `registry.clear()` — wipes everything.
 
 <Tip>
-Expensive probes (network calls, subprocess spawns) don't need `@lru_cache` — the registry already caches results for 30 s. Add `@lru_cache` only if you need longer caching.
+If a check needs the network or starts a program, keep its result for a while in the check itself, because an agent runs it before every request.
 </Tip>
 
 ---
@@ -443,7 +450,7 @@ agent = Agent(
 
 <AccordionGroup>
 <Accordion title="Keep Checks Fast" icon="clock">
-Availability checks run at schema-build time and must be fast (< 100ms recommended).
+An agent runs the checks of its tools before every request to the model, so each one must be fast (< 100ms recommended).
 
 **Good**: Environment variable checks, import tests, quick pings
 **Bad**: Full API calls, heavy file operations, long network requests
@@ -460,8 +467,25 @@ def slow_check():
 ```
 </Accordion>
 
-<Accordion title="Let the Registry Cache Your Probes" icon="database">
-The registry already caches every probe result for 30 s — see [Availability Caching](#availability-caching). Don't wrap probes in `@lru_cache` unless you need caching longer than 30 s.
+<Accordion title="Remember the Result of a Slow Check" icon="database">
+Keep the last result with its time, and check again after, say, 30 seconds. `@lru_cache` alone keeps the first result until the process ends, so a tool that was missing stays hidden.
+
+```python
+import socket
+import time
+
+_last = {"time": float("-inf"), "result": (False, "not checked yet")}
+
+def database_reachable():
+    if time.monotonic() - _last["time"] > 30:
+        try:
+            socket.create_connection(("localhost", 5432), timeout=1).close()
+            _last["result"] = (True, "")
+        except OSError as e:
+            _last["result"] = (False, f"database not reachable: {e}")
+        _last["time"] = time.monotonic()
+    return _last["result"]
+```
 </Accordion>
 
 <Accordion title="Fail Fast on Missing Dependencies" icon="shield-check">

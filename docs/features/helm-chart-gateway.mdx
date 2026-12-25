@@ -30,23 +30,54 @@ graph LR
 ## Quick Start
 
 <Steps>
-<Step title="Create the auth token Secret">
-Pre-create the Secret out-of-band (GitOps-friendly) instead of putting a token in Git.
+<Step title="Create the Secrets">
+Create one Secret each for the gateway token, the bot token from @BotFather and the model key.
 
 ```bash
 kubectl create secret generic praisonai-gateway-auth \
   --from-literal=GATEWAY_AUTH_TOKEN="$(openssl rand -hex 16)"
+kubectl create secret generic praisonai-telegram \
+  --from-literal=TELEGRAM_BOT_TOKEN="<your bot token>"
+kubectl create secret generic praisonai-llm \
+  --from-literal=OPENAI_API_KEY="<your key>"
 ```
 </Step>
 
-<Step title="Install the chart from a local checkout">
-Point the release at the pre-created Secret. The same chart is also installable via `praisonai deploy helm --chart gateway` (see the [Helm CLI Wrapper](/features/helm-cli)).
+<Step title="Write values.yaml">
+`config` holds the contents of `gateway.yaml`. The gateway does not start without it.
 
+```yaml
+config:
+  agents:
+    assistant:
+      instructions: You are a helpful assistant.
+  channels:
+    telegram:
+      token: ${TELEGRAM_BOT_TOKEN}
+      allowed_users: ["123456789"]   # your Telegram user id
+  gateway:
+    allowed_origins: ["https://agents.example.com"]
+env:
+  - name: TELEGRAM_BOT_TOKEN
+    valueFrom:
+      secretKeyRef: { name: praisonai-telegram, key: TELEGRAM_BOT_TOKEN }
+  - name: OPENAI_API_KEY
+    valueFrom:
+      secretKeyRef: { name: praisonai-llm, key: OPENAI_API_KEY }
+```
+
+`config` is stored in a ConfigMap, so write secrets as `${NAME}` and pass them through `env`.
+</Step>
+
+<Step title="Install the chart from a local checkout">
 ```bash
 helm install praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
+  -f values.yaml \
   --set auth.existingSecret=praisonai-gateway-auth \
   --set image.tag=latest
 ```
+
+The image can run the Telegram channel as it is. For Slack or Discord, build an image on top of it with `RUN pip install "praisonai-bot[bot]"` and set `image.repository`.
 </Step>
 
 <Step title="Verify with a port-forward">
@@ -60,7 +91,7 @@ curl http://127.0.0.1:8765/health
 </Steps>
 
 <Warning>
-Scaling `replicas > 1` requires a distributed turn lock — the default in-process lock does not serialise turns across pods, so two pods will run concurrent turns on one session and corrupt the shared transcript. Set `gateway.turn_lock.backend: redis` (see [Gateway Turn Lock](/features/gateway-turn-lock)) before increasing `replicaCount`.
+Scaling `replicas > 1` requires a distributed turn lock — the default in-process lock does not serialise turns across pods, so two pods will run concurrent turns on one session and corrupt the shared transcript. Set `config.gateway.turn_lock` to `{ backend: redis, url: "${REDIS_URL}" }` and pass `REDIS_URL` through `env` (see [Gateway Turn Lock](/features/gateway-turn-lock)) before increasing `replicaCount`.
 </Warning>
 
 ---
@@ -90,6 +121,7 @@ sequenceDiagram
 |--------|---------|---------|
 | `ServiceAccount` | when `serviceAccount.create=true` | Pod identity |
 | `Secret` | when `auth.token` is set (no `existingSecret`) | Holds `GATEWAY_AUTH_TOKEN` |
+| `ConfigMap` | when `config` is set | Holds `gateway.yaml`. The pods restart when it changes |
 | `Deployment` | always | Runs the gateway container on port 8765 |
 | `Service` | always | Exposes the pod on port 8765 |
 | `Ingress` | when `ingress.enabled=true` | WebSocket-aware external access |
@@ -108,6 +140,7 @@ Every key below is from `src/praisonai-bot/infra/helm/praisonai-gateway/values.y
 | `image.tag` | `string` | `""` (falls back to Chart `appVersion`) | Pin a released tag in production (e.g. `"4.6.157"`). |
 | `image.pullPolicy` | `string` | `IfNotPresent` | Standard Kubernetes image pull policy. |
 | `imagePullSecrets` | `list` | `[]` | Image pull secrets for private registries. |
+| `config` | `map` | `{}` | Contents of `gateway.yaml`. Required, unless your image contains a config. |
 | `command` | `list` | `["praisonai","gateway","start","--host","0.0.0.0"]` | Container entrypoint. |
 | `auth.enabled` | `bool` | `true` | Inject `GATEWAY_AUTH_TOKEN` into the pod. |
 | `auth.existingSecret` | `string` | `""` | Reference a pre-created Kubernetes Secret (preferred / GitOps-friendly). |
@@ -191,7 +224,7 @@ env:
 The gateway is stateful per WebSocket connection, so multi-replica setups need sticky sessions.
 
 <Warning>
-Before scaling `replicaCount > 1` (or enabling `autoscaling`), enable **sticky sessions** or a shared session backend. Otherwise reconnecting clients may land on a different pod and lose state.
+Before scaling `replicaCount > 1` (or enabling `autoscaling`), enable **sticky sessions**. Each pod keeps its own sessions, so a client that reconnects to a different pod loses its state.
 </Warning>
 
 The default NGINX annotations set long read/send timeouts. Add a cookie affinity annotation for sticky sessions:
@@ -212,6 +245,7 @@ Expose the gateway on a real hostname with TLS.
 
 ```bash
 helm install praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
+  -f values.yaml \
   --set auth.existingSecret=praisonai-gateway-auth \
   --set ingress.enabled=true \
   --set ingress.hosts[0].host=agents.example.com \
@@ -229,6 +263,7 @@ Enable CPU-based scaling with an HPA.
 
 ```bash
 helm install praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
+  -f values.yaml \
   --set auth.existingSecret=praisonai-gateway-auth \
   --set autoscaling.enabled=true \
   --set autoscaling.minReplicas=2 \
@@ -236,7 +271,7 @@ helm install praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
 ```
 
 <Warning>
-Multi-replica gateways hold per-connection WebSocket state. Configure sticky sessions (see [WebSocket Ingress](#websocket-ingress-sticky-sessions)) before enabling autoscaling.
+Multi-replica gateways hold per-connection WebSocket state. Set `config.gateway.turn_lock` to Redis and configure sticky sessions (see [WebSocket Ingress](#websocket-ingress-sticky-sessions)) before enabling autoscaling.
 </Warning>
 
 ---
@@ -261,7 +296,7 @@ The default `image.tag` falls back to Chart `appVersion` (`"latest"`), which dri
 </Accordion>
 
 <Accordion title="Keep replicaCount: 1 until sticky sessions are configured">
-WebSocket state is per-pod. Scale beyond one replica only after enabling sticky sessions or a shared session backend.
+WebSocket state is per-pod. Scale beyond one replica only after you set the Redis turn lock and enable sticky sessions.
 </Accordion>
 
 <Accordion title="Set resources requests/limits">
