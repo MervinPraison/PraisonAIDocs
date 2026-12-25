@@ -167,6 +167,8 @@ graph LR
 
 While waiting, the agent checks the cancel token several times a second. Once it is set, plain OpenAI models raise `InterruptedError` and `provider/model` agents return `"Task interrupted: <reason>"`, in `chat()` and `achat()`. Without an explicit `cancel_token`, `agent.interrupt_controller` is used.
 
+Stop also ends the retries of the request that follows a tool call, and so does the turn's time limit (`max_execution_time`). See [After a tool call](/features/openai-client-retries#after-a-tool-call).
+
 ```python
 import threading
 from praisonaiagents import Agent
@@ -215,6 +217,8 @@ sequenceDiagram
 | Pending tool batch short-circuits on Stop | ✅ | ✅ (since PR #5081) |
 | Follow-up completion request skipped on Stop | ✅ | ✅ (since PR #5081) |
 | Fallback loop (Anthropic / Gemini / Ollama with tools) honours Stop | ✅ | ✅ (since PR #5081) |
+| Stop ends a silent request of a [custom LLM object](/features/model-parameter#custom-llm-objects) | ❌ The turn waits for the answer | ✅ (since PR #8185) |
+| Closing `iter_stream()` early ends the turn at once | — | ✅ (since PR #8185) |
 
 ```python
 from praisonaiagents import Agent
@@ -241,6 +245,46 @@ for chunk in agent.start("Find the largest file under /var/log and summarise it"
 <Note>
 **Fixed in PraisonAI [PR #5081](https://github.com/MervinPraison/PraisonAI/pull/5081) (issue [#5073](https://github.com/MervinPraison/PraisonAI/issues/5073)).** Before this PR, `cancel_token` was dropped at the `ToolCallExecutor.execute_batch()` boundary on the streaming path — `Stop` halted the model between iterations but shell / MCP / file tools already dispatched in the current batch ran to completion, and the streaming loop still spent one more completion request on the cancelled turn. Since #5081, the token is forwarded from the public streaming entry point (`start(stream=True)` / `iter_stream()`) through `get_response_stream` into `execute_batch`, and three additional guards break the streaming and fallback loops the moment the token is signalled.
 </Note>
+
+### Custom LLM objects
+
+Since [PR #8185](https://github.com/MervinPraison/PraisonAI/pull/8185), a cancel or a time limit also stops the stream of a [custom LLM object](/features/model-parameter#custom-llm-objects), including an `LLM` subclass with its own `get_response_stream`, even while it sends nothing. Before, such a stream was not stopped while the turn read it.
+
+- **What you get:** the stream ends with `"Task interrupted: <reason>"`. An `InterruptedError` that your object raises itself still reaches you as an error.
+- **Where it runs:** with a cancel token, an `interrupt_controller` or a time limit set, the whole stream runs and is closed on one separate thread. A SQLite connection opened inside `get_response_stream` works; one opened on your thread does not. With none of them set, the stream runs on your thread.
+- **What goes on:** Python cannot stop a blocked call. It is left behind in the background until it returns, and then starts no more tools.
+
+<Warning>
+`chat()` and `achat()` on a custom LLM object still wait for its answer, and return it. `agent.last_stop_reason` then says `"cancelled"` or `"timeout"`.
+</Warning>
+
+A stream cut by a cancel or a time limit is recorded as `"cancelled"` in [traces](/features/streaming#trace-coverage-for-streamed-turns) and [durable runs](/features/durable-tool-runs#run-outcomes), on every model.
+
+### Direct LLM streaming without an Agent
+
+`LLM.get_response_stream(cancel_token=...)` obeys the token while it connects, while it reads and in tool follow-ups (since PR #8185).
+
+```python
+import threading
+from praisonaiagents.llm import LLM
+from praisonaiagents.agent import InterruptController
+
+controller = InterruptController()
+llm = LLM(model="gpt-4o-mini")
+
+# Stop after 5 seconds, from another thread
+threading.Timer(5, controller.request, args=["user_stop"]).start()
+
+for chunk in llm.get_response_stream(prompt="Write a long story", cancel_token=controller):
+    print(chunk, end="", flush=True)
+# Ends with "Task interrupted: user_stop"
+```
+
+A direct `LLM.get_response(cancel_token=...)` does not stop in the middle of a request.
+
+### Nested streams
+
+A tool that calls `get_response_stream(cancel_token=...)` on its own agent's LLM obeys **both** tokens. Cancelling the tool's token ends only the nested stream; a cancel or time limit of the turn ends both.
 
 ---
 

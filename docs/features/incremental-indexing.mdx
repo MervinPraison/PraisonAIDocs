@@ -53,7 +53,6 @@ agent = Agent(
     name="DocExpert",
     instructions="Answer questions using the knowledge base.",
     knowledge=["./docs"],
-    user_id="my_user",
 )
 
 response = agent.start("What are the main topics covered?")
@@ -66,13 +65,13 @@ On the second run, unchanged files are skipped automatically.
 <Step title="Direct index with result stats">
 
 ```python
-from praisonaiagents import Agent, Knowledge
+from praisonaiagents import Knowledge
 
 knowledge = Knowledge()
 
 result = knowledge.index(
     "./docs",
-    user_id="my_user",
+    user_id="alice",
     incremental=True,
 )
 
@@ -90,13 +89,11 @@ print(f"Duration: {result.duration_seconds:.2f}s")
 ```mermaid
 sequenceDiagram
     participant User
-    participant Agent
-    participant FileTracker
     participant Knowledge
+    participant FileTracker
 
-    User->>Agent: start("What changed?")
-    Agent->>Knowledge: index("./docs", incremental=True)
-    Knowledge->>FileTracker: load state from .praison/.index_state.json
+    User->>Knowledge: index("./docs", user_id="alice")
+    Knowledge->>FileTracker: load state from ./docs/.praisonai/.index_state.json
     loop For each file
         Knowledge->>FileTracker: has_changed(filepath)?
         alt File changed or new
@@ -110,9 +107,10 @@ sequenceDiagram
         end
     end
     Knowledge->>FileTracker: save state
-    Knowledge-->>Agent: IndexResult
-    Agent-->>User: answer
+    Knowledge-->>User: IndexResult
 ```
+
+`Agent(knowledge=["./docs"])` also skips unchanged files, but keeps track of them in the knowledge store instead of a state file.
 
 | Component | Purpose |
 |-----------|---------|
@@ -120,6 +118,20 @@ sequenceDiagram
 | `IndexResult` | Reports indexed, skipped, and error counts |
 | `CorpusStats` | Corpus-level statistics and strategy recommendation |
 | `.praisonignore` | Gitignore-style patterns to exclude files |
+
+### What an agent does on restart
+
+`Agent(knowledge=[...])` checks its sources against the store on first use after each start:
+
+| Situation | What happens |
+|-----------|--------------|
+| Nothing changed | Skipped |
+| File edited | Only that file is indexed again |
+| File deleted from a folder | Its entries are removed |
+| Chunker or embedding model changed, also through `OPENAI_EMBEDDING_MODEL` | Everything is indexed again. A model with another vector size needs [a new store](/features/knowledge-troubleshooting) |
+| Last run stopped or failed part-way through a file | That file is indexed again |
+| Cloud source (`s3://`, `gs://`, …) | Downloaded again, and its old entries are replaced |
+| Agent renamed or source list changed | Everything is indexed again, unless you [set an `agent_id`](/features/rag-scoping#share-knowledge-between-agents) |
 
 ---
 
@@ -131,7 +143,7 @@ sequenceDiagram
 |-----------|------|---------|-------------|
 | `path` | `str` | — | Directory or file path to index |
 | `incremental` | `bool` | `True` | Skip unchanged files |
-| `force` | `bool` | `False` | Re-index all files regardless of changes |
+| `force` | `bool` | `False` | Re-index all files regardless of changes. Old chunks stay, so [clear them first](#force-full-re-index) |
 | `include_glob` | `list[str]` | `None` | Glob patterns to include, e.g. `["*.md", "*.py"]` |
 | `exclude_glob` | `list[str]` | `None` | Glob patterns to exclude, e.g. `["*.log", "test_*"]` |
 | `user_id` | `str` | `None` | Scope index to a user |
@@ -139,11 +151,7 @@ sequenceDiagram
 | `run_id` | `str` | `None` | Scope index to a run |
 
 <Warning>
-`index()` requires at least one of `user_id`, `agent_id` or `run_id`. An unscoped call such as `knowledge.index("./docs")` raises:
-
-```
-ScopeRequiredError: index requires at least one of 'user_id', 'agent_id', or 'run_id' ...
-```
+`index()` requires at least one of `user_id`, `agent_id` or `run_id`. An unscoped call such as `knowledge.index("./docs")` does not raise, but stores nothing: `result.success` is `False` and `result.errors` lists every file.
 
 Minimal passing call: `knowledge.index("./docs", user_id="alice")`.
 </Warning>
@@ -192,7 +200,7 @@ Minimal passing call: `knowledge.index("./docs", user_id="alice")`.
 ```python
 from praisonaiagents import FileTracker
 
-tracker = FileTracker(state_file=".praison/.index_state.json")
+tracker = FileTracker(state_file="./docs/.praisonai/.index_state.json")
 tracker.load()
 
 print(tracker.get_memory_ids("./docs/readme.md"))
@@ -228,7 +236,7 @@ print(f"indexed {result.files_indexed} file(s), {result.chunks_created} chunk(s)
 ### Check and report results
 
 ```python
-from praisonaiagents import Knowledge, IndexResult
+from praisonaiagents import Knowledge
 
 knowledge = Knowledge()
 result = knowledge.index("./docs", user_id="alice")
@@ -249,6 +257,9 @@ from praisonaiagents import Knowledge
 
 knowledge = Knowledge()
 
+# force=True adds new chunks next to the old ones, so clear those first.
+knowledge.delete_all(user_id="alice")
+
 result = knowledge.index(
     "./docs",
     user_id="alice",
@@ -256,6 +267,8 @@ result = knowledge.index(
 )
 print(f"Full re-index complete: {result.files_indexed} files")
 ```
+
+This removes everything stored for `alice`, including files from other folders.
 
 ### Selective indexing with glob patterns
 
@@ -275,7 +288,7 @@ result = knowledge.index(
 ### Corpus statistics
 
 ```python
-from praisonaiagents import Knowledge, CorpusStats
+from praisonaiagents import CorpusStats
 
 stats = CorpusStats.from_directory("./docs")
 print(f"Files: {stats.file_count}")
@@ -288,7 +301,7 @@ print(f"Recommended strategy: {stats.strategy_recommendation}")
 ```python
 from praisonaiagents import FileTracker
 
-tracker = FileTracker(state_file=".praison/.index_state.json")
+tracker = FileTracker(state_file="./docs/.praisonai/.index_state.json")
 tracker.load()
 
 if tracker.has_changed("./docs/readme.md"):
@@ -301,27 +314,63 @@ if tracker.has_changed("./docs/readme.md"):
 
 <AccordionGroup>
 <Accordion title="Use .praisonignore to exclude noisy files">
-Create a `.praisonignore` in your corpus directory — it follows gitignore syntax and is auto-detected:
+Create a `.praisonignore` in the folder you index. `Knowledge.index()` finds it there and reads its gitignore-style rules:
 
 ```gitignore
+# Matches anywhere
 *.log
 *.tmp
-test/
 tests/
 __pycache__/
 .env
-secrets.txt
+
+# Anchored to the corpus root
+/build
+/secrets.txt
+/dist/
 ```
 
-`.gitignore` is also read as a fallback.
+A `.gitignore` in the same folder is read too, and its rules are added.
+
+A leading `/` anchors a rule to the corpus root. A name without a slash matches at any depth.
+
+| Rule | Ignored | Kept |
+|------|---------|------|
+| `/build` | `build/out.txt` | `src/build/out.txt` |
+| `build` | `build/out.txt`, `src/build/out.txt` | — |
+| `/secrets.txt` | `secrets.txt` | `src/secrets.txt` |
+| `*.txt` + `!/keep.txt` | `docs/keep.txt` | `keep.txt` |
+
+To ignore a nested folder, start the rule with `/` or end it with `/`: `/src/build`, not `src/build`.
+
+<Warning>
+`Agent(knowledge=["./docs"])` does not read ignore files: it stores every supported file in the folder. To apply the rules, index the folder yourself and pass the `Knowledge` to the agent:
+
+```python
+from praisonaiagents import Agent, Knowledge, MemoryConfig
+
+knowledge = Knowledge()
+knowledge.index("./docs", user_id="alice")
+
+agent = Agent(
+    name="DocExpert",
+    instructions="Answer questions using the knowledge base.",
+    knowledge=knowledge,
+    memory=MemoryConfig(user_id="alice"),  # the user_id used for index()
+)
+agent.start("What are the main topics covered?")
+```
+</Warning>
 </Accordion>
 
 <Accordion title="Scope indexes per user for multi-tenant apps">
-Pass `user_id` or `agent_id` to isolate indexes per tenant.
+Pass `user_id` or `agent_id` to isolate indexes per tenant, and give each tenant a folder of their own.
 
 ```python
-result = knowledge.index("./shared-docs", user_id=user_id)
+result = knowledge.index(f"./tenants/{user_id}", user_id=user_id)
 ```
+
+The record of indexed files belongs to the folder, not to the user. If you index one folder for a second user, its files count as unchanged and are skipped.
 </Accordion>
 
 <Accordion title="Inspect strategy_recommendation for large corpora">
@@ -337,8 +386,8 @@ result = knowledge.index("./shared-docs", user_id=user_id)
 | 100000+ | `hierarchical` |
 </Accordion>
 
-<Accordion title="Schedule periodic full re-indexes">
-Weekly `force=True` re-indexes are still a good hygiene practice for hash-collision paranoia and to recover any IDs that repeatedly fail to delete, but they are no longer required to keep the vector store from growing unbounded on edited files — a changed file's stale chunks are now deleted before its new chunks are added.
+<Accordion title="Rebuild only when settings change">
+A changed file's old chunks are deleted before its new ones are added, so edits do not need a full re-index. With `Knowledge.index()`, do one after you change the embedder or the chunker, and [clear the old chunks first](#force-full-re-index). `Agent(knowledge=[...])` does this by itself.
 </Accordion>
 </AccordionGroup>
 
