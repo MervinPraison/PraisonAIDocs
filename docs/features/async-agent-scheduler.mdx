@@ -111,6 +111,10 @@ async def main():
 
 asyncio.run(main())
 ```
+
+<Note>
+`AsyncAgentScheduler.on_failure` receives the `Exception`. The sync `AgentScheduler.on_failure` receives `"Failed after N attempts: <error>"`. See [Scheduler Replay Safety](/features/scheduler-replay-safety#what-you-see-on-a-blocked-retry).
+</Note>
 </Step>
 
 <Step title="With Timeout & Budget Limit">
@@ -710,6 +714,7 @@ graph TB
 - **Every scheduled run**, with its retries, and also when it fails. The amount comes from the agent's `total_cost`, an estimate from token prices. A model without a known price is counted at a generic rate.
 - **Not** what the agent spent before you gave it to the scheduler.
 - An agent without `total_cost`, such as a recipe, counts only if its result reports token usage, priced from `DEFAULT_PRICING`.
+- **Model calls the scheduler's `timeout` cut.** A cut call keeps its connection open until the provider answers; its cost is settled at the end of the **next** run, so the schedule stops at its budget one or two runs later than an exact count. The `OpenAI` client, LiteLLM chat completions and LiteLLM responses are all covered, with and without streaming (streaming is what `praisonai schedule` uses for a prompt). In 4.10.0 and earlier, the async scheduler did not count a cut call at all, so a budgeted schedule could blow past its `max_cost`.
 
 The budget is checked before each run: the run that crosses it finishes, and the next one does not start. Give each scheduler its own `Agent`, because schedulers that share one also count each other's runs.
 
@@ -726,6 +731,17 @@ assert await scheduler.execute_once() is None   # no LLM call, no cost added
 ```
 
 When the running total has already reached the cap, the call logs a warning and returns `None` without hitting the LLM. Before [PraisonAI PR #5766](https://github.com/MervinPraison/PraisonAI/pull/5766), manual `execute_once()` could bill one extra call past the cap.
+
+### When a run counts as failed
+
+A run that ends without an answer is a failed run. An autonomous run that reports `success=False` with a `completion_reason` (iteration limit, stuck in a loop, needs help) is treated as a failure: `on_failure` fires with the error, and the run is **not** retried because its tools may have run. `execute_once()` raises `InterruptedError` for the same case.
+
+| Result | Outcome |
+|--------|---------|
+| Plain answer, or a structured answer with its own `success` field | Delivered |
+| `success=False` + `completion_reason` `budget_exhausted` / `budget_paused` **with output** | Partial answer delivered |
+| `success=False` + any other `completion_reason` | `InterruptedError` (`RuntimeError` for `"error"`), not retried |
+| `agent.start()` returned `None` (failed model request, e.g. `401`) | The agent's own error is raised; retried like any model error |
 
 ---
 
