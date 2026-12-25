@@ -1,25 +1,29 @@
 ---
 title: "MCP Security"
 sidebarTitle: "MCP Security"
-description: "Secure your MCP connections with authentication and rate limiting"
+description: "API keys, rules and rate limits for your MCP server"
 icon: "shield-halved"
 ---
 
-Add authentication, authorization, and rate limiting to your MCP (Model Context Protocol) connections.
+`MCPSecurity` checks every HTTP request to your [MCP server](/js/mcp-server) before it reaches a tool.
 
 ```mermaid
 graph LR
-    MCP[MCP] --> Sec[MCP Security]
-    Sec --> Safe([Secure Access])
+    C[🖥️ Client] --> K[🔑 API key]
+    K -->|ok| L[⏱️ Rate limit]
+    L -->|ok| S[🔌 MCP server]
+    K -->|no| X[⛔ 401, 403 or 429]
+    L -->|no| X
 
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
 
-    class MCP,Sec agent
-    class Safe tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
-
+    class C config
+    class K,L tool
+    class S success
+    class X warn
 ```
 
 ## Quick Start
@@ -27,213 +31,177 @@ graph LR
 <Steps>
 
 <Step title="Simple Usage">
-
 ```typescript
-import { MCPSecurity, createMCPSecurity, createApiKeyPolicy } from 'praisonai';
+import { MCPSecurity, MCPServer, createApiKeyPolicy, tool } from 'praisonai';
+import { z } from 'zod';
 
-const security = createMCPSecurity();
-const apiKeyPolicy = createApiKeyPolicy({
-  keys: ['sk-prod-key-1', 'sk-prod-key-2'],
-  header: 'X-API-Key'
+const price = tool({
+  name: 'price',
+  description: 'Price of an article',
+  parameters: z.object({ article: z.string() }),
+  execute: async ({ article }) => `${article}: 12 EUR`,
 });
-security.addPolicy(apiKeyPolicy);
 
-const result = await security.validate({
-  headers: { 'X-API-Key': 'sk-prod-key-1' },
-  ip: '192.168.1.1'
+const keys = (process.env.SHOP_KEYS ?? '').split(',').filter(Boolean);
+
+const server = new MCPServer({
+  name: 'shop',
+  tools: [price],
+  security: new MCPSecurity({ policies: [createApiKeyPolicy({ keys, header: 'X-API-Key' })] }),
 });
-console.log('Allowed:', result.allowed);
+
+await server.startHttp(8080);
+console.log('Running at', server.url);
 ```
-
 </Step>
 
 <Step title="With Configuration">
+Add a rate limit, and hear about refused requests.
 
 ```typescript
-import { MCPSecurity, createRateLimitPolicy } from 'praisonai';
+import { Agent, MCPSecurity, createApiKeyPolicy, createRateLimitPolicy, serveAgents } from 'praisonai';
 
-const security = new MCPSecurity();
-security.addPolicy(createRateLimitPolicy({
-  requests: 100,
-  window: 60000,
-  keyExtractor: (ctx) => ctx.ip
-}));
+const security = new MCPSecurity({
+  policies: [
+    createApiKeyPolicy({ keys: (process.env.SHOP_KEYS ?? '').split(',').filter(Boolean) }),
+    createRateLimitPolicy({ requests: 100, window: 60_000 }),
+  ],
+  onViolation: (policy, request, result) => {
+    console.error(policy.name, request.ip, result.reason);
+  },
+});
+
+const support = new Agent({ name: 'Support', instructions: 'You answer questions about our shop.' });
+const server = await serveAgents(support, { port: 8081, security });
+console.log('Running at', server.url);
 ```
-
 </Step>
 
 </Steps>
 
-## API Key Authentication
+<Tip>
+One token for everybody? Then `authToken` of the [MCP server](/js/mcp-server) is enough.
+</Tip>
+
+---
+
+## How It Works
+
+Each policy looks at the request, the one with the highest `priority` first. The first policy that refuses decides, and the client gets its status code. The rules apply to HTTP. A server on stdio is started by its client and needs none.
+
+A client sends its key like this:
 
 ```typescript
-import { MCPSecurity, createMCPSecurity, createApiKeyPolicy } from 'praisonai';
+import { MCP } from 'praisonai';
 
-// Create security with API key validation
-const security = createMCPSecurity();
-
-// Add API key policy
-const apiKeyPolicy = createApiKeyPolicy({
-  keys: ['sk-prod-key-1', 'sk-prod-key-2'],
-  header: 'X-API-Key'  // Header to check
+const shop = new MCP('http://127.0.0.1:8080/mcp', {
+  headers: { 'X-API-Key': process.env.SHOP_KEY ?? '' },
 });
-
-security.addPolicy(apiKeyPolicy);
-
-// Validate request
-const context = {
-  headers: { 'X-API-Key': 'sk-prod-key-1' },
-  ip: '192.168.1.1'
-};
-
-const result = await security.validate(context);
-console.log('Allowed:', result.allowed);
-console.log('Reason:', result.reason);
+await shop.initialize();
+console.log(shop.tools.map((tool) => tool.name));
+await shop.close();
 ```
 
-## Rate Limiting
+## Policies
+
+| Policy | What it does | Priority | Status |
+|---|---|---|---|
+| `createApiKeyPolicy({ keys, header?, name? })` | Lets in requests with one of the keys. Without `header` it looks at `Authorization` and `X-API-Key` | 100 | 401 |
+| `createApiKeyPolicy(name, validate)` | The same, with your own function `(key) => boolean` | 100 | 401 |
+| `createRateLimitPolicy({ requests, window, keyExtractor?, name? })` | At most `requests` in `window` milliseconds | 50 | 429 |
+
+The rate limit counts HTTP requests by client address, and keeps the count in memory. To connect takes a client a few requests before its first tool call, so do not set the limit too low. `keyExtractor` counts by something else, such as a key:
 
 ```typescript
-import { MCPSecurity, createRateLimitPolicy } from 'praisonai';
+import { createRateLimitPolicy } from 'praisonai';
 
-const security = new MCPSecurity();
-
-// Add rate limit policy
-const rateLimit = createRateLimitPolicy({
-  requests: 100,      // Max requests
-  window: 60000,      // Per minute (ms)
-  keyExtractor: (ctx) => ctx.ip  // Rate limit by IP
-});
-
-security.addPolicy(rateLimit);
-
-// Check rate limit
-for (let i = 0; i < 5; i++) {
-  const result = await security.validate({ ip: '192.168.1.1' });
-  console.log(`Request ${i + 1}: ${result.allowed ? 'OK' : 'RATE LIMITED'}`);
-}
-```
-
-## Combined Policies
-
-```typescript
-import { 
-  MCPSecurity, 
-  createApiKeyPolicy, 
-  createRateLimitPolicy 
-} from 'praisonai';
-
-const security = new MCPSecurity();
-
-// Must have valid API key
-security.addPolicy(createApiKeyPolicy({
-  keys: process.env.API_KEYS?.split(',') || []
-}));
-
-// And respect rate limits
-security.addPolicy(createRateLimitPolicy({
+const perKey = createRateLimitPolicy({
   requests: 1000,
-  window: 3600000  // Per hour
-}));
-
-// Middleware for Express/similar
-async function securityMiddleware(req, res, next) {
-  const result = await security.validate({
-    headers: req.headers,
-    ip: req.ip,
-    path: req.path
-  });
-  
-  if (!result.allowed) {
-    return res.status(result.code || 403).json({ error: result.reason });
-  }
-  
-  next();
-}
+  window: 3_600_000,
+  keyExtractor: (request) => String(request.headers?.['x-api-key'] ?? request.ip),
+});
+console.log(perKey.name);
 ```
 
-## Use with MCP Server
+### Your Own Rule
+
+A policy with a `validate` function decides alone.
 
 ```typescript
-import { MCPServer, MCPSecurity, createApiKeyPolicy } from 'praisonai';
+import { MCPSecurity, type SecurityPolicy } from 'praisonai';
 
-const security = new MCPSecurity();
-security.addPolicy(createApiKeyPolicy({ keys: ['secret-key'] }));
-
-const server = new MCPServer({
-  name: 'Secure MCP Server',
-  security  // Attach security
-});
-
-// Server tools are now protected
-server.addTool({
-  name: 'protected_action',
-  description: 'A protected action',
-  execute: async () => 'Protected result'
-});
-```
-
-## Custom Security Policies
-
-```typescript
-import { MCPSecurity, SecurityPolicy } from 'praisonai';
-
-// Create custom IP whitelist policy
-const ipWhitelist: SecurityPolicy = {
-  name: 'ip-whitelist',
-  type: 'authorization',
-  validate: async (context) => {
-    const allowed = ['127.0.0.1', '192.168.1.0/24'];
-    const isAllowed = allowed.some(ip => context.ip?.startsWith(ip.split('/')[0]));
-    
-    return {
-      allowed: isAllowed,
-      reason: isAllowed ? undefined : 'IP not whitelisted',
-      code: isAllowed ? undefined : 403
-    };
-  }
+const officeOnly: SecurityPolicy = {
+  name: 'office-only',
+  type: 'ip-filter',
+  validate: ({ ip }) =>
+    ip === '127.0.0.1' || ip?.startsWith('192.168.1.')
+      ? { allowed: true }
+      : { allowed: false, reason: 'Only from the office', code: 403 },
 };
 
-const security = new MCPSecurity();
-security.addPolicy(ipWhitelist);
+const security = new MCPSecurity({ policies: [officeOnly] });
+console.log(await security.check({ ip: '192.168.1.20' }));
+console.log(await security.check({ ip: '10.0.0.1' }));
 ```
 
-## Security Events
+| Field | Type | Description |
+|---|---|---|
+| `name` | `string` | Shown to `onViolation` |
+| `type` | `string` | `'allow'`, `'deny'`, `'authenticate'`, `'rate-limit'`, or `'authentication'`, `'authorization'`, `'ip-filter'` with your own `validate` |
+| `validate` | `function` | Gets the request and returns `{ allowed, reason?, code? }` |
+| `auth` | `object` | For `'authenticate'`: `method` (`'api-key'` or `'bearer'`; `'basic'` and `'oauth'` need `validate`), `header`, `validate` |
+| `rateLimit` | `object` | For `'rate-limit'`: `requests`, `windowMs`, `keyFn` |
+| `match` | `object` | Only requests with this `path` (its beginning) and `method` |
+| `priority` | `number` | Higher runs first |
 
-```typescript
-import { MCPSecurity } from 'praisonai';
+Leave `match` out to protect the whole server: a client can reach it at more than one path.
 
-const security = new MCPSecurity({
-  onViolation: (policy, context, result) => {
-    console.log(`Security violation: ${policy.name}`);
-    console.log(`IP: ${context.ip}`);
-    console.log(`Reason: ${result.reason}`);
-    
-    // Log to monitoring system
-    // alerting.notify('security_violation', { policy, context });
-  }
-});
-```
+## Configuration Options
 
-## Policy Types
+| Option | Type | Description |
+|---|---|---|
+| `policies` | `SecurityPolicy[]` | The rules |
+| `apiKeys` | `string[]` | Keys that `api-key` and `bearer` policies without their own `validate` accept |
+| `onViolation` | `function` | Called with policy, request and result for each refused request |
+| `logging` | `boolean` | Print decisions |
 
-| Type | Description |
-|------|-------------|
-| `authentication` | Verify identity (API keys, tokens) |
-| `authorization` | Check permissions |
-| `rate-limit` | Limit request frequency |
-| `ip-filter` | Allow/deny by IP |
+| Method | What it does |
+|---|---|
+| `addPolicy(policy)`, `removePolicy(id)` | Change the rules while the server runs |
+| `addApiKey(key)`, `removeApiKey(key)` | Change the keys in `apiKeys` |
+| `check(request)`, also `validate(request)` | Ask for `{ path, method, headers, ip, clientId }` yourself, for example in a web server of your own |
+| `getStats()`, `getRateLimitRemaining(id)`, `clearRateLimits()` | Look at and reset the counts |
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Keep keys out of the code">
+    Read them from the environment or a secret store, and use a key per client, so that you can take one back.
+  </Accordion>
+  <Accordion title="Use HTTPS outside your network">
+    A key in a header can be read on the way without it. Put a proxy with HTTPS in front.
+  </Accordion>
+  <Accordion title="Behind a proxy">
+    Every request then comes from the address of the proxy. Count by key with `keyExtractor`.
+  </Accordion>
+  <Accordion title="Set a budget too">
+    A client with a valid key can still spend your tokens. See [Budget](/js/budget).
+  </Accordion>
+</AccordionGroup>
 
 ## Related
 
 <CardGroup cols={2}>
+  <Card title="MCP Server" icon="server" href="/js/mcp-server">
+    Offer your agents and tools
+  </Card>
   <Card title="MCP Tools" icon="plug" href="/js/mcp-tools">
-    MCP integration
+    Use the tools of other servers
   </Card>
-  <Card title="Guardrails" icon="shield-check" href="/js/guardrails">
-    Input/output validation
+  <Card title="Security" icon="lock" href="/js/security">
+    Security of agents
   </Card>
-  <Card title="Sessions" icon="lock" href="/js/sessions">
-    Session security
+  <Card title="Guardrails" icon="shield" href="/js/guardrails">
+    Checks on input and output
   </Card>
 </CardGroup>
