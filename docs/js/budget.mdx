@@ -5,7 +5,7 @@ description: "Cap agent spend with maxBudget and handle overflow with onBudgetEx
 icon: "wallet"
 ---
 
-Give an agent a USD cap with `maxBudget` — once spend reaches it, the agent stops (or warns, or calls you back).
+Give an agent a cap in USD with `maxBudget`. A call that would pass it is not sent. You can also get a warning, or a call to your own function.
 
 ```mermaid
 graph LR
@@ -54,7 +54,7 @@ const agent = new Agent({
   onBudgetExceeded: 'warn',
 });
 
-await agent.chat('Summarise this quarterly report');
+await agent.chat('Compare solar and wind power');
 ```
 </Step>
 
@@ -70,7 +70,7 @@ const agent = new Agent({
   },
 });
 
-await agent.chat('Summarise this PDF');
+await agent.chat('Summarise the history of the bicycle');
 ```
 </Step>
 
@@ -86,42 +86,53 @@ Every model call is priced from the provider's reported token usage and added to
 sequenceDiagram
     participant User
     participant Agent
-    participant Budget as AgentBudget
-    participant LLM
+    participant Budget
+    participant Model
 
     User->>Agent: chat("task")
-    Agent->>Budget: ensureAvailable()
-    alt 'stop' and cap already spent
-        Budget-->>Agent: BudgetExceededError
-        Agent-->>User: throw (no request sent)
-    else Under cap
-        Agent->>LLM: Model call
-        LLM-->>Agent: Response + usage
-        Agent->>Budget: add(model, usage)
-        Agent->>Budget: settle()
-        alt Cap reached and 'stop'
-            Budget-->>Agent: BudgetExceededError
-            Agent-->>User: throw (result discarded)
-        else 'warn' / callback / under cap
-            Agent-->>User: Response
+    Agent->>Budget: Is there room for this call?
+    alt The estimate reaches the cap
+        Budget-->>User: BudgetExceededError, nothing sent
+    else There is room
+        Agent->>Model: Request
+        Model-->>Agent: Answer and tokens used
+        Agent->>Budget: Add the real cost
+        alt The real cost reached the cap
+            Budget-->>User: BudgetExceededError with partialText
+        else
+            Agent-->>User: Answer
         end
     end
 ```
 
 | Behaviour | Detail |
 |-----------|--------|
-| Lifetime | One budget per `Agent` instance; spend accumulates across every `chat`/`start` call and is never reset |
+| Lifetime | One budget for each `Agent`. It adds up over every call and is never reset |
 | Unset or `0` | No budget |
-| Cost source | Provider-reported token usage priced with `CostTracker` (`MODEL_PRICING`) |
-| Unknown model | Priced at the `default` row, so it still counts |
-| No usage reported | The call costs `$0` |
-| `'stop'` (default) | The call that reaches the cap is discarded and `BudgetExceededError` is thrown; every later model call is refused before a request is sent |
-| `'warn'` / callback | Runs on every call at or over the cap; never blocks the call |
-| Invalid options | A non-number, non-finite or negative `maxBudget`, or an unknown `onBudgetExceeded`, throws `TypeError` when the `Agent` is created |
+| Cost | The tokens the provider reports, at the [built-in prices](#built-in-prices) |
+| Unknown model | Counted at the `default` price |
+| No tokens reported | The call costs `$0` |
+| `'stop'` (default) | Refuses a turn whose estimate does not fit, and every later call once the cap is reached |
+| `'warn'` or a function | Runs after every call at or over the cap. Never blocks a call |
+| Invalid options | A `maxBudget` that is negative or not a number, or an unknown `onBudgetExceeded`, throws `TypeError` when the agent is created |
 
-<Note>
-Unlike Python, the TypeScript SDK does not refuse a call up front based on its *estimated* cost — it checks only what has already been spent.
-</Note>
+### The estimate
+
+With `'stop'`, a turn is priced before its first request: the messages, plus an answer of `maxTokens`, or 1,024 tokens when that is not set. Tool descriptions and images are not counted.
+
+A budget below the estimate never sends anything. On a large model that happens soon: 1,024 answer tokens of `gpt-6.3-astra` cost about $0.04. Set `maxTokens` for a small budget:
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'Answer in one sentence',
+  llm: { model: 'gpt-6.3-astra', maxTokens: 200 },
+  maxBudget: 0.02,
+});
+
+console.log(await agent.chat('Why is the sky blue?'));
+```
 
 ---
 
@@ -140,7 +151,7 @@ const { tokensIn, tokensOut, cost, llmCalls } = agent.costSummary;
 console.log(`${llmCalls} calls, ${tokensIn} + ${tokensOut} tokens, $${cost.toFixed(4)}`);
 ```
 
-`agent.totalCost` is the cost alone. Planning and LLM guardrails use their own connection and are not included.
+`agent.totalCost` is the cost alone. The planner and LLM guardrails use their own connection and are not included.
 
 ---
 
@@ -154,7 +165,7 @@ Pass both options directly on the `Agent` options object, next to `maxIterations
 | `onBudgetExceeded` | `'stop' \| 'warn' \| (totalCost: number, maxBudget: number) => void` | `'stop'` | What to do once the cap is reached. |
 
 <Card title="Agent options reference" icon="robot" href="/js/agent">
-  `maxBudget` and `onBudgetExceeded` mirror Python's `ExecutionConfig(max_budget=..., on_budget_exceeded=...)`. A nested `execution: { maxBudget }` key is not supported in TypeScript.
+  All options of an agent. `execution: { maxBudget }` is not one of them: set `maxBudget` on the agent itself.
 </Card>
 
 ---
@@ -187,24 +198,23 @@ try {
 | `agentName` | Name of the agent that hit the cap |
 | `totalCost` | USD spent so far |
 | `maxBudget` | The configured cap |
+| `partialText` | The answer that crossed the cap, which was paid for. Unset when the call was not sent |
 | `budgetType` | Always `'cost'` for this feature |
 
 ---
 
 ## What Is Counted
 
-Every model call the agent makes is metered, whichever backend it uses.
-
-| How the agent talks to the LLM | Metered | Refused once spent (`'stop'`) |
+| Model call | Counted | Refused once the cap is reached (`'stop'`) |
 |---|---|---|
-| Built-in OpenAI backend (default) | ✅ | ✅ |
-| AI SDK backend (any provider, e.g. `anthropic/...`) | ✅ | ✅ |
-| Streaming call (OpenAI or AI SDK) | ✅ (final usage chunk) | ✅ |
-| `completeOnce` with a different model (e.g. reflection) | ✅ | ✅ |
-| Planner / LLM guardrail model | ❌ not counted | Planner refused when cap spent |
+| Every answer and tool round, on every provider | ✅ | ✅ |
+| Streamed answers | ✅ (from the last part of the stream) | ✅ |
+| Reflection, conversation summaries, and the judges of `runUntil()` and `runGoal()` | ✅ | ✅ |
+| Planner | ❌ | ✅ |
+| LLM guardrails | ❌ | ❌ |
 
 <Note>
-OpenAI streaming requests ask for `stream_options.include_usage` so usage is reported. If a server rejects that option, the request is retried once without it and a warning notes those calls are unmetered. Reflection rethrows `BudgetExceededError` instead of treating it as a failed critique.
+Some compatible servers do not report the tokens of a stream. Those calls are not counted, and a warning says so.
 </Note>
 
 ---
@@ -232,34 +242,47 @@ graph TD
 
 ---
 
-## Estimated Cost per Model
+## Built-in Prices
 
-Use these built-in prices to choose a sensible `maxBudget`. Prices are in USD per 1M tokens.
+USD for one million tokens. A dated name such as `gpt-4o-mini-2024-07-18` gets the price of its model.
 
 | Model | Input ($/1M) | Output ($/1M) |
 |-------|-------------|--------------|
 | `gpt-6-luna` | 0.10 | 0.50 |
-| `gpt-4o` | 5.00 | 15.00 |
+| `gpt-6.1-terra` | 1.00 | 5.00 |
+| `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol` | 2.00 | 10.00 |
+| `gpt-6-astra` | 10.00 | 50.00 |
+| `gpt-6.2-astra`, `gpt-6.3-astra` | 8.00 | 40.00 |
+| `gpt-5.6-luna` | 0.20 | 1.20 |
+| `gpt-5.6-terra` | 2.00 | 12.00 |
+| `gpt-5.6-sol`, `gpt-5.5` | 5.00 | 30.00 |
+| `gpt-5.5-pro`, `gpt-5.4-pro` | 30.00 | 180.00 |
+| `gpt-5.4` | 2.50 | 15.00 |
+| `gpt-5.4-mini` | 0.75 | 4.50 |
+| `gpt-5.4-nano` | 0.20 | 1.25 |
+| `gpt-5.2` | 1.75 | 14.00 |
+| `gpt-5.2-pro` | 21.00 | 168.00 |
+| `gpt-5.1` | 1.25 | 10.00 |
+| `gpt-4.1` | 2.00 | 8.00 |
+| `gpt-4.1-mini` | 0.40 | 1.60 |
+| `gpt-4o` | 2.50 | 10.00 |
 | `gpt-4o-mini` | 0.15 | 0.60 |
-| `gpt-4-turbo` | 10.00 | 30.00 |
-| `gpt-4` | 30.00 | 60.00 |
-| `gpt-3.5-turbo` | 0.50 | 1.50 |
-| `o1`, `o1-preview` | 15.00 | 60.00 |
-| `o1-mini` | 3.00 | 12.00 |
-| `claude-sonnet-5-5` | 2.00 | 10.00 |
-| `claude-opus-5-5` | 4.00 | 20.00 |
+| `claude-sonnet-5-5`, `claude-sonnet-5` | 2.00 | 10.00 |
+| `claude-opus-5-5`, `claude-opus-5-6` | 4.00 | 20.00 |
+| `claude-fable-5` | 10.00 | 50.00 |
+| `claude-fable-5-2` | 8.00 | 40.00 |
+| `claude-opus-5`, `claude-opus-4` | 5.00 | 25.00 |
+| `claude-haiku-5-5` | 0.10 | 0.50 |
+| `claude-sonnet-4` | 3.00 | 15.00 |
 | `claude-haiku-4-5` | 1.00 | 5.00 |
-| `claude-3-5-sonnet-20241022` | 3.00 | 15.00 |
-| `claude-3-5-haiku-20241022` | 1.00 | 5.00 |
-| `claude-3-opus-20240229` | 15.00 | 75.00 |
-| `claude-3-sonnet-20240229` | 3.00 | 15.00 |
-| `claude-3-haiku-20240307` | 0.25 | 1.25 |
-| `gemini-3.8-flash` | 0.75 | 3.75 |
+| `gemini-3.8-flash`, `gemini-4-hydrogen` | 1.50 | 7.50 |
+| `gemini-4-carbon` | 4.00 | 20.00 |
+| `gemini-4-neon` | 3.00 | 15.00 |
+| `gemini-3.1-pro-preview` | 2.00 | 12.00 |
 | `gemini-3.5-flash-lite` | 0.30 | 2.50 |
-| `gemini-2.0-flash` | 0.10 | 0.40 |
-| `gemini-1.5-pro` | 1.25 | 5.00 |
-| `gemini-1.5-flash` | 0.075 | 0.30 |
-| Unmatched models (`default`) | 1.00 | 2.00 |
+| Any other model (`default`) | 1.00 | 2.00 |
+
+Older models such as `gpt-4-turbo`, `o1`, `claude-3-opus-20240229` and `gemini-1.5-pro` have a price too.
 
 ```typescript
 import { CostTracker } from 'praisonai';
@@ -270,7 +293,7 @@ const cost = tracker.calculateCost('gpt-6-luna', 1_000_000, 1_000_000); // 0.60
 ```
 
 <Note>
-These prices come from `MODEL_PRICING` in `src/praisonai-ts/src/cli/features/cost-tracker.ts`. Treat them as estimates and check your provider's current pricing for exact billing.
+These are the prices known when 1.13.0 was released, for prompts of a usual length. `gemini-3.8-flash` has its price of January 2027. Your bill can differ: check the prices of your provider.
 </Note>
 
 ---
@@ -337,19 +360,19 @@ for (const doc of documents) {
 
 <AccordionGroup>
   <Accordion title="Start with a conservative cap in production">
-    Set `maxBudget` before deploying. Start low (e.g. `0.10`–`0.50`) and raise it once you know your typical spend — a runaway loop or oversized input then costs cents, not dollars.
+    Set `maxBudget` before you deploy. Start low, for example with `0.10` to `0.50`, and raise it once you know what you usually spend.
   </Accordion>
 
   <Accordion title="Use 'warn' during development, 'stop' in production">
-    `'warn'` lets you see where the cap would trip without breaking runs. Switch to the default `'stop'` when the cap must be a hard limit.
+    `'warn'` shows where the cap would be reached, and lets every run finish. Use the default `'stop'` when the cap has to hold.
   </Accordion>
 
   <Accordion title="Retrying after the cap sends no request">
-    Once `'stop'` fires, every later `chat`/`start` on that agent throws `BudgetExceededError` before contacting the provider. Create a new agent to continue.
+    Once the cap is reached, every later call on that agent throws `BudgetExceededError` and sends nothing. Create a new agent to go on.
   </Accordion>
 
-  <Accordion title="The call that trips the cap has been paid for">
-    The result of the call that reaches the cap is discarded, but you were billed for it. Results from earlier calls are intact.
+  <Accordion title="An answer can still cross the cap">
+    The estimate is a minimum. An answer that costs more than expected has been paid for: it is in `partialText` of the error.
   </Accordion>
 </AccordionGroup>
 

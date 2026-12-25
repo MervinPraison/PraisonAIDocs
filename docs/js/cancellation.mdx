@@ -5,7 +5,7 @@ description: "Stop a running agent, its tools or a whole team with an AbortSigna
 icon: "octagon-x"
 ---
 
-`AbortSignal` gives your UI a working Stop button — aborting cancels the underlying provider request so the user stops being billed for tokens they asked to stop.
+Pass an `AbortSignal` and your UI has a working Stop button. Aborting also stops the request to the provider, so no more tokens are billed.
 
 ```mermaid
 graph LR
@@ -32,7 +32,7 @@ graph LR
 <Steps>
 
 <Step title="Simple Usage">
-Pass a trailing `signal` to `chat()` and abort it to stop the call.
+Pass a `signal` to `chat()` and abort it to stop the call.
 
 ```typescript
 import { Agent } from 'praisonai';
@@ -44,7 +44,7 @@ const controller = new AbortController();
 setTimeout(() => controller.abort(), 1000);
 
 try {
-  console.log(await agent.chat('Write a long essay', undefined, controller.signal));
+  console.log(await agent.chat('Write a long essay', { signal: controller.signal }));
 } catch (error) {
   if (!controller.signal.aborted) throw error;
   console.log('Stopped');
@@ -53,7 +53,7 @@ try {
 </Step>
 
 <Step title="Agent-level Default">
-Set `signal` on the agent config so every call shares one controller. An explicit per-call signal still wins.
+Set `signal` on the agent so that every call uses it. A signal given to one call wins.
 
 ```typescript
 import { Agent } from 'praisonai';
@@ -76,7 +76,9 @@ controller.abort();            // cancels everything in flight
 
 ## How It Works
 
-Aborting ends the run at once, also while a tool runs. The request to the provider is stopped, so no further tokens arrive or are billed.
+Aborting ends the run at once, whatever it is waiting for: the model, a tool, a hook, a guardrail, a memory search, the planner, a subagent or a managed backend. The request to the provider is stopped. A hook or guardrail that does not listen to the signal may still finish in the background, but its result is not used.
+
+With a signal that is already aborted, nothing starts.
 
 ```mermaid
 sequenceDiagram
@@ -102,8 +104,8 @@ Pick per-call for a single Stop button; pick agent-level to cancel everything on
 
 ```mermaid
 graph TB
-    Start{Where to attach?} -->|One specific call| PerCall[Per-call signal on chat/start]
-    Start -->|Cancel all in-flight| Agent[Agent-level SimpleAgentConfig.signal]
+    Start{Where to attach?} -->|One call| PerCall[signal of chat, start or stream]
+    Start -->|Everything on the agent| Agent[signal on the agent]
     Both{Both set?} -->|Yes| Wins[Per-call signal wins]
     PerCall --> Both
     Agent --> Both
@@ -121,99 +123,70 @@ graph TB
 
 ## Configuration Options
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `SimpleAgentConfig.signal` | `AbortSignal` | `undefined` | Agent-level default signal; every `chat()`/`start()` call uses it unless overridden. |
-| `Agent.chat(prompt, previousResult?, signal?)` | `AbortSignal` | `undefined` | Per-call signal. Wins over the agent default. |
-| `Agent.start(prompt, previousResult?, onToken?, signal?)` | `AbortSignal` | `undefined` | Per-call signal (streaming path). Wins over the agent default. |
-| `GenerateTextOptions.signal` / `StreamTextOptions.signal` / `GenerateObjectOptions.signal` | `AbortSignal` | `undefined` | Provider-level (advanced): forwarded to the OpenAI/Anthropic/Google request. |
-| `team.start(input, { signal })`, `team.streamEvents(input, { signal })` | `AbortSignal` | `undefined` | Stops every agent and tool of the team. |
-| `ToolContext.signal` | `AbortSignal` | the signal of the run | Second argument of a tool's `execute`. |
+| Where | Stops |
+|--------|------|
+| `new Agent({ signal })` | Every call of the agent, unless the call has its own signal |
+| `agent.chat(prompt, { signal })`, `agent.start(prompt, { signal })` | This call. `chat(prompt, undefined, signal)` does the same |
+| `agent.stream(prompt, { signal })`, `agent.streamEvents(prompt, { signal })` | This stream. Leaving the `for await` loop stops it too |
+| `agent.runAutonomous()`, `runGoal()`, `runUntil()` with `{ signal }` | The whole run |
+| `team.start(input, { signal })`, `team.streamEvents(input, { signal })` | Every agent and tool of the team |
+| `context.signal`, in the second argument of a tool's `execute` | Read it in the tool: it is the signal of the run |
 
-<CardGroup cols={2}>
-  <Card title="SimpleAgentConfig" icon="code" href="/sdk/index">
-    Agent configuration reference
-  </Card>
-  <Card title="Agent" icon="code" href="/sdk/index">
-    Agent class reference
-  </Card>
-</CardGroup>
+None is set by default. [`maxExecutionTime`](/js/execution#the-time-limit) stops the same things after a number of seconds.
 
 ---
 
 ## Common Patterns
 
-### A. Simple Stop Button (per call)
+### A call with its own signal
+
+```typescript
+import { Agent } from 'praisonai';
+
+const all = new AbortController();
+const one = new AbortController();
+
+const agent = new Agent({ instructions: 'You are helpful', signal: all.signal });
+
+// Only `one` can stop this call
+await agent.chat('Hi', { signal: one.signal });
+```
+
+### What the error looks like
+
+An aborted call rejects. Look at the signal to tell a stop from a failure: the error is an `AbortError`, or what you passed to `abort()` when a tool was running.
 
 ```typescript
 import { Agent } from 'praisonai';
 
 const agent = new Agent({ instructions: 'You are helpful' });
 const controller = new AbortController();
-
-// Call this from your Stop button:
-const stop = () => controller.abort();
-setTimeout(stop, 100);
+setTimeout(() => controller.abort(), 1000);
 
 try {
-  const reply = await agent.chat('Write a long essay', undefined, controller.signal);
-  console.log(reply);
-} catch (err) {
-  if (controller.signal.aborted) console.log('Stopped by user');
-  else throw err;
+  await agent.chat('Write a long essay', { signal: controller.signal });
+} catch (error) {
+  if (!controller.signal.aborted) throw error;
+  console.log(agent.lastStopReason); // 'cancelled'
 }
-```
-
-### B. Agent-level Default (one controller, many calls)
-
-```typescript
-import { Agent } from 'praisonai';
-
-const controller = new AbortController();
-const agent = new Agent({
-  instructions: 'You are helpful',
-  signal: controller.signal,   // default for every call
-});
-
-// Cancels everything currently in flight on this agent:
-controller.abort();
-```
-
-### C. Per-call Override Wins Over the Agent Default
-
-```typescript
-import { Agent } from 'praisonai';
-
-const agentSignal = new AbortController();
-const callSignal = new AbortController();
-
-const agent = new Agent({ instructions: '...', signal: agentSignal.signal });
-
-// This call ignores agentSignal and uses callSignal instead
-await agent.chat('hi', undefined, callSignal.signal);
 ```
 
 ---
 
 ## Streaming
 
-Aborting a stream stops the provider request, so no further tokens arrive and no further billing accrues.
+Abort the signal, or leave the loop. Both stop the request.
 
 ```typescript
 import { Agent } from 'praisonai';
 
 const agent = new Agent({ instructions: 'You are helpful' });
-const controller = new AbortController();
 
-// Stop the stream mid-flight
-setTimeout(() => controller.abort(), 500);
-
-await agent.start(
-  'Write a 500-word story',
-  undefined,
-  (token) => process.stdout.write(token),  // onToken
-  controller.signal,
-);
+let words = 0;
+for await (const text of agent.stream('Write a 500-word story')) {
+  process.stdout.write(text);
+  if (++words === 5) break; // no more tokens are made
+}
 ```
 
 ---
@@ -242,7 +215,7 @@ const fetchData = tool({
 const controller = new AbortController();
 const agent = new Agent({ instructions: 'You load data', tools: [fetchData] });
 
-await agent.chat('Load https://example.com/data.json', undefined, controller.signal);
+await agent.chat('Load https://example.com/data.json', { signal: controller.signal });
 ```
 
 Plain functions in `tools` do not get the second argument. Use `tool()` or `createTool()` when you need it.
@@ -282,7 +255,7 @@ const agent = new Agent({ instructions: 'You are helpful' });
 const stopButton = new AbortController();
 
 const signal = AbortSignal.any([stopButton.signal, AbortSignal.timeout(30_000)]);
-console.log(await agent.chat('Summarize the news', undefined, signal));
+console.log(await agent.chat('Explain how tides work', { signal }));
 ```
 
 An aborted call is never tried again.
@@ -292,21 +265,14 @@ An aborted call is never tried again.
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Reuse one AbortController per user action">
-    Create a fresh `AbortController` for each user action (one Stop button press), not a single app-wide one. Once aborted, a controller cannot be reused.
+  <Accordion title="Use one AbortController for each action">
+    Make a new `AbortController` for each question. An aborted one cannot be used again.
   </Accordion>
 
-  <Accordion title="Wrap chat() in try/catch and check the signal">
-    Catch the thrown error and check `controller.signal.aborted` (or `err.name === 'AbortError'`) to tell a user cancellation apart from a real failure.
+  <Accordion title="Check the signal in the catch">
+    `controller.signal.aborted` says whether the user stopped the call. The name of the error does not always say it.
   </Accordion>
 
-  <Accordion title="Agent-level for 'cancel everything', per-call for one request">
-    Use an agent-level `signal` when you want one controller to stop every in-flight call. Use a per-call `signal` for a single specific request — it wins over the agent default.
-  </Accordion>
-
-  <Accordion title="Pass a reason to abort()">
-    Call `controller.abort(reason)` — the reason surfaces in the thrown error, so your UI can show *why* the request stopped.
-  </Accordion>
 </AccordionGroup>
 
 ---
