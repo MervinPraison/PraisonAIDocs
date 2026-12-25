@@ -25,11 +25,25 @@ uvicorn.run(app, host="0.0.0.0", port=8000)
 
 **Base URL:** `http://localhost:8000`
 
+The server speaks **A2A 1.0** and the earlier **0.3** wire format on the same endpoint. The method name decides the response shape: `SendMessage` gets a 1.0 answer, `message/send` gets the earlier one.
+
+```mermaid
+graph LR
+    Client[A2A client] -->|SendMessage, GetTask, ...| V1[1.0 answer<br/>ROLE_* / TASK_STATE_*]
+    Client -->|message/send, tasks/get, ...| V03[0.3 answer<br/>user / completed]
+
+    classDef client fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef server fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Client client
+    class V1,V03 server
+```
+
 ## Endpoints
 
-### GET /.well-known/agent.json
+### GET /.well-known/agent-card.json
 
-Retrieve the Agent Card for discovery.
+Retrieve the Agent Card for discovery. This is the A2A 1.0 path; `GET /.well-known/agent.json` (the pre-0.3 path) is still served with the same body.
 
 <ParamField query="none" type="none">
   No parameters required.
@@ -37,24 +51,24 @@ Retrieve the Agent Card for discovery.
 
 <CodeGroup>
 ```bash curl
-curl http://localhost:8000/.well-known/agent.json
+curl http://localhost:8000/.well-known/agent-card.json
 ```
 
 ```python Python
 import requests
 
-response = requests.get("http://localhost:8000/.well-known/agent.json")
+response = requests.get("http://localhost:8000/.well-known/agent-card.json")
 agent_card = response.json()
 print(f"Agent: {agent_card['name']}")
-print(f"URL: {agent_card['url']}")
+print(f"URL: {agent_card['supportedInterfaces'][0]['url']}")
 print(f"Skills: {[s['name'] for s in agent_card['skills']]}")
 ```
 
 ```javascript JavaScript
-const response = await fetch("http://localhost:8000/.well-known/agent.json");
+const response = await fetch("http://localhost:8000/.well-known/agent-card.json");
 const agentCard = await response.json();
 console.log(`Agent: ${agentCard.name}`);
-console.log(`URL: ${agentCard.url}`);
+console.log(`URL: ${agentCard.supportedInterfaces[0].url}`);
 ```
 </CodeGroup>
 
@@ -70,15 +84,23 @@ console.log(`URL: ${agentCard.url}`);
     "pushNotifications": false,
     "stateTransitionHistory": false
   },
+  "provider": {
+    "name": "PraisonAI",
+    "organization": "PraisonAI",
+    "url": "https://praison.ai"
+  },
+  "supportedInterfaces": [
+    {"url": "http://localhost:8000/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+  ],
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
   "skills": [
-    {
-      "id": "chat",
-      "name": "Chat",
-      "description": "General conversation"
-    }
+    {"id": "chat", "name": "Assistant", "description": "Helpful AI Assistant", "tags": ["chat"]}
   ]
 }
 ```
+
+An agent without tools gets a default `chat` skill, because A2A 1.0 requires at least one. When `auth_token` is set, the card also declares the bearer scheme. See [A2A Security](/features/a2a-security#extended-agent-card).
 
 ### GET /status
 
@@ -114,14 +136,18 @@ print(f"Agent: {status['name']}")
 
 ### POST /a2a
 
-Send JSON-RPC messages to the agent.
+Send JSON-RPC requests to the agent.
+
+<ParamField header="A2A-Version" type="string">
+  `1.0` or `0.3` (patch numbers are ignored). Missing or empty means `0.3`. Any other value is refused with `-32009` before the agent runs. Also accepted as the `?A2A-Version=` query parameter.
+</ParamField>
 
 <ParamField body="jsonrpc" type="string" required>
   JSON-RPC version (must be "2.0")
 </ParamField>
 
 <ParamField body="method" type="string" required>
-  A2A method name (message/send)
+  A2A method name. See [Methods](#methods)
 </ParamField>
 
 <ParamField body="id" type="string" required>
@@ -129,27 +155,33 @@ Send JSON-RPC messages to the agent.
 </ParamField>
 
 <ParamField body="params.message.role" type="string" required>
-  Message role ("user")
+  `ROLE_USER` (1.0) or `user` (0.3)
 </ParamField>
 
 <ParamField body="params.message.parts" type="array" required>
-  Message parts array
+  Message parts array. See [Message parts](#message-parts)
 </ParamField>
+
+<ParamField body="params.configuration.historyLength" type="integer">
+  1.0 names only. Keep only the last N history messages in the returned task; `0` leaves history out. Must be an integer `>= 0`, otherwise `-32602` before the agent runs.
+</ParamField>
+
+#### SendMessage (A2A 1.0)
 
 <CodeGroup>
 ```bash curl
 curl -X POST http://localhost:8000/a2a \
   -H "Content-Type: application/json" \
+  -H "A2A-Version: 1.0" \
   -d '{
     "jsonrpc": "2.0",
-    "method": "message/send",
+    "method": "SendMessage",
     "id": "request-123",
     "params": {
       "message": {
-        "role": "user",
-        "parts": [
-          {"type": "text", "text": "Hello, agent!"}
-        ]
+        "messageId": "msg-1",
+        "role": "ROLE_USER",
+        "parts": [{"text": "Hello, agent!"}]
       }
     }
   }'
@@ -160,41 +192,44 @@ import requests
 
 message = {
     "jsonrpc": "2.0",
-    "method": "message/send",
+    "method": "SendMessage",
     "id": "request-123",
     "params": {
         "message": {
-            "role": "user",
-            "parts": [{"type": "text", "text": "Hello, agent!"}]
+            "messageId": "msg-1",
+            "role": "ROLE_USER",
+            "parts": [{"text": "Hello, agent!"}],
         }
-    }
+    },
 }
-response = requests.post("http://localhost:8000/a2a", json=message)
-result = response.json()["result"]
-print(f"Agent: {result['message']['parts'][0]['text']}")
+response = requests.post(
+    "http://localhost:8000/a2a", json=message, headers={"A2A-Version": "1.0"}
+)
+task = response.json()["result"]["task"]
+print(task["status"]["state"])                    # TASK_STATE_COMPLETED
+print(task["artifacts"][0]["parts"][0]["text"])
 ```
 
 ```javascript JavaScript
-const message = {
-  jsonrpc: "2.0",
-  method: "message/send",
-  id: "request-123",
-  params: {
-    message: {
-      role: "user",
-      parts: [{ type: "text", text: "Hello, agent!" }]
-    }
-  }
-};
-
 const response = await fetch("http://localhost:8000/a2a", {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(message)
+  headers: { "Content-Type": "application/json", "A2A-Version": "1.0" },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    method: "SendMessage",
+    id: "request-123",
+    params: {
+      message: {
+        messageId: "msg-1",
+        role: "ROLE_USER",
+        parts: [{ text: "Hello, agent!" }]
+      }
+    }
+  })
 });
 
 const { result } = await response.json();
-console.log(`Agent: ${result.message.parts[0].text}`);
+console.log(result.task.artifacts[0].parts[0].text);
 ```
 </CodeGroup>
 
@@ -204,22 +239,175 @@ console.log(`Agent: ${result.message.parts[0].text}`);
   "jsonrpc": "2.0",
   "id": "request-123",
   "result": {
-    "message": {
-      "role": "agent",
-      "parts": [
-        {"type": "text", "text": "Hello! How can I help you today?"}
+    "task": {
+      "id": "task-3f2a9c1b7d4e",
+      "contextId": "ctx-8b1e0d2c6a9f",
+      "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2026-12-25T10:00:00Z"},
+      "artifacts": [{"artifactId": "...", "parts": [{"text": "Hello! How can I help you today?"}]}],
+      "history": [
+        {"messageId": "msg-1", "contextId": "ctx-8b1e0d2c6a9f", "role": "ROLE_USER", "parts": [{"text": "Hello, agent!"}]},
+        {"messageId": "...", "contextId": "ctx-8b1e0d2c6a9f", "role": "ROLE_AGENT", "parts": [{"text": "Hello! How can I help you today?"}]}
       ]
     }
   }
 }
 ```
 
-## Message Part Types
+Every task has a `contextId`; the server names one when the client sends none. To put the next message into the same group, send that `contextId` and **no** `taskId`: a message for an existing task is refused with `-32004`. The ID only groups tasks. The agent answers from its own chat history, which all clients of the server share.
 
-| Type | Fields | Description |
-|------|--------|-------------|
-| `text` | `text` | Plain text content |
-| `file` | `uri`, `mimeType` | File attachment |
+#### message/send (0.3)
+
+The earlier name returns the task itself, with lowercase roles and states:
+
+```bash
+curl -X POST http://localhost:8000/a2a \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "method": "message/send",
+    "id": "request-123",
+    "params": {
+      "message": {"messageId": "msg-1", "role": "user", "parts": [{"text": "Hello, agent!"}]}
+    }
+  }'
+```
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "request-123",
+  "result": {
+    "id": "task-3f2a9c1b7d4e",
+    "contextId": "ctx-8b1e0d2c6a9f",
+    "status": {"state": "completed", "timestamp": "2026-12-25T10:00:00+00:00"},
+    "artifacts": [{"artifactId": "...", "parts": [{"text": "Hello! How can I help you today?"}]}],
+    "history": [{"role": "user", "...": "..."}, {"role": "agent", "...": "..."}]
+  }
+}
+```
+
+#### SendStreamingMessage (A2A 1.0)
+
+```bash
+curl -N -X POST http://localhost:8000/a2a \
+  -H "Content-Type: application/json" \
+  -H "A2A-Version: 1.0" \
+  -d '{
+    "jsonrpc": "2.0",
+    "method": "SendStreamingMessage",
+    "id": 1,
+    "params": {"message": {"messageId": "msg-1", "role": "ROLE_USER", "parts": [{"text": "Hello!"}]}}
+  }'
+```
+
+Each SSE event is a JSON-RPC response. The first is always a `task` snapshot, then `statusUpdate` and `artifactUpdate` events. The stream ends by closing the connection; there is no `done` event in 1.0 (`message/stream` still sends `event: done`).
+
+```
+data: {"jsonrpc": "2.0", "id": 1, "result": {"task": {"id": "task-...", "contextId": "ctx-...", "status": {"state": "TASK_STATE_WORKING", ...}}}}
+
+data: {"jsonrpc": "2.0", "id": 1, "result": {"statusUpdate": {"taskId": "task-...", "contextId": "ctx-...", "status": {"state": "TASK_STATE_WORKING"}}}}
+
+data: {"jsonrpc": "2.0", "id": 1, "result": {"artifactUpdate": {"taskId": "task-...", "contextId": "ctx-...", "artifact": {"artifactId": "art-...", "parts": [{"text": "Hello!"}]}, "append": false, "lastChunk": true}}}
+
+data: {"jsonrpc": "2.0", "id": 1, "result": {"statusUpdate": {"taskId": "task-...", "contextId": "ctx-...", "status": {"state": "TASK_STATE_COMPLETED"}}}}
+```
+
+#### ListTasks
+
+```bash
+curl -X POST http://localhost:8000/a2a \
+  -H "Content-Type: application/json" \
+  -H "A2A-Version: 1.0" \
+  -d '{
+    "jsonrpc": "2.0",
+    "method": "ListTasks",
+    "id": 2,
+    "params": {"pageSize": 10, "status": "TASK_STATE_COMPLETED", "historyLength": 0, "includeArtifacts": true}
+  }'
+```
+
+| Param | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `contextId` | `str` | - | Only tasks of this conversation |
+| `pageSize` | `int` 1–100 | `50` | Page size; out of range is `-32602` |
+| `pageToken` | `str` | - | `nextPageToken` of the previous page |
+| `status` | `str` | - | State name, e.g. `TASK_STATE_COMPLETED` |
+| `statusTimestampAfter` | ISO-8601 UTC | - | Only tasks whose status timestamp is at or after this |
+| `historyLength` | `int >= 0` | all | Keep the last N history messages; `0` leaves history out |
+| `includeArtifacts` | `bool` | `false` | Include artifacts in the listed tasks |
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "tasks": [{"id": "task-...", "contextId": "ctx-...", "status": {"state": "TASK_STATE_COMPLETED", "...": "..."}, "artifacts": ["..."]}],
+    "nextPageToken": "",
+    "pageSize": 10,
+    "totalSize": 1
+  }
+}
+```
+
+Tasks come newest first. An empty `nextPageToken` means the last page. The legacy `tasks/list` takes only `contextId` and returns a plain list of tasks.
+
+## Methods
+
+**A2A 1.0 names**: answered in the 1.0 shape:
+
+| Method | Returns |
+|--------|---------|
+| `SendMessage` | `{"task": <task>}` |
+| `SendStreamingMessage` | SSE stream of JSON-RPC responses (`task`, `statusUpdate`, `artifactUpdate`) |
+| `GetTask` | Task (`id`, optional `historyLength`) |
+| `ListTasks` | `{tasks, nextPageToken, pageSize, totalSize}` |
+| `CancelTask` | Task in `TASK_STATE_CANCELED` |
+| `GetExtendedAgentCard` | Agent Card |
+| `CreateTaskPushNotificationConfig`, `GetTaskPushNotificationConfig`, `ListTaskPushNotificationConfigs`, `DeleteTaskPushNotificationConfig` | Error `-32003` (not supported) |
+
+**Earlier (0.3) names**: still supported, answered in the earlier shape:
+
+| Method | Returns |
+|--------|---------|
+| `message/send` | Task |
+| `message/stream` | SSE stream (`event: task.status`, ..., `event: done`) |
+| `tasks/get` | Task |
+| `tasks/list` | List of tasks |
+| `tasks/cancel` | Task |
+| `agent/getExtendedCard` | Agent Card |
+| `tasks/pushNotificationConfig/set` / `get` / `list` / `delete` | Error `-32003` (not supported) |
+
+`SubscribeToTask`, gRPC and REST bindings, and signed cards are not implemented.
+
+### Roles and states
+
+1.0 answers use the enum names of the specification; 0.3 answers keep the lowercase values. Requests may use either role spelling.
+
+| 0.3 | 1.0 |
+|-----|-----|
+| `user` | `ROLE_USER` |
+| `agent` | `ROLE_AGENT` |
+| `submitted` | `TASK_STATE_SUBMITTED` |
+| `working` | `TASK_STATE_WORKING` |
+| `completed` | `TASK_STATE_COMPLETED` |
+| `cancelled` | `TASK_STATE_CANCELED` (single L, the spec's spelling) |
+| `failed` | `TASK_STATE_FAILED` |
+| `input_required` | `TASK_STATE_INPUT_REQUIRED` |
+| `auth_required` | `TASK_STATE_AUTH_REQUIRED` |
+
+## Message Parts
+
+A part is told apart by its field; no `type` field is needed.
+
+| Part | Fields | Notes |
+|------|--------|-------|
+| Text | `text` | Plain text content |
+| File | `url`, `mediaType`, `filename` | File reference by URL. The agent gets it as text: `[file: <url>]` |
+| Data | `data` | Any JSON value (object, list, `null`, ...) |
+
+<Warning>
+Inline file bytes (`raw`) are **refused** with `-32005` on both 1.0 and 0.3 names. Send a `url` instead.
+</Warning>
 
 ## Errors
 
@@ -230,28 +418,39 @@ A2A errors follow JSON-RPC 2.0 format:
   "jsonrpc": "2.0",
   "id": "request-123",
   "error": {
-    "code": -32600,
-    "message": "Invalid request"
+    "code": -32001,
+    "message": "Task not found: task-123"
   }
 }
 ```
 
-| Code | Message |
-|------|---------|
-| `-32700` | Parse error |
-| `-32600` | Invalid request |
-| `-32601` | Method not found |
-| `-32602` | Invalid params |
-| `-32603` | Internal error |
+| Code | Message | When |
+|------|---------|------|
+| `-32700` | Parse error | Body is not JSON |
+| `-32600` | Invalid request | Not a single JSON-RPC 2.0 object |
+| `-32601` | Method not found | Unknown method (including `SubscribeToTask`) |
+| `-32602` | Invalid params | Missing fields; bad `pageSize` / `pageToken`; on 1.0 names also a bad `historyLength` or a non-object `configuration`, checked before the agent runs |
+| `-32603` | Internal error | Unexpected server failure |
+| `-32001` | Task not found | Unknown task id |
+| `-32002` | Task not cancelable | Task already finished |
+| `-32003` | Push notifications not supported | Any push-notification config method |
+| `-32004` | Unsupported operation | 1.0 names: a message with the `taskId` of an existing task |
+| `-32005` | Content type not supported | A file part with inline `raw` bytes |
+| `-32009` | Version not supported | `A2A-Version` other than `0.3` / `1.0` |
 
 <Note>
-On `praisonai serve a2a` (and `POST /a2a` on `praisonai serve unified`), which run the agents YAML workflow, the codes are triggered as follows:
+**Changes after PraisonAI 4.10.0 for clients that keep the 0.3 names:** an unknown task is `-32001` (was `-32000`), push-notification methods are `-32003` (was `-32601`), inline file bytes are refused with `-32005` (were dropped), every task has a `contextId`, and an unsupported `A2A-Version` header is refused with `-32009`.
+</Note>
+
+<Note>
+On `praisonai serve a2a` (and `POST /a2a` on `praisonai serve unified`), which run the agents YAML workflow, only `SendMessage` and `message/send` are answered. Both return `{"message": ...}`: `SendMessage` with `role: "ROLE_AGENT"`, a `messageId` and a `contextId`; `message/send` in the earlier shape. Any text part is accepted; no `type` field is needed.
 
 | Code | Trigger |
 |------|---------|
-| `-32601` | Any method other than `message/send` |
-| `-32602` | Missing text part on `message/send` (`"message/send requires a text part"`) |
-| `-32603` | Agent execution raised; the exception message is included (`"Agent execution failed: <error>"`) |
+| `-32601` | Any other method |
+| `-32602` | No text part (`"SendMessage requires a text part"` / `"message/send requires a text part"`), or a text that is too long (`"Query too long"`) |
+| `-32603` | The workflow raised an error. The answer is `"Internal server error"` with a `data.error_id`; the server log has the same ID and the full error |
+| `-32009` | `A2A-Version` other than `0.3` / `1.0`, refused before the workflow runs |
 </Note>
 
 ## Related

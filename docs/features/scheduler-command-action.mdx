@@ -86,10 +86,13 @@ sequenceDiagram
 |--------|-----------|
 | **No model turn** | No agent is resolved; zero tokens are spent. |
 | **Off the event loop** | The command runs via `asyncio.to_thread`, so a slow command never blocks other ticks. |
-| **Bounded runtime** | The command is killed after `command_timeout` seconds; a timeout returns the conventional `124` code and records the tick as `failed`. |
-| **Process-group kill** | On POSIX the command runs in its own session, so a timeout kills the whole process group (shell + children) rather than orphaning them. |
+| **Bounded runtime** | The command is killed after `command_timeout` seconds; a timeout returns the conventional `124` code and records the tick as `failed`. The tick ends at most about one second later. |
+| **Process-tree kill** | A timeout ends the shell and its children: the process group on POSIX, the child tree on Windows. A child that left the group with `setsid` keeps running. If the command is a PraisonAI program, the hooks and coding CLIs that it started end too, within about a second. |
+| **Scheduler killed** | If the scheduler itself is killed, a running command goes on, without its time limit. |
+| **Background processes** | If the shell has exited but a [process it started](#command-that-starts-a-background-worker) still holds the output, the tick waits for more output until the limit. The process is not killed. |
+| **Invalid bytes** | Bytes that are not valid text become `U+FFFD` (�); the rest of the output is kept. |
 | **Exit codes surface** | A non-zero exit is **not** silently dropped — the delivered text is prefixed `[exit N] <output>`. |
-| **Output cap** | stdout is bounded to **8,000 characters** before verbatim delivery through the existing `DeliveryTarget` path. |
+| **Output cap** | stdout is bounded to **8,000 characters** before verbatim delivery through the existing `DeliveryTarget` path. Longer output ends with `…[output truncated]`. |
 
 ---
 
@@ -130,7 +133,7 @@ graph TB
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `command` | `Optional[str]` | `None` | Shell command whose stdout is delivered verbatim. When set, the job runs this command on its schedule and delivers the output as-is to `delivery` — with no agent resolved and no model turn taken. Additive and backward-compatible: jobs without a `command` keep the existing agent path. |
-| `command_timeout` | `float` | `60.0` | Max seconds the `command` may run before it is killed (with its process group on POSIX) and the tick is recorded as `failed`. Bounds the action so a hung command cannot stall the ticker. |
+| `command_timeout` | `float` | `60.0` | Max seconds the `command` may run before it is killed with its children and the tick is recorded as `failed`. A hung command cannot stall the ticker. |
 | `provider` | `Optional[str]` | `None` | Model provider snapshot for a pinned job — not applicable to `--command` jobs (no model turn). See [Scheduler Model Pin](/features/scheduler-model-pin). |
 | `model` | `Optional[str]` | `None` | Model snapshot for a pinned job — not applicable to `--command` jobs (no model turn). See [Scheduler Model Pin](/features/scheduler-model-pin). |
 | `pin_model` | `bool` | `True` | Enforce the model snapshot on drift — not applicable to `--command` jobs (no model turn). See [Scheduler Model Pin](/features/scheduler-model-pin). |
@@ -177,13 +180,30 @@ job = ScheduleJob(
 )
 ```
 
+### Command that starts a background worker
+
+Send the worker's output somewhere else. Then the tick ends as soon as the shell exits, and the worker keeps running.
+
+```python
+from praisonaiagents.scheduler import Schedule, ScheduleJob
+
+job = ScheduleJob(
+    name="kick-worker",
+    schedule=Schedule(kind="every", every_seconds=3600),
+    command="my-slow-worker >/tmp/worker.log 2>&1 & printf 'kicked\\n'",
+    command_timeout=10.0,
+)
+```
+
+Without the redirect, the tick waits until `command_timeout`. It still delivers `kicked` and keeps the exit code of the shell.
+
 ---
 
 ## Best Practices
 
 <AccordionGroup>
 <Accordion title="Bound every command with command_timeout">
-The default `command_timeout=60.0` kills a hung command with its process group on POSIX. Lower it to match a fast watchdog so a stuck command cannot stall the ticker.
+The default `command_timeout=60.0` kills a hung command with its children. Lower it to match a fast watchdog so a stuck command cannot stall the ticker.
 
 ```python
 job = ScheduleJob(

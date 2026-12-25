@@ -17,7 +17,7 @@ The Custom Provider Registry allows you to register custom LLM providers that ex
 
 **Verified end-to-end in [PR #2171](https://github.com/MervinPraison/PraisonAI/pull/2171) and [PR #3011](https://github.com/MervinPraison/PraisonAI/pull/3011):**
 - PR #2171 wired built-in aliases (`oai`, `claude`, `gemini`, `google_genai`) through the loader map so alias-based `create_llm_provider(...)` calls resolve.
-- PR #3011 wired the wrapper's two hot LLM paths (framework-adapter resolver + structured-completion generator) to consult the registry first, so a registered non-built-in provider is now the one that actually serves `Agent(llm="…/…")` calls — not just standalone `create_llm_provider(...)`.
+- PR #3011 wired the wrapper's two hot LLM paths (framework-adapter resolver + structured-completion generator) to consult the registry first, so a registered non-built-in provider serves the models of the framework adapters too, not only `create_llm_provider(...)`.
 
 Following [PR #4800](https://github.com/MervinPraison/PraisonAI/pull/4800), the local routes `ollama`, `ollama_chat`, `lm_studio`, `vllm`, `hosted_vllm` are auto-registered. Following [PR #5922](https://github.com/MervinPraison/PraisonAI/pull/5922), the hosted prefixes `groq` and `cohere` — already accepted by `PraisonAIModel` — are also registered in the loader table, so `create_llm_provider('groq/llama-3.3-70b-versatile')` and `create_llm_provider('cohere/command-r')` now work with no setup and no `register_llm_provider(...)` call.
 </Note>
@@ -286,7 +286,7 @@ graph LR
     Register["register_llm_provider('bedrock', BedrockProvider)"] --> Registry[(praisonai.llm.registry)]
 
     subgraph "Hot paths (added in PR #3011)"
-        Adapter["PraisonAIModel.get_model()<br/>Agent(llm='bedrock/…') via<br/>AutoGen / CrewAI adapters"]
+        Adapter["PraisonAIModel.get_model()<br/>used by<br/>AutoGen / CrewAI adapters"]
         Auto["BaseAutoGenerator._completion_impl<br/>YAML auto-gen + structured completion"]
     end
 
@@ -311,7 +311,7 @@ Two wrapper hot paths now consult the registry before falling back to the built-
 
 | Hot path | What it calls on your provider | Opt-in |
 |---|---|---|
-| **`PraisonAIModel.get_model()`** — every `Agent(llm="myprov/…")` call routed through a framework adapter (AutoGen, CrewAI, etc.) | `provider.get_client()` if defined, otherwise the provider instance itself is returned as the "client" | Passive — any registered provider works |
+| **`PraisonAIModel.get_model()`**; every model that a framework adapter (AutoGen, CrewAI, etc.) resolves | `provider.get_client()` if defined, otherwise the provider instance itself is returned as the "client" | Passive; any registered provider works |
 | **`BaseAutoGenerator._completion_impl`** — YAML auto-generation and any generator inheriting from `BaseAutoGenerator` | `await provider.generate_structured(response_model, messages, **kwargs)` if async; `await asyncio.to_thread(provider.generate_structured, response_model, messages, **kwargs)` if sync | Explicit — providers without `generate_structured` fall through to the built-in LiteLLM ladder |
 
 <Note>
@@ -321,12 +321,45 @@ Registering a provider under a built-in prefix (`openai/`, `groq/`, `cohere/`, `
 </Note>
 
 <Warning>
-The wrapper drops empty `api_key`/`base_url` entries from the config it forwards to your provider so the provider's own environment/credential chain still applies. If you rely on `AWS_REGION` / `AWS_PROFILE` (Bedrock), `CLOUDFLARE_ACCOUNT_ID` (Workers AI), or similar env-driven auth, you do not need to thread anything through the registry — resolve credentials inside your provider's `__init__`.
-</Warning>
-
-<Warning>
 A registered provider that raises during construction now surfaces its real error — it is **not** silently replaced by the OpenAI-key `ValueError` from the built-in ladder. Before PR #3011 a broken Bedrock provider looked like a missing `OPENAI_API_KEY`; the error message now points at the actual provider that failed to construct.
 </Warning>
+
+<Note>
+`praisonaiagents.Agent(model="mistral/...")` does not read this registry. It sends the model name to LiteLLM, which has its own list of providers.
+</Note>
+
+### Credentials for a registered provider
+
+| Setting | What your provider's `config` holds |
+|---|---|
+| `base_url`, `OPENAI_API_BASE` or `OPENAI_BASE_URL` is set (vLLM, LM Studio, a LiteLLM proxy) | The endpoint and the resolved key |
+| No endpoint, but `api_key` or `api_key_var` passed to `PraisonAIModel` | Only the key you passed |
+| Neither | Nothing: `config` is `None` |
+
+`OPENAI_API_KEY` and `https://api.openai.com/v1` are not passed to a registered provider without an endpoint. Read your own key, such as `MISTRAL_API_KEY`, or `AWS_REGION` and `AWS_PROFILE`, in the provider's `__init__`:
+
+```python
+import os
+from praisonai.inc.models import PraisonAIModel
+from praisonai.llm import register_llm_provider
+
+class MistralProvider:
+    provider_id = "mistral"
+
+    def __init__(self, model_id, config=None):
+        self.model_id = model_id
+        self.api_key = (config or {}).get("api_key") or os.environ["MISTRAL_API_KEY"]
+
+    def get_client(self):
+        from mistralai import Mistral
+        return Mistral(api_key=self.api_key)
+
+register_llm_provider("mistral", MistralProvider)
+
+client = PraisonAIModel(model="mistral/mistral-large-latest").get_model()
+```
+
+Up to PraisonAI 4.10.0, `OPENAI_API_KEY` was passed to your provider without an endpoint too. To get it again, use `PraisonAIModel(model="mistral/...", api_key_var="OPENAI_API_KEY")`.
 
 ### End-to-end Bedrock example
 
@@ -357,16 +390,10 @@ class BedrockProvider:
 
 register_llm_provider("bedrock", BedrockProvider)
 
-# 2. Now every wrapper entry point resolves through the provider — no OPENAI_API_KEY needed.
-from praisonaiagents import Agent
+# 2. The framework adapters now build this provider, with no OPENAI_API_KEY needed.
+from praisonai.inc.models import PraisonAIModel
 
-agent = Agent(
-    name="Claude on Bedrock",
-    instructions="Answer using Claude on AWS Bedrock.",
-    model="bedrock/anthropic.claude-3-sonnet-20240229-v1:0",   # <- was previously an OpenAI-key ValueError
-)
-
-result = agent.start("Summarise the latest PR in one sentence.")
+client = PraisonAIModel(model="bedrock/anthropic.claude-3-sonnet-20240229-v1:0").get_model()
 ```
 
 - If `generate_structured(...)` is sync (e.g. you use the blocking `boto3` client directly), that works too — PraisonAI offloads it to a worker thread so the caller's loop stays responsive ([PR #6137](https://github.com/MervinPraison/PraisonAI/pull/6137)).
