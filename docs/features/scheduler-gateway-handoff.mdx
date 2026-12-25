@@ -1,0 +1,194 @@
+---
+title: "Scheduler Gateway Handoff"
+sidebarTitle: "Gateway Handoff"
+description: "Let a running gateway send a scheduled result that this process cannot"
+icon: "share-from-square"
+---
+
+If a scheduled job runs outside the gateway and has no credentials for its chat, the gateway that is already running sends the result for it.
+
+```mermaid
+graph LR
+    Job[⏰ Scheduled Run] --> Q{🔑 Have channel<br/>credentials?}
+    Q -- yes --> Direct[📤 Send directly]
+    Q -- no --> G{🛰 Gateway alive<br/>and channel up?}
+    G -- yes --> Hand[🤝 Enqueue into<br/>scheduled_outbox]
+    Hand --> Tick[⏱ 15 s tick]
+    Tick --> Chat[✅ chat]
+    G -- no --> Err[⚠ delivery_error]
+
+    classDef job fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef send fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef err fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Job job
+    class Q,G check
+    class Direct,Hand,Tick send
+    class Chat ok
+    class Err err
+```
+
+<Note>
+The gateway and the scheduler must run on **the same machine as the same OS user**. The handoff finds the gateway through its lock file and writes to its outbox, both under `~/.praisonai/`. Neither one follows `PRAISONAI_HOME`.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Start the gateway with the bot token">
+```bash
+export TELEGRAM_BOT_TOKEN=123456:AAE...
+praisonai gateway start --config gateway.yaml
+```
+</Step>
+
+<Step title="Add a scheduled job">
+```bash
+praisonai schedule add "morning-brief" -s "cron:0 8 * * *" \
+  -m "Summarise the morning news" \
+  --channel telegram --channel-id 123456
+```
+</Step>
+
+<Step title="Run due jobs from cron, without the token">
+Use the `run_due_jobs.py` script from [Out-of-process delivery](/features/scheduler-delivery#out-of-process-delivery), but leave `TELEGRAM_BOT_TOKEN` out of the crontab:
+
+```bash
+# crontab -e
+OPENAI_API_KEY=sk-...
+*/5 * * * * cd /srv/praisonai && python run_due_jobs.py
+```
+
+There is no Telegram token in the cron environment, so the run gives the result to the running gateway. The gateway sends it and confirms, and the run is recorded as `delivered`.
+</Step>
+</Steps>
+
+`praisonai schedule start` and `praisonai schedule run` use the same handoff.
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Cron as cron / schedule run
+    participant Exec as ScheduledAgentExecutor
+    participant GW as Gateway /health + outbox
+    participant Chat as Chat
+
+    Cron->>Exec: tick_all()
+    Exec->>Exec: can_send_directly(channel)?
+    Note over Exec: no credential here
+    Exec->>GW: GET /health (auth)
+    GW-->>Exec: accepts_scheduled_results=true, channels[...]
+    Exec->>GW: enqueue(sched:{job_id}:{claimed_at}, text)
+    loop up to 45 s
+        Exec->>GW: status_for(key)
+        GW-->>Exec: pending
+    end
+    GW->>Chat: send on next 15 s tick
+    GW-->>Exec: status=sent
+    Exec-->>Cron: delivered
+```
+
+Before it hands a result over, the scheduler checks all of these:
+
+| Check | If it fails |
+|---|---|
+| This process has no sender or credentials for the channel | It sends the result itself |
+| A gateway lock exists and the gateway process is running | No handoff (`no gateway is running`) |
+| `GET /health` returns `accepts_scheduled_results: true` | No handoff. Older gateways never get results from other processes |
+| `/health` lists the target channel as `running` | No handoff (`the gateway does not report channel ... as running`) |
+
+When there is no handoff, nothing is stored. The scheduler uses the standalone sender if one exists, or records its usual `delivery_error`.
+
+Once the row is in the outbox, the scheduler waits up to **45 seconds** for the gateway to send it:
+
+- **Sent:** the run is recorded as `delivered`.
+- **Timed out or failed:** the run records a `delivery_error` saying that *the gateway has the result but has not sent it yet*. The row stays in the outbox, and the gateway keeps retrying it.
+
+A gateway running a live job handler sends its own results directly, so it never needs the handoff.
+
+---
+
+## Configuration Options
+
+There is nothing to configure. The handoff uses these fixed values:
+
+| Value | Default | Meaning |
+|---|---|---|
+| Confirmation wait | `45` s | How long the scheduler waits for the gateway to confirm the send |
+| Drain tick | `15` s | How often the gateway sends pending rows. Each channel drains on its own, so a slow channel does not hold up the others |
+| Retry cap | `15` min | Longest wait between retries of a failing row |
+| Give-up window | about `6` h | How long a failing row keeps retrying before the gateway logs `Gave up on queued message to ...` |
+| Outbox file | `~/.praisonai/state/gateway_outbox.sqlite` | Where handed-over rows are stored |
+
+The gateway also sends rows left in the outbox from before a restart shortly after it starts.
+
+### `/health` field
+
+| Field | Type | Meaning |
+|---|---|---|
+| `accepts_scheduled_results` | `bool` | `true` while the gateway's scheduler ticks and the gateway is not draining. Only on the authenticated `/health`. |
+
+---
+
+## No duplicate sends after a crash
+
+Each handed-over row is keyed by the job run: `sched:{job_id}:{claimed_at}`. The gateway uses the same key for the jobs it runs itself.
+
+- A one-shot that crashed after handing over its result keeps the same key when it fires again. If the gateway already sent the row, the run is marked `delivered` without sending it again.
+- If the earlier row is still pending, the new attempt raises an error instead of sending. The gateway sends it later.
+
+<Warning>
+**Behaviour change.** Gateway-hosted jobs used to dedupe by the result's **text**. A daily "disk ok" was sent once, then suppressed while still counted as delivered. Now every run is sent, even when its text matches the last run.
+</Warning>
+
+---
+
+## Common Patterns
+
+### Keep tokens out of cron
+
+Only the gateway's environment holds `TELEGRAM_BOT_TOKEN`. Cron jobs, CI steps and ad-hoc `praisonai schedule run` calls under the same user don't need the token.
+
+### Check what is waiting
+
+```bash
+praisonai gateway outbox list
+```
+
+Handed-over rows show their `sched:...` key. See [Outbox Operator CLI](/features/outbox-operator-cli) to retry or purge a row.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Run both as the same user on the same machine">
+The handoff only looks for a gateway under the current user's `~/.praisonai/`. A gateway on another host, or under another user, is never found, and the run records `no gateway is running`.
+</Accordion>
+
+<Accordion title="Don't resend a timed-out run yourself">
+If the run's error says the gateway has the result but has not sent it yet, the row is still queued and the gateway keeps retrying it. Sending it again by hand can post it twice.
+</Accordion>
+
+<Accordion title="Watch the outbox while a channel is down">
+A failing row is retried with a growing wait, up to 15 minutes between tries, for about six hours. Use `praisonai gateway outbox list` to see what is still pending.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Scheduler Delivery" icon="paper-plane" href="/features/scheduler-delivery">
+All the ways a scheduled result reaches a chat
+</Card>
+<Card title="Outbox Operator CLI" icon="inbox" href="/features/outbox-operator-cli">
+List, retry and purge queued rows
+</Card>
+</CardGroup>

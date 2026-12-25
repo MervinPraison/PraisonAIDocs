@@ -15,6 +15,7 @@ How you set the target decides whether the message arrives:
 | `praisonai gateway start` | `--channel telegram --channel-id 123456`, or a `deliver:` block with `channel` and `channel_id` in `gateway.yaml` |
 | [BotOS](/features/botos) in Python | `--deliver telegram:123456` or `--channel telegram --channel-id 123456` |
 | OS cron, with no bot running | `--channel telegram --channel-id 123456`, plus the script in [Out-of-process delivery](#out-of-process-delivery) |
+| OS cron, with the gateway running on the same machine | `--channel telegram --channel-id 123456`, no token needed in cron: the gateway sends it (see [Gateway Handoff](/features/scheduler-gateway-handoff)) |
 
 `AgentScheduler(deliver=...)` and `AsyncAgentScheduler(deliver=...)` run the agent, but do not send the message yet: the log shows `Bot not started` and the run counts as undelivered. `praisonai bot start` does not run scheduled jobs. Use one of the three ways above.
 </Warning>
@@ -376,6 +377,10 @@ Run cron as the same user that added the jobs, because jobs are stored in that u
 </Step>
 </Steps>
 
+<Note>
+If this process has no credentials for the channel and a gateway is running on the same machine, the result is given to the gateway, which sends it from its own outbox. See [Scheduler Gateway Handoff](/features/scheduler-gateway-handoff).
+</Note>
+
 ```mermaid
 graph LR
     subgraph "Out-of-process scheduled delivery"
@@ -383,7 +388,12 @@ graph LR
         Tick --> Exec[ScheduledAgentExecutor]
         Exec --> Live{live delivery_handler?}
         Live -- yes --> LiveOK[gateway send_message]
-        Live -- no --> Bundled{Bundled platform?}
+        Live -- no --> Direct{can send directly?}
+        Direct -- yes --> Bundled{Bundled platform?}
+        Direct -- no --> Hand{running gateway<br/>takes it?}
+        Hand -- yes --> GW[🤝 gateway scheduled_outbox]
+        GW --> Chat
+        Hand -- no --> Bundled
         Bundled -- yes --> Standalone[🌐 standalone sender<br/>Telegram · Slack · Discord · WhatsApp · Signal]
         Bundled -- no --> Plugin[📇 descriptor.standalone_sender]
         Standalone -- retry ×4 on transient --> Chat[✅ chat]
@@ -396,8 +406,8 @@ graph LR
     classDef out     fill:#10B981,stroke:#7C90A0,color:#fff
 
     class Cron,Tick trigger
-    class Exec,Standalone,Plugin process
-    class Live,Bundled branch
+    class Exec,Standalone,Plugin,GW process
+    class Live,Bundled,Direct,Hand branch
     class LiveOK,Chat out
 ```
 
@@ -595,6 +605,8 @@ sequenceDiagram
 
 The dedup ledger lives at `~/.praisonai/state/delivery.db` (SQLite, stdlib). Set `PRAISONAI_HOME=/my/path` to relocate it — two isolated deployments under one OS account then keep separate ledgers instead of cross-suppressing each other's delivery keys. Gateway, lightweight scheduler, and out-of-process tick under one home all converge on the same file, so the guarantee is *path-independent*.
 
+Gateway-hosted jobs key each result by the **run**, not its text: a daily job that returns the same "disk ok" is sent on every run, while a run re-fired after a crash keeps its key and is sent once.
+
 A failed send **releases** its reservation, so the next tick can re-claim the key — a retry after a transient error is not silently deduplicated. `asyncio.CancelledError` (raised when a supervisor or systemd stops a send mid-flight) also releases the reservation before propagating, so a cancelled send stays retryable rather than being deduped against its own aborted attempt.
 
 If the durable store cannot be built (missing `praisonai-bot` extra, unwritable state dir), delivery falls back to the router's in-process LRU rather than blocking — durability degrades, delivery never does. Every failure path (store unavailable, `reserve`/`record`/`release` raising) logs at debug and falls back — delivery is never blocked by the dedup infrastructure.
@@ -718,7 +730,7 @@ history = [
 ```
 
 <Note>
-A custom `delivery_handler` only receives `authored_by` if its signature accepts it — existing `(delivery, text)` handlers keep working unchanged.
+A custom `delivery_handler` only receives `authored_by` and `run_key` if its signature accepts them — existing `(delivery, text)` handlers keep working unchanged. `run_key` (`"{job_id}:{claimed_at!r}"`) names the run, and stays the same when a crashed run fires again, so a handler can send each run exactly once.
 </Note>
 
 <Note>
@@ -1258,7 +1270,7 @@ Use `--no-continuable` when a reply should not resume the job — the reply star
 </Accordion>
 
 <Accordion title="Install the bot extra to enable delivery">
-Delivery needs the `praisonai-bot` package. Without it, the scheduled run still executes — only the push is skipped, with one warning. With the package installed you get two delivery paths automatically: the **live gateway path** when a `delivery_handler` is wired, and the **standalone sender** for Telegram / Slack / Discord / WhatsApp / Signal when running unattended (cron / CI / serverless). Each path honours the platform's own env (`{PLATFORM}_BOT_TOKEN`, or the WhatsApp / Signal env vars). See [Out-of-process delivery](#out-of-process-delivery).
+Delivery needs the `praisonai-bot` package. Without it, the scheduled run still executes — only the push is skipped, with one warning. With the package installed you get three delivery paths automatically: the **live gateway path** when a `delivery_handler` is wired, the [gateway handoff](/features/scheduler-gateway-handoff) when this process has no credentials but a gateway on the same machine runs the channel, and the **standalone sender** for Telegram / Slack / Discord / WhatsApp / Signal when running unattended (cron / CI / serverless). Each path honours the platform's own env (`{PLATFORM}_BOT_TOKEN`, or the WhatsApp / Signal env vars). See [Out-of-process delivery](#out-of-process-delivery).
 </Accordion>
 
 <Accordion title="Reuse one scheduler instance per job">
