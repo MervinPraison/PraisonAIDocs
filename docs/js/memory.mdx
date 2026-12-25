@@ -51,16 +51,18 @@ await agent.chat('What do you know about my work?');
 <Step title="Keep Memory After a Restart">
 
 ```typescript
-import { Agent, FileMemory } from 'praisonai';
+import { Agent } from 'praisonai';
 
 const agent = new Agent({
   name: 'Memory Agent',
   instructions: 'You remember important information from conversations.',
-  memory: new FileMemory({ filePath: './memory.jsonl' }), // one file for each user
+  memory: { backend: 'sqlite', userId: 'ana' }, // a database for this user
 });
 
 await agent.chat('What do you remember about me?');
 ```
+
+This saves to `./.praisonai` in the folder where the program runs. SQLite needs Node 22.13 or later, or `npm install better-sqlite3`.
 
 </Step>
 
@@ -83,9 +85,77 @@ Leave memories and knowledge out of one call with `skipRetrieval`:
 await agent.chat('What is 2 + 2?', undefined, undefined, { skipRetrieval: true });
 ```
 
+A question that was asked before does not recall its own copies. From a long entry, only the best passages are used.
+
+---
+
+## Choose Where Memories Are Kept
+
+```mermaid
+graph TB
+    Q{Keep memories after a restart?} -->|No| M["memory: true"]
+    Q -->|Yes| W{Search by meaning?}
+    W -->|Words are enough| S["backend: 'sqlite'"]
+    W -->|Yes| C["backend: 'chroma'"]
+    S -.-> F["or a text file:<br/>'./memory.jsonl'"]
+    S -.-> D["or a server:<br/>'mongodb://...'"]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef a fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Q,W q
+    class M,S,C,F,D a
+```
+
+| `memory` | Keeps memories in | Needs |
+|---|---|---|
+| `true` or `new Memory()` | The program, until it ends | Nothing |
+| `'./memory.jsonl'` | A text file. See [FileMemory](#filememory) | Nothing |
+| `{ backend: 'sqlite', userId: 'ana' }` | `./.praisonai/short_term_ana.db` and `long_term_ana.db` | Node 22.13 or later, or `better-sqlite3` |
+| `'sqlite:./memory.db'` | One SQLite file | The same |
+| `'mongodb://localhost:27017/app'` | A MongoDB database | `npm install mongodb` |
+| `{ backend: 'chroma', userId: 'ana' }` | A Chroma server, searched by meaning. See [ChromaMemory](#chromamemory) | A running server, and one embedding call for each text |
+
+SQLite and MongoDB find entries by their words, so they make no embedding calls. The Python SDK reads the same tables.
+
 <Note>
-`Memory` lasts only while your program runs. Use [`FileMemory`](#filememory) to keep entries on disk.
+Without a `userId`, `memory: 'sqlite'` gives each agent a database of its own with a random name and logs a warning. Pass a `userId` or a file to find the memories again.
 </Note>
+
+If a backend cannot be opened, the agent answers without memory, logs one warning, and tries again after 30 seconds.
+
+### Keep Users Apart
+
+With a `userId`, an agent recalls only what was saved for that user, also when users share one database.
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agentFor = (userId: string) => new Agent({
+  instructions: 'You remember what the user tells you.',
+  memory: { backend: 'sqlite', userId, config: { dbPath: './memory.db' } },
+});
+
+await agentFor('ana').chat('My name is Alice.');
+await agentFor('ben').chat('What is my name?'); // does not see what Ana said
+await agentFor('ana').chat('What is my name?'); // recalls Alice
+```
+
+### Save Facts as Well
+
+`autoMemory: true` also saves what users say about themselves (name, role, place, preferences) as short entries. It uses patterns, so it costs no model call, and it reads English sentences only.
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You remember what the user tells you.',
+  memory: { backend: 'sqlite', userId: 'ana', autoMemory: true },
+});
+
+// Also saves "User's name: Alice" and "User's location: Berlin"
+await agent.chat('My name is Alice. I live in Berlin.');
+```
 
 ---
 
@@ -244,28 +314,43 @@ await memory.compact();
 
 ## ChromaMemory
 
-`ChromaMemory` stores memories in a [Chroma](https://www.trychroma.com) server, by meaning. Give the Agent an object that searches it and adds to it:
+`ChromaMemory` stores memories in a [Chroma](https://www.trychroma.com) server and finds them by meaning. Start a server with `chroma run`, then:
 
 ```typescript
 import { Agent, ChromaMemory } from 'praisonai';
 
-const chroma = new ChromaMemory(); // needs a Chroma server, by default on localhost:8000
-
 const agent = new Agent({
   instructions: 'You remember what the user tells you.',
-  memory: {
-    search: async (query, limit) =>
-      (await chroma.search(query, limit)).map(({ text, score }) => ({ entry: { content: text, role: 'user' }, score: score ?? 0 })),
-    add: (content, role) => chroma.add(content, { role }),
-  },
+  memory: new ChromaMemory(), // http://localhost:8000
 });
 
 await agent.chat('I prefer TypeScript and morning meetings.');
 ```
 
+Each text is embedded with `text-embedding-3-small`, which is a paid OpenAI call.
+
+| Option | Default | Description |
+|---|---|---|
+| `host`, `port` | `localhost`, `8000` | Address of the server |
+| `path` | none | The whole address instead, such as `https://chroma.example.com` |
+| `apiKey`, `tenant`, `database` | none, `default_tenant`, `default_database` | For Chroma Cloud or a server with users |
+| `collectionName` | `memory_store` | Agents with the same collection share their memories |
+| `embeddingModel` | `text-embedding-3-small` | The model that makes the vectors |
+
+The server must have the v2 API of Chroma.
+
 ---
 
 ## Configuration Options
+
+Give `memory` an object with these options:
+
+| Option | Default | Description |
+|---|---|---|
+| `backend` | in the program | `'file'`, `'sqlite'`, `'mongodb'`, `'chroma'`, or a name you gave to `registerMemoryAdapter()` |
+| `userId` | none | Whose memories these are |
+| `autoMemory` | `false` | Also save facts the user states |
+| `config` | none | Settings of the backend, such as `{ dbPath: './memory.db' }` or `{ connectionString: 'mongodb://...' }` |
 
 These options work for `Memory` and `FileMemory`:
 
@@ -282,7 +367,7 @@ These options work for `Memory` and `FileMemory`:
 | `autoCompact` | `true` | Rewrites the file when it is opened, if it has many deletions |
 | `compactionThreshold` | `1000` | The file is rewritten once it has more deletions than this |
 
-`maxTokens` is accepted but not used yet.
+`maxTokens` is accepted but not used yet. SQLite, MongoDB and Chroma keep everything: `maxEntries` does nothing there.
 
 ---
 
@@ -295,7 +380,7 @@ These options work for `Memory` and `FileMemory`:
 </Accordion>
 
 <Accordion title="Use one memory per user">
-  An Agent recalls from everything in its memory. Give each user their own `Memory` or file.
+  An Agent recalls from everything in its memory. Give each user a `userId`, or a `Memory` or file of their own.
 </Accordion>
 
 <Accordion title="Open a file in one place at a time">
@@ -303,7 +388,7 @@ These options work for `Memory` and `FileMemory`:
 </Accordion>
 
 <Accordion title="Use a store of your own">
-  Give the Agent an object with `search(query, limit)` and `add(content, role)`. See [ChromaMemory](#chromamemory).
+  Give the Agent an object with `search(query, limit)` and `add(content, role, metadata)`. `search` returns a list of `{ entry: { content, role }, score }`.
 </Accordion>
 
 </AccordionGroup>

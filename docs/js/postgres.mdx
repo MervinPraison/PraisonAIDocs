@@ -1,312 +1,267 @@
 ---
 title: "PostgreSQL Integration"
-description: "Give Agents persistent memory and conversation history with PostgreSQL"
+sidebarTitle: "PostgreSQL"
+description: "Save Agent conversations in PostgreSQL, and give Agents tools for your tables"
 icon: "elephant"
 ---
 
-PostgreSQL provides durable storage for your Agents - conversation history survives server restarts, and you can query past interactions. Essential for production Agents that need reliable persistence.
+An Agent can save its conversations in PostgreSQL, and use your tables through tools that you write.
 
 ```mermaid
 graph LR
-    Agent[Agent] --> PG[(PostgreSQL)]
-    PG --> Store([Store])
+    Agent[🤖 Agent] --> PG[(PostgreSQL)]
+    PG --> Chats([Conversations])
+    PG --> Tables([Your tables])
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
 
     class Agent agent
-    class PG,Store tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
+    class PG,Chats,Tables tool
 ```
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Simple Usage">
+<Step title="Install the driver">
 
-```typescript
-import { Agent, createNeonPostgres, createPostgresSessionStorage } from 'praisonai';
-
-const db = createNeonPostgres({ connectionString: process.env.DATABASE_URL });
-const sessions = createPostgresSessionStorage(db);
-await sessions.init();
-
-const agent = new Agent({
-  name: 'Support Agent',
-  instructions: 'You are a helpful support agent. Use conversation history for context.'
-});
-
-// Agent with PostgreSQL-backed memory
-async function agentChat(sessionId: string, message: string) {
-  // Load full conversation history from PostgreSQL
-  const history = await sessions.getMessages(sessionId);
-  
-  // Build context for Agent
-  const context = history.map(m => `${m.role}: ${m.content}`).join('\n');
-  const prompt = context ? `${context}\nuser: ${message}` : message;
-  
-  // Get Agent response
-  const response = await agent.chat(prompt);
-  
-  // Persist to PostgreSQL (survives restarts)
-  await sessions.addMessage(sessionId, { id: crypto.randomUUID(), role: 'user', content: message });
-  await sessions.addMessage(sessionId, { id: crypto.randomUUID(), role: 'assistant', content: response });
-  
-  return response;
-}
-
-// Conversation persists forever
-await agentChat('customer-123', 'I need help with my subscription');
-// ... server restarts ...
-await agentChat('customer-123', 'What was my issue again?'); // Agent remembers!
+```bash
+npm install praisonai pg
+export DATABASE_URL="postgres://user:password@host/database?sslmode=require"
 ```
 
 </Step>
-</Steps>
 
-## Multi-Agent with Shared Database
-
-Multiple Agents can share conversation context:
+<Step title="Save conversations">
 
 ```typescript
-import { Agent, Agents, createNeonPostgres, createPostgresSessionStorage } from 'praisonai';
+import { Agent, db } from 'praisonai';
 
-const db = createNeonPostgres({ connectionString: process.env.DATABASE_URL });
-const sessions = createPostgresSessionStorage(db);
-
-// Agent 1: Handles initial inquiries
-const triageAgent = new Agent({
-  name: 'Triage',
-  instructions: 'Categorize customer issues and gather initial information.'
+const agent = new Agent({
+  name: 'Support Agent',
+  instructions: 'You are a helpful support agent.',
+  db: db(process.env.DATABASE_URL!),
+  sessionId: 'customer-123',
 });
 
-// Agent 2: Handles technical issues
-const techAgent = new Agent({
-  name: 'Tech Support',
-  instructions: 'Resolve technical issues. Review conversation history for context.'
-});
-
-// Agent 3: Handles billing
-const billingAgent = new Agent({
-  name: 'Billing',
-  instructions: 'Handle billing inquiries. Check conversation history for customer details.'
-});
-
-async function routeToAgent(sessionId: string, message: string) {
-  // All agents see the same conversation history
-  const history = await sessions.getMessages(sessionId);
-  
-  // Triage determines which agent handles this
-  const category = await triageAgent.chat(`Categorize: ${message}`);
-  
-  let response: string;
-  if (category.includes('technical')) {
-    response = await techAgent.chat(`History:\n${formatHistory(history)}\n\nNew message: ${message}`);
-  } else if (category.includes('billing')) {
-    response = await billingAgent.chat(`History:\n${formatHistory(history)}\n\nNew message: ${message}`);
-  } else {
-    response = await triageAgent.chat(message);
-  }
-  
-  // Save to shared database
-  await sessions.addMessage(sessionId, { id: crypto.randomUUID(), role: 'user', content: message });
-  await sessions.addMessage(sessionId, { id: crypto.randomUUID(), role: 'assistant', content: response, metadata: { agent: category } });
-  
-  return response;
-}
+await agent.chat('I need help with my subscription');
 ```
 
-## Agent with Database Tools
+After a restart, an agent with the same `sessionId` knows what was said.
 
-Give your Agent direct database access:
+</Step>
+
+</Steps>
+
+This works with any PostgreSQL server, also Neon and Supabase. The tables are made on first use, with names that start with `praisonai_`. [Database](/js/database) has all options.
+
+---
+
+## Choose How to Use PostgreSQL
+
+| You want | Use |
+|---|---|
+| Conversations that survive a restart | `db: db(process.env.DATABASE_URL!)`, as above |
+| An Agent that works with your tables | [Tools](#tools-for-your-tables) with your own SQL |
+| Questions in plain words, with SQL written by a model | [Natural Language Postgres](/js/nl-postgres) |
+| Vectors | [Vector Stores](/js/vector-stores) |
+
+---
+
+## Several Agents, One Conversation
+
+Give agents the same `sessionId`, and each new agent starts with everything said before.
 
 ```typescript
-import { Agent, createTool, createNeonPostgres } from 'praisonai';
+import { Agent, db } from 'praisonai';
 
-const db = createNeonPostgres({ connectionString: process.env.DATABASE_URL });
-await db.connect();
+const database = db(process.env.DATABASE_URL!);
+const shared = { db: database, sessionId: 'customer-456' };
 
-// Tool to query customer data
+const triage = new Agent({ name: 'Triage', instructions: 'Ask what the customer needs.', ...shared });
+await triage.chat('I was charged twice for order 88');
+
+const billing = new Agent({ name: 'Billing', instructions: 'Solve billing problems.', ...shared });
+console.log(await billing.chat('Which order is it?')); // knows about order 88
+```
+
+An agent loads the conversation once, before its first `chat()`. Create the second agent, or at least call it, after the first has finished.
+
+---
+
+## Tools for Your Tables
+
+Write the SQL yourself, and let the model fill in the values. The examples use a `Pool` from `pg`.
+
+```typescript
+import { Agent, createTool } from 'praisonai';
+import { Pool } from 'pg';
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
 const lookupCustomer = createTool({
   name: 'lookup_customer',
-  description: 'Look up customer information by ID or email',
+  description: 'Look up a customer by email',
   parameters: {
     type: 'object',
-    properties: {
-      customerId: { type: 'string', description: 'Customer ID' },
-      email: { type: 'string', description: 'Customer email' }
-    }
+    properties: { email: { type: 'string', description: 'Customer email' } },
+    required: ['email'],
   },
-  run: async ({ customerId, email }) => {
-    const query = customerId 
-      ? 'SELECT * FROM customers WHERE id = $1'
-      : 'SELECT * FROM customers WHERE email = $1';
-    const result = await db.query(query, [customerId || email]);
-    return result.length > 0 ? JSON.stringify(result[0]) : 'Customer not found';
-  }
+  execute: async ({ email }) => {
+    const { rows } = await pool.query('SELECT id, name, email, plan FROM customers WHERE email = $1', [email]);
+    return rows[0] ?? 'Customer not found';
+  },
 });
 
-// Tool to update customer data. The model chooses `field`, and a column name
-// cannot be a bound parameter, so accept only the columns listed here.
+// The model chooses `field`, and a column name cannot be a bound parameter,
+// so accept only the columns listed here.
 const editableFields = ['name', 'email', 'plan'];
 
 const updateCustomer = createTool({
   name: 'update_customer',
-  description: 'Update customer information',
+  description: 'Update one field of a customer',
   parameters: {
     type: 'object',
     properties: {
       customerId: { type: 'string', description: 'Customer ID' },
       field: { type: 'string', enum: editableFields, description: 'Field to update' },
-      value: { type: 'string', description: 'New value' }
+      value: { type: 'string', description: 'New value' },
     },
-    required: ['customerId', 'field', 'value']
+    required: ['customerId', 'field', 'value'],
   },
-  run: async ({ customerId, field, value }) => {
+  execute: async ({ customerId, field, value }) => {
     if (!editableFields.includes(field)) return `Cannot update ${field}`;
-    const updated = await db.query(
-      `UPDATE customers SET ${field} = $1, updated_at = NOW() WHERE id = $2 RETURNING id`,
-      [value, customerId]
-    );
-    if (updated.length === 0) return 'Customer not found';
-    return `Updated ${field} for customer ${customerId}`;
-  }
+    const { rowCount } = await pool.query(`UPDATE customers SET ${field} = $1 WHERE id = $2`, [value, customerId]);
+    return rowCount ? `Updated ${field}` : 'Customer not found';
+  },
 });
 
 const agent = new Agent({
   name: 'Customer Service Agent',
   instructions: 'Help customers by looking up and updating their information.',
-  tools: [lookupCustomer, updateCustomer]
+  tools: [lookupCustomer, updateCustomer],
 });
 
-await agent.chat('Look up customer john@example.com and update their plan to premium');
+console.log(await agent.chat('Look up john@example.com and set the plan to premium'));
+await pool.end();
 ```
 
-## Agent Analytics & Logging
+<Warning>
+What a tool returns is sent to the model. Name the columns it may see, instead of `SELECT *`. To have a person confirm changes, see [Approval](/js/approval).
+</Warning>
 
-Track Agent performance in PostgreSQL:
+### Search Text
 
-```typescript
-import { Agent, createNeonPostgres } from 'praisonai';
-
-const db = createNeonPostgres({ connectionString: process.env.DATABASE_URL });
-
-// Create analytics table
-await db.execute(`
-  CREATE TABLE IF NOT EXISTS agent_analytics (
-    id SERIAL PRIMARY KEY,
-    session_id TEXT,
-    agent_name TEXT,
-    query TEXT,
-    response TEXT,
-    tokens_used INT,
-    latency_ms INT,
-    created_at TIMESTAMP DEFAULT NOW()
-  )
-`);
-
-const agent = new Agent({
-  name: 'Analytics Agent',
-  instructions: 'You are a helpful assistant.'
-});
-
-async function trackedChat(sessionId: string, query: string) {
-  const start = Date.now();
-  
-  const response = await agent.chat(query);
-  
-  const latency = Date.now() - start;
-  
-  // Log to PostgreSQL
-  await db.execute(
-    `INSERT INTO agent_analytics (session_id, agent_name, query, response, latency_ms) 
-     VALUES ($1, $2, $3, $4, $5)`,
-    [sessionId, agent.name, query, response, latency]
-  );
-  
-  return response;
-}
-
-// Query analytics
-async function getAgentStats() {
-  const stats = await db.query(`
-    SELECT 
-      agent_name,
-      COUNT(*) as total_queries,
-      AVG(latency_ms) as avg_latency,
-      DATE(created_at) as date
-    FROM agent_analytics
-    GROUP BY agent_name, DATE(created_at)
-    ORDER BY date DESC
-  `);
-  return stats;
-}
-```
-
-## Agent Knowledge Base in PostgreSQL
-
-Store and query Agent knowledge:
+PostgreSQL has full-text search built in, which works without embeddings:
 
 ```typescript
-import { Agent, createTool, createNeonPostgres } from 'praisonai';
+import { Agent, createTool } from 'praisonai';
+import { Pool } from 'pg';
 
-const db = createNeonPostgres({ connectionString: process.env.DATABASE_URL });
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 
-// Create knowledge table with full-text search
-await db.execute(`
-  CREATE TABLE IF NOT EXISTS agent_knowledge (
+await pool.query(`
+  CREATE TABLE IF NOT EXISTS articles (
     id TEXT PRIMARY KEY,
     content TEXT NOT NULL,
-    category TEXT,
-    search_vector TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', content)) STORED
+    search TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', content)) STORED
   );
-  CREATE INDEX IF NOT EXISTS knowledge_search_idx ON agent_knowledge USING GIN(search_vector);
+  CREATE INDEX IF NOT EXISTS articles_search ON articles USING GIN (search);
+  INSERT INTO articles VALUES ('refunds', 'Refunds are paid within five days.') ON CONFLICT DO NOTHING;
 `);
 
-const searchKnowledge = createTool({
-  name: 'search_knowledge',
-  description: 'Search the knowledge base for relevant information',
+const searchArticles = createTool({
+  name: 'search_articles',
+  description: 'Search the help articles',
   parameters: {
     type: 'object',
-    properties: {
-      query: { type: 'string', description: 'Search query' }
-    },
-    required: ['query']
+    properties: { query: { type: 'string', description: 'One or two keywords, all of which must occur' } },
+    required: ['query'],
   },
-  run: async ({ query }) => {
-    const results = await db.query(
-      `SELECT content, ts_rank(search_vector, plainto_tsquery($1)) as rank
-       FROM agent_knowledge
-       WHERE search_vector @@ plainto_tsquery($1)
-       ORDER BY rank DESC LIMIT 5`,
-      [query]
+  execute: async ({ query }) => {
+    const { rows } = await pool.query(
+      `SELECT content FROM articles, websearch_to_tsquery('english', $1) AS q
+       WHERE search @@ q ORDER BY ts_rank(search, q) DESC LIMIT 5`,
+      [query],
     );
-    return results.map(r => r.content).join('\n\n');
-  }
+    return rows.map((row) => row.content).join('\n\n') || 'Nothing found';
+  },
 });
 
 const agent = new Agent({
-  name: 'Knowledge Agent',
-  instructions: 'Answer questions using the knowledge base.',
-  tools: [searchKnowledge]
+  name: 'Help Agent',
+  instructions: 'Answer questions with the help articles.',
+  tools: [searchArticles],
 });
+
+console.log(await agent.chat('How long do refunds take?'));
+await pool.end();
 ```
 
-## Environment Variables
+---
 
-```bash
-DATABASE_URL=postgres://user:pass@host/database?sslmode=require
+## Usage and Cost
+
+`db` saves a run for each turn, with its model, tokens and cost. Read them with SQL, or with `listRuns()`:
+
+```typescript
+import { Agent, db } from 'praisonai';
+
+const database = db(process.env.DATABASE_URL!);
+const agent = new Agent({ instructions: 'Be brief.', db: database, sessionId: 'customer-789' });
+await agent.chat('Hello');
+
+for (const run of await database.listRuns('customer-789')) {
+  console.log(run.status, run.metadata?.model, run.tokenUsage?.totalTokens, run.metadata?.cost);
+}
 ```
+
+---
+
+## Neon Without a Driver
+
+On platforms where `pg` cannot open connections, `createNeonPostgres()` sends SQL to Neon over HTTPS. It only works with Neon.
+
+```typescript
+import { createNeonPostgres } from 'praisonai';
+
+const neon = createNeonPostgres({ connectionString: process.env.DATABASE_URL! });
+await neon.connect();
+
+const customers = await neon.query('SELECT id, name FROM customers WHERE plan = $1', ['premium']);
+console.log(customers);
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+
+<Accordion title="Give the agent its own database user">
+Grant it only the tables that its tools need. This holds even if a tool has a mistake.
+</Accordion>
+
+<Accordion title="Share one connection pool">
+Create `db()` and `Pool` once, when the program starts, not for each request.
+</Accordion>
+
+<Accordion title="Always bind values">
+Pass values as `$1`, `$2`, never inside the SQL text. The model chooses them, and a user can influence the model.
+</Accordion>
+
+</AccordionGroup>
+
+---
 
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Redis" icon="database" href="/js/redis">
-    Fast caching for Agents
+  <Card title="Database" icon="database" href="/js/database">
+    All databases and options
   </Card>
-  <Card title="Sessions" icon="lock" href="/js/sessions">
-    Agent session management
+  <Card title="Natural Language Postgres" icon="message" href="/js/nl-postgres">
+    Ask questions in plain words
   </Card>
 </CardGroup>

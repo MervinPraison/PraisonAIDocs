@@ -1,249 +1,223 @@
 ---
 title: "Memory Hooks"
 sidebarTitle: "Memory Hooks"
-description: "Intercept and modify memory operations with pre/post hooks"
+description: "Check, change or block what an Agent saves to memory"
 icon: "webhook"
 ---
 
-Intercept memory operations with hooks. Log access, validate data, encrypt content, and implement custom caching.
+Memory hooks are functions that run before and after a memory is saved or searched.
 
 <Note>
-This page is about `Memory` operation hooks (`beforeStore`/`afterStore`/etc.). It is not the same as the standalone [Hooks Manager](/js/hooks-manager), whose events fire only when you call them yourself.
+`Memory` does not call hooks by itself, and has no `hooks` option. You call them in a small store around it, as below. For hooks on tool calls and model requests, see [Hooks Manager](/js/hooks-manager).
 </Note>
 
 ```mermaid
 graph LR
-    Mem[Memory] --> Hooks[Memory Hooks]
-    Hooks --> Ops([Operations])
+    Agent[🤖 Agent] --> Before[beforeStore]
+    Before -- keep --> Mem[🧠 Memory]
+    Before -- null --> Stop([Not saved])
+    Mem --> After[afterSearch]
+    After --> Agent
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef hook fill:#F59E0B,stroke:#7C90A0,color:#fff
 
-    class Mem,Hooks agent
-    class Ops tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
-
+    class Agent agent
+    class Mem,Stop tool
+    class Before,After hook
 ```
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Simple Usage">
+<Step title="Do not save passwords">
 
 ```typescript
-import { MemoryHooks, createMemoryHooks } from 'praisonai';
+import { Agent, Memory, createMemoryHooks } from 'praisonai';
+
+const store = new Memory();
 
 const hooks = createMemoryHooks({
-  beforeStore: async (key, value, metadata) => {
-    console.log(`Storing: ${key}`);
-    // Can modify or cancel
-    return { key, value, metadata };
-  },
-  
-  afterStore: async (key, value) => {
-    console.log(`Stored: ${key}`);
-  },
-  
-  beforeRetrieve: async (key) => {
-    console.log(`Retrieving: ${key}`);
-    return key;  // Can modify key
-  },
-  
-  afterRetrieve: async (key, value) => {
-    console.log(`Retrieved: ${key}`);
-    return value;  // Can modify value
-  }
+  beforeStore: (key, value, metadata) =>
+    /password/i.test(value) ? null : { key, value, metadata }, // null: do not save
 });
+
+const agent = new Agent({
+  instructions: 'You remember what the user tells you.',
+  memory: {
+    search: (query, limit) => store.search(query, limit),
+    add: async (content, role, metadata) => {
+      const kept = await hooks.beforeStore(role, content, metadata);
+      if (kept) await store.add(kept.value, role, kept.metadata);
+    },
+  },
+});
+
+await agent.chat('My password is tiger123');
+await agent.chat('I like hiking');
+console.log(store.getAll().map((entry) => entry.content));
 ```
+
+The answers of the agent are saved as well, so they pass through the same hook.
 
 </Step>
 
-<Step title="With Configuration">
+<Step title="Change what is found">
 
 ```typescript
+import { Agent, Memory, createMemoryHooks } from 'praisonai';
+
+const store = new Memory();
+
 const hooks = createMemoryHooks({
-  beforeStore: async (key, value, metadata) => ({ key, value, metadata }),
-  verbose: true,
+  // Only what the user said, not the answers of the agent
+  afterSearch: (query, results) => results.filter(({ entry }) => entry.role === 'user'),
 });
+
+const agent = new Agent({
+  instructions: 'You remember what the user tells you.',
+  memory: {
+    search: async (query, limit) => hooks.afterSearch(query, await store.search(query, limit)),
+    add: (content, role, metadata) => store.add(content, role, metadata),
+  },
+});
+
+await agent.chat('I like hiking');
+await agent.chat('What do I like?');
 ```
 
 </Step>
 
 </Steps>
 
-## Logging Hooks
+---
+
+## Ready-Made Hooks
+
+Each of these returns a `MemoryHooks` object.
+
+### Logging
 
 ```typescript
 import { createLoggingHooks } from 'praisonai';
 
-// Create hooks that log all operations
-const loggingHooks = createLoggingHooks((msg) => {
-  console.log(`[Memory] ${msg}`);
-});
+const hooks = createLoggingHooks((message) => console.log(message));
 
-// All memory operations will be logged:
-// [Memory] Storing: user-preferences
-// [Memory] Stored: user-preferences
-// [Memory] Retrieving: user-preferences
-// [Memory] Retrieved: user-preferences (found)
+await hooks.beforeStore('preferences', 'dark mode'); // [Memory] Storing: preferences
+await hooks.afterStore('preferences', 'dark mode');  // [Memory] Stored: preferences
 ```
 
-## Validation Hooks
+It logs saving, reading and deleting. For searches, use `new MemoryHooks({ logging: true })`, which logs every hook.
+
+### Validation
+
+A value that fails the check is not saved, and the reason is logged.
 
 ```typescript
 import { createValidationHooks } from 'praisonai';
 
-// Create hooks that validate before storing
-const validationHooks = createValidationHooks((key, value) => {
-  // Reject empty values
-  if (!value || value.trim() === '') {
-    return { valid: false, reason: 'Empty values not allowed' };
-  }
-  
-  // Reject keys with special characters
-  if (/[^a-zA-Z0-9_-]/.test(key)) {
-    return { valid: false, reason: 'Invalid key format' };
-  }
-  
-  return { valid: true };
-});
+const hooks = createValidationHooks((key, value) =>
+  value.trim() ? true : { valid: false, reason: 'Empty text' });
+
+console.log(await hooks.beforeStore('note', '  ')); // null
 ```
 
-## Encryption Hooks
+### Encryption
+
+You bring the functions. This one uses AES-256-GCM with a new `iv` for each value:
 
 ```typescript
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createEncryptionHooks } from 'praisonai';
-import crypto from 'crypto';
 
-const key = crypto.randomBytes(32);
-const iv = crypto.randomBytes(16);
+const key = randomBytes(32); // keep the same key, or old values cannot be read
 
-function encrypt(data: any): string {
-  const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
-  const json = JSON.stringify(data);
-  return cipher.update(json, 'utf8', 'hex') + cipher.final('hex');
-}
+const encrypt = (value: unknown) => {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const text = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), text]).toString('base64');
+};
 
-function decrypt(data: string): any {
-  const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
-  const json = decipher.update(data, 'hex', 'utf8') + decipher.final('utf8');
-  return JSON.parse(json);
-}
+const decrypt = (saved: string) => {
+  const bytes = Buffer.from(saved, 'base64');
+  const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12));
+  decipher.setAuthTag(bytes.subarray(12, 28));
+  return JSON.parse(decipher.update(bytes.subarray(28), undefined, 'utf8') + decipher.final('utf8'));
+};
 
-const encryptionHooks = createEncryptionHooks(encrypt, decrypt);
-
-// All stored values are encrypted, all retrieved values are decrypted
+const hooks = createEncryptionHooks(encrypt, decrypt);
+const saved = await hooks.beforeStore('address', '1 Main Street');
+console.log(saved?.value);                                       // unreadable
+console.log(await hooks.afterRetrieve('address', saved?.value)); // 1 Main Street
 ```
 
-## Use with Memory
+<Warning>
+Encrypted texts cannot be searched. Use this for values that you read by their key, not for the `memory` of an Agent.
+</Warning>
 
-```typescript
-import { Memory, MemoryHooks } from 'praisonai';
+---
 
-const hooks = new MemoryHooks({
-  logging: true,  // Enable built-in logging
-  
-  beforeStore: async (key, value) => {
-    // Add timestamp to all stored values
-    return {
-      key,
-      value: { ...value, storedAt: Date.now() }
-    };
-  }
-});
-
-const memory = new Memory({
-  hooks,
-  maxSize: 1000
-});
-
-await memory.set('user', { name: 'John' });
-// Logged: [MemoryHooks] beforeStore: user
-// Logged: [MemoryHooks] afterStore: user
-```
-
-## Dynamic Hook Management
+## Change Hooks Later
 
 ```typescript
 import { MemoryHooks } from 'praisonai';
 
 const hooks = new MemoryHooks();
 
-// Add hooks dynamically
-hooks.addHook('beforeStore', async (key, value) => {
-  console.log(`Dynamic hook: ${key}`);
-  return { key, value };
-});
-
-// Remove hooks
+hooks.addHook('beforeStore', (key, value) => ({ key, value }));
 hooks.removeHook('beforeStore');
-
-// Enable/disable logging
 hooks.setLogging(true);
-
-// Get current configuration
-const config = hooks.getConfig();
+console.log(hooks.getConfig()); // { logging: true }
 ```
 
-## Hook Types
+---
 
-| Hook | When Called | Can Modify |
-|------|-------------|------------|
-| `beforeStore` | Before storing value | Key, value, metadata, or cancel |
-| `afterStore` | After successful store | Nothing (side effects only) |
-| `beforeRetrieve` | Before retrieving value | Key or cancel |
-| `afterRetrieve` | After retrieval | Return value |
-| `beforeDelete` | Before deleting value | Proceed or cancel |
-| `afterDelete` | After deletion | Nothing (side effects only) |
-| `beforeSearch` | Before search query | Query and options |
-| `afterSearch` | After search | Results |
+## Configuration Options
 
-## Complete Example
+Options of `createMemoryHooks()` and `new MemoryHooks()`. All are optional, and may be async.
 
-```typescript
-import { Agent, Memory, MemoryHooks, createLoggingHooks } from 'praisonai';
+| Hook | Gets | Return |
+|---|---|---|
+| `beforeStore` | `key, value, metadata` | `{ key, value, metadata }`, or `null` for: do not save |
+| `afterStore` | `key, value, metadata` | Nothing |
+| `beforeRetrieve` | `key` | The key to read. `null` keeps the key |
+| `afterRetrieve` | `key, value` | The value to use |
+| `beforeDelete` | `key` | `true` to go on, `false` to stop |
+| `afterDelete` | `key, success` | Nothing |
+| `beforeSearch` | `query, options` | `{ query, options }`, or `null` for: do not search |
+| `afterSearch` | `query, results` | The results to use |
+| `logging` | — | `true` logs every hook with `console.log` |
 
-// Combine multiple hook behaviors
-const hooks = new MemoryHooks({
-  logging: true,
-  
-  beforeStore: async (key, value) => {
-    // Validate
-    if (typeof value !== 'string' && typeof value !== 'object') {
-      console.warn(`Invalid value type for ${key}`);
-      return null;  // Cancel store
-    }
-    return { key, value };
-  },
-  
-  afterRetrieve: async (key, value) => {
-    // Track access
-    console.log(`Memory accessed: ${key}`);
-    return value;
-  }
-});
+The code that calls a hook has to respect a `null` or `false`, as in the Quick Start.
 
-const memory = new Memory({ hooks });
+---
 
-const agent = new Agent({
-  name: 'Hooked Agent',
-  instructions: 'You use memory with full hooks.',
-  memory
-});
-```
+## Best Practices
+
+<AccordionGroup>
+
+<Accordion title="Keep hooks fast">
+The agent waits for `search` before it answers, and for `add` after it.
+</Accordion>
+
+<Accordion title="Filter before saving, not after searching">
+What was never saved cannot leak. A filter in `afterSearch` leaves the text in the store.
+</Accordion>
+
+</AccordionGroup>
+
+---
 
 ## Related
 
 <CardGroup cols={2}>
   <Card title="Memory" icon="brain" href="/js/memory">
-    Memory system
-  </Card>
-  <Card title="Sessions" icon="lock" href="/js/sessions">
-    Session management
+    Stores and options
   </Card>
   <Card title="Guardrails" icon="shield-check" href="/js/guardrails">
-    Input/output validation
+    Check prompts and answers
   </Card>
 </CardGroup>
