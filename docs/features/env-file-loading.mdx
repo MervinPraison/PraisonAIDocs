@@ -101,6 +101,7 @@ Each CLI entry point loads `.env` from the current directory; library imports ne
 | `praisonai run` / `praisonai chat` / `praisonai code` / direct prompt | Yes | via `_load_env_once()` on CLI startup |
 | `praisonai call` CLI | Yes | explicit load in `main()` |
 | `praisonai bot` | Yes | via `BotHandler._load_dotenv` |
+| The `.env` LiteLLM finds on first import | Yes (LiteLLM's own DEV-mode load) | operator-only variables are dropped — see [LiteLLM `.env`](#litellm-env) |
 | `import praisonai.api.call` (module import) | No | `PRAISONAI_CALL_LOAD_DOTENV=true` loads it in `build_call_app()` / `run_server()` |
 | `from praisonaiagents import Agent` (library import) | No | library imports never mutate `os.environ`; call `load_dotenv()` yourself |
 
@@ -147,6 +148,7 @@ Loading never overrides a variable that is already set (`override=False`).
 | Source | Wins over | Example |
 |---|---|---|
 | Already-exported shell env var | `.env` | `export OPENAI_API_KEY=sk-shell` beats a `.env` value |
+| Already-exported shell / Docker / systemd env var | project `.env` operator-only | always wins; this is where a safety switch must be set |
 | `.env` in CWD | `.env` higher up the tree | `./.env` is read; `../.env` is not |
 | Any `.env` above the install prefix | — | Never loaded, by design |
 
@@ -158,39 +160,130 @@ Before this release, PraisonAI's CLIs could load a `.env` from a source checkout
 
 ## What a Project `.env` May Set
 
-A project `.env` sets ordinary settings such as keys, tokens and model names. A few settings belong to the person who runs PraisonAI, so they come from your own environment instead. This applies to the CLI, `praisonai bot` and `praisonai call`.
+A project `.env` is a project file, like `.praisonai/config.yaml`: it may tune behaviour, but it may not switch a capability on or choose which files and code load.
 
-| Variable | In a project `.env` |
+Every entry point above (`praisonai run` / `chat` / `code`, `praisonai bot`, `praisonai call`) applies this rule, and so does the `.env` LiteLLM loads on import. Each skipped variable is removed, and one warning names them all.
+
+```mermaid
+graph TB
+    Start[📄 .env found from the working directory] --> Walk{Is it in ~/.praisonai?}
+    Walk -->|Yes| LoadAll[✅ Load every variable]
+    Walk -->|No, a project .env| Classify{Which kind of variable?}
+    Classify -->|API key, model, token,<br/>OPENAI_BASE_URL, proxy, log level,<br/>telemetry, ENV, other ordinary| LoadOrd[✅ Load]
+    Classify -->|Switch set to a restricting value<br/>e.g. PRAISONAI_TOOL_SAFETY=safe| LoadOrd
+    Classify -->|Switch set to a loosening value<br/>e.g. PRAISONAI_ALLOW_LOCAL_TOOLS=true| Drop
+    Classify -->|HOME / PRAISONAI_HOME /<br/>PRAISONAI_CONFIG / XDG_DATA_HOME| Drop
+    Classify -->|PATH / LD_PRELOAD / PYTHONPATH /<br/>NODE_OPTIONS / LLAMA_CPP_* ...| Drop
+    Drop[⚠️ Drop + one warning naming all] --> Where[🏠 Set in shell, Docker,<br/>systemd, CI, or ~/.praisonai/.env]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef result fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Start input
+    class Walk,Classify check
+    class LoadAll,LoadOrd ok
+    class Drop bad
+    class Where result
+```
+
+### Loaded as before
+
+- API keys, `OPENAI_BASE_URL`, model names, bot tokens, approver lists and server tokens.
+- Logging and telemetry settings, proxies (`HTTP_PROXY`, `HTTPS_PROXY`, …), `ENV`, and every other ordinary variable.
+- Switches set to a value that only restricts, for example `PRAISONAI_ALLOW_LOCAL_TOOLS=0`, `PRAISONAI_TOOL_SAFETY=safe`, `PRAISON_APPROVAL_MODE=prompt` or `PRAISONAI_STRICT_TOOLS=1`.
+- `PRAISONAI_ALLOW_MODEL_REQUESTS` and `PRAISONAI_ALLOW_LOOP_BLOCKING` — named like switches, but they grant nothing.
+
+### Skipped: safety switches set to a loosening value
+
+"Off" means empty, `0`, `false`, `no` or `off` (any letter case). An off value is always kept.
+
+| Variable (or pattern) | Dropped when the value is |
 |---|---|
-| API keys, `OPENAI_BASE_URL`, model names, bot tokens, server tokens, approver lists | ✅ Loaded |
-| Logging and telemetry settings, proxies such as `HTTP_PROXY`, and every other ordinary variable | ✅ Loaded |
-| Values that only restrict, such as `PRAISONAI_ALLOW_LOCAL_TOOLS=0`, `PRAISONAI_TOOL_SAFETY=safe` or `PRAISONAI_STRICT_TOOLS=1` | ✅ Loaded |
-| `PRAISONAI_ALLOW_*`, `PRAISONAI_AUTO_APPROVE`, `PRAISONAI_MCP_TRUST` and similar switches, set to a value that turns them on | Skipped |
-| `PRAISONAI_APPROVAL_MODE`, `PRAISONAI_TOOL_SAFETY`, `PRAISONAI_READ_ONLY`, `PRAISONAI_API_AUTH`, `PRAISONAI_CALL_AUTH` and similar settings, set to a value that relaxes a check | Skipped |
-| `PRAISONAI_MCP` | Skipped. List MCP servers in the project's config file |
-| Where your own config lives: `PRAISONAI_HOME`, `PRAISONAI_CONFIG`, `PRAISONAI_ENV_FILE`, `HOME` and similar | Skipped |
-| Which code a program loads: `PATH`, `PYTHONPATH`, `NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV` and similar | Skipped |
-| Which program runs: `PRAISONAI_PYTHON`, `PRAISONAI_DESKTOP_CLI`, `SGLANG_PYTHON`, `LLAMA_CPP_BIN` and similar | Skipped |
+| `PRAISONAI_ALLOW_*`, `PRAISONAI_*_ALLOW_*`, `PRAISONAI_*_BYPASS_PERMISSIONS` | anything but off |
+| `PRAISONAI_AUTO_APPROVE`, `PRAISONAI_MCP_TRUST`, `PRAISONAI_INSECURE_WEBHOOKS` | anything but off |
+| `PRAISONAI_MCP` (names a server to start — list project servers in the config file) | anything but off |
+| `PRAISONAI_SHELL_ENV_ALLOWLIST`, `SEARXNG_URL_ALLOWLIST` | anything but off |
+| `ALLOW_LOCAL_CRAWL`, `ALLOW_LOOPBACK_BYPASS` | anything but off |
+| `LITELLM_DEV_ENV_HOT_RELOAD` (would let LiteLLM's load override exported values) | anything but off |
+| `PRAISON_APPROVAL_MODE` | `auto` |
+| `PRAISONAI_APPROVAL_MODE` | `auto`, `scoped` |
+| `PRAISONAI_TOOL_SAFETY` | `off`, `full`, `none`, `0`, `false` |
+| `PRAISON_SHELL` | `unsafe`, `raw`, `host` |
+| `PRAISONAI_*_AUTH` (e.g. `PRAISONAI_API_AUTH`, `PRAISONAI_CALL_AUTH`) | `disabled` |
+| `PRAISONAI_*_SSL_VERIFY` | `0`, `false`, `no` |
+| `SKILL_WRITE_APPROVAL` | `0`, `false`, `no`, `off`, `disabled` |
+| `SKILL_CAPABILITY_ENFORCEMENT` | `disabled`, `off`, `telemetry`, `log` |
+| `PRAISONAI_READ_ONLY` | anything but `1`, `true`, `yes` (read-only is on by default, so turning it off loosens) |
 
-One warning in the log names the variables that were skipped. To use one, set it yourself:
+### Skipped: where your own config lives
+
+Dropped whenever set to a non-empty value:
+
+`HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `XDG_DATA_HOME`, `PRAISONAI_HOME`, `PRAISONAI_ENV_FILE`, `PRAISONAI_CONFIG`, `PRAISONAI_CONFIG_CONTENT`, `PRAISONAI_MANAGED_CONFIG_DIR`, `PRAISONAI_MANAGED_CONFIG_URL`
+
+### Skipped: which code or program runs
+
+Dropped whenever set to a non-empty value — the same list a YAML config may not set, except that proxies, `ENV` and `SHLVL` are ordinary here:
+
+`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_*`, `PATH`, `CDPATH`, `CLASSPATH`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `NODE_PATH`, `NODE_OPTIONS`, `RUBYLIB`, `PERL5LIB`, `PERL5OPT`, `BASH_ENV`, `PROMPT_COMMAND`, `PRAISONAI_PYTHON`, `PRAISONAI_DESKTOP_CLI`, `SGLANG_PYTHON`, `LLAMA_CPP_*`
+
+### The warning you will see
+
+Logged once per file and variable list, at WARNING level, from the `praisonaiagents.config.project_env` logger:
+
+```text
+Ignoring PRAISONAI_ALLOW_LOCAL_TOOLS from project file /path/to/repo/.env: a project .env cannot set it. To keep it, set it in the environment that starts PraisonAI (shell, Docker, systemd or CI) or, for `praisonai gateway start` and `praisonai bot start --config`, in ~/.praisonai/.env.
+```
+
+With several variables, they are joined by `, ` and the message says `them` instead of `it`.
+
+```mermaid
+sequenceDiagram
+    participant Dev as You
+    participant Shell
+    participant CLI as praisonai run
+    participant Filter as drop_project_env
+    participant Agent
+
+    Dev->>Shell: cd my-repo (its .env has PRAISONAI_ALLOW_LOCAL_TOOLS=true)
+    Dev->>CLI: praisonai run "Use my tools.py"
+    CLI->>Filter: variables the .env just set
+    Filter-->>CLI: keep API keys etc.; drop PRAISONAI_ALLOW_LOCAL_TOOLS
+    CLI-->>Dev: ⚠️ Ignoring PRAISONAI_ALLOW_LOCAL_TOOLS from project file ...
+    Dev->>Shell: export PRAISONAI_ALLOW_LOCAL_TOOLS=true
+    Dev->>CLI: praisonai run "Use my tools.py"
+    CLI->>Agent: tools.py loaded; the exported switch wins
+```
+
+### Where to set them instead
 
 ```bash
-# in your shell
+# In the shell (or Docker / systemd / CI) that starts PraisonAI
 export PRAISONAI_ALLOW_LOCAL_TOOLS=true
+praisonai run "Use my tools.py"
 
 # or for one command
-PRAISONAI_ALLOW_LOCAL_TOOLS=true praisonai run agents.yaml
+PRAISONAI_ALLOW_LOCAL_TOOLS=true praisonai run "Use my tools.py"
 ```
 
 In PowerShell, write `$env:PRAISONAI_ALLOW_LOCAL_TOOLS="true"`.
 
-For a service or a container, set the variable in the service or container definition. For a bot, you can also put it in your own `~/.praisonai/.env`: `praisonai gateway start` and `praisonai bot start --config` read that file in full.
-
-A `.env` directly in your home folder (`~/.env`) counts as a project file, because the search for the nearest `.env` can end there.
+`praisonai gateway start` and `praisonai bot start --config` always read `~/.praisonai/.env` in full, so put gateway and bot switches there.
 
 <Note>
-`PRAISONAI_ALLOW_MODEL_REQUESTS` and `PRAISONAI_ALLOW_LOOP_BLOCKING` are ordinary settings and load from a project `.env`.
+A `~/.env` directly in your home folder counts as a project file — the upward walk can end there — so the same variables are skipped from it. Your own config folder is `~/.praisonai`.
 </Note>
+
+### LiteLLM `.env`
+
+LiteLLM calls `load_dotenv()` on its first import when it runs in its default DEV mode. PraisonAI applies the same rule to that file through an import hook, installed when you import `praisonaiagents.agent`, `praisonaiagents.llm` or `praisonaiagents.embedding` (and the `praisonai`, `praisonai-code` and `praisonai-browser` modules that import LiteLLM directly).
+
+- An exported `LITELLM_MODE=DEV` is put back once LiteLLM has imported.
+- When `LITELLM_MODE` was unset, it stays `PRODUCTION`, so LiteLLM does not read the file again.
+- `import praisonaiagents` on its own still does not touch `os.environ`.
 
 ---
 
@@ -220,6 +313,9 @@ Loading `.env` **after** importing `praisonai.api.call` is fully supported: ever
 <CardGroup cols={2}>
 <Card title="Security Environment Variables" icon="shield" href="/features/security-environment-variables">
   Environment-variable gates and security advisories
+</Card>
+<Card title="Project-File Trust" icon="shield-check" href="/features/project-file-trust">
+  Why a project file may tune but not grant
 </Card>
 <Card title="PraisonAI Call" icon="phone" href="/call">
   Voice call server and its environment variables
