@@ -1,0 +1,248 @@
+---
+title: "Managed execute_command"
+sidebarTitle: "Managed execute_command"
+description: "The shell tool an agent gets when LocalAgent runs its tools in a sandbox"
+icon: "terminal"
+---
+
+Give `LocalAgent` a sandbox and its `execute_command` tool runs there, with a folder, a time limit and environment variables per command.
+
+```python
+from praisonai import LocalAgent
+from praisonaiagents import Agent
+
+agent = Agent(name="coder", backend=LocalAgent(tools_run_on="docker"))
+print(agent.start("Which Python version is installed?"))
+```
+
+The user asks a question; the agent runs a command in the sandbox and reads the output, even when the command fails.
+
+<Info>
+This page describes releases after `praisonai` 4.11.0. Up to 4.11.0, the sandbox tool lists nine arguments but uses only `command`.
+</Info>
+
+```mermaid
+graph LR
+    subgraph "Managed execute_command"
+        A[🤖 Agent] --> T[🔧 execute_command]
+        O[📋 cwd · timeout · env] --> T
+        T --> P[🐳 Compute provider]
+        P --> R[✅ Output]
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class T,P tool
+    class O config
+    class R result
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Run a command in a sandbox">
+Install with `pip install "praisonai[docker]"`, start Docker, set `OPENAI_API_KEY`, and pick the sandbox by name.
+
+```python
+from praisonai import LocalAgent
+from praisonaiagents import Agent
+
+agent = Agent(name="coder", backend=LocalAgent(tools_run_on="docker"))
+print(agent.start("Run: echo hi"))
+```
+</Step>
+
+<Step title="Ask for a folder, a time limit and a variable">
+Say what you need in plain words, and the model fills in the arguments.
+
+```python
+from praisonai import LocalAgent
+from praisonaiagents import Agent
+
+agent = Agent(name="coder", backend=LocalAgent(tools_run_on="docker"))
+print(agent.start(
+    "Create the folder /workspace/app and write hello.py in it, "
+    "a script that prints the GREETING variable. "
+    "Run it from that folder with GREETING=hi and a 60 second limit."
+))
+```
+
+The model then calls the tool like this:
+
+```json
+{
+  "command": "python hello.py",
+  "cwd": "/workspace/app",
+  "timeout": 60,
+  "env": {"GREETING": "hi"}
+}
+```
+</Step>
+</Steps>
+
+<Note>
+In a terminal, the agent asks for your approval before it runs a command. Without a terminal, such as in CI, the tool is off by default. Passing `approval=` to the `Agent` does not change this.
+</Note>
+
+<Warning>
+`local` and `subprocess` run commands on your own machine, and `ssh` runs them directly on the remote one. Pick `docker` or a cloud provider for isolation.
+</Warning>
+
+---
+
+## How It Works
+
+The tool puts `cwd` and `env` in front of the command and sends one shell script to the provider.
+
+```mermaid
+sequenceDiagram
+    participant Model
+    participant Tool as execute_command
+    participant Provider as Compute provider
+
+    Model->>Tool: command, cwd, timeout, env
+    Note over Tool: cd, then export, then command
+    Tool->>Provider: execute(script, timeout)
+    Provider-->>Tool: stdout, stderr, exit code
+    Tool-->>Model: output, or "Command failed (exit N): ..."
+```
+
+| Argument | What runs in the sandbox |
+|---|---|
+| `cwd` | `cd <folder> \|\| exit 1`, first |
+| `env` | `export NAME=value`, one line per variable |
+| `command` | Your command, last |
+| `timeout` | Not part of the script; passed to the provider |
+
+---
+
+## Configuration Options
+
+The model can set these four arguments.
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `command` | `str` | required | Shell command. Pipes and redirects work. |
+| `cwd` | `Optional[str]` | `None` | Folder inside the sandbox. `~` is the home folder there; `subprocess` and `sandlock` refuse it. |
+| `timeout` | `Optional[int]` | `None` | Time limit in seconds. `None`, `0` and negative values use the provider's default. |
+| `env` | `Optional[Dict[str, str]]` | `None` | Variables for this command only. Values arrive exactly as written, so `$HOME` is not expanded. |
+
+<Warning>
+Not every provider stops a command at its `timeout`. On Docker, for example, it may keep running after the agent gives up. See [Time limits by provider](/features/compute-providers#time-limits-by-provider).
+</Warning>
+
+---
+
+## Which `execute_command` Do I Get?
+
+Where the tools run decides which arguments the model sees. `LocalManagedAgent` and the older `compute=` spelling get the same tool as `LocalAgent`.
+
+```mermaid
+graph TB
+    Q{Where do the<br/>tools run?}
+    Q -->|No sandbox set| H[Full signature<br/>9 arguments]
+    Q -->|"LocalAgent(tools_run_on=)"| M[command, cwd,<br/>timeout, env]
+    Q -->|"Agent(tools_run_on=)"| S[command only]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class H,M,S answer
+```
+
+These arguments work only without a sandbox, so the sandbox tool does not offer them.
+
+| Argument | What it is for |
+|---|---|
+| `run_in_background`, `auto_background_after` | [Background commands](/features/background-shell-execution) |
+| `spill`, `spill_dir`, `max_output_size` | [Large output](/features/tool-output-spill) |
+
+---
+
+## Failure Output
+
+A failing command returns its normal output (stdout) first, then its error messages (stderr).
+
+```text
+Command failed (exit 1): 2 failed, 10 passed
+a warning
+```
+
+Up to `praisonai` 4.11.0 only stderr came back, which hid the `pytest` report:
+
+```text
+Command failed (exit 1): a warning
+```
+
+`read_file`, `write_file` and `list_files` report failures the same way. A successful command returns stdout only.
+
+### Edge cases
+
+Each problem comes back as text the agent can act on.
+
+| Case | Result |
+|---|---|
+| `cwd` does not exist | Starts with `Command failed (exit 1):`, and no part of the command runs |
+| `cwd="~/my app"` | That folder in the home of the place where the command runs |
+| `env={"A B": "1"}` | `Error: Invalid environment variable name: 'A B'`, and nothing runs |
+| Only one stream has text | Only that text, without a blank line |
+| The provider raises an error | `Compute execution error:` and the message, or the error type if there is no message |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Ask for a time limit on long commands">
+Without one, the agent stops waiting after 300 seconds at the latest. For long installs and test runs on Docker, name a higher one: "run the tests with a 900 second limit". Other providers may stop sooner — see [Time limits by provider](/features/compute-providers#time-limits-by-provider).
+</Accordion>
+
+<Accordion title="Ask for env instead of inline variables">
+`env` quotes each value for you, so spaces, quotes and `$` arrive unchanged. Keep secrets out of it: the model writes these values, so it sees them.
+</Accordion>
+
+<Accordion title="Use sandbox paths for cwd">
+`cwd` is looked up inside the sandbox. A folder that exists only on your machine fails before the command starts.
+</Accordion>
+
+<Accordion title="Expect commands to finish before the agent continues">
+Background runs work only without a sandbox, where commands are not isolated.
+</Accordion>
+
+<Accordion title="Stop the sandbox when you are done">
+A Docker container keeps running after your script ends. Stop it from the script:
+
+```python
+import asyncio
+
+asyncio.run(agent.backend.shutdown_compute())
+```
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Local Agent" icon="desktop" href="/features/local-agent">
+Set up the agent that uses this tool.
+</Card>
+<Card title="Managed Agents (Local)" icon="server" href="/concepts/managed-agents-local">
+How tools are bridged to a compute.
+</Card>
+<Card title="Compute Providers" icon="cloud" href="/features/compute-providers">
+Every sandbox name and how to install it.
+</Card>
+<Card title="Placement" icon="map-pin" href="/features/placement">
+Choose what runs where.
+</Card>
+<Card title="Shared Sandbox" icon="share-nodes" href="/features/shared-sandbox">
+One sandbox for a whole team.
+</Card>
+</CardGroup>
