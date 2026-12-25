@@ -1,144 +1,226 @@
 ---
 title: "Jobs"
 sidebarTitle: "Jobs"
-description: "Schedule agent tasks"
-icon: "clock"
+description: "Queue work for agents, with retries, priorities and jobs that survive a restart"
+icon: "list-check"
 ---
 
-Agents can run on a schedule - daily reports, hourly checks, or one-time tasks.
+A job queue keeps work for your agents in line, tries failed jobs again, and can save its jobs in a file.
 
 ```mermaid
 graph LR
-    subgraph "Job Scheduling"
-        A[⏰ Schedule] --> B[📋 Queue]
-        B --> C[🤖 Agent]
-        C --> D[📊 Result]
+    subgraph "Job Queue"
+        Add[📋 queue.add] --> Queue[💾 Queue]
+        Queue --> Agent[🤖 Agent]
+        Agent --> Result[✅ Saved result]
     end
-    
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
-    
-    class C agent
-    class A,B,D tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
 
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Add config
+    class Queue tool
+    class Agent agent
+    class Result result
 ```
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Simple Usage">
+<Step title="Give jobs to an agent">
+
 ```typescript
-import { Agent, Job } from 'praisonai';
+import { Agent, createJobQueue } from 'praisonai';
 
-const agent = new Agent({
-  instructions: 'Generate daily sales reports'
-});
+const agent = new Agent({ instructions: 'You write short reports' });
+const queue = createJobQueue();
 
-const job = new Job({
-  agent,
-  task: 'Create the daily sales summary',
-  schedule: '0 9 * * *'  // Every day at 9 AM
-});
+queue.register('report', (job) => agent.start(`Write about ${job.data.topic}`));
 
-await job.start();
+const { id } = await queue.add('report', { topic: 'tea' });
+console.log(await queue.processNow(id));
 ```
+
 </Step>
 
-<Step title="With Configuration">
+<Step title="Keep the jobs and work through them">
+
 ```typescript
-const job = new Job({
-  agent,
-  task: 'Check system status',
-  interval: '30m'  // Every 30 minutes
+import { Agent, createFileJobStorage, createJobQueue } from 'praisonai';
+
+const queue = createJobQueue({
+  storage: createFileJobStorage('./jobs.json'),
+  concurrency: 2,
+  maxAttempts: 3,
 });
+
+queue.register('report', async (job, { signal }) => {
+  const agent = new Agent({ instructions: 'You write short reports' });
+  return agent.start(`Write about ${job.data.topic}`, { signal });
+});
+
+await queue.add('report', { topic: 'tea' });
+await queue.add('report', { topic: 'coffee' }, { priority: 'high' });
+
+queue.start();
+while (!(await queue.isIdle())) await new Promise((resolve) => setTimeout(resolve, 200));
+queue.stop();
+
+for (const job of await queue.getAll()) console.log(job.name, job.status, job.result);
 ```
+
 </Step>
 
 </Steps>
 
 ---
 
-## User Interaction Flow
+## Which One to Use
+
+```mermaid
+graph TB
+    Q{What do you need?}
+    Q -->|Jobs that survive a restart| A[Job queue]
+    Q -->|Just do not wait| B[BackgroundRunner]
+    Q -->|Run at 9am| C[Scheduler]
+    Q -->|Run on another machine| D[Jobs server]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class A,B,C,D tool
+```
+
+See [Background Tasks](/js/background-tasks), [Scheduler](/js/scheduler) and [Async Jobs](/js/async-jobs) for the others.
+
+---
+
+## How It Works
 
 ```mermaid
 sequenceDiagram
-    participant Schedule
-    participant Job
+    participant You
+    participant Queue
     participant Agent
-    
-    Schedule->>Job: Trigger (9 AM)
-    Job->>Agent: Execute task
-    Agent-->>Job: Complete
-    Job->>Job: Schedule next run
+
+    You->>Queue: add('report', data)
+    Queue->>Queue: pending
+    Queue->>Agent: running
+    alt it works
+        Agent-->>Queue: completed, with the result
+    else it fails
+        Agent-->>Queue: pending again, up to maxAttempts
+        Queue->>Queue: failed, with the error
+    end
 ```
+
+- `critical` jobs go first, then `high`, `normal` and `low`. Older jobs go before newer ones.
+- With file storage, several programs can work on one queue. Each job is given to one of them.
+- When a program ends in the middle of a job, another one takes the job over after 30 seconds. It counts as a new attempt.
+- An agent that ran out of its own time limit is not tried again.
 
 ---
 
-## Configuration Levels
+## Common Patterns
+
+### Show progress and cancel
 
 ```typescript
-// Level 1: String - Cron schedule
-const job = new Job({
-  agent,
-  task: 'Daily report',
-  schedule: '0 9 * * *'
+import { createJobQueue } from 'praisonai';
+
+const queue = createJobQueue();
+
+queue.register('count', async (job, { signal, updateProgress }) => {
+  for (let step = 1; step <= 10; step++) {
+    signal.throwIfAborted();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await updateProgress(step * 10);
+  }
 });
 
-// Level 2: Dict - With options
-const job = new Job({
-  agent,
-  task: 'Check status',
-  interval: '1h',
-  runOnStart: true
-});
+const { id } = await queue.add('count', {});
+queue.start();
 
-// Level 3: Instance - Full control
-const job = new Job({
-  agent,
-  task: 'Generate report',
-  schedule: '0 9 * * 1-5',  // Weekdays only
-  timezone: 'America/New_York',
-  onComplete: (result) => sendEmail(result),
-  retries: 2
-});
+await new Promise((resolve) => setTimeout(resolve, 500));
+console.log((await queue.get(id))?.progress);
+console.log(await queue.cancel(id)); // true
+queue.stop();
 ```
 
+A running job is told to stop through `signal`. Pass it on to the agent or to `fetch()`.
+
+### One handler for every job
+
+```typescript
+import { Agent, createJobQueue } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant' });
+const queue = createJobQueue();
+
+queue.register('*', (job) => agent.start(job.data.prompt));
+
+const { id } = await queue.add('anything', { prompt: 'Say hello' });
+console.log(await queue.processNow(id));
+```
+
+`*` takes the jobs that have no handler of their own. A job without any handler fails.
+
 ---
 
-## Schedule Types
+## Configuration Options
 
-| Type | Example |
-|------|---------|
-| Cron | `'0 9 * * *'` (daily at 9 AM) |
-| Interval | `'30m'`, `'1h'`, `'1d'` |
-| One-time | `new Date('2024-03-15')` |
+### `createJobQueue(options)`
 
----
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `storage` | `JobStorageAdapter` | memory | Where jobs are kept. `createFileJobStorage(path)` saves them |
+| `concurrency` | `number` | `1` | Jobs that run at the same time |
+| `maxAttempts` | `number` | `3` | Attempts for each job, the first one included |
+| `retryDelay` | `number` | `1000` | Milliseconds before a failed job is tried again |
 
-## API Reference
+### `queue.add(name, data, options)`
 
-<Card title="SessionConfig" icon="code" href="/sdk/reference/typescript/classes/SessionConfig">
-  Session configuration
-</Card>
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `priority` | `'low' \| 'normal' \| 'high' \| 'critical'` | `'normal'` | Which job goes first |
+| `maxAttempts` | `number` | from the queue | Attempts for this job |
+| `metadata` | `object` | none | Your own notes |
+
+### Queue
+
+| Method | Description |
+|--------|-------------|
+| `register(name, handler)` | Say who does the jobs of this name |
+| `start()`, `stop()` | Work through the queue, or take no new jobs |
+| `isIdle()` | True when nothing runs and nothing waits |
+| `processNow(id)` | Run one job now and give its result. It throws when the job fails, and does not try again |
+| `get(id)`, `getAll()`, `getByStatus(status)`, `getStats()` | Look at the jobs |
+| `cancel(id)` | Cancel a job, also one that runs. `false` when it is completed or unknown |
+| `retry(id)` | Put a failed job back in line |
+| `cleanup(before?)` | Delete ended jobs, or only those that ended before a date |
+
+A job has the status `pending`, `running`, `completed`, `failed` or `cancelled`.
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Use cron for fixed times">
-    Cron is best for "every day at 9 AM" type schedules.
+  <Accordion title="Make a new agent for each job">
+    An agent remembers what it was asked. Create it in the handler when jobs have nothing in common.
   </Accordion>
-  
-  <Accordion title="Handle failures">
-    Set retries and notifications for important jobs.
+  <Accordion title="Count the attempts">
+    A job that fails three times has paid for up to three runs. Set `maxAttempts: 1` for costly work.
   </Accordion>
-  
-  <Accordion title="Consider timezones">
-    Always specify timezone for user-facing schedules.
+  <Accordion title="Make jobs safe to repeat">
+    A retry runs the whole handler again, tools included.
+  </Accordion>
+  <Accordion title="Remove old jobs">
+    Jobs stay in the storage until you call `cleanup()`.
   </Accordion>
 </AccordionGroup>
 
@@ -147,10 +229,10 @@ const job = new Job({
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Workflows" icon="diagram-project" href="/js/workflows">
-    Multi-step workflows
+  <Card title="Background Tasks CLI" icon="terminal" href="/js/background-tasks-cli">
+    The job queue from the terminal
   </Card>
-  <Card title="Execution" icon="play" href="/js/execution">
-    Execution settings
+  <Card title="Scheduler" icon="clock" href="/js/scheduler">
+    Run agents at set times
   </Card>
 </CardGroup>
