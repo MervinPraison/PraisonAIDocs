@@ -244,7 +244,7 @@ Unlike other backends, a `False` return from `write_file()` on Modal is expected
 
 ## Docker SecurityPolicy enforcement
 
-`DockerSandbox` enforces command-level `SecurityPolicy` clauses on every `run_command()` — the same enforcement `SubprocessSandbox` applies, run on the host before Docker is invoked ([PR #4303](https://github.com/MervinPraison/PraisonAI/pull/4303), closing [issue #4302](https://github.com/MervinPraison/PraisonAI/issues/4302)). A refused command returns `SandboxResult(status=FAILED, error=…)` and Docker is never contacted.
+`DockerSandbox` enforces command-level `SecurityPolicy` clauses on every `run_command()` and, since [PR #8325](https://github.com/MervinPraison/PraisonAI/pull/8325), on `execute()`. The check runs on the host ([PR #4303](https://github.com/MervinPraison/PraisonAI/pull/4303), closing [issue #4302](https://github.com/MervinPraison/PraisonAI/issues/4302)). A refused command returns `SandboxResult(status=FAILED, error=…)` and no container is started.
 
 ```python
 from praisonaiagents import Agent, SandboxConfig
@@ -263,9 +263,16 @@ agent = Agent(
     ),
 )
 
-# Refused on the host before Docker starts — "Command not in allowlist: sh":
-agent.execute_code_sync("import os; os.system('sh -c \"cat /etc/passwd\"')")
+# Refused before a container starts:
+result = agent.execute_code_sync("cat /etc/passwd", language="bash")
+print(result.error)  # Command not in allowlist: bash
 ```
+
+`execute()` checks a bash script as the command `bash -c <script>`. Any other code is checked as the single command `python`: its text is not scanned, and `allowed_commands` must contain `python` for it to run.
+
+<Warning>
+This is a safety net, not a full parser. `allowed_commands` sees only `bash`, not the commands inside the script, and a script can hide a command or path from the text check. The container is the boundary.
+</Warning>
 
 Use it directly without an Agent:
 
@@ -284,12 +291,15 @@ Each clause maps to a specific check on the host:
 
 | Clause | Enforced by `DockerSandbox`? |
 |--------|------------------------------|
-| `blocked_commands` | Yes — on `run_command()` before dispatch |
-| `allowed_commands` | Yes — on `run_command()` (has no container analogue) |
-| `blocked_paths` | Yes — realpath + expanduser, on `run_command()` |
-| `allowed_paths` | Yes — realpath + expanduser, on `run_command()` |
+| `blocked_commands` | Yes — on `run_command()` and bash `execute()`, before dispatch |
+| `allowed_commands` | Yes — on `run_command()` and `execute()` (has no container analogue) |
+| `blocked_paths` | Yes — realpath + expanduser, on `run_command()` and bash `execute()` |
+| `allowed_paths` | Yes — realpath + expanduser, on `run_command()` and bash `execute()` |
 | `max_output_size` | Yes — on both `run_command()` and `execute()` output buffers |
+| `allow_network` | Yes — together with `ResourceLimits.network_enabled`, see [Docker network](/features/sandbox-guarantees#docker-network-needs-the-limits-and-the-policy) |
 | `allow_subprocess` | **No** — the container is the boundary that clause approximates |
+
+A relative path such as `./out.txt` starts in the `working_dir` of the call, or in `/sandbox` without one.
 
 <Note>
 `allow_subprocess` is deliberately not enforced on Docker. `run_command()` always dispatches through `sh -c` inside the container by design, so refusing shell binaries would refuse every command and defeat the backend, not harden it. The container is the boundary that clause approximates on the host.
@@ -297,6 +307,20 @@ Each clause maps to a specific check on the host:
 
 <Warning>
 Before PR #4303, `DockerSandbox` accepted a `SecurityPolicy` and enforced **none** of it — moving from `subprocess` to `docker` silently discarded every command-level control (`blocked_commands`, `allowed_commands`, `blocked_paths`, `allowed_paths`, `max_output_size`). It now enforces them on the host before dispatch.
+</Warning>
+
+### How `blocked_commands` matches
+
+A plain name matches as a word; an entry with a space, such as `rm -rf`, matches anywhere in the command. This applies to the `docker`, `subprocess` and `sandlock` backends.
+
+| Entry | Blocks | Does not block |
+|-------|--------|----------------|
+| `dd` | `dd if=a of=b`, `/bin/dd` | `git show dd34fa1`, `cat /srv/address` |
+| `mkfs` | `mkfs.ext4 /dev/sdb` | — |
+| `pip` | `pip3 install x` | `pipeline run` |
+
+<Warning>
+`kill` does not cover `killall`, and `sudo` does not cover `sudoedit`. List each one: `blocked_commands=["kill", "killall", "sudo", "sudoedit"]`.
 </Warning>
 
 ---
