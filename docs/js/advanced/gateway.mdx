@@ -135,7 +135,7 @@ const gateway = new WebSocketGateway({
 await gateway.start();
 ```
 
-A bot without an agent uses the first one. `gateway.addChannel(bot, 'helper')` picks another. Platforms that send webhooks call `/webhooks/slack`, `/webhooks/telegram` or `/webhooks/whatsapp` on the gateway's port.
+A bot without an agent uses the first one. `gateway.addChannel(bot, 'helper')` picks another, and `gateway.addChannel(bot, 'helper', 'sales')` gives a second bot of one platform its own name. Platforms that send webhooks call `/webhooks/slack`, `/webhooks/telegram` or `/webhooks/whatsapp` on the gateway's port.
 </Tab>
 
 <Tab title="Open to your network">
@@ -335,12 +335,249 @@ This needs the scope `read`. A token without `write` can only watch the sessions
 
 ---
 
+## Start From a File
+
+The gateway reads the `gateway.yaml` of the Python gateway.
+
+<Steps>
+
+<Step title="Write the file">
+```yaml
+# gateway.yaml
+gateway:
+  host: 127.0.0.1
+  port: 8765
+
+agents:
+  personal:
+    instructions: You are a personal assistant.
+    model: gpt-6-luna
+  support:
+    instructions: You answer support questions.
+    model: gpt-6-luna
+
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    owner_user_id: "123456789" # may write to the bot
+    routes:
+      dm: personal
+      group: support
+      default: personal
+```
+
+`${NAME}` is an environment variable.
+</Step>
+
+<Step title="Check it">
+```bash
+praisonai-ts gateway doctor --config gateway.yaml
+```
+
+`doctor` reads the file and asks each platform whether the token works. It starts nothing. The exit code is 1 when something will not work.
+</Step>
+
+<Step title="Start it">
+```bash
+praisonai-ts gateway start --config gateway.yaml
+```
+</Step>
+
+</Steps>
+
+Without `--config` the command takes `./bot.yaml`, then `~/.praisonai/bot.yaml`, then `./gateway.yaml`. `--host` and `--port` replace what the file says.
+
+In your own program:
+
+```typescript
+import { gatewayFromConfig } from 'praisonai/gateway/config';
+
+const gateway = await gatewayFromConfig('gateway.yaml', {
+  tools: { get_time: () => new Date().toISOString() } // your own tools, by the names the file uses
+});
+
+await gateway.start();
+```
+
+### What the File Can Hold
+
+| Section | Fields |
+|---------|--------|
+| `gateway` | `host`, `port`, `auth_token`, `auth_scopes`, `allowed_origins`, `max_connections`, `heartbeat_interval`, `session.timeout`, `hooks` |
+| `agents.<id>` | `name`, `instructions`, `model`, `temperature`, `base_url`, `api_key`, `role`, `goal`, `backstory`, `memory`, `reflection`, `tools`, `max_budget`, `max_execution_time`, `max_steps` |
+| `channels.<name>` | `platform`, `enabled`, `token`, `app_token`, `signing_secret`, `verify_token`, `app_secret`, `phone_number_id`, `mode`, `webhook_url`, `routes`, `group_policy`, `allowed_users`, `blocklist`, `allowed_channels`, `unknown_user_policy`, `owner_user_id`, `allow_silence`, `silence_token`, `session.session_scope` |
+| `access_groups.<name>` | A list of user ids. `allowed_users: ["group:<name>"]` uses it |
+| `guardrails.registry.<id>` | `description`, `agent_name` |
+| `hooks` | The [hook options](#start-an-agent-over-http) with underscores, such as `deliver_to` |
+| `$include` | Another file, or a list of files, in the same folder or below it. This file wins |
+
+- A channel is named after its platform. To run two bots of one platform, give each a name and set `platform`.
+- A channel whose token is empty, because its variable is not set, is left out. The others start.
+- `tools` takes [built-in tools](/js/tools) by name. The command also finds tools saved with `praisonai-ts tools add`. An agent without `tools` has none.
+- In a group each person has their own conversation. `session: { session_scope: per_chat }` shares one.
+- Changes to the file count after a restart.
+
+### Fields Without Effect
+
+Fields of the Python gateway that do nothing here are named at the start and by `doctor`. Among them are `rooms`, `schedules`, `mcp_servers`, `streaming`, `allow_shell` and `drain_timeout`. Channels of platforms without a JavaScript bot, such as `email` and `signal`, are left out.
+
+These stop the start, because the gateway would allow more than the file does:
+
+| Field | Use instead |
+|-------|-------------|
+| `gateway.ssl_cert`, `gateway.ssl_key` | A proxy with the certificate in front of the gateway |
+| `channels.<name>.bindings` | `routes` with `dm`, `group` and `default` |
+| `auto_approve_tools: false`, when an agent has tools | An agent without these tools |
+
+---
+
+## Start an Agent Over HTTP
+
+A hook lets another service start an agent with a POST.
+
+```mermaid
+sequenceDiagram
+    participant Service
+    participant Gateway
+    participant Agent
+    participant Chat
+
+    Service->>Gateway: POST /hooks/issues
+    Gateway->>Agent: message made from the payload
+    Agent-->>Gateway: answer
+    Gateway->>Chat: answer (deliverTo)
+    Gateway-->>Service: 200
+```
+
+<Steps>
+
+<Step title="Add a hook">
+```typescript
+import { Agent, Bot } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const gateway = new WebSocketGateway({
+  agents: {
+    triage: new Agent({ instructions: 'Say in one sentence how urgent an issue is.' })
+  },
+  channels: [new Bot('telegram', { ownerUserId: '123456789' })],
+  hooks: [{
+    path: 'issues',
+    agent: 'triage',
+    auth: process.env.HOOK_TOKEN,
+    message: 'New issue: {{ payload.issue.title }}',
+    idempotencyKey: '{issue.id}',
+    deliverTo: 'telegram:123456789'
+  }]
+});
+
+await gateway.start();
+```
+</Step>
+
+<Step title="Call it">
+```bash
+curl http://127.0.0.1:8765/hooks/issues \
+  -H "Authorization: Bearer $HOOK_TOKEN" \
+  -d '{"issue": {"id": 1, "title": "The login page is empty"}}'
+```
+
+```json
+{ "ok": true, "action": "agent", "agent": "triage", "session": "hook:issues", "delivered": true }
+```
+</Step>
+
+</Steps>
+
+The service gets this answer when the agent is done. What the agent wrote is not in it.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `path` | `string` | required | `issues` is served at `/hooks/issues` |
+| `agent` | `string` | first agent | Who runs |
+| `auth` | `string` | token of the gateway | Expected as `Authorization: Bearer <token>` |
+| `message` | `string` | whole payload | What the agent is told. `{{ payload.a.b }}` and `{a.b}` take a value from the payload |
+| `idempotencyKey` | `string` | whole payload | A delivery with the same key runs once in 24 hours |
+| `sessionKey` | `string` | one per hook | Deliveries with the same key continue one conversation, such as `{user.id}` |
+| `deliverTo` | `string` | - | `channel:chat id` that gets the answer |
+| `deliverOnly` | `boolean` | `false` | Send `message` to `deliverTo` without an agent |
+| `events` | `string[]` | all | Run only for these, such as `issues` or `issues.opened` |
+| `eventHeader` | `string` | field `event` | Header that names the event, such as `X-GitHub-Event` |
+| `secret` | `string` | - | Check the [signature](#check-a-signature) of the sender |
+| `action` | `'agent'` or `'wake'` | `'agent'` | `wake` only keeps the session `sessionKey` from expiring |
+| `enabled` | `boolean` | `true` | `false` answers 404 |
+
+- The agent sees values from the payload marked as data. They can still mislead a model, so give this agent only the tools it needs.
+- With a `sessionKey` for each user, one user's deliveries stay out of the conversation of another.
+- Keys are kept in memory. After a restart a repeated delivery runs again. A delivery that failed can be sent again.
+- A body may have 25 MB.
+
+`gateway.registerHook(hook)`, `gateway.unregisterHook(path)` and `gateway.listHooks()` work while the gateway runs.
+
+### Check a Signature
+
+With `secret`, a request needs a valid signature and the token.
+
+```typescript
+import { Agent } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const gateway = new WebSocketGateway({
+  agents: {
+    billing: new Agent({ instructions: 'You sum up payment events.' })
+  }
+});
+
+gateway.registerHook({
+  path: 'payments',
+  secret: process.env.SIGNING_SECRET,
+  signatureScheme: 'structured',
+  signatureHeader: 'Stripe-Signature',
+  signatureOnly: true // this service cannot send a token
+});
+
+await gateway.start();
+```
+
+| `signatureScheme` | What the sender signs |
+|-------------------|------------------------|
+| `hmac_hex` (default) | The body, as hexadecimal text. GitHub does this |
+| `hmac_base64` | The body, as Base64 |
+| `hmac_timestamped` | The time in `timestampHeader`, a dot, and the body |
+| `structured` | The same, in one header `t=...,v1=...`. Stripe does this |
+
+The signature is read from `signatureHeader`, by default `X-Hub-Signature-256`. `signaturePrefix` is text in front of it, `signatureAlgo` the hash (`sha256`). A signed time may be `signatureToleranceSeconds` old (300). `signatureOnly` needs a scheme with a signed time.
+
+---
+
+## Metrics
+
+`GET /metrics` gives the numbers of the gateway as Prometheus text.
+
+```bash
+curl http://127.0.0.1:8765/metrics -H "Authorization: Bearer $GATEWAY_AUTH_TOKEN"
+```
+
+| Name | Type | Counts |
+|------|------|--------|
+| `messages_inbound_total` | counter | Messages, by `channel` |
+| `messages_duplicate_total` | counter | Repeated messages that were not run |
+| `outbound_sent_total`, `outbound_failed_total` | counter | Messages that hooks sent to a chat |
+| `active_sessions`, `connected_clients` | gauge | WebSocket sessions and clients now |
+| `channel_running` | gauge | 1 for a bot that runs, else 0 |
+| `gateway_turn_latency_seconds` | histogram | Time for an answer over WebSocket or a hook |
+
+`gateway.metrics.inc('my_total', 1, { kind: 'a' })` adds your own. The numbers start at zero with each start of the program.
+
+---
+
 ## Server Options
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `agents` | `Record<string, Agent>` or `Agent[]` | - | Agents by the id clients ask for. A list uses their names |
 | `channels` | `Bot[]` | `[]` | [Bots](/js/bots) to run here |
+| `hooks` | `GatewayHook[]` | `[]` | [POST requests that start an agent](#start-an-agent-over-http) |
 | `host` | `string` | `'127.0.0.1'` | Address to listen on |
 | `port` | `number` | `8765` | Port. `0` takes a free one |
 | `authToken` | `string` | `GATEWAY_AUTH_TOKEN` | Required for every other `host` |
@@ -353,7 +590,7 @@ This needs the scope `read`. A token without `write` can only watch the sessions
 | `heartbeatInterval` | `number` | `30` | Seconds between checks that a client is still there |
 | `sessionTimeout` | `number` | `3600` | Seconds a session is kept after its client left |
 
-Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`, `listAgents()`, `addChannel(bot, agentId)`, `health()`. `approvals` is the backend for `setApprovalBackend()`.
+Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`, `listAgents()`, `addChannel(bot, agentId, name)`, `registerHook(hook)`, `unregisterHook(path)`, `listHooks()`, `health()`. `approvals` is the backend for `setApprovalBackend()`.
 
 ## Client Options
 
@@ -383,7 +620,9 @@ Send the token as `Authorization: Bearer <token>`.
 | `/health` | GET | State. With a token that may `read` also the number of sessions, clients and bots |
 | `/live`, `/ready` | GET | `{"status":"ok"}`, for your host's checks |
 | `/info` | GET | Agents, channels and the scopes of your token |
-| `/webhooks/<platform>` | POST | Webhook of a bot. The platform's signature is checked, not the token |
+| `/webhooks/<channel>` | POST | Webhook of a bot, by its platform or its own name. The platform's signature is checked, not the token |
+| `/hooks/<path>` | POST | [Start an agent](#start-an-agent-over-http). Needs the token of the hook, or one that may `write` and reaches every agent |
+| `/metrics` | GET | [Numbers for Prometheus](#metrics). Needs a token that may `read` |
 | `/api/pairing/pending` | GET | People who wait for approval |
 | `/api/pairing/approve` | POST | `{ "channel_type": "telegram", "code": "..." }` |
 | `/api/pairing/revoke` | POST | `{ "channel_type": "telegram", "channel_id": "..." }` |
