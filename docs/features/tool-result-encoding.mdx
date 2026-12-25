@@ -1,0 +1,371 @@
+---
+title: "Tool Result Encoding"
+sidebarTitle: "Tool Result Encoding"
+description: "How a tool's return value becomes the JSON the model reads — the same on every chat path"
+icon: "code-json"
+---
+
+A tool's return value is turned into JSON once, and every chat path sends the model the same text.
+
+```mermaid
+graph LR
+    subgraph "Tool return value"
+        DC[📦 Dataclass]
+        PM[🧩 Pydantic model]
+        DT[📅 Date / time]
+        ST[🔢 Set / deque / enum]
+        BY[💾 bytes in a dict]
+        TX[📝 Text / dict / list]
+    end
+
+    DC --> E[⚙️ serialize_tool_result]
+    PM --> E
+    DT --> E
+    ST --> E
+    BY --> E
+    TX --> E
+
+    E --> M[✅ Same JSON — model reads]
+    E -.->|JSON can't hold it| F["⚠️ {&quot;result&quot;: &quot;text&quot;}"]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fallback fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class DC,PM,DT,ST,BY,TX input
+    class E process
+    class M output
+    class F fallback
+```
+
+---
+
+## Quick Start
+
+<Steps>
+<Step title="Return any value">
+Return a dataclass — no `str(obj)` needed.
+
+```python
+from dataclasses import dataclass
+from praisonaiagents import Agent
+
+@dataclass
+class Point:
+    x: int
+    y: int
+
+def get_origin() -> Point:
+    return Point(0, 0)
+
+agent = Agent(
+    name="geometry",
+    instructions="Answer with the coordinates.",
+    tools=[get_origin],
+)
+agent.start("Where is the origin?")
+# model reads: {"x": 0, "y": 0}
+```
+</Step>
+
+<Step title="Hide a field">
+Mark a field `repr=False` and it never reaches the model.
+
+```python
+from dataclasses import dataclass, field
+from praisonaiagents import Agent
+
+@dataclass
+class User:
+    name: str
+    api_key: str = field(repr=False)
+
+def me() -> User:
+    return User(name="Mervin", api_key="sk-live-xxx")
+
+agent = Agent(name="assistant", tools=[me])
+agent.start("who am i?")
+# model reads: {"name": "Mervin"}
+```
+</Step>
+
+<Step title="Custom text">
+Define `__str__` to control exactly what the model reads.
+
+```python
+from pydantic import BaseModel
+from praisonaiagents import Agent
+
+class Weather(BaseModel):
+    city: str
+    celsius: float
+
+    def __str__(self) -> str:
+        return f"{self.city} is {self.celsius}°C"
+
+def get_weather(city: str) -> Weather:
+    return Weather(city=city, celsius=21.4)
+
+agent = Agent(name="weather", tools=[get_weather])
+agent.start("What's the weather in London?")
+# model reads: "London is 21.4°C"
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+Every path — `chat()`, `achat()`, `iter_stream()`, OpenAI client and LiteLLM, durable runs, and the `tool_call` display callback — runs the result through one encoder.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Tool
+    participant Encoder as serialize_tool_result
+    participant Model
+
+    User->>Agent: Ask a question
+    Agent->>Tool: Call tool
+    Tool-->>Agent: Any Python value
+    Agent->>Encoder: Encode result
+    Encoder-->>Agent: JSON string
+    Agent->>Model: Same JSON on every path
+    Model-->>Agent: Answer
+    Agent-->>User: Response
+```
+
+| Tool returns | Model reads |
+|---|---|
+| `str`, `int`, `float`, `bool` | JSON of the value |
+| `None` | `"Function returned an empty output"` |
+| `@dataclass` | JSON of the shown fields |
+| Pydantic `BaseModel` | JSON of the shown fields |
+| Pydantic root model | The inner value, hidden fields removed |
+| `date`, `time`, `datetime` | ISO 8601 text |
+| `set`, `frozenset` | Sorted list (stable, so prompt caching holds) |
+| `collections.deque` | List |
+| `enum.Enum` | Its `.value` |
+| `bytes` inside a dict / list | Its text, in place — the parent stays JSON |
+| Class with its own `__str__` / `__repr__` | That text |
+| Nested mix of the above | Each piece encoded in place |
+
+---
+
+## Choosing How to Hide or Shape Output
+
+```mermaid
+graph TB
+    Q{What do you want?}
+    Q -->|Hide a secret field| H{Dataclass or Pydantic?}
+    H -->|Dataclass| R["field(repr=False)"]
+    H -->|Pydantic| X["Field(exclude=True)"]
+    Q -->|Exact sentence| S["Define __str__ / __repr__"]
+    Q -->|Renamed JSON shape| MS["@model_serializer"]
+
+    R --> O1[model reads: JSON without the field]
+    X --> O1
+    S --> O2[model reads: your text]
+    MS --> O3[model reads: the serializer's output]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Q,H process
+    class R,X,S,MS config
+    class O1,O2,O3 output
+```
+
+| Mechanism | Works on | Effect |
+|---|---|---|
+| `repr=False` | Dataclass, Pydantic | Field is hidden at any depth |
+| `exclude=True` | Pydantic | Field is hidden at any depth |
+| Custom `__str__` / `__repr__` | Dataclass, Pydantic | Sent as that text — `__str__` for the whole result, `__repr__` inside a container |
+| `@model_serializer` | Pydantic | Sent as the serializer writes it, less any hidden fields |
+
+<Note>
+A `@dataclass(repr=False)` class counts as having a custom `__repr__`. `openai` and `sqlmodel` classes are still sent as JSON, because their built-in text already lists every field. A Pydantic `content` list with image parts is still sent even when `repr=False` — a multimodal part exists for the model to see.
+</Note>
+
+---
+
+## Common Patterns
+
+### Hide secrets with `repr=False`
+
+```python
+from dataclasses import dataclass, field
+from praisonaiagents import Agent
+
+@dataclass
+class Account:
+    owner: str
+    balance: float
+    token: str = field(repr=False)
+
+def get_account() -> Account:
+    return Account(owner="Ana", balance=120.5, token="tok_secret")
+
+agent = Agent(name="bank", tools=[get_account])
+agent.start("What is my balance?")
+# model reads: {"owner": "Ana", "balance": 120.5}
+```
+
+### Control the exact string with `__str__`
+
+```python
+from dataclasses import dataclass
+from praisonaiagents import Agent
+
+@dataclass
+class Stock:
+    ticker: str
+    price: float
+
+    def __str__(self) -> str:
+        return f"{self.ticker} trades at ${self.price}"
+
+def quote() -> Stock:
+    return Stock(ticker="AAPL", price=231.2)
+
+agent = Agent(name="markets", tools=[quote])
+agent.start("How is Apple doing?")
+# model reads: "AAPL trades at $231.2"
+```
+
+### Renamed shape with `@model_serializer`
+
+```python
+from pydantic import BaseModel, model_serializer
+from praisonaiagents import Agent
+
+class Order(BaseModel):
+    order_id: str
+    total_cents: int
+
+    @model_serializer
+    def as_api(self) -> dict:
+        return {"id": self.order_id, "total": self.total_cents / 100}
+
+def last_order() -> Order:
+    return Order(order_id="A-17", total_cents=4599)
+
+agent = Agent(name="shop", tools=[last_order])
+agent.start("What was my last order?")
+# model reads: {"id": "A-17", "total": 45.99}
+```
+
+### Pydantic `exclude=True` with a nested date
+
+```python
+import datetime
+from pydantic import BaseModel, Field
+from praisonaiagents import Agent
+
+class Trip(BaseModel):
+    city: str
+    depart: datetime.date
+    booking_ref: str = Field(exclude=True)
+
+def book() -> Trip:
+    return Trip(city="Tokyo", depart=datetime.date(2027, 3, 1), booking_ref="XYZ123")
+
+agent = Agent(name="travel", tools=[book])
+agent.start("Did you book my trip?")
+# model reads: {"city": "Tokyo", "depart": "2027-03-01"}
+```
+
+### Under the hood
+
+Call the encoder directly to see what the model will read.
+
+```python
+from dataclasses import dataclass
+from praisonaiagents.tools.result_encoding import serialize_tool_result, EMPTY_TOOL_RESULT
+
+@dataclass
+class Point:
+    x: int
+    y: int
+
+print(serialize_tool_result({"at": Point(1, 2), "tags": {"b", "a"}}))
+# {"at": {"x": 1, "y": 2}, "tags": ["a", "b"]}
+print(serialize_tool_result(None) == EMPTY_TOOL_RESULT)
+# True
+```
+
+---
+
+## Text, Empty Results, and Fallbacks
+
+<Info>
+**Non-ASCII text is sent as written.** UTF-8 goes out as-is on every path; only a lone surrogate (which UTF-8 cannot carry) is escaped with `backslashreplace`.
+
+```python
+# tool returns "வணக்கம்"
+# before: "\u0bb5\u0ba3\u0b95\u0bcd\u0b95\u0bae\u0bcd"  (44 bytes)
+# now:    "வணக்கம்"                                     (23 bytes)
+```
+</Info>
+
+<Note>
+**`None` is uniform.** A tool that returns `None` always reaches the model as `"Function returned an empty output"` (`EMPTY_TOOL_RESULT`), and still counts as progress in autonomous async runs.
+
+**Values JSON can't hold** — a dict with tuple keys, a cycle — are sent as `{"result": "<text>"}` on every path, and the tool call still counts as completed.
+</Note>
+
+<Warning>
+**Migration: `AFTER_TOOL` hooks on `achat()`.** `execute_tool_async()` now returns exactly what the tool returned, like `execute_tool()` on the sync path. It no longer wraps `None` as `{"result": None}` or non-JSON values as `{"result": "<text>"}`. Hooks that read `result["result"]` must now read `result` directly.
+</Warning>
+
+<Tip>
+`BaseTool` instances now work on the native OpenAI route (previously dropped with `"Could not generate definition for tool"`), and `@tool`-decorated functions passed to a single `chat(tools=[...])` call are offered too. Durable runs (`ExecutionConfig(durable=True)`) persist the encoded JSON, so a resumed run re-sends exactly what the model saw.
+</Tip>
+
+---
+
+## Known Limits
+
+- `iter_stream(tools=[...])` on the OpenAI client offers tools passed for one call but cannot run them ("Tool not found") — the same for plain functions.
+- A tool result with an `error` key still reads differently on the two routes: LiteLLM sends a sentence, the OpenAI client sends JSON. This is unchanged.
+- The old async loop, used only when `_use_unified_llm_dispatch` is switched off, still sends results as plain text in a user message.
+- Ollama was tested through its message formatter, not a live server.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Return structured values, not str(obj)">
+Calling `str(...)` on a dataclass or model before returning can hide fields the model should see, or leak ones it should not. Return the object and let the encoder shape it.
+</Accordion>
+
+<Accordion title="Hide secrets at the field">
+Use `repr=False` (dataclass) or `exclude=True` (Pydantic) on tokens and keys. The field is dropped at any depth of nesting, on every path.
+</Accordion>
+
+<Accordion title="Use __str__ only when you want a sentence">
+A custom `__str__` or `__repr__` replaces the JSON entirely. Prefer plain fields when the model benefits from structured data.
+</Accordion>
+
+<Accordion title="Return dicts with string keys">
+Tuple keys or cyclic references force the `{"result": "<text>"}` fallback. Keep keys as strings to send real JSON.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Runtime Tool Result Middleware" icon="shuffle" href="/features/runtime-tool-result-middleware">
+  Normalise vendor-shaped results before they are encoded
+</Card>
+<Card title="Durable Tool Runs" icon="database" href="/features/durable-tool-runs">
+  Resume runs with the same JSON the model saw
+</Card>
+</CardGroup>
