@@ -1,16 +1,16 @@
 ---
 title: "Scheduler Replay Safety"
 sidebarTitle: "Replay Safety"
-description: "Scheduler retries skip re-running a failed task when the agent holds an effectful (non-idempotent) tool"
+description: "Scheduler retries skip re-running a failed task when it started a tool, unless all tools are marked `restart_safe=True`"
 icon: "shield-check"
 ---
 
-The scheduler will not re-run a failed task that may already have called an effectful tool, so one transient hiccup can never duplicate an email or double-charge a card.
+The scheduler will not re-run a failed or timed-out task that already started a tool, unless every tool is marked `restart_safe=True`. One transient hiccup can never duplicate an email or double-charge a card.
 
 ```mermaid
 graph LR
     A[📅 Scheduled Run] --> B[❌ Fail]
-    B --> C{🔍 Effectful tool?}
+    B --> C{🔍 Started a tool?}
     C -->|yes| D[🛑 Stop + on_failure]
     C -->|no| E[🔄 Retry with backoff]
 
@@ -31,8 +31,24 @@ This page covers retries. For writes, a finished run never undoes a remove, paus
 ## Quick Start
 
 <Steps>
+<Step title="Mark tools that are safe to retry">
+If every tool is marked `restart_safe=True`, a failed run is still retried after a tool was called.
+
+```python
+from praisonaiagents import Agent
+
+def fetch_report(url: str) -> str:
+    """Read-only — safe to retry."""
+    return f"Report from {url}"
+
+fetch_report.restart_safe = True  # explicit opt-in to retry
+
+agent = Agent(name="Reader", instructions="Fetch today's report.", tools=[fetch_report])
+```
+</Step>
+
 <Step title="Mark your effectful tool">
-One attribute on the tool is all it takes.
+One attribute stops any re-run, even if the tool had not been called yet.
 
 ```python
 from praisonaiagents import Agent
@@ -41,12 +57,12 @@ def send_email(to: str, subject: str, body: str) -> str:
     """Send mail — must not be retried."""
     return f"Sent '{subject}' to {to}"
 
-send_email.restart_safe = False  # one line is enough
+send_email.restart_safe = False  # explicit opt-out of retry
 
 agent = Agent(name="Notifier", instructions="Send the daily brief.", tools=[send_email])
 ```
 
-`@tool(restart_safe=False)` from `praisonaiagents` works the same way.
+`@tool(restart_safe=False)` and `@tool(restart_safe=True)` from `praisonaiagents` work the same way.
 </Step>
 
 <Step title="Schedule it as usual">
@@ -57,26 +73,15 @@ from praisonai.scheduler import AgentScheduler
 
 scheduler = AgentScheduler(agent, task="Send Alice her 9am brief", on_failure=print)
 scheduler.start("daily", max_retries=3)
-# A failed run is recorded and on_failure fires — the task is NOT re-run.
-```
-</Step>
-
-<Step title="Keep idempotent tools retryable">
-Read-only tools keep the normal retry behaviour.
-
-```python
-def fetch_report(url: str) -> str:
-    """Read-only — safe to retry."""
-    return f"Report from {url}"
-
-fetch_report.restart_safe = True  # explicit opt-in to retry
+# A failed run is recorded and on_failure fires — the task is NOT re-run
+# if a tool was started, unless every tool is marked restart_safe=True.
 ```
 </Step>
 </Steps>
 
 ## How It Works
 
-A scheduler retry re-runs the **whole task**, so the gate checks the agent's reachable tools before every re-run.
+A scheduler retry re-runs the **whole task**. The scheduler records which tools the attempt actually started. If the attempt started any tool, the run is not re-run, unless every tool the attempt could reach is marked `restart_safe=True`.
 
 ```mermaid
 sequenceDiagram
@@ -90,7 +95,7 @@ sequenceDiagram
     Agent->>Tool: send_email(...)
     Tool-->>Agent: sent ✉️
     Agent-->>Scheduler: ❌ error after the tool ran
-    Scheduler->>Scheduler: effectful tool declared?
+    Scheduler->>Scheduler: tool was started this attempt?
     Scheduler-->>User: on_failure("Failed after 1 attempts")
 ```
 
@@ -98,11 +103,12 @@ sequenceDiagram
 |------|--------------|
 | Attempt fails | The error is logged and counted |
 | Agent stopped by its own time limit, or cancelled | No retry, whatever its tools declare. See [Execution Time Caps](/features/execution-time-caps#in-a-bot-the-gateway-or-the-command-line) |
-| Gate check | Scheduler scans the agent's tools for `restart_safe=False` / `idempotent=False` |
+| Attempt given up on (`timeout`) | Told to stop with the same signal as a team or parallel step; it sends no further request and starts no tool |
+| Gate check | Any tool with `restart_safe=False` / `idempotent=False` blocks the re-run. Otherwise, if the attempt started a tool, every reachable tool must be marked `restart_safe=True` |
 | Unsafe | Retry loop stops; failure is recorded, state persisted, `on_failure` fires |
-| Safe or undeclared | Retry with backoff, up to `max_retries` |
+| Safe, or no tool was started | Retry with backoff, up to `max_retries` |
 
-The gate applies to both `AgentScheduler` and `AsyncAgentScheduler`, including the async timeout path. It does not know *when* the run failed, so a declared-effectful agent is never re-run, even if the tool had not been called yet.
+The gate applies to both `AgentScheduler` and `AsyncAgentScheduler`, on errors and timeouts alike. A declared-effectful agent (any tool with `restart_safe=False` / `idempotent=False`) is never re-run, consistent with the old behaviour. For undeclared tools, the gate looks at what actually ran: a tool that was started blocks retry; a tool that never ran does not.
 
 ## What the Gate Checks
 
@@ -112,7 +118,8 @@ The gate applies to both `AgentScheduler` and `AsyncAgentScheduler`, including t
 | `PraisonAIAgents(agents=[...])` — team member tools | ✅ every member's `tools` |
 | `Task(tools=[...])` on a team | ✅ every task's `tools` |
 | `ToolConfig(allow_global_tools=True)` — registry tools | ✅ registry scanned when the flag is set on any member |
-| Undeclared tool (no `restart_safe` / `idempotent`) | ⏭️ Treated as safe to retry (backward-compatible) |
+| Undeclared tool that was **started** by the attempt | ❌ Blocks retry. Mark it `restart_safe=True` to keep retrying |
+| Undeclared tool that was **not started** | ✅ Retry proceeds |
 
 Per tool, `idempotent` is checked first, then `restart_safe`; the first boolean wins.
 
@@ -120,7 +127,7 @@ Per tool, `idempotent` is checked first, then `restart_safe`; the first boolean 
 
 ```
 ERROR praisonai.scheduler: Agent execution failed on attempt 1: <error>
-ERROR praisonai.scheduler: Not retrying: the agent has an effectful tool (restart_safe=False) that may already have run
+ERROR praisonai.scheduler: Not retrying: the agent was stopped, or a tool that is not marked restart_safe=True may already have run
 ERROR praisonai.scheduler: Agent execution failed after 1 attempts
 ```
 
@@ -132,7 +139,7 @@ ERROR praisonai.scheduler: Agent execution failed after 1 attempts
 graph TB
     Q{What does the tool do?} -->|Reads only| S[restart_safe = True]
     Q -->|Mail, order, payment, external write| U[restart_safe = False]
-    Q -->|Not sure| N[Leave undeclared]
+    Q -->|Not sure| N[Undeclared: blocks retry once started]
 
     classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef retry fill:#10B981,stroke:#7C90A0,color:#fff
@@ -144,19 +151,31 @@ graph TB
     class N tool
 ```
 
-Leaving a tool undeclared keeps the old retry behaviour — a transient error after the side effect may duplicate it, so `restart_safe = False` is the safer choice for anything effectful.
+An undeclared tool that was started blocks the retry. Mark read-only or idempotent tools `restart_safe = True` if you want retries, and anything effectful `restart_safe = False`.
 
 ## Best Practices
 
 <AccordionGroup>
 <Accordion title="Declare restart_safe on anything that touches the outside world">
-Email, payments, orders, and external writes should all carry `restart_safe = False`. Undeclared tools are retried.
+Email, payments, orders, and external writes should all carry `restart_safe = False`. Undeclared tools *that were not called this attempt* are still retried. Once an undeclared tool has started, the run is not re-run — so mark idempotent tools `restart_safe=True` explicitly if you want them to stay retryable.
 </Accordion>
 <Accordion title="Expect actual attempt counts">
 The failure message reports attempts actually made (`"Failed after 1 attempts"`), not the configured `max_retries`.
 </Accordion>
 <Accordion title="Team, task, and registry tools all count">
 One effectful tool anywhere in the agent's reachable toolset blocks the whole-task retry.
+</Accordion>
+<Accordion title="A started tool counts even if refused">
+A tool whose call was then refused (for example by an approval hook) still counts as started. The engine counts it the same way the per-turn [Replay-Safe Retries](/features/replay-safe-retries) gate does.
+</Accordion>
+<Accordion title="Autonomous runs surface errors">
+An autonomous run that ends with `completion_reason == "error"` is reported to the scheduler as a failure, so the retry and replay-safety rules apply instead of the run counting as a success.
+</Accordion>
+<Accordion title="A retried sync team really runs again">
+A sync team that timed out before any tool ran is now truly retried. Before, its second attempt ended at once and sent no request.
+</Accordion>
+<Accordion title="What cannot be seen">
+Work that does not go through a PraisonAI agent (another framework, or a custom object with a bare `start()`) leaves no record. Such a run is still retried unless a tool is marked `restart_safe=False`.
 </Accordion>
 <Accordion title="Pair with the per-turn gate">
 [Replay-Safe Retries](/features/replay-safe-retries) protects a single turn's provider call; this gate protects the scheduler's whole-task retry.
