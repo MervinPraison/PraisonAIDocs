@@ -11,6 +11,7 @@ import time
 import asyncio
 import inspect
 from praisonaiagents._logging import get_logger
+from praisonaiagents._process import end_async_process
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -331,19 +332,21 @@ class HookRunner:
         command = self._expand_command(hook.command, input_data)
         
         try:
-            # Create subprocess
+            input_json = json.dumps(input_data.to_dict()).encode()
+
+            # In a process group of its own, so that end_async_process() can end
+            # everything the command has started (no effect on Windows).
             process = await asyncio.create_subprocess_shell(
                 command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                cwd=self._cwd
+                cwd=self._cwd,
+                start_new_session=True,
             )
             
             # Send input as JSON
-            input_json = json.dumps(input_data.to_dict()).encode()
-            
             try:
                 stdout, stderr = await asyncio.wait_for(
                     process.communicate(input=input_json),
@@ -351,12 +354,10 @@ class HookRunner:
                 )
             except asyncio.CancelledError:
                 # Caller cancelled (e.g. a shutdown deadline): don't orphan the child.
-                if process.returncode is None:
-                    process.kill()
+                await end_async_process(process)
                 raise
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                await end_async_process(process)
                 duration = (time.time() - start_time) * 1000
                 # Fail closed: a hook that times out is treated as a denial.
                 return HookExecutionResult(

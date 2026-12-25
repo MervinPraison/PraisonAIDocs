@@ -20,6 +20,7 @@ import dataclasses
 import enum
 import inspect
 import logging
+import re
 import types
 import weakref
 from typing import Any, Union, Literal, get_origin, get_args, get_type_hints, Callable, Dict, Optional, Set, Tuple
@@ -364,7 +365,8 @@ def build_parameters_schema(
     *,
     skip: Optional[Set[str]] = None,
     skip_predicate: Optional[Callable[[str, Any], bool]] = None,
-    func_name: str = "unknown"
+    func_name: str = "unknown",
+    docstring: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a JSON Schema for function parameters from signature and type hints.
     
@@ -379,6 +381,7 @@ def build_parameters_schema(
         skip_predicate: Additional predicate to determine if a parameter should be skipped
                        Takes (param_name, param_type) and returns True to skip
         func_name: Function name for error logging
+        docstring: Docstring whose ``Args:`` section describes the parameters
         
     Returns:
         dict: JSON Schema with {"type": "object", "properties": {...}, "required": [...]}
@@ -392,6 +395,8 @@ def build_parameters_schema(
     # Default skip set
     if skip is None:
         skip = {"self", "cls"}
+    
+    param_descriptions = _parse_docstring_args(docstring)
     
     for param_name, _param in sig.parameters.items():
         # Skip explicitly excluded parameters
@@ -424,6 +429,9 @@ def build_parameters_schema(
             # Default to string type for parameters that fail schema generation
             prop_schema = {"type": "string"}
         
+        if param_descriptions.get(param_name):
+            prop_schema["description"] = param_descriptions[param_name]
+        
         schema["properties"][param_name] = prop_schema
         
         # Check if required using existing logic
@@ -441,14 +449,41 @@ def _parse_docstring_args(docstring: Optional[str]) -> Dict[str, str]:
     if not docstring:
         return param_descriptions
 
-    param_section = re.split(r'\s*Args:\s*', docstring)
+    param_section = re.split(r'\s*Args:[^\S\n]*', docstring)
     if len(param_section) > 1:
-        for line in param_section[1].split('\n'):
-            line = line.strip()
-            if line and ':' in line:
+        # The Args block ends where the next Google-style section starts, so
+        # "Returns:\n    dict: ..." is not read as a parameter named "dict".
+        # A header nested in an argument's description is indented deeper.
+        next_section = re.compile(
+            r'(Returns?|Yields?|Raises|Examples?|Notes?|Warnings?|See Also|Attributes)\s*:\s*$')
+        args_indent = None
+        for raw_line in param_section[1].split('\n'):
+            line = raw_line.strip()
+            if not line:
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip())
+            if args_indent is None:
+                args_indent = indent
+            if indent < args_indent and next_section.match(line):
+                break
+            if ':' in line:
                 param_name, param_desc = line.split(':', 1)
-                param_descriptions[param_name.strip()] = param_desc.strip()
+                # Google style may name the type: "city (str): Name of the city."
+                param_name = param_name.split('(', 1)[0].strip()
+                param_descriptions[param_name] = param_desc.strip()
     return param_descriptions
+
+
+def _refused_by_openai(function: Any) -> Optional[str]:
+    """Why OpenAI would refuse the whole request over this declared tool, or None."""
+    if not isinstance(function, dict):
+        return None
+    name, parameters = function.get("name"), function.get("parameters")
+    if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)):
+        return "its name may only have letters, digits, '_' and '-', up to 64 of them"
+    if parameters and not (isinstance(parameters, dict) and parameters.get("type") == "object"):
+        return 'its parameters must be a JSON schema with "type": "object"'
+    return None
 
 
 def build_tool_definition(
@@ -474,6 +509,27 @@ def build_tool_definition(
     Returns:
         dict: The tool definition, or None if ``func`` is not callable.
     """
+    # Use the declared schema when the tool supplies a distinct name or computes
+    # its schema at runtime instead of exposing the wrapped function signature.
+    if (
+        not inspect.isclass(func)
+        and hasattr(func, "get_schema")
+        and (
+            getattr(func, "name", None) != getattr(func, "__name__", None)
+            or _has_dynamic_tool_schema((func,))
+        )
+    ):
+        tool_def = func.get_schema()
+        function = tool_def.get("function") if isinstance(tool_def, dict) else None
+        problem = _refused_by_openai(function)
+        if problem:
+            logger.warning("Tool %r is not offered to the model: %s.", getattr(func, "name", None), problem)
+            return None
+        if fix_array_items and isinstance(function, dict):
+            parameters = fix_array_schemas(function.get("parameters"))
+            tool_def = {**tool_def, "function": {**function, "parameters": parameters}}
+        return tool_def
+
     # Unwrap Langchain and CrewAI tool classes
     if inspect.isclass(func) and hasattr(func, 'run') and not hasattr(func, '_run'):
         original_func = func
@@ -599,7 +655,14 @@ def _callable_fingerprint(tool: Any) -> str:
         sig = ""
     name = getattr(tool, "__qualname__", None) or type(tool).__qualname__
     doc = inspect.getdoc(tool) or ""
+    if hasattr(tool, "get_schema"):  # instances of one tool class can differ
+        doc += repr([getattr(tool, a, None) for a in ("name", "description", "parameters")])
     return f"c:{getattr(tool, '__module__', '')}.{name}:{id(tool)}:{sig}:{hash(doc)}"
+
+
+def _has_dynamic_tool_schema(tools: _cabc.Iterable[Any]) -> bool:
+    """Whether a tool derives its advertised schema from live state."""
+    return any(callable(getattr(tool, "_schema_override", None)) for tool in tools)
 
 
 def tools_cache_key(tools: Any) -> str:

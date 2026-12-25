@@ -1,7 +1,7 @@
 from praisonaiagents._logging import get_logger
 import asyncio
 import inspect
-from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple, get_args, get_origin
+from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple
 from pydantic import BaseModel
 from ..output.models import TaskOutput
 from ..agent.agent import Agent
@@ -202,7 +202,7 @@ class Task:
         self.output_pydantic = output_pydantic
         # Handle callback/on_task_complete: on_task_complete is canonical, callback is deprecated
         if callback is not None and on_task_complete is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "callback",
                 since="1.0.0",
@@ -222,6 +222,7 @@ class Task:
         self.status = TaskStatus(status) if status in TaskStatus._value2member_map_ else status
         self.result = result
         self._last_agent_error: Optional[Exception] = None
+        self._guardrail_emptied = False
         self.create_directory = create_directory
         self.images = images if images else []
         self.next_tasks = next_tasks if next_tasks else []
@@ -242,7 +243,7 @@ class Task:
         self.retain_full_context = retain_full_context
         # Handle guardrail/guardrails: guardrails (plural) is canonical, guardrail (singular) is deprecated
         if guardrail is not None and guardrails is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "guardrail",
                 since="1.0.0", 
@@ -486,29 +487,10 @@ class Task:
             # Check return annotation if present
             return_annotation = sig.return_annotation
             if return_annotation != inspect.Signature.empty:
-                # Import GuardrailResult for checking
-                from ..guardrails import GuardrailResult
-                
-                # Check if it's a GuardrailResult type
-                is_guardrail_result = return_annotation is GuardrailResult
-                
-                # Check for tuple return type
-                return_annotation_args = get_args(return_annotation)
-                is_tuple = (
-                    get_origin(return_annotation) is tuple
-                    and len(return_annotation_args) == 2
-                    and return_annotation_args[0] is bool
-                    and (
-                        return_annotation_args[1] is Any
-                        or return_annotation_args[1] is str
-                        or return_annotation_args[1] is TaskOutput
-                        or return_annotation_args[1] == Union[str, TaskOutput]
-                    )
-                )
-                
-                if not (is_guardrail_result or is_tuple):
+                from ..guardrails.guardrail_result import is_verdict_annotation
+                if not is_verdict_annotation(return_annotation):
                     raise ValueError(
-                        "If return type is annotated, it must be GuardrailResult or Tuple[bool, Any]"
+                        "If return type is annotated, it must be bool, GuardrailResult, GuardrailRetry or Tuple[bool, Any]"
                     )
             
             self._guardrail_fn = self.guardrail
@@ -735,7 +717,8 @@ class Task:
             self.memory = await self.initialize_memory_async()
 
         logger.info(f"Memory object exists: {self.memory is not None}")
-        if self.memory and self._verify_memory_ready():
+        # An answer that a guardrail emptied has nothing to store or to score.
+        if task_output.raw and self.memory and self._verify_memory_ready():
             logger.info(f"Memory config: {self.memory.cfg}")
             # Store task output in memory
             try:
@@ -760,7 +743,7 @@ class Task:
 
         logger.info(f"Task output: {task_output.raw[:100]}...")
 
-        if self.quality_check and self.memory and self._verify_memory_ready():
+        if task_output.raw and self.quality_check and self.memory and self._verify_memory_ready():
             try:
                 logger.info(f"Task {self.id}: Starting memory operations")
                 logger.info(f"Task {self.id}: Calculating quality metrics for output: {task_output.raw[:100]}...")
@@ -844,7 +827,7 @@ class Task:
                 logger.error(f"Task {self.id}: Failed to process memory operations: {e}")
                 logger.exception(e)  # Print full stack trace
                 # Continue execution even if memory operations fail
-        elif self.quality_check and self.config.get('memory_config'):
+        elif task_output.raw and self.quality_check and self.config.get('memory_config'):
             # Only log as error if quality_check was enabled AND memory was explicitly requested via config
             logger.warning(f"Task {self.id}: Memory requested for quality checks but not available, skipping memory operations")
             self.non_fatal_errors.append("memory requested for quality checks but not available")

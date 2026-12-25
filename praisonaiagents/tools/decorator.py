@@ -140,6 +140,9 @@ class FunctionTool(BaseTool):
         self.version = version
         self._availability = availability
         self._schema_override = dynamic_schema_overrides
+        if isinstance(retry_policy, dict):
+            from .retry import RetryPolicy
+            retry_policy = RetryPolicy.from_dict(retry_policy)
         self.retry_policy = retry_policy
         # ``approval`` is canonical (mirrors Agent(approval=...)); the older
         # ``requires_approval`` spelling is a deprecated alias that reads through.
@@ -208,7 +211,8 @@ class FunctionTool(BaseTool):
             hints,
             skip={"self", "cls"},
             skip_predicate=lambda name, ptype: name in self._injected_params or is_injected_type(ptype),
-            func_name=func.__name__
+            func_name=func.__name__,
+            docstring=inspect.getdoc(func),
         )
     
     def run(self, **kwargs) -> Any:
@@ -316,7 +320,7 @@ def tool(
         version: Tool version (default: "1.0.0")
         availability: Function that returns (is_available, reason) tuple
         dynamic_schema_overrides: Function to dynamically modify tool schema at runtime
-        retry_policy: RetryPolicy for tool execution with exponential backoff
+        retry_policy: RetryPolicy, or a dict of its fields, for retries with exponential backoff
         approval: Mark this tool as requiring human approval, mirroring
             ``Agent(approval=...)``. ``True`` uses the default "high" risk level;
             a string ("critical", "high", "medium", "low") sets the risk level
@@ -499,7 +503,8 @@ def _schema_from_function(func: Callable) -> Dict[str, Any]:
         hints,
         skip={"self"},
         skip_predicate=lambda name, ptype: name in injected_params or is_injected_type(ptype),
-        func_name=name
+        func_name=name,
+        docstring=inspect.getdoc(func),
     )
     
     return {

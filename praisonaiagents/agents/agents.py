@@ -713,8 +713,9 @@ def _process_task_result(agents_instance, context, agent_output):
     task_id = context.task_id
     executor_agent = context.executor_agent
     llm = context.llm
-    from ..agent.chat_mixin import _turn_counters, _turn_error
-    turns = (_turn_counters.get() or ((),))[-1]  # empty: a custom agent, or execute_task() called directly
+    from ..agent.chat_mixin import _emptied, _last_turn, _raise_if_cut, _turn_counters, _turn_error
+    turns = (_turn_counters.get() or ((),))[-1]  # empty for a custom agent
+    _raise_if_cut(turns, executor_agent, agent_output)
     task._last_agent_error = None if agent_output is not None else (
         _turn_error(turns, executor_agent) if turns else getattr(executor_agent, "_last_error", None)
     )
@@ -731,9 +732,11 @@ def _process_task_result(agents_instance, context, agent_output):
             except (TypeError, ValueError):
                 agent_output = str(agent_output)
 
-    if agent_output:
+    # An answer that the agent's guardrail emptied is a result, not missing output.
+    task._guardrail_emptied = _emptied(_last_turn(turns, executor_agent), agent_output)
+    if agent_output or task._guardrail_emptied:
         # Store the response in memory
-        if task.memory:
+        if task.memory and agent_output:
             try:
                 task.store_in_memory(
                     content=agent_output,
@@ -1028,10 +1031,10 @@ class AgentTeam(SpawnAnnounceProtocol):
         from ..utils.model_alias import resolve_model_name
         self.llm = resolve_model_name(llm, model, type(self).__name__)
         if llm is not None and model is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "llm", since="1.0.0", removal="2.0.0", stacklevel=3,
-                alternative="use 'model' instead. Example: AgentTeam(agents=[...], model='gpt-4o-mini')")
+                alternative="use 'model' instead. Example: AgentTeam(agents=[...], model='gpt-6-luna')")
         if manager_llm is not None and manager_model is not None:
             raise TypeError(f"{type(self).__name__}() received both manager_llm= and manager_model=; "
                             "they are the same parameter. Pass only manager_model=.")
@@ -1168,7 +1171,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         )
         
         # Extract values from resolved memory config
-        _user_id = "praison"
+        _user_id, _user_named = "praison", False
         _memory_config = None
         _embedder = None
         if _memory_config_resolved is not None:
@@ -1176,6 +1179,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 # db() instance - pass through
                 _memory_config = {"db_instance": _memory_config_resolved}
             elif MultiAgentMemoryConfig and isinstance(_memory_config_resolved, MultiAgentMemoryConfig):
+                _user_named = bool(_memory_config_resolved.user_id)
                 _user_id = _memory_config_resolved.user_id or "praison"
                 _memory_config = _memory_config_resolved.config
                 _embedder = _memory_config_resolved.embedder
@@ -1258,6 +1262,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Pass user_id and autonomy to each agent
         for agent in agents:
             agent.user_id = self.user_id
+            # Once the agent or its team named a user, it never searches knowledge without one.
+            if hasattr(agent, "_team_named_user"):  # a member of another class may not have it
+                agent._team_named_user = _user_named
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:
@@ -1288,6 +1295,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         self._last_real_task_id = None
         self._task_id_lock = threading.Lock()  # Thread-safe task ID assignment
         self._team_stopped = False
+        self._stop_error: Optional[BaseException] = None  # why, if it was a task's error
         self._graceful_after_stop: set[int] = set()
         self._state_lock = threading.Lock()  # Thread-safe state mutations
         self.verbose = _verbose
@@ -1665,7 +1673,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             return task.result is not None and task.result.json_dict is not None
         if task.output_pydantic:
             return task.result is not None and task.result.pydantic is not None
-        return len(agent_output.strip()) > 0
+        return len(agent_output.strip()) > 0 or getattr(task, "_guardrail_emptied", False) is True
 
     async def aexecute_task(self, task_id):
         """Async version of execute_task method - now using DRY helpers"""
@@ -1712,15 +1720,18 @@ class AgentTeam(SpawnAnnounceProtocol):
         # ConcurrencyRegistry (no-op when no limit is set) is keyed on the
         # resolved agent, so agent_config tasks are capped too, and it covers
         # only the agent call, so guardrails and callbacks run outside it.
+        from ..agent.chat_mixin import _record_turns
         from ..agent.concurrency import get_concurrency_registry
-        async with get_concurrency_registry().throttle(context.executor_agent.name):
-            agent_output = await _execute_with_agent_async(
-                context.executor_agent, context.task_prompt, context.task,
-                context.tools, stream=self.stream
-            )
 
-        # Process result using DRY helper
-        task_result = _process_task_result(self, context, agent_output)
+        with _record_turns():
+            async with get_concurrency_registry().throttle(context.executor_agent.name):
+                agent_output = await _execute_with_agent_async(
+                    context.executor_agent, context.task_prompt, context.task,
+                    context.tools, stream=self.stream
+                )
+
+            # Process result using DRY helper
+            task_result = _process_task_result(self, context, agent_output)
         if not task_result.success:
             task._last_error = RuntimeError(task_result.error)
         return task_result.task_output
@@ -1826,6 +1837,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                     task_output = result
                 elif isinstance(result, str):
                     task_output.raw = result
+                elif result is not None:
+                    error = f"Guardrail returned {type(result).__name__}, expected text or a TaskOutput"
 
                 if task_output is not original_output or task_output.raw != original_raw:
                     if task.output_json or task.output_pydantic:
@@ -2237,6 +2250,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         from ..llm import LLMResponseError
         from ..llm.error_classifier import is_replay_unsafe_chain
 
+        if isinstance(exc, InterruptedError):
+            from ..agent.chat_mixin import _cut_by_limit, _run_is_over, _turn_counters
+            turns = (_turn_counters.get() or ((),))[-1]
+            if _cut_by_limit(turns, None, exc) and not _run_is_over():
+                return self._end_attempts(task, exc)  # the agent's own time limit
         if isinstance(exc, (BudgetExceededError, InterruptedError)):
             raise exc
 
@@ -2338,6 +2356,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             getattr(task, "on_error", "stop") == "stop"
             and not getattr(task, "skip_on_failure", False)
         ):
+            if not self._team_stopped:  # the first task that stops the team is the reason
+                self._stop_error = getattr(task, "_last_error", None)
             self._team_stopped = True
             self._graceful_after_stop.update(self._graceful_dependents(task))
             if self._graceful_after_stop:
@@ -2776,13 +2796,16 @@ class AgentTeam(SpawnAnnounceProtocol):
         context = _build_execution_context(self, task_id)
 
         # Execute with agent using DRY helper
-        agent_output = _execute_with_agent_sync(
-            context.executor_agent, context.task_prompt, context.task, 
-            context.tools, stream=self.stream
-        )
+        from ..agent.chat_mixin import _record_turns
 
-        # Process result using DRY helper
-        task_result = _process_task_result(self, context, agent_output)
+        with _record_turns():
+            agent_output = _execute_with_agent_sync(
+                context.executor_agent, context.task_prompt, context.task,
+                context.tools, stream=self.stream
+            )
+
+            # Process result using DRY helper
+            task_result = _process_task_result(self, context, agent_output)
         if not task_result.success:
             task._last_error = RuntimeError(task_result.error)
         return task_result.task_output
@@ -3364,6 +3387,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         re-propagate (see ``_run_task_start_hook``).
         """
         self._task_variable_publications = None
+        self._team_stopped = False
         for task in self.tasks.values():
             task.status = "not started"
             task.result = task._last_error = None
@@ -3438,6 +3462,11 @@ class AgentTeam(SpawnAnnounceProtocol):
             if state.get("propagated"):
                 propagated[task_id] = task.variables
         self._propagated_variables = propagated
+
+    def _raise_if_stopped(self):
+        """Raise why a failed task stopped the last run; ``start()`` itself returns normally."""
+        if self._team_stopped:
+            raise self._stop_error or RuntimeError("A failed task stopped the team.")
 
     def _build_batch_result(self, batch_id, items):
         """Aggregate per-item results into a batch summary dict.
@@ -3528,6 +3557,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
                         result["output"] = self.start(output=output, **kwargs)
+                        self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
                         if on_error == "fail_fast":
@@ -3579,6 +3609,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                         self.variables = {**base_variables, **item_vars}
                         self._reset_task_state_for_item()
                         result["output"] = await self.astart(**kwargs)
+                        self._raise_if_stopped()
                         result["success"] = True
                     except Exception as exc:  # noqa: BLE001
                         if on_error == "fail_fast":
@@ -4805,7 +4836,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 self._restore_plan_tasks(original_tasks)
                 raise
             except Exception as e:
-                console.print(f"[red]   ❌ Error: {e}[/red]")
+                from ..secrets import redact_outbound
+                console.print(f"[red]   ❌ Error: {redact_outbound(str(e))}[/red]")
                 logger.error(f"Error executing plan task {task_id}: {e}")
         
         # Final progress
@@ -5283,6 +5315,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Execute sub-agent asynchronously using asyncio.create_task
         async def _aexecute_sub_agent():
+            from ..agent.tool_execution import leave_turn
+            leave_turn()  # it outlives the turn that spawned it
             try:
                 # Use agent's async start method
                 result = await agent.astart(str(task))

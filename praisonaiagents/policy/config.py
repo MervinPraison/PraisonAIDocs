@@ -39,6 +39,7 @@ class PolicyConfig:
             ``rules_file``. Only writes when user explicitly approves.
         rules: Inline list of rule dicts or PolicyRule objects for static
             policy. Each dict should have at minimum ``resource`` and ``action``.
+            Policies added with ``PolicyEngine.add_policy`` are checked first.
         rules_file: Path to persistent rules file. Defaults to
             ``~/.praisonai/rules/default.rules``.
     
@@ -110,8 +111,11 @@ class PolicyConfig:
             # writers never drop each other's rules (last-writer-wins).
             def _add(data):
                 rules = data.setdefault("rules", [])
-                if not any(r.get("resource") == resource for r in rules):
-                    rules.append({"resource": resource, "action": action})
+                for rule in rules:
+                    if rule.get("resource") == resource:
+                        rule["action"] = action  # The latest answer wins.
+                        return
+                rules.append({"resource": resource, "action": action})
 
             from ..utils.atomic_io import update_json
             update_json(self.rules_file, _add, default=lambda: {"rules": []}, indent=2)

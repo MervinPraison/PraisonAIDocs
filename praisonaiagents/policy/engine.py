@@ -4,6 +4,8 @@ Policy Engine for PraisonAI Agents.
 Manages and evaluates policies for execution control.
 """
 
+import sys
+
 from praisonaiagents._logging import get_logger
 from typing import Optional, List, Dict, Any
 
@@ -62,6 +64,34 @@ class PolicyEngine:
         """
         self.config = config or PolicyConfig()
         self._policies: Dict[str, Policy] = {}
+        self._add_config_rules()
+    
+    def _add_config_rules(self):
+        """Enforce ``config.rules`` and, with ``learn=True``, the rules file."""
+        # Both rank below every policy added with ``add_policy``, so neither
+        # overrides a deny that the program configured. Saved "always allow"
+        # answers come last.
+        self._add_rules_policy("config_rules", self.config.rules, priority=1 - sys.maxsize)
+        if self.config.learn:
+            self._add_rules_policy(
+                "learned_rules", self.config.load_learned_rules(), priority=-sys.maxsize
+            )
+    
+    def _add_rules_policy(self, name: str, entries: Optional[List[Any]], priority: int = 0):
+        """Add *entries* (rule dicts or ``PolicyRule`` objects) as one policy."""
+        rules = []
+        for entry in entries or []:
+            # PolicyRule objects are kept as they are so ``condition`` survives.
+            if not isinstance(entry, PolicyRule):
+                # Without a resource a rule matches everything, so a misspelled
+                # key must not go unnoticed.
+                resource = entry.get("resource", entry.get("match"))
+                if not isinstance(resource, str) or not resource.strip():
+                    raise ValueError(f"{name}: rule needs a non-empty 'resource' or 'match': {entry!r}")
+                entry = Policy.from_dict({"name": name, "rules": [entry]}).rules[0]
+            rules.append(entry)
+        if rules:
+            self.add_policy(Policy(name=name, rules=rules, priority=priority))
     
     @property
     def policies(self) -> List[Policy]:

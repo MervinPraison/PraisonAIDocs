@@ -6,6 +6,7 @@ Supports two connection modes:
 **Cloud API mode** (default, stable, recommended):
     - Uses Meta Graph API with webhook server
     - Requires: WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_VERIFY_TOKEN
+    - Optional: WHATSAPP_GRAPH_API_VERSION (or graph_api_version=) for another Graph API version
 
 **Web mode** (experimental, token-free):
     - Uses neonize (whatsmeow) for WhatsApp Web protocol
@@ -28,6 +29,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
@@ -53,12 +55,27 @@ from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
+from ._channel_access import user_key, warn_if_nobody_matches
+from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
+from ._whatsapp_web_adapter import jid_text, undump_jid
 
 logger = logging.getLogger(__name__)
 
-# Meta Graph API version
-GRAPH_API_VERSION = "v21.0"
-GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+# Meta Graph API version. Meta switches a version off about two years after the
+# next one is out (developers.facebook.com/docs/graph-api/changelog/versions).
+GRAPH_API_VERSION = "v26.0"
+
+
+def graph_api_base(version: Any = "") -> str:
+    """Base URL of the Graph API.
+
+    ``version`` wins over ``WHATSAPP_GRAPH_API_VERSION``, which wins over
+    :data:`GRAPH_API_VERSION`. ``v26.0`` and ``26.0`` are both accepted.
+    """
+    chosen = str(version or os.environ.get("WHATSAPP_GRAPH_API_VERSION") or GRAPH_API_VERSION).strip()
+    if not re.fullmatch(r"v?[0-9]+\.[0-9]+", chosen):
+        raise ValueError(f"Invalid Graph API version {chosen!r}. Use the form 'v26.0'.")
+    return f"https://graph.facebook.com/v{chosen.removeprefix('v')}"
 
 
 def _jid_bare(jid_str: str) -> str:
@@ -153,6 +170,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     """
 
     _outbound_platform = "whatsapp"
+    #: Reads a chat id that an older version stored (see the gateway's scheduled delivery).
+    read_stored_channel_id = staticmethod(undump_jid)
 
     def __init__(
         self,
@@ -169,6 +188,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         allowed_numbers: Optional[List[str]] = None,
         allowed_groups: Optional[List[str]] = None,
         respond_to_all: bool = False,
+        graph_api_version: str = "",
         **kwargs,
     ):
         # B9: Store extra kwargs for forward compatibility
@@ -179,6 +199,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise ValueError(f"Invalid mode '{self._mode}'. Use 'cloud' or 'web'.")
 
         self._token = token or os.environ.get("WHATSAPP_ACCESS_TOKEN", "")
+        # Web mode never calls the Graph API, so it does not check the version either.
+        self._graph_api_base = graph_api_base(graph_api_version) if self._mode == "cloud" else ""
         self._phone_number_id = phone_number_id or os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "")
         self._agent = agent
         self.config = config or BotConfig(token=self._token)
@@ -199,12 +221,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._respond_to_all = respond_to_all
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
-        if allowed_numbers:
-            for n in allowed_numbers:
-                # Normalise: strip +, keep digits only
-                digits = "".join(c for c in n if c.isdigit())
-                if digits:
-                    self._allowed_numbers.add(digits)
+        # Where the account itself wrote: (sender, chat) -> phone form of that chat, "" for
+        # its chat with itself. A config reload judges the runs of these messages by it.
+        self._own_messages: Dict[tuple[str, str], str] = {}
+        users = self.config.allowed_users or []
+        listed = [*(allowed_numbers or []), *users]
+        self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
+        warn_if_nobody_matches(listed if self._mode == "web" else users, "whatsapp")
         if allowed_groups:
             for g in allowed_groups:
                 self._allowed_groups.add(g.strip())
@@ -216,7 +239,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         from ._session import build_session_manager
         self._session_mgr = build_session_manager(
             self.config,
-            platform="whatsapp"
+            platform="whatsapp",
+            opened=self._mode == "web" and bool(
+                respond_to_all or self._allowed_numbers or self._allowed_groups),
         )
         self._message_handlers: List[Callable] = []
         self._runner: Any = None
@@ -408,7 +433,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
                 # Extract message source fields
                 msg_source = getattr(info, 'MessageSource', None) or info
-                sender_jid = str(getattr(msg_source, 'Sender', '') or getattr(info, 'sender', ''))
+                sender_jid = jid_text(getattr(msg_source, 'Sender', '') or getattr(info, 'sender', ''))
                 # ── Identity canonicalization (Issue #3886) ────────────
                 # WhatsApp delivers the same person as either "<lid>@lid" or
                 # "<phone>@s.whatsapp.net". whatsmeow supplies the alternate
@@ -416,18 +441,21 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 # reconcile toward the phone form BEFORE the JID is used for
                 # the allowlist, session, memory or pairing keys — otherwise
                 # one user splits into two principals.
-                sender_alt_jid = str(
+                sender_alt_jid = jid_text(
                     getattr(msg_source, 'SenderAlt', '')
                     or getattr(info, 'sender_alt', '')
                 )
                 self._identity_canonicalizer.learn(sender_jid, sender_alt_jid)
-                sender_jid = self._identity_canonicalizer.canonicalize(
-                    "whatsapp", sender_jid
-                )
                 # Keep the original neonize JID protobuf for Chat — this
                 # preserves LID routing info needed by send_message.
                 chat_jid_obj = getattr(msg_source, 'Chat', None) or getattr(info, 'chat', None)
-                chat_jid = str(chat_jid_obj) if chat_jid_obj else ''
+                chat_jid = jid_text(chat_jid_obj)
+                # The account's own messages carry the other form of the chat.
+                self._identity_canonicalizer.learn(
+                    chat_jid, jid_text(getattr(msg_source, 'RecipientAlt', '')))
+                sender_jid = self._identity_canonicalizer.canonicalize(
+                    "whatsapp", sender_jid
+                )
                 msg_id = str(getattr(info, 'ID', '') or getattr(info, 'id', ''))
                 raw_ts = getattr(info, 'Timestamp', None)
                 if hasattr(raw_ts, 'timestamp'):
@@ -479,39 +507,31 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     and _jid_user(sender_jid) == _jid_user(canonical_chat_jid)
                 )
 
-                if not self._respond_to_all:
-                    if is_self_chat:
-                        pass  # true self-chat — always allow
-                    elif is_from_me:
-                        # Outgoing message to someone else's chat — NEVER process.
-                        # This prevents the bot from responding when the user
-                        # sends messages to friends/groups.  Only self-chat
-                        # (user → own number) should trigger the bot.
-                        logger.debug(
-                            "Filtered: outgoing msg %s to chat %s (not self-chat)",
-                            msg_id, chat_jid,
-                        )
-                        return
-                    elif is_group and self._allowed_groups:
-                        # Inbound group message — check if group is in allowlist
-                        chat_jid_str = chat_jid.split("@")[0] if "@" in chat_jid else chat_jid
-                        if not (chat_jid in self._allowed_groups
-                                or chat_jid_str in self._allowed_groups):
-                            logger.debug("Filtered: group %s not in allowlist", chat_jid)
-                            return
-                    elif not is_group and self._allowed_numbers:
-                        # Inbound DM — check if sender is in allowlist
-                        sender_num = _jid_user(sender_jid)
-                        if sender_num not in self._allowed_numbers:
-                            logger.debug("Filtered: sender %s not in allowlist", sender_num)
-                            return
-                    else:
-                        # Not self-chat, not in any allowlist → ignore
-                        logger.debug(
-                            "Filtered: msg %s (from_me=%s, self_chat=%s, group=%s)",
-                            msg_id, is_from_me, is_self_chat, is_group,
-                        )
-                        return
+                sender_num = _jid_user(sender_jid)
+                if is_from_me:
+                    self._own_messages[sender_jid, chat_jid] = "" if is_self_chat else canonical_chat_jid
+                if is_self_chat:
+                    pass  # always allow
+                elif is_from_me and not self._respond_to_all:
+                    # Outgoing message to someone else's chat — NEVER process.
+                    # This prevents the bot from responding when the user
+                    # sends messages to friends/groups.  Only self-chat
+                    # (user → own number) should trigger the bot.
+                    logger.debug(
+                        "Filtered: outgoing msg %s to chat %s (not self-chat)",
+                        msg_id, chat_jid,
+                    )
+                    return
+                # An inbound DM is the sender's own chat, whichever form its JID has.
+                elif not is_web_sender_allowed(
+                    self, sender_num,
+                    canonical_chat_jid if is_group or is_from_me else sender_num,
+                ):
+                    logger.debug(
+                        "Filtered: msg %s (from_me=%s, group=%s, chat=%s)",
+                        msg_id, is_from_me, is_group, chat_jid,
+                    )
+                    return
 
                 # Extract text content
                 content = ""
@@ -572,12 +592,12 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     cmd_handler = self._command_handlers.get(cmd_name)
                     if cmd_handler:
                         try:
-                            response = await cmd_handler(bot_message)
+                            response = self.command_denial(sender_jid, cmd_name) or await cmd_handler(bot_message)
                             if response:
                                 await self._web_send(chat_jid_obj or chat_jid, response)
                         except Exception as e:
                             logger.error(f"Command '{cmd_name}' error: {e}")
-                            await self._web_send(chat_jid, f"Error: {e}")
+                            await self._web_send(chat_jid_obj or chat_jid, f"Error: {e}")
                         return
 
                 # Route to agent
@@ -597,7 +617,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 self.fire_message_sent(chat_jid, send_result["content"])
                     except Exception as e:
                         logger.error(f"Agent chat error: {e}")
-                        await self._web_send(chat_jid, failure_reply_text(e))
+                        await self._web_send(chat_jid_obj or chat_jid, failure_reply_text(e))
 
             except Exception as e:
                 logger.error(f"Web mode message processing error: {e}")
@@ -781,6 +801,11 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         msg_id = msg.get("id", "")
         timestamp = msg.get("timestamp", "")
 
+        # Before any media download.
+        if not is_open_channel_sender_allowed(self, sender_id, sender_id):
+            logger.warning("Dropped WhatsApp message from %s: sender not allowed", sender_id)
+            return
+
         # Build sender
         sender = BotUser(
             user_id=sender_id,
@@ -897,7 +922,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             handler = self._command_handlers.get(cmd_name)
             if handler:
                 try:
-                    response = await handler(bot_message)
+                    response = self.command_denial(sender_id, cmd_name) or await handler(bot_message)
                     if response:
                         await self.send_message(sender_id, response)
                 except Exception as e:
@@ -962,12 +987,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         reply_to: Optional[str] = None,
         thread_id: Optional[str] = None,
     ) -> BotMessage:
-        """Send a text message via WhatsApp Cloud API."""
-        try:
-            import aiohttp
-        except ImportError:
-            raise ImportError("aiohttp is required for WhatsApp bot")
-
+        """Send a text message via WhatsApp Web or the Cloud API, by mode."""
         text = content if isinstance(content, str) else json.dumps(content)
 
         # Split long messages (WhatsApp limit: 4096 chars)
@@ -975,8 +995,33 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
 
         sent_msg = None
+        if getattr(self, "_mode", "cloud") == "web":
+            for chunk in chunks:
+                await self._rate_limiter.acquire(to)
+
+                async def _send_chunk(chunk_text: str = chunk) -> str:
+                    # The adapter logs a failed send and returns no id.
+                    sent_id = self._web_adapter and await self._web_adapter.send_message(to, chunk_text)
+                    if not sent_id:
+                        raise RuntimeError("WhatsApp Web did not send the message (see the log)")
+                    return sent_id
+
+                msg_id = await self.deliver_outbound(
+                    _send_chunk, channel_id=to, reply_text=chunk, reply_to=reply_to,
+                )
+                sent_msg = BotMessage(
+                    message_id=msg_id, content=chunk, message_type=MessageType.TEXT,
+                    sender=self._bot_user, channel=BotChannel(channel_id=to, channel_type="dm"),
+                )
+            return sent_msg or BotMessage(content=text)
+
+        try:
+            import aiohttp
+        except ImportError:
+            raise ImportError("aiohttp is required for WhatsApp bot")
+
         for chunk in chunks:
-            url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+            url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
             headers = {
                 "Authorization": f"Bearer {self._token}",
                 "Content-Type": "application/json",
@@ -1081,7 +1126,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             msg = await self.send_message(target, rendered.get("text") or "\u200b")
             return msg.message_id or None
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1165,7 +1210,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise ImportError("aiohttp is required for WhatsApp bot")
         headers = {"Authorization": f"Bearer {self._token}"}
         # Step 1: resolve the media id to a temporary download URL.
-        meta_url = f"{GRAPH_API_BASE}/{media_id}"
+        meta_url = f"{self._graph_api_base}/{media_id}"
         async with self._http_session.get(
             meta_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)
         ) as resp:
@@ -1228,7 +1273,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             raise ImportError("aiohttp is required for WhatsApp bot")
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1271,7 +1316,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             return
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1296,7 +1341,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             return
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1351,7 +1396,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             return ProbeResult(ok=True, platform="whatsapp", elapsed_ms=0.0, details={"mode": "web"})
         try:
             import aiohttp
-            url = f"{GRAPH_API_BASE}/{self._phone_number_id}"
+            url = f"{self._graph_api_base}/{self._phone_number_id}"
             headers = {"Authorization": f"Bearer {self._token}"}
             async with self._http_session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     elapsed = (time.time() - started) * 1000

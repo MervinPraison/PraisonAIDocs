@@ -313,6 +313,15 @@ class _TimeoutBoundTool:
     old in-place behaviour for every consumer while still isolating executors.
     """
 
+    def __getattribute__(self, name):
+        # The proxy subclasses the tool's class, so class-level defaults such as
+        # ``BaseTool.parameters = None`` would hide what the tool set on itself.
+        if name not in ("run", "_run"):
+            inner = object.__getattribute__(self, "__dict__").get("_inner")
+            if name in getattr(inner, "__dict__", ()):
+                return getattr(inner, name)
+        return super().__getattribute__(name)
+
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "_inner"), name)
 
@@ -1695,6 +1704,14 @@ class AgentsGenerator:
                 "--resume / --session / --continue / --fork are not supported "
                 f"by framework {adapter_name!r}. Use --framework praisonai or "
                 "an adapter that declares SUPPORTS_SESSION_CONTINUITY = True."
+            )
+
+        if cli_config.get("declared_session") and not getattr(
+            adapter, "SUPPORTS_DECLARED_SESSION", False
+        ):
+            self.logger.warning(
+                "Framework %r restores the session named in the YAML as it was "
+                "saved, so tasks it already finished may be skipped.", adapter_name,
             )
 
         output_mode = cli_config.get("output") or cli_config.get("output_format")

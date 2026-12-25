@@ -26,6 +26,7 @@ except ImportError:
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional
 
 from ..paths import get_sessions_dir
@@ -1496,8 +1497,13 @@ class DefaultSessionStore:
         *,
         error_label: str = "modify session",
         apply_retention: bool = True,
+        touch: bool = True,
     ) -> bool:
-        """Apply mutator under FileLock. An explicit False declines the write."""
+        """Apply mutator under FileLock. An explicit False declines the write.
+
+        ``touch=False`` keeps ``updated_at``, for housekeeping writes that must
+        not make the session look like the last one used.
+        """
         filepath = self._get_session_path(session_id)
 
         with FileLock(filepath, self.lock_timeout):
@@ -1510,7 +1516,8 @@ class DefaultSessionStore:
                 return False
             if mutator(session) is False:
                 return False
-            session.updated_at = datetime.now(timezone.utc).isoformat()
+            if touch:
+                session.updated_at = datetime.now(timezone.utc).isoformat()
 
             if apply_retention:
                 self._enforce_window(session)
@@ -1620,6 +1627,39 @@ class DefaultSessionStore:
         # Local write succeeded → mirror the new record (non-blocking, off the
         # lock). A mirror outage never reaches here as a failure (Issue #3646).
         self._mirror_append(session_id, [message])
+        return True
+
+    def _append_messages(
+        self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any]
+    ) -> bool:
+        """Append message dicts and merge run stats in one write; False if nothing was written."""
+        now = time.time()
+        rows = [
+            SessionMessage(
+                role=message["role"],
+                content=message.get("content") or "",
+                # Spill recovery and the mirror tell rows apart by timestamp.
+                timestamp=now + index * 1e-6,
+                tool_calls=message.get("tool_calls"),
+                tool_call_id=message.get("tool_call_id"),
+            )
+            for index, message in enumerate(messages)
+        ]
+
+        return self._append_rows(session_id, rows, metadata, error_label="add messages to session")
+
+    def _append_rows(
+        self, session_id: str, rows: List["SessionMessage"],
+        metadata: Optional[Dict[str, Any]] = None, *, error_label: str,
+    ) -> bool:
+        """Append ``rows`` and merge ``metadata`` in one locked write, then mirror the rows."""
+        def _apply(session: SessionData) -> None:
+            session.messages.extend(rows)
+            self._merge_metadata(session, metadata or {})
+
+        if not self._modify_session_locked(session_id, _apply, error_label=error_label):
+            return False
+        self._mirror_append(session_id, rows)
         return True
 
     def _mirror_append(
@@ -2130,17 +2170,19 @@ class DefaultSessionStore:
         if not fields:
             return True
 
-        def _apply(session: SessionData) -> None:
-            for key, value in fields.items():
-                if value is None:
-                    continue
-                session.metadata[key] = value
-                if key in ("agent_id", "agent_name", "user_id"):
-                    setattr(session, key, value)
-
         return self._modify_session_locked(
-            session_id, _apply, error_label="update session metadata"
+            session_id, lambda session: self._merge_metadata(session, fields),
+            error_label="update session metadata",
         )
+
+    @staticmethod
+    def _merge_metadata(session: SessionData, fields: Dict[str, Any]) -> None:
+        for key, value in fields.items():
+            if value is None:
+                continue
+            session.metadata[key] = value
+            if key in ("agent_id", "agent_name", "user_id"):
+                setattr(session, key, value)
 
     def merge_session_metadata_map(
         self, session_id: str, key: str, updates: Dict[str, Any],
@@ -2188,13 +2230,27 @@ class DefaultSessionStore:
         """Delete a session completely."""
         filepath = self._get_session_path(session_id)
         
-        with self._lock:
-            if session_id in self._cache:
-                del self._cache[session_id]
-        
+        if not os.path.exists(filepath):
+            with self._lock:
+                self._cache.pop(session_id, None)
+            return True
+
+        # Under the writers' lock, so one that already read the session cannot
+        # save it back after the delete. Writers create the lock file first, so
+        # without one there is nobody to wait for. One this user may not open
+        # (left by ``sudo``, or a read-only disk) must not block the delete.
+        lock: Any = FileLock(filepath, self.lock_timeout)
         try:
-            if os.path.exists(filepath):
-                os.remove(filepath)
+            open(lock._lock_path, "r+").close()
+        except OSError:
+            lock = nullcontext()
+
+        try:
+            with lock:
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+                with self._lock:
+                    self._cache.pop(session_id, None)
             return True
         except (IOError, OSError) as e:
             logger.error(f"Failed to delete session {session_id}: {e}")

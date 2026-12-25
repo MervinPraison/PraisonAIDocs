@@ -5,6 +5,7 @@ This module provides scheduling capabilities for running PraisonAI agents
 at regular intervals, enabling 24/7 autonomous agent operations.
 """
 
+import contextvars
 import threading
 import logging
 from datetime import datetime
@@ -15,7 +16,6 @@ from .base import ScheduleParser, PraisonAgentExecutor
 from .shared import ScheduleTicker, backoff_delay
 from ._base_scheduler import (
     _BaseAgentScheduler,
-    _compute_run_cost,
     build_from_blueprint,
     build_from_recipe,
     build_from_yaml,
@@ -42,13 +42,17 @@ class BlueprintAgent:
     def __init__(self, prompt_text: str, blueprint_name: str):
         self.prompt_text = prompt_text
         self.name = f"Blueprint:{blueprint_name}"
+        self.total_cost = 0.0
 
     def start(self, task: str) -> Any:
         from praisonaiagents import Agent
         from praisonai._async_bridge import run_sync
         from praisonai.scheduler._dispatch import adispatch_agent
         agent = Agent(instructions=self.prompt_text)
-        return run_sync(adispatch_agent(agent, self.prompt_text))
+        try:
+            return run_sync(adispatch_agent(agent, self.prompt_text))
+        finally:
+            self.total_cost += agent.total_cost
 
 
 class AgentScheduler(_BaseAgentScheduler):
@@ -125,6 +129,7 @@ class AgentScheduler(_BaseAgentScheduler):
         self._undelivered_count = 0
         self._delivered_count = 0
         self._total_cost = 0.0
+        self._run_cost()  # What the agent spent earlier is not this scheduler's
         self._start_time = None
         self._stats_lock = threading.Lock()
         # Instance-owned timeout pool with leak accounting, mirroring the
@@ -230,7 +235,7 @@ class AgentScheduler(_BaseAgentScheduler):
             
             self._thread = threading.Thread(
                 target=self._run_schedule,
-                args=(ticker, max_retries),
+                args=(ticker, max_retries, run_immediately),
                 daemon=True
             )
             self._thread.start()
@@ -292,15 +297,19 @@ class AgentScheduler(_BaseAgentScheduler):
                 total_cost=self._total_cost,
             )
     
-    def _run_schedule(self, ticker: "ScheduleTicker", max_retries: int):
+    def _run_schedule(self, ticker: "ScheduleTicker", max_retries: int, wait_for_interval: bool = False):
         """Internal method to run scheduled agent executions.
 
         For a wall-clock cron schedule this sleeps until the next real
         occurrence (running once immediately if a slot was already missed
-        during downtime); for a plain interval it sleeps the fixed interval —
-        preserving the previous behaviour.
+        during downtime); for a plain interval it sleeps the fixed interval,
+        before the first run too when ``wait_for_interval`` is set because
+        ``start`` has just run the agent.
         """
         try:
+            # An exhausted budget goes straight to the loop, which stops the scheduler.
+            if wait_for_interval and not ticker.is_cron and not self._budget_exceeded():
+                self._stop_event.wait(ticker.seconds_until_next())
             self._run_schedule_loop(ticker, max_retries)
         finally:
             # The thread is ending (budget brake, stop event, or error). Do the
@@ -376,24 +385,26 @@ class AgentScheduler(_BaseAgentScheduler):
                 # pool. A worker stuck past the timeout cannot be cancelled once
                 # running, so it is accounted as leaked and the pool recycles
                 # once enough workers are stuck (see _get_timeout_executor).
-                if self.timeout:
-                    executor = self._get_timeout_executor()
-                    future = executor.submit(self._executor.execute, self.task)
-                    try:
-                        result = future.result(timeout=self.timeout)
-                    except FuturesTimeout as e:
-                        cancelled = future.cancel()
-                        if not cancelled:
-                            with self._timeout_executor_lock:
-                                self._leaked_workers += 1
-                            logger.warning(
-                                "Scheduler task exceeded %.1fs; worker may "
-                                "continue running in the background.",
-                                float(self.timeout),
-                            )
-                        raise TimeoutError(f"Execution exceeded {self.timeout}s timeout") from e
-                else:
-                    result = self._executor.execute(self.task)
+                with self._attempt():
+                    if self.timeout:
+                        executor = self._get_timeout_executor()
+                        run = contextvars.copy_context().run  # so that _attempt() sees its tools
+                        future = executor.submit(run, self._executor.execute, self.task)
+                        try:
+                            result = future.result(timeout=self.timeout)
+                        except FuturesTimeout as e:
+                            cancelled = future.cancel()
+                            if not cancelled:
+                                with self._timeout_executor_lock:
+                                    self._leaked_workers += 1
+                                logger.warning(
+                                    "Scheduler task exceeded %.1fs; worker may "
+                                    "continue running in the background.",
+                                    float(self.timeout),
+                                )
+                            raise TimeoutError(f"Execution exceeded {self.timeout}s timeout") from e
+                    else:
+                        result = self._executor.execute(self.task)
                 
                 logger.debug(f"Agent execution successful on attempt {attempt + 1}")
                 logger.debug(f"Result: {result}")
@@ -401,9 +412,7 @@ class AgentScheduler(_BaseAgentScheduler):
                 # Always print result to stdout (even in non-verbose mode)
                 print(f"\n✅ Agent Response:\n{result}\n")
                 
-                # Compute real cost from the agent response's token usage.
-                # Falls back to $0 (not a fake constant) when no usage metadata.
-                run_cost, in_tok, out_tok, model = _compute_run_cost(result)
+                run_cost, in_tok, out_tok, model = self._run_cost(result)
                 with self._stats_lock:
                     self._total_cost += run_cost
                     self._success_count += 1
@@ -451,10 +460,10 @@ class AgentScheduler(_BaseAgentScheduler):
                 logger.error(f"Agent execution failed on attempt {attempt + 1}: {e}")
                 attempts_made = attempt + 1
 
-                if attempt < max_retries - 1 and not self._rerun_is_replay_safe():
+                if attempt < max_retries - 1 and not self._rerun_is_replay_safe(e):
                     logger.error(
-                        "Not retrying: the agent has an effectful tool "
-                        "(restart_safe=False) that may already have run"
+                        "Not retrying: the agent was stopped, or a tool that is not "
+                        "marked restart_safe=True may already have run"
                     )
                     break
 
@@ -468,6 +477,7 @@ class AgentScheduler(_BaseAgentScheduler):
         if not success:
             with self._stats_lock:
                 self._failure_count += 1
+                self._total_cost += self._run_cost()[0]  # Failed calls are billed too
             logger.error(f"Agent execution failed after {attempts_made} attempts")
             
             if self.on_failure:

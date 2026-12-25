@@ -66,6 +66,16 @@ _SDK_DEFAULT_TIMEOUT = (5.0, 600.0)  # openai's Timeout(600, connect=5), per pha
 _transport_lock = threading.Lock()
 
 
+def _renew_lock_after_fork():
+    """The thread that held the lock at the fork does not exist in the child."""
+    global _transport_lock
+    _transport_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_lock_after_fork)
+
+
 def register_llm_transport(transport):
     """Install the transport used when ``PRAISONAI_NATIVE=1`` (``None`` removes it)."""
     global _transport
@@ -550,6 +560,12 @@ class _FastClientBase:
         if name.startswith("_") or (name == "aclose" and self._sdk_client is None):
             raise AttributeError(name)  # AsyncOpenAI has no aclose; don't build one to find out
         return getattr(self._open_sdk(), name)
+
+    def without_retries(self):
+        """A copy that sends each request once, for a caller that does its own waiting."""
+        single = type(self)(None, None, 0, None, lambda: self._sdk().with_options(max_retries=0))
+        single._options = {**self._options, "max_retries": 0}
+        return single
 
     def is_closed(self):
         """True after :meth:`close`, as on the SDK client."""
