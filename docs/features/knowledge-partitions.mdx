@@ -1,0 +1,216 @@
+---
+title: "Knowledge Partitions & Sharing"
+sidebarTitle: "Knowledge Partitions"
+description: "Share a knowledge base across agents or keep it per-agent, and understand how PraisonAI picks the right partition on restart."
+icon: "layer-group"
+---
+
+Each agent keeps its knowledge in a partition that survives restarts. Give agents the same `agent_id` to share one.
+
+```python
+from praisonaiagents import Agent, KnowledgeConfig
+
+agent = Agent(
+    name="Support Bot",
+    instructions="Answer customers from the support docs.",
+    knowledge=KnowledgeConfig(
+        sources=["./support_docs/"],
+        agent_id="support-team",   # share this partition with other agents
+    ),
+)
+
+agent.start("How do I reset my password?")
+```
+
+The customer asks a question. The agent searches the `support-team` partition, which any agent with the same `agent_id` can read too.
+
+```mermaid
+graph LR
+    A1[Onboarding Bot] --> P1[agent_id: handbook-v1]
+    A2[HR Assistant] --> P1
+    A3[Research Assistant] --> P2[Stable per-agent key]
+    P1 --> S[(Vector Store)]
+    P2 --> S
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef part fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef store fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A1,A2,A3 agent
+    class P1,P2 part
+    class S store
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Default: one stable partition per agent">
+
+You don't need to configure anything. The agent stores its sources under a key built from its name and source list, so a restart finds the data already indexed.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Research Assistant",
+    instructions="Answer from the papers.",
+    knowledge=["./papers/"],   # not re-indexed on restart
+)
+```
+
+</Step>
+
+<Step title="Share sources with KnowledgeConfig(agent_id=...)">
+
+```python
+from praisonaiagents import Agent, KnowledgeConfig
+
+shared_sources = KnowledgeConfig(sources=["./company_handbook/"], agent_id="handbook-v1")
+
+onboarding = Agent(name="Onboarding Bot", instructions="Help new hires.", knowledge=shared_sources)
+hr_bot = Agent(name="HR Assistant", instructions="Answer HR questions.", knowledge=shared_sources)
+```
+
+`retrieval_config={"agent_id": "..."}` does the same thing. If you set both, `retrieval_config` wins.
+
+</Step>
+
+<Step title="Share a Knowledge instance">
+
+Agents that receive the same `Knowledge` object read the user's shared entries (stored without an `agent_id`) plus their own. They never read another agent's entries.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.knowledge import Knowledge
+
+kb = Knowledge(config={"vector_store": {"provider": "chroma"}})
+
+triage = Agent(name="Triage", instructions="Classify tickets.", knowledge=kb)
+replier = Agent(name="Replier", instructions="Draft responses.", knowledge=kb)
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Knowledge
+    participant VectorStore
+
+    User->>Agent: Question
+    alt knowledge=[...] sources
+        Agent->>Knowledge: search(user_id, agent_id=stable key)
+    else KnowledgeConfig(agent_id="team")
+        Agent->>Knowledge: search(user_id, agent_id="team")
+    else Shared Knowledge instance
+        Agent->>Knowledge: search(user_id, visible_to=agent)
+    end
+    Knowledge->>VectorStore: Query
+    VectorStore-->>Knowledge: Matching chunks
+    Knowledge-->>Agent: Scoped results
+    Agent-->>User: Answer
+```
+
+| Mode | Partition used |
+|------|----------------|
+| `knowledge=[...]` | `"kb-"` + a hash of the agent name and sorted source paths |
+| `KnowledgeConfig(agent_id=...)` or `retrieval_config={"agent_id": ...}` | The name you give |
+| Shared `Knowledge` instance | Entries with no `agent_id`, plus this agent's own |
+
+If no `user_id` is set, the agent uses the default user `"praison"`.
+
+### Which mode to pick
+
+```mermaid
+graph TB
+    Q{How should agents use the data?}
+    Q -->|Each agent owns its data| D[Default: knowledge=list]
+    Q -->|Several agents share the same sources| N["KnowledgeConfig(agent_id=...)"]
+    Q -->|A shared pool plus private entries| K[Shared Knowledge instance]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef a fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Q q
+    class D,N,K a
+```
+
+### Read every entry of the user
+
+Pass `agent_id=None` to `retrieve`, `query`, or `rag_query` to ignore the agent scope and read all of the user's entries. This matches `praisonai query -u <user>`.
+
+```python
+results = agent.retrieve("security policy", agent_id=None)
+```
+
+---
+
+## Configuration Options
+
+| Option | Where | Type | Default | Description |
+|--------|-------|------|---------|-------------|
+| `agent_id` | `KnowledgeConfig` / `retrieval_config` | `str` | `None` | Name of the partition the sources are stored in. `None` means a stable per-agent key |
+| `user_id` | `MemoryConfig` | `str` | `"praison"` | User scope, kept next to the partition |
+| `visible_to` | `Knowledge.search()` | `str` | `None` | Leaves out other agents' entries. Set automatically for a shared `Knowledge` instance |
+
+See the auto-generated SDK reference for the full `KnowledgeConfig` API.
+
+---
+
+## Restart behaviour
+
+If the files, chunker and embedding model haven't changed, the agent reuses what is already stored. In the PR benchmark, a 2,000-file folder took 30 s on first start and 0.3 s on the next. Changed or deleted files, cloud sources, and a new chunker or embedding model trigger re-indexing. See [Incremental Indexing](/features/incremental-indexing#agent-driven-restart-safe-indexing) for details.
+
+---
+
+## Known limits
+
+- Renaming an agent or editing its `knowledge=[...]` list starts a new partition. The old entries stay in the store but that agent no longer reads them.
+- Files over 1 MB are compared by size and modification time, so a byte-identical copy is re-indexed.
+- A ChromaDB collection has a fixed vector size. Switching to an embedding model with a different dimension is refused in the log, so use a new collection.
+- With mem0, a changed file's old entries are removed before the new ones are stored. If that write fails, the file is missing until the next start.
+- Two processes starting at the same moment on an empty store can both index the same source, because there is no cross-process lock.
+- mem0 2.x has not yet been tested against a live store.
+- In a shared store, retrieval looks at up to 1,000 rows to make up for other agents' hits being filtered out. Beyond that it scans the whole store, which takes about 1.5 s for 20,000 rows in Chroma.
+- Separate deployments that share one database and use the same agent name, source paths and `user_id` will share entries. Give each deployment its own `user_id` or `agent_id`.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Name shared partitions explicitly">
+Use a readable `agent_id` such as `handbook-v1`. Renaming the agent then doesn't move its data.
+</Accordion>
+<Accordion title="Version the partition when sources change a lot">
+Bump `handbook-v1` to `handbook-v2` to start fresh. The old entries remain until you delete them.
+</Accordion>
+<Accordion title="Separate deployments by user_id">
+When several environments share one database, give each its own `user_id` so their partitions never overlap.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="RAG Scoping" icon="filter" href="/features/rag-scoping">
+  Filter retrieval by user, agent and run
+</Card>
+<Card title="Knowledge" icon="book" href="/features/knowledge">
+  Configure sources and retrieval
+</Card>
+<Card title="Incremental Indexing" icon="arrows-rotate" href="/features/incremental-indexing">
+  What triggers re-indexing
+</Card>
+<Card title="Knowledge Backends" icon="database" href="/features/knowledge-backends">
+  Vector store backends and scoping support
+</Card>
+</CardGroup>
