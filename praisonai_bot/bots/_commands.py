@@ -38,16 +38,22 @@ class CommandAccessPolicy:
     def __init__(
         self, 
         admin_users: Optional[Set[str]] = None,
-        user_allowed_commands: Optional[Set[str]] = None
+        user_allowed_commands: Optional[Set[str]] = None,
+        platform: str = "",
     ):
         """Initialize command access policy.
         
         Args:
-            admin_users: Set of user IDs who can run any command
+            admin_users: Set of user IDs who can run any command. An empty set
+                means no admins (privileged commands are restricted); None
+                means not configured
             user_allowed_commands: Set of commands regular users can run.
                 None means all commands allowed (backward compatibility)
+            platform: Channel platform; phone ids compare by their digits
         """
+        self.platform = platform
         self.admin_users = admin_users or set()
+        self._admins_written = admin_users is not None
         self.user_allowed_commands = user_allowed_commands
 
     @property
@@ -57,8 +63,14 @@ class CommandAccessPolicy:
         When False the policy is permissive (legacy behaviour); when True the
         privileged-command guard applies.
         """
-        return bool(self.admin_users) or self.user_allowed_commands is not None
+        return bool(self.admin_users) or self._admins_written or self.user_allowed_commands is not None
     
+    def is_admin(self, user_id: str) -> bool:
+        """Whether *user_id* is one of ``admin_users``, in any form an id is written."""
+        from ._channel_access import is_listed
+
+        return is_listed(user_id, self.admin_users, self.platform)
+
     def can_run(self, user_id: str, command: str) -> bool:
         """Check if user can run a specific command.
         
@@ -70,7 +82,7 @@ class CommandAccessPolicy:
             True if user can run the command
         """
         # Admins can run any command
-        if user_id in self.admin_users:
+        if self.is_admin(user_id):
             return True
         
         # Always-allowed commands are available to everyone
@@ -102,7 +114,7 @@ class CommandAccessPolicy:
         Returns:
             Set of command names the user can run
         """
-        if user_id in self.admin_users:
+        if self.is_admin(user_id):
             return all_commands
         
         if self.user_allowed_commands is None:
@@ -358,7 +370,7 @@ class CommandRegistry:
             lines.append(f"Username: {username}")
         
         if policy:
-            if user_id in policy.admin_users:
+            if policy.is_admin(user_id):
                 lines.append("Role: Admin (all commands available)")
             else:
                 lines.append("Role: User")
@@ -680,14 +692,14 @@ def get_command_registry() -> CommandRegistry:
     return _global_registry
 
 
-def build_command_access_policy(config: Any) -> CommandAccessPolicy:
+def build_command_access_policy(config: Any, platform: str = "") -> CommandAccessPolicy:
     """Build a :class:`CommandAccessPolicy` from a bot config.
 
     Shared by all adapters (Telegram, Slack, Discord) so per-command
     authorization is expressed consistently across channels. Reads the optional
-    ``admin_users`` and ``user_allowed_commands`` attributes (comma-separated
-    strings) from ``config``; when neither is set the policy is permissive,
-    preserving legacy behaviour.
+    ``admin_users`` and ``user_allowed_commands`` settings (a list or a
+    comma-separated string) from ``config`` or its ``metadata``; when neither is
+    set the policy is permissive, preserving legacy behaviour.
 
     Args:
         config: Bot configuration object.
@@ -695,23 +707,20 @@ def build_command_access_policy(config: Any) -> CommandAccessPolicy:
     Returns:
         A configured CommandAccessPolicy.
     """
-    admin_users: Set[str] = set()
-    admin_raw = getattr(config, "admin_users", None)
-    if admin_raw:
-        admin_users = {u.strip() for u in str(admin_raw).split(",") if u.strip()}
+    from ._channel_access import access_setting, admin_ids, split_ids, warn_unmatched_ids
 
+    warn_unmatched_ids(config, platform)
     user_allowed_commands: Optional[Set[str]] = None
-    allowed_raw = getattr(config, "user_allowed_commands", None)
+    allowed_raw = access_setting(config, "user_allowed_commands")
     if allowed_raw is not None:
         # An explicitly empty string is a deliberate "allow no extra commands"
         # allow-list (still configured), distinct from None (unset/permissive).
-        user_allowed_commands = {
-            c.strip() for c in str(allowed_raw).split(",") if c.strip()
-        }
+        user_allowed_commands = set(split_ids(allowed_raw))
 
     return CommandAccessPolicy(
-        admin_users=admin_users,
+        admin_users=admin_ids(config, platform),
         user_allowed_commands=user_allowed_commands,
+        platform=platform,
     )
 
 
@@ -1209,7 +1218,7 @@ def handle_model_command(
         if current is None:
             return (
                 "No model configured. Use /model <name> to set one "
-                "(e.g., /model gpt-4o or /model llama3 --base-url "
+                "(e.g., /model gpt-6-luna or /model llama3 --base-url "
                 "http://127.0.0.1:11434/v1)."
             )
         lines = [f"Current model: {current.model}"]
@@ -1219,7 +1228,7 @@ def handle_model_command(
             lines.append(f"Endpoint: {current.display_base_url}")
         lines.append(
             "Use /model <name> [--provider <p>] [--base-url <url>] to switch "
-            "(e.g., /model gpt-4o)"
+            "(e.g., /model gpt-6-luna)"
         )
         return "\n".join(lines)
 

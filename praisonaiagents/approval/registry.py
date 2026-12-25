@@ -26,6 +26,7 @@ from praisonaiagents._logging import get_logger
 import os
 from typing import Callable, Dict, List, Optional, Set
 
+from ..utils.turn_limit import tool_limit
 from .protocols import ApprovalDecision, ApprovalProtocol, ApprovalRequest
 
 logger = get_logger(__name__)
@@ -165,13 +166,37 @@ def _accepts_timeout(backend) -> bool:
 
 
 async def _ask_with_timeout(backend: ApprovalProtocol, request: ApprovalRequest, timeout):
-    """Bound the console worker too. Cancelling its future cannot stop a blocking read."""
-    from .backends import ConsoleBackend
-    if type(backend) is ConsoleBackend and timeout is not None:
-        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=timeout)
+    """Bound the console worker too. Cancelling its future cannot stop a blocking read.
+
+    A positive *timeout* is the configured one; the time left in the turn bounds every wait.
+    """
+    from .backends import _OFF_TERMINAL_WAIT_SECONDS, ConsoleBackend
+    limit = tool_limit(timeout)
+    if type(backend) is ConsoleBackend and limit is not None:
+        # Without a configured timeout the console keeps its own, unless the turn ends sooner.
+        wait = limit if timeout is not None else min(limit, _OFF_TERMINAL_WAIT_SECONDS)
+        pending = asyncio.to_thread(backend.request_approval_sync, request, timeout=wait)
     else:
         pending = backend.request_approval(request)
-    return await asyncio.wait_for(pending, timeout=timeout)
+    return await asyncio.wait_for(pending, timeout=limit)
+
+
+def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
+    """Return whether *decision* is an "always allow all uses" answer for a read tool.
+
+    A backend with rules of its own saves that answer as the rule ``<tool>:*``.
+    """
+    from .utils import READ_CONTENT_TOOLS
+    if tool_name not in READ_CONTENT_TOOLS:
+        return False
+    try:
+        if (decision.metadata or {}).get("persistent") is not True:
+            return False
+        rules = backend.get_permission_manager().get_rules(agent_name)
+        newest = max(rules, key=lambda rule: rule.created_at)
+        return newest.pattern == f"{tool_name}:*" and newest.action.value == "allow"
+    except (AttributeError, TypeError, ValueError):  # no rules of its own
+        return False
 
 
 class ApprovalRegistry:
@@ -284,6 +309,15 @@ class ApprovalRegistry:
         if agent_name and agent_name in self._agent_backends:
             return self._agent_backends[agent_name]
         return self._global_backend
+
+    def _reuses_answers(self, backend: Optional[object], agent_name: Optional[str]) -> bool:
+        """Whether an earlier answer covers an identical call.
+
+        A backend with ``reuse_answers = False`` is asked about every call.
+        """
+        if backend is None:
+            backend = self._configured_backend(agent_name)
+        return getattr(backend, "reuse_answers", True)
 
     def _unattended_denial(
         self, interactive: bool, agent_name: Optional[str], tool_name: str
@@ -472,6 +506,12 @@ class ApprovalRegistry:
                 del fresh[old]
         self._approved_context.set(fresh)
 
+    def adopt_approvals(self, context: contextvars.Context) -> None:
+        """Keep the calls approved so far in *context*, a copy of the current one."""
+        approved = context.get(self._approved_context)
+        if approved:
+            self._approved_context.set(approved)
+
     def _drain_dead_scopes(self) -> Dict[str, None]:
         """Move finalizer-reported dead scopes into the bounded lookup map.
 
@@ -542,6 +582,10 @@ class ApprovalRegistry:
         key = scope_id if scope_id is not None else agent_name
         return (key, target) in self._session_scoped_targets
 
+    def allows_all_uses(self, tool_name: str, scope_key: Optional[str]) -> bool:
+        """Return whether "always allow all uses" of a read tool was answered in this run."""
+        return (scope_key, f"{tool_name}:*") in self._session_scoped_targets
+
     def _persist_scoped_decision(
         self,
         agent_name: Optional[str],
@@ -549,6 +593,7 @@ class ApprovalRegistry:
         arguments: Optional[Dict],
         decision: ApprovalDecision,
         scope_id: Optional[str] = None,
+        backend: Optional[object] = None,
     ) -> None:
         """Record a ``session``/``always`` decision for reuse this run (or beyond).
 
@@ -568,6 +613,11 @@ class ApprovalRegistry:
         Any failure is swallowed — the in-memory fast-path still applies, so a
         persistence hiccup never blocks execution.
         """
+        if decision.approved is True and _answered_all_uses(backend, decision, tool_name, agent_name):
+            with self._scope_lock:
+                self._session_scoped_targets.add(
+                    (scope_id if scope_id is not None else agent_name, f"{tool_name}:*"))
+
         scope = getattr(decision, "scope", "once")
         if scope not in ("session", "always"):
             return
@@ -579,18 +629,20 @@ class ApprovalRegistry:
         # cannot silently unlock the same tool for a distinct same-named worker.
         session_key = scope_id if scope_id is not None else agent_name
 
-        if scope == "session":
-            try:
-                from .utils import build_permission_target
+        # An "always" grant is also kept here: this run's permission managers
+        # have loaded their saved approvals already.
+        try:
+            from .utils import build_permission_target
 
-                target = build_permission_target(tool_name, arguments)
-                with self._scope_lock:
-                    self._session_scoped_targets.add((session_key, target))
-            except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
-                logger.debug(
-                    "Could not record session approval for tool '%s': %s",
-                    tool_name, e,
-                )
+            target = build_permission_target(tool_name, arguments)
+            with self._scope_lock:
+                self._session_scoped_targets.add((session_key, target))
+        except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
+            logger.debug(
+                "Could not record %s approval for tool '%s': %s", scope, tool_name, e,
+                exc_info=True,
+            )
+        if scope == "session":
             return
 
         # scope == "always" — persist to the durable store.
@@ -600,18 +652,6 @@ class ApprovalRegistry:
                 "name (would match any agent). Kept in-memory for this run.",
                 tool_name,
             )
-            # Fall back to session semantics so the grant still helps this run.
-            try:
-                from .utils import build_permission_target
-
-                target = build_permission_target(tool_name, arguments)
-                with self._scope_lock:
-                    self._session_scoped_targets.add((session_key, target))
-            except Exception:  # noqa: BLE001
-                logger.debug(
-                    "Could not record in-memory fallback approval for tool '%s'",
-                    tool_name, exc_info=True,
-                )
             return
         try:
             from ..permissions import PermissionManager
@@ -758,6 +798,7 @@ class ApprovalRegistry:
         interactive: bool = True,
         backend: Optional[ApprovalProtocol] = None,
         backend_timeout: object = _REGISTRY_TIMEOUT,
+        sticky: bool = True,
     ) -> ApprovalDecision:
         """Synchronous approval — used by ``Agent._execute_tool_impl``.
 
@@ -788,14 +829,19 @@ class ApprovalRegistry:
         backend ignores its timeout and keeps running. None removes the
         registry deadline. A console without a terminal still bounds its read.
         Omitting the timeout keeps backend or registry defaults.
+
+        ``sticky=False`` neither uses nor records the per-context cache of
+        approved calls, so a one-time answer covers this call only.
         """
         auto_scope = auto_approve_scope or agent_name
         # Fast-path: not required (checks both global and this agent's scope)
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
+        sticky = sticky and self._reuses_answers(backend, agent_name)
+
         # Already approved in this context
-        if self.is_already_approved(tool_name, arguments, agent_name, scope_id):
+        if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
         # "This session" scoped grant covers matching calls for the run
@@ -839,7 +885,7 @@ class ApprovalRegistry:
         _trace = _approval_begin(request)
         try:
             sync = hasattr(backend, "request_approval_sync")
-            wait = self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout
+            wait = tool_limit(self.timeout if backend_timeout is _REGISTRY_TIMEOUT else backend_timeout)
             # Sync methods keep their own default. The bridge enforces the registry wait.
             deadline = _approval_deadline(backend_timeout if sync else wait)
             with _human_wait_scope():
@@ -865,9 +911,9 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True:
+            if decision.approved is True and sticky:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
-            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
+            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
         except BaseException as exc:
             _approval_end(_trace, error=exc)
@@ -902,7 +948,8 @@ class ApprovalRegistry:
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
-        if self.is_already_approved(tool_name, arguments, agent_name, scope_id):
+        sticky = self._reuses_answers(backend, agent_name)
+        if sticky and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
         # "This session" scoped grant covers matching calls for the run
@@ -959,9 +1006,9 @@ class ApprovalRegistry:
                 return stale
 
             decision = self._validate_backend_decision(decision)
-            if decision.approved is True:
+            if decision.approved is True and sticky:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
-            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
+            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id, backend)
             return decision
         except BaseException as exc:
             _approval_end(_trace, error=exc)

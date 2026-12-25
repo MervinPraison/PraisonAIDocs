@@ -376,6 +376,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
         mutator,
         *,
         error_label: str = "modify session",
+        apply_retention: bool = True,
+        touch: bool = True,
     ) -> bool:
         """Read-modify-write a session row atomically.
 
@@ -406,8 +408,10 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 if mutator(session) is False:
                     conn.execute("ROLLBACK")
                     return False
-                session.updated_at = datetime.now(timezone.utc).isoformat()
-                self._enforce_window(session)
+                if touch:
+                    session.updated_at = datetime.now(timezone.utc).isoformat()
+                if apply_retention:
+                    self._enforce_window(session)
                 if not self._write_row(session, conn=conn):
                     conn.execute("ROLLBACK")
                     logger.error("Failed to %s %s", error_label, session_id)
@@ -449,12 +453,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
             tool_call_id=tool_call_id,
         )
 
-        def _apply(session: SessionData) -> None:
-            session.messages.append(message)
-
-        return self._modify_session_locked(
-            session_id, _apply, error_label="add message to session"
-        )
+        return self._append_rows(session_id, [message], error_label="add message to session")
 
     def delete_session(self, session_id: str) -> bool:
         conn = self._connect()

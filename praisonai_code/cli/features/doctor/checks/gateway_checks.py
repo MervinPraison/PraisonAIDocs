@@ -16,6 +16,7 @@ from ._wrapper_checks import (
     skip_if_no_wrapper,
     skip_if_no_bot_package,
     bots_config_schema as _bots_config_schema,
+    load_bot_yaml,
 )
 
 
@@ -146,6 +147,9 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
     try:
         load_and_validate_gateway_yaml = _bots_config_schema().load_and_validate_gateway_yaml
         validated_config = load_and_validate_gateway_yaml(config_path)
+        from praisonai_code._bot_bridge import optional_bot_attr
+
+        pairing_note = optional_bot_attr("praisonai_bot.bots._channel_access", "pairing_note")
         
         security_issues = []
         warnings = []
@@ -165,6 +169,13 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
                         "- DMs from unknown users are dropped"
                     )
                 
+            # ``pair`` on a channel that cannot run the pairing exchange.
+            platform = str(getattr(channel, "platform", None) or channel_name).lower()
+            opened = platform == "whatsapp" and getattr(channel, "whatsapp_mode", None) == "web" and any(
+                getattr(channel, key, None) for key in ("allowed_numbers", "allowed_groups", "respond_to_all"))
+            if pairing_note and not opened and (note := pairing_note(channel, platform)):
+                warnings.append(f"{channel_name}: {note}")
+
             # Check for overly permissive group policies (WARNING)
             if channel.group_policy == "respond_all":
                 warnings.append(
@@ -261,10 +272,8 @@ def check_gateway_config_migration(config: DoctorConfig) -> CheckResult:
         )
         
     try:
-        import yaml
         import copy
-        with open(config_path) as f:
-            raw = yaml.safe_load(f) or {}
+        raw = load_bot_yaml(config_path) or {}
         
         # Deep copy to preserve original for comparison
         original = copy.deepcopy(raw)
@@ -355,6 +364,7 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
         
     try:
         import re
+        import yaml
         from praisonai_code.cli.utils.env_utils import load_env_file
         
         # Load .env file first to ensure all env vars are available
@@ -366,8 +376,11 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
         with open(config_path) as f:
             content = f.read()
             
-        # Find all ${VAR} references
+        # Find all ${VAR} references, those from $include files too
         env_refs = re.findall(r'\$\{([^}]+)\}', content)
+        root = yaml.safe_load(content) if "$include" in content else None
+        if isinstance(root, dict) and "$include" in root:
+            env_refs = re.findall(r'\$\{([^}]+)\}', repr(load_bot_yaml(config_path)))
         
         if not env_refs:
             return CheckResult(

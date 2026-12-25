@@ -28,7 +28,7 @@ class SecurityWarning:
 # Dangerous patterns to detect in code
 DANGEROUS_PATTERNS = [
     # System/OS access
-    (r"import\s+os\s*;?\s*os\.system", "Direct system command execution via os.system", "high"),
+    (r"import\s+os\s*(?:;\s*)?os\.system", "Direct system command execution via os.system", "high"),
     (r"subprocess\.call.*shell\s*=\s*True", "Shell injection risk with subprocess", "high"),
     (r"subprocess\.run.*shell\s*=\s*True", "Shell injection risk with subprocess", "high"),
     (r"subprocess\.Popen.*shell\s*=\s*True", "Shell injection risk with subprocess", "high"),
@@ -79,6 +79,17 @@ DANGEROUS_PATTERNS = [
 ]
 
 
+def _in_line(pattern: str, line: str) -> bool:
+    """``re.search`` for one line, with the parts around ``.*`` found in order so the line is read once."""
+    pos = 0
+    for part in pattern.split(".*"):
+        found = re.compile(part, re.IGNORECASE).search(line, pos)
+        if not found:
+            return False
+        pos = found.end()
+    return True
+
+
 def check_code_safety(code: str, language: str = "python") -> List[SecurityWarning]:
     """Analyze code for potentially dangerous patterns.
     
@@ -114,7 +125,7 @@ def _check_python_patterns(code: str) -> List[SecurityWarning]:
     
     for i, line in enumerate(lines, 1):
         for pattern, message, severity in DANGEROUS_PATTERNS:
-            if re.search(pattern, line, re.IGNORECASE):
+            if _in_line(pattern, line):
                 warnings.append(SecurityWarning(
                     pattern=pattern,
                     message=message,
@@ -169,7 +180,7 @@ def _check_bash_patterns(code: str) -> List[SecurityWarning]:
     
     for i, line in enumerate(lines, 1):
         for pattern, message, severity in bash_patterns:
-            if re.search(pattern, line, re.IGNORECASE):
+            if _in_line(pattern, line):
                 warnings.append(SecurityWarning(
                     pattern=pattern,
                     message=message,
@@ -195,7 +206,7 @@ def _check_generic_patterns(code: str) -> List[SecurityWarning]:
     
     for i, line in enumerate(lines, 1):
         for pattern, message, severity in generic_patterns:
-            if re.search(pattern, line, re.IGNORECASE):
+            if _in_line(pattern, line):
                 warnings.append(SecurityWarning(
                     pattern=pattern,
                     message=message,

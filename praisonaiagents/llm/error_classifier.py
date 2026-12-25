@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Tuple, List, Optional
 
+from ..errors import is_hook_failure, mark_hook_failure  # noqa: F401  (also imported from here)
+
 __all__ = [
     "ErrorCategory",
     "LLMErrorClassification", 
@@ -58,6 +60,12 @@ class LLMErrorClassification:
     user_message: str             # Human-readable hint for the end user
 
 
+def _in_order(*parts: str) -> str:
+    """``first.*second.*...`` as a pattern that finds each part once per line, so long text is read once."""
+    found = "".join(rf"(?=(.*?{part}))\{i}" for i, part in enumerate(parts[:-1], 1))
+    return rf"(?m)^{found}.*{parts[-1]}"
+
+
 # Error patterns for classification (case-insensitive)
 _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
     ErrorCategory.RATE_LIMIT: [
@@ -88,25 +96,25 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"401", 
         r"403",
         r"invalid.?api.?key",
-        r"api.?key.*invalid",
+        _in_order("api.?key", "invalid"),
         r"permission.?denied", 
         r"access.?denied",
         r"forbidden",
         r"unauthorized",
         r"invalid.?token",
-        r"expired.*token",
+        _in_order("expired", "token"),
     ],
     
     ErrorCategory.INVALID_REQUEST: [
-        r"invalid.*request",
+        _in_order("invalid", "request"),
         r"bad.?request",
         r"400",
         r"malformed",
-        r"invalid.*parameter",
-        r"unsupported.*model",
-        r"model.*not.*found",
-        r"validation.*error",
-        r"schema.*error",
+        _in_order("invalid", "parameter"),
+        _in_order("unsupported", "model"),
+        _in_order("model", "not", "found"),
+        _in_order("validation", "error"),
+        _in_order("schema", "error"),
     ],
     
     ErrorCategory.TRANSIENT: [
@@ -117,9 +125,9 @@ _ERROR_PATTERNS: Dict[ErrorCategory, List[str]] = {
         r"bad.?gateway", 
         r"service.?unavailable",
         r"gateway.?timeout",
-        r"connection.*error",
-        r"network.*error",
-        r"temporary.*unavailable",
+        _in_order("connection", "error"),
+        _in_order("network", "error"),
+        _in_order("temporary", "unavailable"),
         r"server.?overload",
         r"retry.?after",
     ],
@@ -249,7 +257,7 @@ def classify_llm_error(
     # A refused connection means no server is listening: retrying the same
     # endpoint only delays the error (P-2/G-12), so it is not retryable. A
     # fallback to another model is still allowed.
-    if _is_connection_refused(exc):
+    if _is_connection_refused(exc) and not is_hook_failure(exc):
         return LLMErrorClassification(
             error_category="overloaded",
             is_retryable=False,
@@ -507,6 +515,20 @@ def _is_billing_error(error: BaseException) -> bool:
     )
 
 
+def _is_missing_scope_error(error: BaseException) -> bool:
+    """True when OpenAI accepted the key but its permissions leave out this endpoint.
+
+    The answer is a 401 whose code is ``missing_scope`` or, just as often, null,
+    so its fixed wording counts too: "You have insufficient permissions for this
+    operation. Missing scopes: api.responses.write."
+    """
+    code, message = getattr(error, "code", None), str(error).lower()
+    if code == "invalid_api_key" or "invalid_api_key" in message:
+        return False
+    return (code == "missing_scope" or "missing scopes:" in message
+            or "insufficient permissions for this operation" in message)
+
+
 def _refine_ambiguous_category(error: Exception) -> Optional[ErrorCategory]:
     """Refine a broad status code using message signals (context/auth only)."""
     error_text = f"{type(error).__name__} {error}".lower()
@@ -571,6 +593,8 @@ def classify_error(error: Exception) -> ErrorCategory:
         >>> classify_error(Exception("Invalid API key"))
         ErrorCategory.AUTH
     """
+    if is_hook_failure(error):
+        return ErrorCategory.PERMANENT
     # 1. Classify by exception type / status code first (stable across providers).
     typed = _classify_by_type_and_code(error)
     if typed is not None:
@@ -869,6 +893,12 @@ def extract_retry_after(
             retry_after = headers.get("retry-after") or headers.get("Retry-After")
         except (AttributeError, TypeError):
             retry_after = None
+        try:
+            seconds = float(headers.get("retry-after-ms")) / 1000  # OpenAI's, and more exact
+            if math.isfinite(seconds) and seconds >= 0:
+                retry_after = seconds
+        except (AttributeError, TypeError, ValueError):
+            pass
         if retry_after is not None:
             try:
                 delay = float(retry_after)

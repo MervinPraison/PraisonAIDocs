@@ -36,6 +36,9 @@ logging.addLevelName(TRACE_LEVEL, 'TRACE')
 # must remain stable across turns for the same agent session (no timestamps/ids).
 CACHE_BOUNDARY = "--- CACHE_BOUNDARY ---"
 
+# Atlas vector search caps numCandidates and requires limit <= numCandidates.
+_ATLAS_MAX_VECTOR_CANDIDATES = 10_000
+
 
 
 class Memory(MemoryCoreMixin):
@@ -788,7 +791,7 @@ class Memory(MemoryCoreMixin):
             return results
         return [
             r for r in results
-            if all(r.get("metadata", {}).get(k) == v for k, v in metadata_filter.items())
+            if all((r.get("metadata") or {}).get(k) == v for k, v in metadata_filter.items())
         ]
 
     @staticmethod
@@ -814,6 +817,15 @@ class Memory(MemoryCoreMixin):
             metadata["origin"] = origin
         return metadata
 
+    owner_id = None  # the named user of a session, who wins over the one in cfg
+
+    @property
+    def _default_user_id(self) -> Optional[str]:
+        """The user of a write or a context read that names nobody: the gateway turn's, if any."""
+        from .scope import get_memory_user_id
+
+        return get_memory_user_id() or self.owner_id or self.cfg.get("user_id")
+
     def _stamp_user_id(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Default ``metadata["user_id"]`` to this store's configured user_id.
 
@@ -821,10 +833,32 @@ class Memory(MemoryCoreMixin):
         stamp, facts saved via ``agent.store_memory()`` were invisible to the
         same user's recall (#6040). An explicit metadata user_id still wins.
         """
-        user_id = self.cfg.get("user_id")
+        user_id = self._default_user_id
         if not user_id:
             return metadata or {}
         return {"user_id": user_id, **(metadata or {})}
+
+    # The mixin's writers reach the adapter directly, so they are stamped here.
+    def store_short_term_structured(self, content: str, metadata: Optional[Dict] = None,
+                                    quality_score: Optional[float] = None, user_id: Optional[str] = None,
+                                    auto_promote: bool = True, **kwargs):
+        if user_id:
+            metadata = {"user_id": user_id, **(metadata or {})}
+        metadata = self._stamp_user_id(metadata)
+        return super().store_short_term_structured(content, metadata, quality_score, user_id, auto_promote, **kwargs)
+
+    async def store_short_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
+        return await super().store_short_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
+
+    async def store_long_term_async(self, content: str, metadata: Optional[Dict] = None, *args, **kwargs) -> str:
+        return await super().store_long_term_async(content, self._stamp_user_id(metadata), *args, **kwargs)
+
+    @staticmethod
+    def _fetch_limit(limit, metadata_filter=None, min_trust=None, min_quality=0.0, relevance_cutoff=0.0):
+        """Rows to fetch before post-filtering, so filtered-out rows don't use up ``limit``."""
+        if metadata_filter or min_trust is not None or min_quality > 0 or relevance_cutoff > 0:
+            return limit * 10
+        return limit
 
     @staticmethod
     def _filter_by_trust(
@@ -875,12 +909,17 @@ class Memory(MemoryCoreMixin):
         if self.use_mem0 and hasattr(self, "mem0_client"):
             # Over-fetch when a metadata_filter is present so scoped results
             # ranked beyond `limit` are still evaluated before truncation.
-            fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+            fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
             # Pass rerank and other kwargs to Mem0 search
             search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
             search_params.update(kwargs)
             results = self._safe_mem0_search(self.mem0_client, **search_params)
             filtered = [r for r in results if r.get("score", 1.0) >= relevance_cutoff]
+            if min_quality > 0:
+                filtered = [
+                    r for r in filtered
+                    if (r.get("metadata") or {}).get("quality", 0.0) >= min_quality
+                ]
             filtered = self._apply_metadata_filter(filtered, metadata_filter)
             return self._filter_by_trust(filtered, min_trust)[:limit]
             
@@ -889,7 +928,7 @@ class Memory(MemoryCoreMixin):
                 results = []
                 # Over-fetch when a metadata_filter is present so scoped results
                 # ranked beyond `limit` survive the post-filter below.
-                fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 
                 # If vector search is enabled and we have embeddings
                 if self.use_vector_search and hasattr(self, "_get_embedding"):
@@ -902,8 +941,8 @@ class Memory(MemoryCoreMixin):
                                     "index": "vector_index",
                                     "path": "embedding",
                                     "queryVector": embedding,
-                                    "numCandidates": fetch_limit * 10,
-                                    "limit": fetch_limit
+                                    "numCandidates": min(fetch_limit * 10, _ATLAS_MAX_VECTOR_CANDIDATES),
+                                    "limit": min(fetch_limit, _ATLAS_MAX_VECTOR_CANDIDATES)
                                 }
                             },
                             {
@@ -961,7 +1000,7 @@ class Memory(MemoryCoreMixin):
                 
                 # Over-fetch when a metadata_filter is present so scoped results
                 # ranked beyond `limit` survive the post-filter below.
-                fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 resp = self.chroma_col.query(
                     query_embeddings=[query_embedding],
                     n_results=fetch_limit
@@ -997,7 +1036,7 @@ class Memory(MemoryCoreMixin):
                 try:
                     # Over-fetch when a metadata_filter is present so post-filtering
                     # can still return up to `limit` scoped results.
-                    adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                    adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                     adapter_results = self.memory_adapter.search_short_term(query, limit=adapter_limit, **kwargs)
                     adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                     if min_quality > 0:
@@ -1021,7 +1060,7 @@ class Memory(MemoryCoreMixin):
             # Local fallback
             conn = self._get_stm_conn()
             c = conn.cursor()
-            fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+            fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
             rows = c.execute(
                 "SELECT id, content, meta FROM short_mem WHERE content LIKE ? LIMIT ?",
                 (f"%{query}%", fetch_limit)
@@ -1234,7 +1273,7 @@ class Memory(MemoryCoreMixin):
         # Over-fetch from every backend when a metadata_filter is present so
         # scoped records ranked beyond `limit` survive the post-filter applied
         # before the final `[:limit]` truncation below.
-        fetch_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+        fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
 
         if self.use_mem0 and hasattr(self, "mem0_client"):
             # Pass rerank and other kwargs to Mem0 search
@@ -1261,8 +1300,8 @@ class Memory(MemoryCoreMixin):
                                     "index": "vector_index",
                                     "path": "embedding",
                                     "queryVector": embedding,
-                                    "numCandidates": fetch_limit * 10,
-                                    "limit": fetch_limit
+                                    "numCandidates": min(fetch_limit * 10, _ATLAS_MAX_VECTOR_CANDIDATES),
+                                    "limit": min(fetch_limit, _ATLAS_MAX_VECTOR_CANDIDATES)
                                 }
                             },
                             {
@@ -1359,7 +1398,7 @@ class Memory(MemoryCoreMixin):
             try:
                 # Over-fetch when a metadata_filter is present so post-filtering
                 # can still return up to `limit` scoped results.
-                adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 search = self.memory_adapter.search_long_term
                 if user_id is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
                     kwargs["user_id"] = user_id
@@ -1790,7 +1829,7 @@ class Memory(MemoryCoreMixin):
         """
         # Only pass user_id when set, so unscoped stores keep calling
         # (possibly overridden) search_long_term with its original signature.
-        user_id = user_id or self.cfg.get("user_id")
+        user_id = user_id or self._default_user_id
         scope = {"user_id": user_id} if user_id else {}
         all_hits = self.search_long_term(query, limit=20, **scope)  # gather more
         ents = []
@@ -2095,7 +2134,7 @@ class Memory(MemoryCoreMixin):
         # injects another user's memories into this prompt (#6353).
         # Only pass user_id when one is set, so unscoped stores keep calling
         # (possibly overridden) search methods with the original signature.
-        user_id = user_id or self.cfg.get("user_id")
+        user_id = user_id or self._default_user_id
         scope = {"user_id": user_id} if user_id else {}
         short_term = self.search_short_term(q, limit=max_items, **scope)
         long_term = self.search_long_term(q, limit=max_items, **scope)
@@ -2208,7 +2247,7 @@ class Memory(MemoryCoreMixin):
             return ""
         # Propagate the effective user id so user-scoped memories are included and
         # cross-user records are not returned by a shared Memory instance.
-        user_id = kwargs.get("user_id") or self.cfg.get("user_id")
+        user_id = kwargs.get("user_id") or self._default_user_id
         return self.build_context_for_task(
             task_descr=query,
             user_id=user_id,
@@ -2337,6 +2376,8 @@ class Memory(MemoryCoreMixin):
                     _call_kwargs["temperature"] = 0.3
                     _call_kwargs["reasoning_effort"] = "none"
                     _call_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                    # A LiteLLM whose model list predates Luna refuses the temperature.
+                    _call_kwargs["drop_params"] = True
                 elif not is_reasoning_model(model_name):
                     _call_kwargs["temperature"] = 0.3
                 response = litellm.completion(**_call_kwargs)
@@ -2449,7 +2490,7 @@ class Memory(MemoryCoreMixin):
             else self.search_long_term
         )
         
-        results = search_func(query, limit=limit)
+        results = search_func(query, limit=limit, min_quality=min_quality)
         logger.info(f"Found {len(results)} initial results")
         
         filtered = [

@@ -10,7 +10,7 @@ This module uses FULL LAZY LOADING for all heavy dependencies:
 
 This ensures minimal import-time overhead.
 """
-from typing import Any, Awaitable, Dict, List, Optional, Type, TypeVar, Union
+from typing import Any, Awaitable, Dict, List, Literal, Optional, Type, TypeVar, Union
 import os
 import json
 import re
@@ -229,6 +229,8 @@ from ._framework_availability import is_available
 
 def _get_litellm():
     """Lazy load litellm module."""
+    import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
+
     result = lazy_get("litellm", lambda: __import__("litellm"))
     if result is None:
         raise ImportError("Install with: pip install litellm")
@@ -297,7 +299,7 @@ TOOL_CATEGORIES = {
 # Matches a forged <TOPIC>/</TOPIC> fence delimiter inside an untrusted topic,
 # tolerant of whitespace and case (e.g. ``</ topic >``), so a crafted topic
 # cannot close the framework's own fence and smuggle instructions after it.
-_TOPIC_TAG_RE = re.compile(r"<\s*/?\s*topic\s*>", re.IGNORECASE)
+_TOPIC_TAG_RE = re.compile(r"<\s*(?:/\s*)?topic\s*>", re.IGNORECASE)
 
 # Keywords that map to tool categories
 TASK_KEYWORD_TO_TOOLS = {
@@ -1764,6 +1766,7 @@ def _get_workflow_models():
             async_execution: Optional[bool] = None
             skip_on_failure: Optional[bool] = None
             retry_delay: Optional[float] = None
+            on_error: Optional[Literal['stop', 'continue']] = None
             on_failure: Optional[str] = None
 
         class AgentStepOutput(StepOptions):

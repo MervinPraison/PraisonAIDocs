@@ -14,7 +14,7 @@ Design principles:
 import asyncio
 import concurrent.futures
 import inspect
-import logging
+from praisonaiagents._logging import get_logger
 import threading
 import time
 import uuid
@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from ..errors import ToolExecutionError
 from ..trace.context_events import copy_context_to_callable
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _probe_on_progress(execute_tool_fn: Callable) -> bool:
@@ -206,6 +206,9 @@ class ToolResult:
     deferred: Optional[DeferredToolResult] = None
     error_kind: str = "error"
 
+    # For the chat history alone (not a field): the turn ended before this result was in.
+    _cut_short = False
+
     @property
     def is_deferred(self) -> bool:
         """True if the tool returned a deferred handle rather than a value."""
@@ -278,6 +281,17 @@ def _cancel_requested(cancel_token: Any) -> bool:
     return False
 
 
+def _mark_cut_short(result: ToolResult, cancel_token: Any) -> ToolResult:
+    """A tool that reports an error once its turn is over was left behind or never started.
+
+    It may also be the tool's own error, so ``error_kind`` stays as it was.
+    """
+    value = result.result
+    if isinstance(value, dict) and value.get("error") and _cancel_requested(cancel_token):
+        result._cut_short = True
+    return result
+
+
 def run_single_tool_call(
     tool_call: ToolCall,
     execute_tool_fn: Callable[..., Any],
@@ -313,7 +327,7 @@ def run_single_tool_call(
 
     timeout_s = (timeout_ms / 1000.0) if timeout_ms and timeout_ms > 0 else None
     if timeout_s is None:
-        return _run_tool_body(tool_call, execute_tool_fn, on_progress)
+        return _mark_cut_short(_run_tool_body(tool_call, execute_tool_fn, on_progress), cancel_token)
 
     # Bounded execution: run on a dedicated daemon worker so a hung tool can
     # neither block the turn indefinitely nor hold the interpreter open at exit.
@@ -322,10 +336,10 @@ def run_single_tool_call(
     # worker count refuses new work once too many workers have missed their
     # deadlines, while healthy timed calls can still run concurrently.
     try:
-        return _run_with_timeout(
+        return _mark_cut_short(_run_with_timeout(
             lambda: _run_tool_body(tool_call, execute_tool_fn, on_progress),
             timeout_s,
-        )
+        ), cancel_token)
     except ToolCapacityError as cap_err:
         # Distinct from a timeout: the tool never ran because the process is
         # already saturated with abandoned (hung) workers. Report it separately
@@ -551,6 +565,8 @@ class ParallelToolCallExecutor:
                 timeout_ms=timeout_ms, cancel_token=cancel_token,
             )
         
+        from ..agent.turn_lock import awaited
+
         # Use ThreadPoolExecutor for sync tools. Per-tool timeout/cancellation
         # is enforced inside run_single_tool_call, so a hung tool resolves to a
         # typed timeout result rather than blocking collection indefinitely.
@@ -558,7 +574,7 @@ class ParallelToolCallExecutor:
             # Submit all tool calls with context propagation
             future_to_index = {
                 # Preserve contextvars (tracing/session context) across worker threads.
-                executor.submit(copy_context_to_callable(_execute_single_tool), tool_call): i
+                executor.submit(copy_context_to_callable(awaited(_execute_single_tool, batch=True)), tool_call): i
                 for i, tool_call in enumerate(tool_calls)
             }
             
