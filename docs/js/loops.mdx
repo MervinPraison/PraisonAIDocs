@@ -1,22 +1,23 @@
 ---
 title: "Loops"
 sidebarTitle: "Loops"
-description: "Process multiple items automatically"
+description: "Run an agent once for every item, or again and again until it is good"
 icon: "repeat"
 ---
 
-Agents can process lists of items one by one - like handling emails, analyzing files, or transforming data.
+`loop()` runs an agent for every item of a list. `repeat()` runs it again until a condition is met.
 
 ```mermaid
 graph LR
     subgraph "Loop Processing"
-        A[👤 User] --> B[🤖 Agent]
-        B --> C[📋 Items]
-        C --> D[📊 Results]
+        C[📋 Items] -->|one at a time| B[🤖 Agent]
+        B -->|next item| C
     end
+    A[👤 List] --> C
+    B --> D[📊 Results]
 
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
 
     class B agent
     class A,C,D tool
@@ -41,8 +42,7 @@ const texts = [
 ];
 
 const { results } = await loop(agent, { over: 'texts' }).run({ texts });
-console.log(results);
-// ['AI summary...', 'Robotics summary...', 'Automation summary...']
+console.log(results); // one summary for each text
 ```
 </Step>
 
@@ -98,7 +98,7 @@ sequenceDiagram
 
 ---
 
-## Configuration Levels
+## Loop Options
 
 ```typescript
 import { Agent, loop } from 'praisonai';
@@ -128,6 +128,22 @@ const watched = await loop(agent, {
 }).run({ items });
 ```
 
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `over` | `string` | – | Name of the variable that holds the list |
+| `fromCsv` | `string` | – | A CSV file. Each row is an object with the column names |
+| `fromFile` | `string` | – | A text file. Each line is an item |
+| `varName` | `string` | `'item'` | Name of the item in prompts, as `{{item}}` |
+| `maxIterations` | `number` | `1000` | Items after this many are left out |
+| `continueOnError` | `boolean` | `false` | Go on with the next item after a failure |
+| `parallel` | `boolean` | `false` | Work on several items at the same time |
+| `maxWorkers` | `number` | `3` | How many at the same time |
+| `outputVariable` | `string` | `'loop_outputs'` | Name of the list of answers in a flow |
+| `onIteration` | `(item, index, total) => void` | – | Called before each item |
+| `onError` | `(error, item, index) => void` | – | Called for each failure |
+
+Every item costs at least one model call.
+
 ---
 
 ## One After Another, or in Parallel
@@ -149,13 +165,59 @@ const { results } = await loop(agent, { over: 'items', parallel: true, maxWorker
 
 ---
 
-## Data Sources
+## Loop Inside a Flow
 
-| Source | Use Case |
-|--------|----------|
-| `over: 'items'` | Array in your code |
-| `fromCsv: 'file.csv'` | CSV file with rows |
-| `fromFile: 'list.txt'` | Text file (one item per line) |
+In an [AgentFlow](/js/agent-flow), a loop can go over a list that an earlier step wrote. `over` names that step. Its answer may be a JSON list, one item per line, or items with commas between them. Give the loop several agents to run them in order for each item.
+
+```typescript
+import { Agent, AgentFlow, Task, loop } from 'praisonai';
+
+const planner = new Agent({ instructions: 'Answer with a JSON list of strings and nothing else' });
+const writer = new Agent({ instructions: 'You write one paragraph' });
+const editor = new Agent({ instructions: 'You shorten a paragraph to one sentence' });
+
+const flow = new AgentFlow('article')
+  .addStep(new Task({ name: 'topics', description: 'List three topics about {{input}}', agent: planner }))
+  .addStep(loop([
+    new Task({ name: 'write', description: 'Write a paragraph about {{topic}}', agent: writer }),
+    editor
+  ], { over: 'topics', varName: 'topic' }));
+
+const { output } = await flow.run('coffee');
+console.log(output); // one sentence for each topic
+```
+
+An agent gets the item itself as its question. A `Task` step puts it into a sentence with `{{topic}}`; that works inside a flow only. A name that no step or variable has stops the flow with an error.
+
+---
+
+## Repeat Until It Is Good
+
+`repeat()` gives an agent the same input again and again, until `until` returns `true` or `maxIterations` is reached. The agent remembers its earlier answers, so it can improve them. In an [AgentFlow](/js/agent-flow), `.addStep(repeat(writer, { ... }))` gives each round the answer of the round before.
+
+```typescript
+import { Agent, repeat } from 'praisonai';
+
+const writer = new Agent({
+  instructions: 'Improve the text you are given. When it needs no change, answer DONE and the text.'
+});
+
+const outcome = await repeat(writer, {
+  until: ({ lastResult }) => String(lastResult).includes('DONE'),
+  maxIterations: 4
+}).run('Our bikes is good and cheap.');
+
+console.log(outcome.result);       // the last answer
+console.log(outcome.count);        // rounds
+console.log(outcome.conditionMet); // false when it stopped at maxIterations
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `until` | `(context) => boolean` | – | `true` ends the repeat |
+| `maxIterations` | `number` | `10` | Most rounds. Each one costs a model call. |
+| `delayMs` | `number` | `0` | Wait between rounds |
+| `onIteration` | `(result, round) => void` | – | Called after each round |
 
 ---
 
@@ -196,44 +258,39 @@ console.log(`Failed: ${result.errors.length}`);
 
 ## Looping a Task
 
-A `Task` fans itself out with `loopOver` (an array) or `inputFile` (a CSV) — one run per item, all through `team.start()`.
+A [task](/js/tasks) of a team can run once for each item too.
 
-### loopOver an array
+### Over a list
 
-`loopOver` names a variable holding an array. Each item binds to `loopVar` (default `"item"`).
+`loopOver` names a team variable that holds a list. The description uses each entry as `{{item}}`, or under the name in `loopVar`.
 
 ```typescript
 import { Agent, Team } from 'praisonai';
 
 const team = new Team({
-  agents: [new Agent({ instructions: 'help' })],
+  agents: [new Agent({ instructions: 'You write greetings' })],
   tasks: [{
     name: 'greet',
-    description: 'greet {{name}}',
+    description: 'Greet {{name}}',
     loopOver: 'people',
     loopVar: 'name'
   }],
   variables: { people: ['ada', 'bob'] }
 });
 
-await team.start();
-// Runs: "greet ada", then "greet bob"
+await team.start(); // "Greet ada", then "Greet bob"
 ```
 
-<Note>
-`tasks` takes plain objects or `new Task({ ... })` with the same fields. `Team` is a second name for `AgentTeam`.
-</Note>
-
-`loopState` reaches `onTaskComplete` as `{ name, index, total }` for each item.
+The `onTaskComplete` function of the task learns which item is done:
 
 ```typescript
 import { Agent, Team } from 'praisonai';
 
 const team = new Team({
-  agents: [new Agent({ instructions: 'help' })],
+  agents: [new Agent({ instructions: 'You write greetings' })],
   tasks: [{
     name: 'greet',
-    description: 'greet {{item}}',
+    description: 'Greet {{item}}',
     loopOver: 'people',
     onTaskComplete: (_output, metadata) => console.log(metadata?.loopState)
     // { name: 'ada', index: 0, total: 2 }, then { name: 'bob', index: 1, total: 2 }
@@ -244,9 +301,9 @@ const team = new Team({
 await team.start();
 ```
 
-### inputFile fans out a CSV
+### Over the rows of a CSV file
 
-`inputFile` reads a CSV and runs one subtask per row, shaped as `Question: <col1>\nAnswer: <col2>`.
+`inputFile` runs the task once for each row. The first two columns are added to the description as `Question: ...` and `Answer: ...`.
 
 ```typescript
 import { writeFileSync } from 'node:fs';
@@ -255,41 +312,32 @@ import { Agent, Team } from 'praisonai';
 writeFileSync('rows.csv', 'Where is Paris?,France\nWhere is Rome?,Italy\n');
 
 const team = new Team({
-  agents: [new Agent({ instructions: 'help' })],
+  agents: [new Agent({ instructions: 'You check quiz answers' })],
   tasks: [{ name: 'quiz', description: 'Check the answer', inputFile: './rows.csv' }]
 });
 
-await team.start();
-// Two runs: "Question: Where is Paris?\nAnswer: France", then Rome/Italy
+await team.start(); // Paris, then Rome
 ```
 
 <Note>
-If a task sets both, **`inputFile` wins** over `loopOver`.
+When a task sets both, `inputFile` is used.
 </Note>
-
----
-
-## API Reference
-
-<Card title="Loop" icon="code" href="/sdk/reference/typescript/classes/Loop">
-  Loop class documentation
-</Card>
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Set limits for safety">
-    Use `maxIterations` to prevent runaway loops. Default is 1000.
+  <Accordion title="Set a limit">
+    `maxIterations` is 1000 for `loop()`. Set it to what you want to pay for.
   </Accordion>
   
   <Accordion title="Handle errors gracefully">
-    Use `continueOnError: true` to process all items even if some fail.
+    `continueOnError: true` works on every item, also when some fail. Then read `errors`.
   </Accordion>
   
   <Accordion title="Track progress">
-    Use `onIteration` callback to show progress for long-running loops.
+    `onIteration` tells you which item is next.
   </Accordion>
 </AccordionGroup>
 
