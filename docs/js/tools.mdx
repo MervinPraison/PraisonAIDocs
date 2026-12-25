@@ -5,7 +5,7 @@ description: "Give agents and agent teams tools to take actions and access data"
 icon: "wrench"
 ---
 
-Tools let agents act: call an API, look something up, or work with your own data. Each agent in a team can have its own tools.
+Tools let agents act: call an API, look something up, read files, or work with your own data.
 
 ```mermaid
 graph LR
@@ -85,13 +85,13 @@ await agent.chat('What is 25 * 4?');
 
 ## Plain Functions
 
-Pass functions directly when every input is text:
+Pass a function as it is, and the agent tells the model what it takes:
 
 ```typescript
 import { Agent } from 'praisonai';
 
-function getWeather(city: string) {
-  return { city, temperature: 22, condition: 'sunny' };
+function getWeather(city: string, days = 1, alerts = false) {
+  return { city, days, alerts, temperature: 22, condition: 'sunny' };
 }
 
 const agent = new Agent({
@@ -99,12 +99,22 @@ const agent = new Agent({
   tools: [getWeather],
 });
 
-await agent.chat('Weather in Paris?');
-// The tool receives city = "Paris"; the model reads the result as JSON
+await agent.chat('Weather in Paris for the next 3 days?');
+// The tool receives city = "Paris", days = 3; the model reads the result as JSON
 ```
 
+The names come from the function, and the types from its default values:
+
+| In your function | What the model is told |
+|---|---|
+| `city: string` | text, required |
+| `days = 1` | number, optional |
+| `alerts = false` | true or false, optional |
+| `tags = ['a']` | list of texts, optional |
+| `{ city, unit = 'c' }` | two inputs: `city` and an optional `unit` |
+
 <Note>
-The model knows a plain function only by its name and parameter names, so choose clear ones. Every input arrives as text. For numbers, lists, choices or a description, use `tool()`.
+TypeScript types are gone when the program runs, so `days: number` without a default counts as text. The types are a guess, and nothing is refused because of them. For checked numbers, choices or a description, use `tool()`. Use it too in code that a bundler minifies, because the names are lost there.
 </Note>
 
 The same tool works with another provider — only `llm` changes:
@@ -116,7 +126,7 @@ const getWeather = (city: string) => ({ city, temperature: 22, condition: 'sunny
 
 const agent = new Agent({
   instructions: 'Report the weather using the tool.',
-  llm: 'anthropic/claude-sonnet-5-5', // needs ANTHROPIC_API_KEY
+  llm: 'anthropic/claude-sonnet-5-6', // needs ANTHROPIC_API_KEY
   tools: [getWeather],
 });
 
@@ -179,13 +189,109 @@ await agent.chat('Find books about TypeScript');
 
 Arguments that do not fit the schema never reach your function. The model gets an error that names the field, and can try again.
 
+## Built-in Tools
+
+`toolsets` adds a named group of tools that come with the package:
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You answer questions about the files in this folder.',
+  toolsets: ['files'],
+});
+
+await agent.chat('Which files are here, and what are they for?');
+```
+
+| Toolset | Tools |
+|---|---|
+| `web` | `internet_search`, `searxng_search`, `tavily_search`, `exa_search` |
+| `files` | `read_file`, `write_file`, `list_files`, `get_file_info`, `copy_file`, `move_file`, `delete_file` |
+| `coding` | `read_file`, `edit_file`, `apply_patch`, `grep`, `glob`, `execute_command`, `todo_add`, `todo_list`, `todo_update` |
+| `system` | `execute_command`, `list_processes`, `kill_process`, `get_system_info` |
+| `code` | `execute_code`, `analyze_code`, `format_code`, `lint_code` (Python) |
+| `scraping` | `scrape_page`, `extract_links`, `crawl`, `extract_text` |
+| `safe` | `internet_search`, `read_file`, `tavily_search` |
+| `research` | `web`, `files` and `scraping` |
+| `development` | `code`, `files` and `system` |
+
+An unknown name throws when the agent is created.
+
+What these tools do and do not do:
+
+- **Files** stay inside the folder the program runs in. `read_file` gives at most 2,000 lines at a time.
+- **Writing, moving and deleting** files ask for [approval](/js/approval) first. Commands and Python code ask every time.
+- **Nobody to ask** means no: without a terminal and without an approval handler, such a call is refused, and the model is told.
+- **Commands** run without a shell, so pipes, redirects and `&&` do not work. They stop after 30 seconds, unless the model asks for more (at most 600).
+- **`internet_search`** needs no key and asks DuckDuckGo. `tavily_search` needs `TAVILY_API_KEY`, `exa_search` needs `EXA_API_KEY` and its package. For search alone, the [`web` option](/js/web) is shorter.
+
+### A Few Tools, or Another Folder
+
+`loadTools()` gives you the tools one by one, for the folder you name:
+
+```typescript
+import { Agent, loadTools } from 'praisonai';
+
+const { read_file, grep } = await loadTools(['read_file', 'grep'], { root: './' });
+
+const agent = new Agent({
+  instructions: 'You find things in the project.',
+  tools: [read_file, grep],
+});
+
+await agent.chat('Where is the version set?');
+```
+
+It takes toolset names too. A name that does not exist throws.
+
+### Your Own Toolset
+
+```typescript
+import { Agent, registerTool, registerToolset, tool } from 'praisonai';
+
+registerTool(tool({
+  name: 'order_status',
+  description: 'Look up the status of an order',
+  parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  execute: ({ id }: { id: string }) => `Order ${id} was sent yesterday`,
+}));
+
+registerToolset('shop', ['order_status', 'read_file']);
+
+const agent = new Agent({ instructions: 'You help customers.', toolsets: ['shop'] });
+await agent.chat('Where is order 1042?');
+```
+
+## Ask Before a Tool Runs
+
+Set `approval` on a tool that must not run without a yes:
+
+```typescript
+import { Agent, tool } from 'praisonai';
+
+const refund = tool({
+  name: 'refund',
+  description: 'Refund an order',
+  parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  approval: true,
+  execute: ({ id }: { id: string }) => `Refunded ${id}`,
+});
+
+const agent = new Agent({ instructions: 'You handle refunds.', tools: [refund] });
+await agent.chat('Refund order 1042');
+// 🔐 Tool "refund" requires approval. Approve? (y/n)
+```
+
+Without a terminal the call is refused. To answer in code, see [Approval](/js/approval).
+
 ## Several Tools at Once
 
 When the model asks for several tools in one reply, up to five run at the same time. Set `parallel: false` on a tool that must run alone. See [Tools That Run Together](/js/tool-config#tools-that-run-together).
 
 ## Tools from MCP and the AI SDK
 
-`tools` also takes a named set, such as the tools of an AI SDK MCP client (`tools: await client.tools()`), AI SDK tools, and [MCP tools](/js/mcp-tools) in a list with your own.
+`tools` also takes a named set (`tools: { weather, search }`), AI SDK tools, and an [MCP connection](/js/mcp-tools), alone (`tools: mcp`) or in a list with your own (`tools: [myTool, mcp]`).
 
 <Note>
 A value in `tools` that is not a tool, such as `null` or a number, throws when the agent is created.
@@ -348,8 +454,8 @@ The global `register_tool` **skips** a name that is already registered — pass 
 |--------|------|-------------|
 | `name` | `string` | Register under this name instead of the tool's own |
 | `overwrite` | `boolean` | Replace an existing registration under the same name |
-| `trustLevel` | `'trusted' \| 'external'` | Where the tool came from — invalid values throw |
-| `dynamicSchemaOverrides` | `(schema) => schema` | Reshape the parameter schema at registration time |
+| `trustLevel` | `'trusted' \| 'external'` | Where the tool came from, as a label. Other values throw |
+| `dynamicSchemaOverrides` | `(schema) => schema` | Change the schema in the definitions of this registry. For an agent, set it [on the tool](/js/customtools#choices-known-only-at-run-time) |
 
 ## Scoped Registry for Agent Teams
 
@@ -397,11 +503,28 @@ await team.start();
 
 Inspect a registry with `registry.listTools()`, `registry.getAll()`, `registry.getTrustLevel(name)`, and `registry.size`.
 
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Describe the tool and its inputs">
+    The model picks a tool by its name and description. A plain function has no description, so use `tool()` when the name does not say it all.
+  </Accordion>
+  <Accordion title="Return short results">
+    The model reads, and you pay for, everything a tool returns. Return the fields that matter. `toolConfig` can [cut long output](/js/tool-config).
+  </Accordion>
+  <Accordion title="Give each agent few tools">
+    Every tool definition is sent with every request. In a team, give a tool only to the agent that needs it.
+  </Accordion>
+  <Accordion title="Throw when something fails">
+    The model gets the message of the error and can try something else. A result such as `"failed"` can be taken for an answer.
+  </Accordion>
+</AccordionGroup>
+
 ## Related
 
 <CardGroup cols={2}>
   <Card title="Custom Tools" icon="screwdriver-wrench" href="/js/customtools">Build custom tools</Card>
-  <Card title="Factory Registry" icon="industry" href="/js/tools/factory-registry">Build instances from config</Card>
+  <Card title="Tool Config" icon="sliders" href="/js/tool-config">Timeout, retries, output limits</Card>
   <Card title="Tool Errors" icon="triangle-exclamation" href="/js/tools/errors">Missing vs broken tools</Card>
   <Card title="MCP Tools" icon="plug" href="/js/mcp-tools">MCP integration</Card>
 </CardGroup>
