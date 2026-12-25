@@ -18,7 +18,7 @@ How you set the target decides whether the message arrives:
 | `praisonai schedule start` with an `agents.yaml` | `deliver: "telegram:123456"` in the `schedule:` block |
 | `AgentScheduler` or `AsyncAgentScheduler` in Python | `deliver="telegram:123456"` |
 
-The last three send with the platform's [environment variables](#environment-variables), and need no bot running. `praisonai bot start` does not run scheduled jobs.
+The last three send with the platform's [environment variables](#environment-variables), and need no bot running. Without those variables, [a running gateway](#when-a-running-gateway-sends-for-you) can send for them. `praisonai bot start` does not run scheduled jobs.
 </Warning>
 
 When delivered through the gateway, every scheduled result is tagged `source="scheduled"`, and replies to it on Telegram are **re-framed** by [Quoted Reply Context](/features/bot-quoted-reply-context) so a benign "thanks" doesn't re-run the reported work.
@@ -385,7 +385,12 @@ graph LR
         Tick --> Exec[ScheduledAgentExecutor]
         Exec --> Live{live delivery_handler?}
         Live -- yes --> LiveOK[gateway send_message]
-        Live -- no --> Bundled{Bundled platform?}
+        Live -- no --> Direct{sender and<br/>credentials here?}
+        Direct -- yes --> Bundled{Bundled platform?}
+        Direct -- no --> Hand{gateway running<br/>this channel?}
+        Hand -- yes --> GW[🤝 gateway sends it]
+        GW --> Chat
+        Hand -- no --> Err[⚠️ delivery_error]
         Bundled -- yes --> Standalone[🌐 standalone sender<br/>Telegram · Slack · Discord · WhatsApp · Signal]
         Bundled -- no --> Plugin[📇 descriptor.standalone_sender]
         Standalone -- retry ×4 on transient --> Chat[✅ chat]
@@ -396,11 +401,13 @@ graph LR
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef branch  fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef out     fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef err     fill:#8B0000,stroke:#7C90A0,color:#fff
 
     class Cron,Tick trigger
-    class Exec,Standalone,Plugin process
-    class Live,Bundled branch
+    class Exec,Standalone,Plugin,GW process
+    class Live,Bundled,Direct,Hand branch
     class LiveOK,Chat out
+    class Err err
 ```
 
 <Note>
@@ -421,21 +428,21 @@ Each platform needs its token. A target with a channel but no chat ID uses the p
 |---|---|---|---|---|---|
 | `telegram` | `TELEGRAM_BOT_TOKEN` | `TELEGRAM_HOME_CHANNEL` | `POST https://api.telegram.org/bot{token}/sendMessage` | 4096 chars | `message_thread_id` |
 | `slack` | `SLACK_BOT_TOKEN` | `SLACK_HOME_CHANNEL` | `POST https://slack.com/api/chat.postMessage` (Bearer auth) | 39000 chars | `thread_ts` |
-| `discord` | `DISCORD_BOT_TOKEN` | `DISCORD_HOME_CHANNEL` | `POST https://discord.com/api/v10/channels/{id}/messages` (Bot auth) | 2000 chars | `message_reference` (`fail_if_not_exists=false`) |
+| `discord` | `DISCORD_BOT_TOKEN` | `DISCORD_HOME_CHANNEL` | `POST https://discord.com/api/v10/channels/{id}/messages` (Bot auth) | 2000 chars | The thread is the channel in the URL |
 | `whatsapp` | `WHATSAPP_ACCESS_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID` | `WHATSAPP_HOME_CHANNEL` | `POST https://graph.facebook.com/v20.0/{phone_number_id}/messages` (Bearer auth) | 4096 chars | *(ignored — see per-platform note)* |
 | `signal` | `SIGNAL_ACCOUNT`, `SIGNAL_BRIDGE_URL` *(default `http://localhost:8080`)* | `SIGNAL_HOME_CHANNEL` | `POST {SIGNAL_BRIDGE_URL}/v2/send` | 2000 chars | *(n/a)* |
 
-Long results are split with the same markdown-aware `chunk_message` helper the live adapters use, so a result over the size limit is delivered as multiple messages instead of being rejected, and a long code block as several complete code blocks. See [Reply Delivery](/features/bot-reply-delivery-reliability). On Discord, a target that carries a `thread_id` is preserved via `message_reference` (with `fail_if_not_exists=false`) so the message stays in the same conversation.
+Long results are split with the same markdown-aware `chunk_message` helper the live adapters use, so a result over the size limit is delivered as multiple messages instead of being rejected, and a long code block as several complete code blocks. See [Reply Delivery](/features/bot-reply-delivery-reliability).
 
 ### When a running gateway sends for you
 
-If the variables for a platform are not set, the result goes to your running gateway, which sends it. This works when the gateway:
+If the variables for a platform are not set, or the platform has no direct sender (such as email), the result goes to your running gateway, which sends it. So cron needs no bot token. This works when the gateway:
 
-- runs on the same machine, as the same user
+- runs on the same machine, as the same user (`PRAISONAI_HOME` makes no difference)
 - has that channel running
 - uses the same `GATEWAY_AUTH_TOKEN` as the process that runs the job
 
-The run waits up to 45 seconds for the gateway to confirm. After that it counts as not delivered, but the gateway keeps trying. See what is waiting with `praisonai gateway outbox list`.
+The run waits up to 45 seconds for the gateway to confirm. After that it counts as not delivered, but the gateway keeps trying for about six hours, so do not send it again yourself. See what is waiting with [`praisonai gateway outbox list`](/features/outbox-operator-cli).
 
 If the variables are set, the result is sent directly and the gateway is not asked. If no gateway can take the result, nothing is stored and the log says why.
 
@@ -466,7 +473,7 @@ graph TB
 |---|---|---|
 | 1 | Explicit `channel_id` on the `deliver:` target (`telegram:123456`) | Most specific — always wins. |
 | 2 | `{PLATFORM}_HOME_CHANNEL` env var | Overrides the saved home channel. |
-| 3 | `~/.praisonai/state/home_channels.json` | A saved home channel. Set it once from Python: `HomeChannelRegistry().set_home("telegram", "123456")`, imported from `praisonai_bot.gateway`. |
+| 3 | `~/.praisonai/state/home_channels.json` | A saved home channel. Set it once from Python: `HomeChannelRegistry().set_home("telegram", "123456")`, imported from `praisonai_bot.gateway`. Add `thread_id="789"` to send to a topic of that chat. |
 
 ### Failure modes
 
@@ -502,7 +509,7 @@ Nothing is hidden — a target that cannot be delivered is recorded as `delivery
 |---|---|---|---:|---|
 | Telegram | `TELEGRAM_BOT_TOKEN` | `TELEGRAM_HOME_CHANNEL` | 4096 chars | `thread_id` → `message_thread_id` (forum topic) |
 | Slack | `SLACK_BOT_TOKEN` | `SLACK_HOME_CHANNEL` | 39000 chars | `thread_id` → `thread_ts` (parent message ts) |
-| Discord | `DISCORD_BOT_TOKEN` | `DISCORD_HOME_CHANNEL` | 2000 chars | `thread_id` → `message_reference` reply |
+| Discord | `DISCORD_BOT_TOKEN` | `DISCORD_HOME_CHANNEL` | 2000 chars | `thread_id` → posted in that thread |
 | WhatsApp | `WHATSAPP_ACCESS_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID` | `WHATSAPP_HOME_CHANNEL` | 4096 chars | **Ignored** — WhatsApp has no thread concept; a scheduler `thread_id` is **not** a WhatsApp `context.message_id` and is deliberately dropped (see the WhatsApp note below) |
 | Signal | `SIGNAL_ACCOUNT` (sender number) | `SIGNAL_HOME_CHANNEL` (recipient) | 2000 chars | Not applicable (Signal has no threads) |
 | Custom / entry-point platforms (`praisonai.channels`) | Set by the plugin | Set by the plugin | Set by the plugin | **Supported** when the plugin's `ChannelDescriptor` declares `standalone_sender`. See [Standalone Sender for Custom Channels](/features/plugin-standalone-sender). Without one, delivery raises → `delivery_error` |
@@ -516,7 +523,7 @@ Set `TELEGRAM_BOT_TOKEN` and either use an explicit `deliver: telegram:<chat_id>
 Set `SLACK_BOT_TOKEN` and either use `deliver: slack:<channel_id>` or set `SLACK_HOME_CHANNEL`. `thread_id` maps to `thread_ts`. Slack returns HTTP 200 even for logical failures like a bad channel — those surface as `delivery_error` in the run record.
 
 #### Discord
-Set `DISCORD_BOT_TOKEN` and either use `deliver: discord:<channel_id>` or set `DISCORD_HOME_CHANNEL`. `thread_id` becomes a `message_reference` reply to preserve conversation context; if the referenced message is gone, delivery degrades gracefully to a normal message instead of dropping.
+Set `DISCORD_BOT_TOKEN` and either use `deliver: discord:<channel_id>` or set `DISCORD_HOME_CHANNEL`. With a `thread_id`, the result is posted in that thread. If the id is not a thread but a message, the result is a reply to it in the channel, or a normal message if that message is gone.
 
 #### WhatsApp
 Set `WHATSAPP_ACCESS_TOKEN` and `WHATSAPP_PHONE_NUMBER_ID` (the same env the live adapter reads). Target with `deliver: whatsapp:<recipient_number>` or set `WHATSAPP_HOME_CHANNEL`. The payload is a plain-text WhatsApp Cloud API message POSTed to `https://graph.facebook.com/v20.0/{phone_number_id}/messages`.
@@ -614,6 +621,8 @@ sequenceDiagram
 The dedup ledger lives at `~/.praisonai/state/delivery.db` (SQLite, stdlib). Set `PRAISONAI_HOME=/my/path` to relocate it — two isolated deployments under one OS account then keep separate ledgers instead of cross-suppressing each other's delivery keys. Gateway, lightweight scheduler, and out-of-process tick under one home all converge on the same file, so the guarantee is *path-independent*.
 
 With `AgentScheduler` and `schedule start`, each run sends its result, even if the text is the same as last time. After a restart, a result with the same text as one sent in the last 24 hours is skipped once.
+
+Jobs that the gateway runs also send every result. A run that is repeated after a crash is sent once, even if the agent words the answer differently.
 
 A failed send **releases** its reservation, so the next tick can re-claim the key — a retry after a transient error is not silently deduplicated. `asyncio.CancelledError` (raised when a supervisor or systemd stops a send mid-flight) also releases the reservation before propagating, so a cancelled send stays retryable rather than being deduped against its own aborted attempt.
 
@@ -738,7 +747,7 @@ history = [
 ```
 
 <Note>
-A custom `delivery_handler` only receives `authored_by` if its signature accepts it — existing `(delivery, text)` handlers keep working unchanged.
+A custom `delivery_handler` only receives `authored_by` and `run_key` if its signature accepts them — existing `(delivery, text)` handlers keep working unchanged. `run_key` names the run that produced a result. It stays the same when a run is repeated after a crash, so a handler can skip a result it already sent.
 </Note>
 
 <Note>
@@ -1278,7 +1287,7 @@ Use `--no-continuable` when a reply should not resume the job — the reply star
 </Accordion>
 
 <Accordion title="Install the bot extra to enable delivery">
-Delivery needs the `praisonai-bot` package. Without it, the scheduled run still executes — only the push is skipped, with one warning. With the package installed you get two delivery paths automatically: the **live gateway path** when a `delivery_handler` is wired, and the **standalone sender** for Telegram / Slack / Discord / WhatsApp / Signal when running unattended (cron / CI / serverless). Each path honours the platform's own env (`{PLATFORM}_BOT_TOKEN`, or the WhatsApp / Signal env vars). See [Out-of-process delivery](#out-of-process-delivery).
+Delivery needs the `praisonai-bot` package. Without it, the scheduled run still executes — only the push is skipped, with one warning. With the package installed you get three delivery paths automatically: the **live gateway path** when a `delivery_handler` is wired, a [running gateway](#when-a-running-gateway-sends-for-you) when this process has no credentials for the channel, and the **standalone sender** for Telegram / Slack / Discord / WhatsApp / Signal when running unattended (cron / CI / serverless). Each path honours the platform's own env (`{PLATFORM}_BOT_TOKEN`, or the WhatsApp / Signal env vars). See [Out-of-process delivery](#out-of-process-delivery).
 </Accordion>
 
 <Accordion title="Reuse one scheduler instance per job">
