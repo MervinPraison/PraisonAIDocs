@@ -1,63 +1,72 @@
 ---
 title: "Events"
 sidebarTitle: "Events"
-description: "React to agent lifecycle events"
+description: "Follow what an agent does, and send messages between parts of your program"
 icon: "bell"
 ---
 
-Agents emit events you can listen to - track progress, log activity, and extend behavior.
+Follow an agent with its stream of events, a tool callback or hooks. For messages of your own, use the event bus.
 
 ```mermaid
 graph LR
-    subgraph "Event System"
-        A[🤖 Agent] --> B[📡 Events]
-        B --> C[📝 Logger]
-        B --> D[📊 Analytics]
-        B --> E[🔔 Alerts]
-    end
+    A[🤖 Agent] --> S[📨 streamEvents]
+    A --> T[🔧 onToolCall]
+    A --> H[🪝 hooks]
+    S --> App[✅ Your code]
+    T --> App
+    H --> App
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
     class A agent
-    class B,C,D,E tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
-
+    class S,T,H process
+    class App result
 ```
-
-<Note>
-This page covers the **`AgentEventBus`** — a publish/subscribe hook system for agent lifecycle (`start`, `message`, `complete`, `error`). For the **per-turn structured event stream** used to render tool calls and text deltas in real time, see [Streaming Events](/js/streaming-events).
-</Note>
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Simple Usage">
+<Step title="Follow every run of an agent">
 ```typescript
 import { Agent } from 'praisonai';
 
 const agent = new Agent({
-  instructions: 'You are a helpful assistant'
+  instructions: 'You are helpful',
+  hooks: {
+    post_tool_call: (event) => console.log(`${event.toolName} took ${event.durationMs} ms`),
+    run_completed: (event) => console.log(`Run ended: ${event.status}`),
+  },
 });
 
-agent.on('message', (event) => {
-  console.log('Agent said:', event.content);
-});
-
-agent.on('tool_call', (event) => {
-  console.log('Tool used:', event.name);
-});
-
-await agent.chat('Search for weather');
+await agent.chat('Hello');
 ```
 </Step>
 
-<Step title="With Configuration">
+<Step title="Only the tool calls">
 ```typescript
-agent.on('*', (event) => {
-  console.log(`[${event.type}]`, event.data);
-});
+import { Agent } from 'praisonai';
+
+const getWeather = (city: string) => `Weather in ${city}: 22°C`;
+const agent = new Agent({ instructions: 'You report the weather', tools: [getWeather] });
+
+const stop = agent.onToolCall((name, args) => console.log(name, args));
+await agent.chat('Weather in Paris?');
+stop(); // no more callbacks
+```
+</Step>
+
+<Step title="One answer, as it happens">
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are helpful' });
+
+for await (const event of agent.streamEvents('Hello')) {
+  if (event.type === 'text') process.stdout.write(event.delta);
+}
 ```
 </Step>
 
@@ -65,85 +74,86 @@ agent.on('*', (event) => {
 
 ---
 
-## User Interaction Flow
+## Which One Do I Need?
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant Agent
-    participant Handler as Event Handler
-    
-    User->>Agent: "Search for weather"
-    Agent->>Handler: emit('start')
-    Agent->>Handler: emit('tool_call', search)
-    Agent->>Handler: emit('message', response)
-    Agent->>Handler: emit('complete')
-    Agent-->>User: "The weather is..."
-```
+| You want to | Use |
+|-------------|-----|
+| Show an answer and its tool calls in an app | [`agent.streamEvents()`](/js/stream-events) |
+| Log or count tool calls | `agent.onToolCall()` |
+| Log every run, or change and block what happens | [`hooks`](/js/hooks-manager) |
+| See progress on the terminal | [`output: 'status'`](/js/output) |
+| Send traces to a service | [Observability](/js/observability) |
+| Pass messages between parts of your program | the event bus below |
+
+An agent has no `on()` method. It also sends nothing to an event bus by itself.
 
 ---
 
-## Configuration Levels
+## Event Bus
+
+`AgentEventBus` carries messages that **you** send. Give several buses the same `PubSub` and they can reach each other:
 
 ```typescript
-// Level 1: Method - Simple listener
-agent.on('message', (e) => console.log(e));
+import { AgentEventBus, createPubSub } from 'praisonai';
 
-// Level 2: Array - Multiple events
-agent.on(['start', 'complete'], (e) => {
-  console.log(`${e.type} at ${e.timestamp}`);
-});
+const pubsub = createPubSub();
+const researcher = new AgentEventBus('researcher', pubsub);
+const writer = new AgentEventBus('writer', pubsub);
 
-// Level 3: Instance - Event bus
-import { AgentEventBus } from 'praisonai';
+await writer.on('notes', (data) => console.log('Writer got', data));
+await writer.onBroadcast('stop', (data, from) => console.log(from, 'says stop:', data));
 
-const bus = new AgentEventBus();
+await researcher.sendTo('writer', 'notes', { text: 'Tea came from China' });
+await researcher.broadcast('stop', { reason: 'enough facts' });
 
-bus.subscribe('agent.*', (event) => {
-  sendToAnalytics(event);
-});
-
-const agent = new Agent({ eventBus: bus });
+await pubsub.close();
 ```
 
----
+To send what an agent does, connect a hook to the bus:
 
-## Event Types
+```typescript
+import { Agent, AgentEventBus } from 'praisonai';
 
-| Event | When |
-|-------|------|
-| `start` | Agent begins processing |
-| `message` | Agent produces output |
-| `tool_call` | Agent calls a tool |
-| `error` | Something goes wrong |
-| `complete` | Agent finishes |
+const bus = new AgentEventBus('support');
+await bus.on('completed', (data) => console.log('Answer:', data.text));
 
----
+const agent = new Agent({
+  name: 'support',
+  instructions: 'You are helpful',
+  hooks: {
+    agent_complete: async (event) => { await bus.emit('completed', { text: event.response }); },
+  },
+});
 
-## API Reference
+await agent.chat('Hello');
+```
 
-<Card title="Events Module" icon="code" href="/sdk/reference/typescript/modules/events">
-  Complete events module
-</Card>
-<Card title="AgentEventBus" icon="robot" href="/sdk/reference/typescript/classes/AgentEventBus">
-  Event bus class
-</Card>
+| Method | What it does |
+|--------|--------------|
+| `emit(type, data)` | Sends to the listeners of this bus |
+| `on(type, handler)` | Listens to messages for this bus |
+| `sendTo(id, type, data)` | Sends to the bus with that id |
+| `broadcast(type, data)` | Sends to all buses |
+| `onBroadcast(type, handler)` | Listens to those; the handler also gets the id of the sender |
+| `close()` | Ends all subscriptions |
+
+`createEventBus(id)` makes a bus with its own `PubSub`. `AgentEvents` holds ready names such as `AgentEvents.COMPLETED`; you may use any other text.
+
+Messages stay in this process and are not stored. For several servers, use [Redis](/js/redis) or a queue of your own.
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Log important events">
-    Track tool calls and errors for debugging.
+  <Accordion title="Return nothing from a hook that only watches">
+    `null` from an event that can block stops the operation. No return value changes nothing.
   </Accordion>
-  
-  <Accordion title="Use wildcards sparingly">
-    Subscribe to specific events for better performance.
+  <Accordion title="Keep handlers quick">
+    The agent waits for its hooks. Put slow work in a queue.
   </Accordion>
-  
-  <Accordion title="Handle errors">
-    Always listen for 'error' events in production.
+  <Accordion title="Do not log private data">
+    Prompts, arguments and answers can hold personal data. Log names, times and token counts instead.
   </Accordion>
 </AccordionGroup>
 
@@ -153,9 +163,9 @@ const agent = new Agent({ eventBus: bus });
 
 <CardGroup cols={2}>
   <Card title="Hooks" icon="webhook" href="/js/hooks-manager">
-    Lifecycle hooks
+    All 18 events, and how to block or change a step
   </Card>
-  <Card title="PubSub" icon="envelope" href="/js/pubsub">
-    Publish-subscribe
+  <Card title="PubSub" icon="tower-broadcast" href="/js/pubsub">
+    Topics and subscribers
   </Card>
 </CardGroup>

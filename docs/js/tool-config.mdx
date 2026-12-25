@@ -5,51 +5,64 @@ description: "How tool calls run: together or in order, timeout, retries, output
 icon: "sliders"
 ---
 
-`toolConfig` governs how each tool call runs — a timeout, a retry policy, output truncation, and where unknown tool names are resolved.
+`toolConfig` sets how every tool call of an agent runs: how long it may take, whether it is tried again, and how much of its output the model reads.
 
 ```mermaid
 graph LR
-    C[🔧 tool call] --> T{timeout?}
-    T -->|exceeded| F[⏱️ timed out after Ns]
-    T -->|ok| R{retry policy?}
-    R -->|error| B[🔁 backoff & retry]
-    R -->|success| O[✂️ truncate output]
+    C[🤖 Tool call] --> T{In time?}
+    T -->|yes| O[✂️ Cut long output]
+    T -->|"no, or an error"| R{Attempts left?}
+    R -->|yes| C
+    R -->|no| F[⚠️ Error to the model]
+    O --> M[✅ Result to the model]
 
-    classDef call fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef step fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef warning fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class C call
-    class T,R,B,O,F step
+    class C agent
+    class T,R config
+    class O tool
+    class F warning
+    class M success
 ```
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Cap a tool and retry it">
+<Step title="Simple Usage">
+
+`true` cuts long output to 16,000 bytes, and changes nothing else:
+
+```typescript
+import { Agent } from 'praisonai';
+
+const search = (query: string) => `Top result for ${query}`;
+
+const agent = new Agent({ instructions: 'Answer with the search tool.', tools: [search], toolConfig: true });
+await agent.chat('What is new in TypeScript?');
+```
+</Step>
+
+<Step title="With Configuration">
 ```typescript
 import { Agent } from 'praisonai';
 
 const search = (query: string) => `Top result for ${query}`;
 
 const agent = new Agent({
-  instructions: 'Use tools',
+  instructions: 'Answer with the search tool.',
   tools: [search],
   toolConfig: {
-    timeout: 10,
-    retryPolicy: { maxAttempts: 3, initialDelay: 1, backoffFactor: 2, maxDelay: 30 },
+    timeout: 10,                      // seconds
+    retryPolicy: { maxAttempts: 3 },
+    outputLimit: 4000,                // bytes
   },
 });
-```
-</Step>
-
-<Step title="Use the defaults">
-```typescript
-import { Agent } from 'praisonai';
-
-const search = (query: string) => `Top result for ${query}`;
-
-const agent = new Agent({ instructions: 'Use tools', tools: [search], toolConfig: true });
+await agent.chat('What is new in TypeScript?');
 ```
 </Step>
 
@@ -57,16 +70,33 @@ const agent = new Agent({ instructions: 'Use tools', tools: [search], toolConfig
 
 ---
 
-## Fields
+## Configuration Options
+
+Without `toolConfig` a tool has no time limit, runs once, and its whole output goes to the model.
 
 | Field | Type | Default | Effect |
 |---|---|---|---|
-| `timeout` | `number` | none | Seconds a tool may run. On exceed the tool result is `Tool "<name>" timed out after Ns`. |
-| `retryPolicy` | `{ maxAttempts, initialDelay, backoffFactor, maxDelay }` | none | Exponential backoff between attempts. Defaults: `3 / 1 / 2 / 30`. |
-| `outputLimit` | `number` | `16000` | Maximum bytes of tool output kept; extra is dropped with `[... N bytes truncated ...]`. |
-| `outputDirection` | `'head' \| 'tail' \| 'both'` | `'both'` | Which end(s) survive truncation. |
-| `allowGlobalTools` | `boolean` | `false` | Resolve a tool name missing from the agent's tools via the process-global registry (lazily loaded). |
-| `parallel` | `boolean` | on | Run the tool calls of one reply together, up to five at a time. `false` runs them one after another. See [below](#tools-that-run-together). |
+| `timeout` | `number` | none | Seconds one attempt may take. After that the model gets `Tool "<name>" timed out after Ns` |
+| `retryPolicy` | `object` | none | Try a failed call again, see below |
+| `outputLimit` | `number` | `16000` | Bytes of output the model reads. The rest becomes `[... N bytes truncated ...]` |
+| `outputMaxLines` | `number` | none | Lines of output the model reads |
+| `outputDirection` | `'head' \| 'tail' \| 'both'` | `'both'` | Which end of long output is kept |
+| `allowGlobalTools` | `boolean` | `false` | Also run a tool that the agent was not given, when it is registered with [`register_tool()`](/js/customtools#share-a-tool-by-name) |
+| `parallel` | `boolean` | `true` | Run the tool calls of one reply together, up to five at a time. `false` runs them [one after another](#tools-that-run-together) |
+
+| `retryPolicy` field | Default | Effect |
+|---|---|---|
+| `maxAttempts` | `3` | All attempts, the first included |
+| `initialDelay` | `1` | Seconds before the second attempt |
+| `backoffFactor` | `2` | Each wait is this much longer |
+| `maxDelay` | `30` | Longest wait in seconds |
+| `shouldRetry` | every error | `(error) => boolean`: which errors are tried again |
+
+<Note>
+Retries repeat every failed call of every tool, so they do not suit an agent whose tools pay or send. There, set a [`retryPolicy` on single tools](/js/customtools#retries). A timeout stops the waiting, not the tool: your function may still be running.
+</Note>
+
+Two limits are options of the agent itself: `maxToolCallsPerTurn` (`10`) is how many calls of one reply are run, and `maxIterations` (`20`) how often the model may ask for tools in one turn.
 
 ## Tools That Run Together
 
@@ -101,30 +131,48 @@ These always run alone or in order: tools that ask for approval, handoffs, compu
 With [stream events](/js/stream-events), a `tool_result` can arrive in another order than its `tool_call`. Pair them by `callId`.
 </Note>
 
-## Observable effects
+## A Tool That Takes Too Long
+
+The model reads the timeout as the result of the tool, and can answer without it:
 
 ```typescript
 import { Agent } from 'praisonai';
 
-const slow = () => new Promise((r) => setTimeout(() => r('done'), 60_000));
+const slowReport = () => new Promise((resolve) => setTimeout(() => resolve('done'), 10_000));
 
 const agent = new Agent({
-  instructions: 'Use the slow tool',
-  tools: [slow],
-  toolConfig: { timeout: 2, outputLimit: 500, outputDirection: 'tail' },
+  instructions: 'Use the report tool. If it fails, say so.',
+  tools: [slowReport],
+  toolConfig: { timeout: 2 },
 });
-// The slow tool's result becomes: Tool "slow" timed out after 2s
+console.log(await agent.chat('How is the report?'));
+// The model reads: Error: Tool "slowReport" timed out after 2s
 ```
 
 <Warning>
-Invalid values throw at construction:
+Invalid values throw when the agent is created. A field that does not exist gives a warning:
 
 ```text
 Error: toolConfig.outputDirection must be "head", "tail" or "both" (got "...")
 Error: toolConfig.timeout must be a positive number of seconds
 Error: toolConfig.outputLimit must be positive
+[praisonai] toolConfig: nothing reads timeOut. Valid fields: timeout, retryPolicy, ...
 ```
 </Warning>
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Set a timeout for tools that use the network">
+    Without one, a service that never answers keeps the agent waiting.
+  </Accordion>
+  <Accordion title="Keep the end that matters">
+    Use `outputDirection: 'tail'` for logs and builds, where the error comes last.
+  </Accordion>
+  <Accordion title="Cut output to save money">
+    What a tool returns is sent to the model again with every later request of the conversation.
+  </Accordion>
+</AccordionGroup>
 
 ## Related
 

@@ -1,83 +1,79 @@
 ---
-title: "Streaming Events"
+title: "Streaming Events in a Chat"
 sidebarTitle: "Streaming Events"
-description: "Stream tool calls, tool results, and text as structured events"
-icon: "wave-square"
+description: "Show tool calls, progress and restarts of an answer in a chat window"
+icon: "messages"
 ---
 
-Stream typed events (`text`, `tool_call`, `tool_result`, `finish`, `error`) instead of just token text, so a UI can show tool activity as it happens.
-
-<Note>
-`text` events emitted **before** a `tool_call` are now reliably delivered on every provider — OpenAI, Anthropic, Google, xAI, Groq, and any AI-SDK backend. Pre-tool commentary the model produces before running a tool arrives as tokens, not held back until the tool finishes.
-</Note>
+Build a chat window that shows what the agent is doing, with the events of `agent.streamEvents()`.
 
 ```mermaid
 graph LR
-    subgraph "streamEvents()"
-        Prompt[💬 Prompt] --> Agent[🤖 Agent]
-        Agent --> T1[📝 text]
-        Agent --> TC[🔧 tool_call]
-        TC --> TR[✅ tool_result]
-        TR --> T2[📝 text]
-        T2 --> Finish[🏁 finish]
-    end
+    Agent[🤖 Agent] --> E[📨 Events]
+    E --> T[💬 Answer]
+    E --> C[🔧 Tool cards]
+    E --> S[⚠️ Error message]
 
-    classDef prompt fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef text fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class Prompt prompt
     class Agent agent
-    class T1,T2 text
-    class TC tool
-    class TR,Finish result
+    class E process
+    class C tool
+    class T,S result
 ```
 
 ## Quick Start
 
 <Steps>
-<Step title="See tools happening live">
-Iterate the event stream and switch on `event.type` to render text, tool calls, and results as they arrive.
+<Step title="Keep the state of one answer">
+Collect the text and one card for each tool call:
 
 ```typescript
-import { Agent } from 'praisonai';
+import { Agent, type AgentEvent } from 'praisonai';
 
-function getWeather(city: string): string {
-  return `Weather in ${city}: 22°C, sunny`;
+type Card = { name: string; status: 'running' | 'ok' | 'failed' };
+type Message = { text: string; cards: Map<string, Card>; error?: string };
+
+function apply(message: Message, event: AgentEvent): void {
+  switch (event.type) {
+    case 'text':        message.text += event.delta; break;
+    case 'retry':       message.text = event.text; break; // the answer starts over
+    case 'tool_call':   message.cards.set(event.callId, { name: event.name, status: 'running' }); break;
+    case 'tool_result': message.cards.set(event.callId, { name: event.name, status: event.ok ? 'ok' : 'failed' }); break;
+    case 'error':       message.error = event.error.message; break;
+  }
 }
 
-const agent = new Agent({
-  instructions: 'You are a helpful assistant',
-  tools: [getWeather],
-});
+const getWeather = (city: string) => `Weather in ${city}: 22°C`;
+const agent = new Agent({ instructions: 'You report the weather', tools: [getWeather] });
 
-for await (const event of agent.streamEvents('What is the weather in Paris?')) {
-  if (event.type === 'text')        process.stdout.write(event.delta);
-  else if (event.type === 'tool_call')   console.log(`\n[tool] ${event.name}(${JSON.stringify(event.args)})`);
-  else if (event.type === 'tool_result') console.log(`[tool] ${event.name} -> ${event.ok ? 'ok' : 'fail'}: ${event.output}`);
-  else if (event.type === 'finish')      console.log(`\n[done] ${event.text}`);
+const message: Message = { text: '', cards: new Map() };
+for await (const event of agent.streamEvents('Weather in Paris and Tokyo?')) {
+  apply(message, event);
+  // draw the message here, for example with setState() in React
 }
+console.log(message);
 ```
 </Step>
 
-<Step title="Cancel a turn">
-Pass an `AbortController` signal to stop generation mid-turn — or just break the `for await` loop, which aborts the upstream provider request automatically.
-
+<Step title="Add a Stop button">
 ```typescript
 import { Agent } from 'praisonai';
 
-const agent = new Agent({ instructions: 'You are a helpful assistant' });
+const agent = new Agent({ instructions: 'You are helpful' });
 const controller = new AbortController();
-
-setTimeout(() => controller.abort(), 2000);  // Cancel after 2 seconds
+// stopButton.onclick = () => controller.abort();
 
 for await (const event of agent.streamEvents('Write a long essay', { signal: controller.signal })) {
   if (event.type === 'text') process.stdout.write(event.delta);
-  if (event.type === 'finish') break;  // Breaking also aborts upstream generation
+  if (event.type === 'error' && agent.lastStopReason !== 'cancelled') console.error(event.error.message);
 }
 ```
+
+After a Stop the last event is `error`, and `agent.lastStopReason` is `'cancelled'`.
 </Step>
 </Steps>
 
@@ -85,145 +81,71 @@ for await (const event of agent.streamEvents('Write a long essay', { signal: con
 
 ## How It Works
 
-Structured events share the same internal queue as text deltas, so tool activity is reported in its true position in the response.
-
 ```mermaid
 sequenceDiagram
-    participant User
+    participant App
     participant Agent
-    participant LLM
     participant Tool
 
-    User->>Agent: streamEvents("question")
-    Agent->>LLM: Request
-    loop Text deltas
-        LLM-->>Agent: token
-        Agent-->>User: text
-    end
-    LLM-->>Agent: tool call
-    Agent-->>User: tool_call (callId)
-    Agent->>Tool: execute
-    Tool-->>Agent: output
-    Agent-->>User: tool_result (same callId, ok)
-    loop More text
-        LLM-->>Agent: token
-        Agent-->>User: text
-    end
-    Agent-->>User: finish
+    App->>Agent: streamEvents("Weather in Paris?")
+    Agent-->>App: text "Let me check."
+    Agent-->>App: tool_call (callId 1)
+    Agent->>Tool: getWeather("Paris")
+    Tool-->>Agent: "22°C"
+    Agent-->>App: tool_result (callId 1, ok)
+    Agent-->>App: text "It is 22°C."
+    Agent-->>App: finish
 ```
 
----
-
-## The Five Event Types
-
-Every event is a member of the `AgentEvent` discriminated union — switch on `type` to narrow the fields.
-
-| Event | Fields | Meaning |
-|-------|--------|---------|
-| `text` | `delta: string` | A token chunk. Concatenate to build the reply. |
-| `tool_call` | `callId, name, args` | A tool is about to run. |
-| `tool_result` | `callId, name, ok, output` | The tool finished. **`ok` is the only success signal** — never infer success from a non-empty `output`. |
-| `finish` | `text: string` | The final full response. |
-| `error` | `error: Error` | Something threw. Terminal. |
-
-<Note>
-Every `tool_result` has a matching `tool_call` with the same `callId`, emitted before it — even when the tool is **denied** at the approval gate, **unregistered**, or receives **malformed** or **non-object** arguments. UIs that pair by `callId` never see an orphan result. **Do not pair by position** — that only works while exactly one call is ever in flight.
-</Note>
-
----
-
-## Choosing a Streaming API
-
-Pick the smallest API that gives you what you need.
-
-```mermaid
-graph TB
-    Start{What do you need?} -->|Console output| Chat[agent.chat with stream:true]
-    Start -->|Text tokens only| Stream[agent.stream]
-    Start -->|Text + tools + cancel| Events[agent.streamEvents]
-
-    classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef a fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef b fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Start q
-    class Chat,Stream a
-    class Events b
-```
-
-| You want | Use |
-|----------|-----|
-| Console output that "just streams" | `agent.chat(...)` with `stream: true` |
-| Just the text tokens as strings | `for await (const tok of agent.stream(prompt))` |
-| Text **plus** tool activity, cancellation, custom UI | `for await (const ev of agent.streamEvents(prompt))` |
+The events come in the order in which things happen, so a tool card appears between the two pieces of text. [Stream Events](/js/stream-events) lists every event and field.
 
 ---
 
 ## Common Patterns
 
-### Chat UI that shows tools in progress
-
-Track calls in a `Map` keyed by `callId`, then flip each card from *running* to *ok* or *fail* on the matching result.
+### Show progress while a slow tool runs
 
 ```typescript
 import { Agent } from 'praisonai';
 
-function getWeather(city: string): string {
-  return `Weather in ${city}: 22°C, sunny`;
-}
-
-const agent = new Agent({ instructions: 'You are a helpful assistant', tools: [getWeather] });
-const cards = new Map<string, { name: string; args: unknown; status: string }>();
-
-for await (const event of agent.streamEvents('Weather in Paris and Tokyo?')) {
-  if (event.type === 'tool_call') {
-    cards.set(event.callId, { name: event.name, args: event.args, status: 'running' });
-  } else if (event.type === 'tool_result') {
-    const card = cards.get(event.callId);
-    if (card) card.status = event.ok ? 'ok' : 'fail';
-  }
-  console.log([...cards.values()]);  // Render the tool cards
-}
-```
-
-### Progress spinner around a slow tool
-
-Narrate `tool_call.name` in a status line, then clear it on the matching `tool_result`.
-
-```typescript
-import { Agent } from 'praisonai';
-
-function searchDocs(query: string): string {
-  return `Found 3 results for ${query}`;
-}
-
-const agent = new Agent({ instructions: 'You are a research assistant', tools: [searchDocs] });
+const searchDocs = (query: string) => `Found 3 results for ${query}`;
+const agent = new Agent({ instructions: 'You search the docs', tools: [searchDocs] });
 
 for await (const event of agent.streamEvents('Search the docs for streaming')) {
-  if (event.type === 'tool_call')   process.stdout.write(`⏳ Running ${event.name}...`);
-  if (event.type === 'tool_result') process.stdout.write(`\r✅ ${event.name} done       \n`);
+  if (event.type === 'tool_call') process.stdout.write(`⏳ ${event.name}...`);
+  if (event.type === 'tool_result') process.stdout.write(`\r${event.ok ? '✅' : '❌'} ${event.name}      \n`);
 }
 ```
+
+### Send the events to a browser
+
+An `Error` object becomes `{}` in JSON, so send its message:
+
+```typescript
+import { Agent, type AgentEvent } from 'praisonai';
+
+const toLine = (event: AgentEvent) =>
+  `data: ${JSON.stringify(event.type === 'error' ? { type: 'error', message: event.error.message } : event)}\n\n`;
+
+const agent = new Agent({ instructions: 'You are helpful' });
+for await (const event of agent.streamEvents('Hello')) process.stdout.write(toLine(event));
+```
+
+The [server adapters](/js/server-adapters) for Express, Next.js, Hono and others do this for you.
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Pair by callId, never by position">
-    Order is preserved, but positional matching breaks the moment two tools run in one turn. Always key your state on `event.callId` so a `tool_result` finds its `tool_call`.
+  <Accordion title="Key the cards on callId">
+    Two calls of the same tool can run at the same time. Only `callId` tells their results apart.
   </Accordion>
-
-  <Accordion title="Treat ok === false as failure, always">
-    A failed tool that returns a friendly `output` looks identical to a success — the `output` is the same shape either way. Only `event.ok === true` means the tool succeeded.
+  <Accordion title="Show arguments with care">
+    `args` and `output` can hold private data, such as an address or a file. Decide what your readers may see.
   </Accordion>
-
-  <Accordion title="Break the for await loop to cancel">
-    The iterator's `return()` is the language's own abort signal — breaking out of the loop stops upstream generation and billing. Pass `opts.signal` for external cancellation.
-  </Accordion>
-
-  <Accordion title="Return objects from tools that expect named args">
-    JSON scalars, arrays, or `null` are rejected before execution with `Invalid arguments for tool <name>: expected a JSON object`. Pass an object so arguments map to named parameters.
+  <Accordion title="Handle retry">
+    With guardrails or reflection an answer can start over. Without the `retry` case your reader sees both versions.
   </Accordion>
 </AccordionGroup>
 
@@ -232,13 +154,10 @@ for await (const event of agent.streamEvents('Search the docs for streaming')) {
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Streaming" icon="wave-pulse" href="/js/streaming">
-    Token-level text streaming
-  </Card>
-  <Card title="Callbacks" icon="webhook" href="/js/callbacks">
-    Lifecycle callbacks
+  <Card title="Stream Events" icon="list-tree" href="/js/stream-events">
+    Every event and its fields
   </Card>
   <Card title="Approval" icon="shield-check" href="/js/approval">
-    Denials also emit paired events
+    Ask a person before a tool runs
   </Card>
 </CardGroup>

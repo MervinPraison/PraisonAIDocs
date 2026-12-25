@@ -1,28 +1,30 @@
 ---
 title: "Provider Registry"
-description: "Register and use custom LLM providers in PraisonAI TypeScript SDK"
+sidebarTitle: "Provider Registry"
+description: "Add your own model provider under a name"
 icon: "plug"
 ---
 
-The Provider Registry allows you to register custom LLM providers that can be used with `createProvider()`. This enables integration with any LLM provider beyond the built-in OpenAI, Anthropic, and Google providers.
-
-<Note>
-**Registered providers apply to both chat and embeddings.** As of [PraisonAI PR #4874](https://github.com/MervinPraison/PraisonAI/pull/4874), a provider registered via `registerProvider(...)` (or `registerCustomProvider(...)`) is resolved through the same `createAISDKProvider(...)` code path for embedding calls — `agent.embed(...)`, `embed(...)`, and `embedMany(...)` — as for chat. Embeddings used to be the lone exception; #4874 unified them.
-</Note>
+`registerProvider` gives your own provider a name, so that agents can use it like a built-in one.
 
 ```mermaid
 graph LR
-    Dev[Developer] --> Reg[Registry]
-    Reg --> Provider[Provider]
+    A[🧩 Your provider class] --> B[📒 Registry]
+    B --> C[🤖 Agent<br/>llm: my-company/my-model]
+    C --> D[🖥️ Your server]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
 
-    class Provider agent
-    class Dev,Reg tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
+    class C agent
+    class A,B config
+    class D tool
 ```
+
+<Note>
+A server that speaks OpenAI's protocol needs no provider of its own. Set [`baseURL`](/js/providers#your-own-server-or-a-gateway) on the agent.
+</Note>
 
 ## Quick Start
 
@@ -30,39 +32,22 @@ graph LR
 
 <Step title="Simple Usage">
 
+Extend a provider that speaks the same protocol as your server.
+
 ```typescript
-import { registerProvider, createProvider, BaseProvider } from 'praisonai';
+import { Agent, registerProvider, type ProviderConfig } from 'praisonai';
+import { OpenAIProvider } from 'praisonai/openai';
 
-// Define a custom provider
-class CloudflareProvider extends BaseProvider {
-  readonly providerId = 'cloudflare';
-
-  async generateText(options) {
-    // Your implementation
-  }
-
-  async streamText(options) {
-    // Your implementation
-  }
-
-  async generateObject(options) {
-    // Your implementation
-  }
-
-  formatTools(tools) {
-    // Your implementation
-  }
-
-  formatMessages(messages) {
-    // Your implementation
+class CompanyProvider extends OpenAIProvider {
+  constructor(modelId: string, config: ProviderConfig = {}) {
+    super(modelId, { apiKey: process.env.COMPANY_API_KEY ?? 'none', baseUrl: 'http://localhost:8000/v1', ...config });
   }
 }
 
-// Register the provider
-registerProvider('cloudflare', CloudflareProvider);
+registerProvider('my-company', CompanyProvider);
 
-// Use it like any built-in provider
-const provider = createProvider('cloudflare/workers-ai-model');
+const agent = new Agent({ instructions: 'You are helpful.', llm: 'my-company/my-model' });
+console.log(await agent.chat('Hello'));
 ```
 
 </Step>
@@ -70,273 +55,179 @@ const provider = createProvider('cloudflare/workers-ai-model');
 <Step title="With Configuration">
 
 ```typescript
-import { registerProvider, createProvider } from 'praisonai';
+import { createProvider, OpenAIProvider, registerProvider } from 'praisonai';
 
-registerProvider('custom', CustomProvider);
-const provider = createProvider('custom/model');
+class CompanyProvider extends OpenAIProvider {}
+
+registerProvider('my-company', CompanyProvider, { aliases: ['mc'] });
+
+const provider = createProvider('mc/my-model', { config: { apiKey: 'none', baseUrl: 'http://localhost:8000/v1' } });
+const { text } = await provider.generateText({ messages: [{ role: 'user', content: 'Hello' }] });
+console.log(text);
 ```
 
 </Step>
 
 </Steps>
 
-## API Reference
+---
 
-### registerProvider
+## How It Works
 
-Register a custom provider to the global registry.
+```mermaid
+sequenceDiagram
+    participant App
+    participant Registry
+    participant Agent
+    participant Provider
 
-```typescript
-import { registerProvider } from 'praisonai';
-
-registerProvider(name: string, provider: ProviderConstructor | ProviderLoader, options?: RegisterOptions);
+    App->>Registry: registerProvider('my-company', class)
+    App->>Agent: llm: 'my-company/my-model'
+    Agent->>Registry: Who is my-company?
+    Registry-->>Agent: new class('my-model', config)
+    Agent->>Provider: generateText() or streamText()
 ```
 
-**Parameters:**
-- `name` - Provider name (e.g., 'cloudflare', 'ollama')
-- `provider` - Provider class or factory function
-- `options` - Optional configuration
-  - `override` - Allow overwriting existing registration (default: false)
-  - `aliases` - Additional names that resolve to this provider
+The registry belongs to the running program. Register your provider before the first question of an agent. A provider that you register under a known name, such as `ollama` or `groq`, is used in place of the usual one.
 
-**Example with aliases:**
+These are registered from the start. Every other vendor comes from the [AI SDK](/js/ai-sdk).
+
+| Name | Alias | Key |
+|------|-------|-----|
+| `openai` | `oai` | `OPENAI_API_KEY` |
+| `anthropic` | `claude` | `ANTHROPIC_API_KEY` |
+| `google` | `gemini` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+
+---
+
+## Another Protocol
+
+Extend `BaseProvider` and write five methods. This one only repeats what it hears:
 
 ```typescript
-registerProvider('cloudflare', CloudflareProvider, {
-  aliases: ['cf', 'workers-ai']
-});
+import {
+  Agent, BaseProvider, registerProvider,
+  type GenerateObjectOptions, type GenerateObjectResult, type GenerateTextOptions, type GenerateTextResult,
+  type ProviderMessage, type ProviderToolDefinition, type StreamChunk, type StreamTextOptions
+} from 'praisonai';
 
-// All of these now work:
-createProvider('cloudflare/model');
-createProvider('cf/model');
-createProvider('workers-ai/model');
+const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+
+class EchoProvider extends BaseProvider {
+  readonly providerId = 'echo';
+
+  async generateText({ messages }: GenerateTextOptions): Promise<GenerateTextResult> {
+    // Call your service here, for example with fetch()
+    return { text: `You said: ${messages.at(-1)?.content}`, usage, finishReason: 'stop' };
+  }
+
+  async streamText(options: StreamTextOptions): Promise<AsyncIterable<StreamChunk>> {
+    const { text } = await this.generateText(options);
+    return (async function* () {
+      for (const word of text.split(/(?<= )/)) yield { text: word };
+      yield { finishReason: 'stop', usage };
+    })();
+  }
+
+  async generateObject<T>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
+    const { text } = await this.generateText(options);
+    return { object: JSON.parse(text) as T, usage };
+  }
+
+  protected formatMessages(messages: ProviderMessage[]) {
+    return messages; // into the form of your service
+  }
+
+  protected formatTools(tools: ProviderToolDefinition[]) {
+    return tools;
+  }
+}
+
+registerProvider('echo', EchoProvider);
+
+const agent = new Agent({ instructions: 'x', llm: 'echo/any' });
+console.log(await agent.chat('Good morning')); // You said: Good morning
 ```
 
-<Note>
-Providers registered on the default registry are visible to both the async (`resolveBackend`) and sync (`resolveBackendSync`) code paths. Prior to `praisonai@1.7.5`, native ESM callers of the sync path silently saw a second, empty registry — a `registerProvider('stub', StubProvider)` there was invisible to a following `resolveBackendSync('stub/…')`, which returned `Unknown provider: 'stub'`. Fixed by [PraisonAI PR #4720](https://github.com/MervinPraison/PraisonAI/pull/4720).
-</Note>
+To let an agent use tools, return `toolCalls` from `generateText` and `streamText`.
+
+---
+
+## Functions
+
+| Function | Description |
+|----------|-------------|
+| `registerProvider(name, provider, { override, aliases })` | Add a class, or an arrow function that returns one. A name that is taken throws, unless `override` is `true` |
+| `unregisterProvider(name)` | Remove it. Returns `false` if there was none |
+| `hasProvider(name)` | Is this name registered? |
+| `listProviders()` | All registered names |
+| `createProvider(input, { config, registry })` | Make a provider yourself, see below |
+| `getDefaultRegistry()` | The registry that agents use |
+| `createProviderRegistry()` | A new, empty registry |
+| `registerBuiltinProviders(registry)` | Add OpenAI, Anthropic and Google to it |
 
 ### createProvider
-
-Create a provider instance from various input types.
 
 ```typescript
 import { createProvider } from 'praisonai';
 
-// String format: "provider/model"
-const provider = createProvider('openai/gpt-6-luna');
+const byName = createProvider('anthropic/claude-sonnet-5-5');
+const openai = createProvider('gpt-6-luna'); // a name without a prefix
+const withConfig = createProvider({ name: 'openai', modelId: 'gpt-6-luna', config: { timeout: 5000 } });
 
-// String format with default provider detection
-const provider = createProvider('gpt-6-luna'); // Defaults to OpenAI
+const { text } = await withConfig.generateText({ messages: [{ role: 'user', content: 'Hello' }] });
+console.log(byName.modelId, openai.modelId, text);
+```
 
-// Provider instance (pass-through)
-const provider = createProvider(existingProvider);
+`config` takes `apiKey`, `baseUrl`, `timeout` (milliseconds), `maxRetries`, `maxTokens`, `fetch` and `dangerouslyAllowBrowser`. `createProvider` knows registered providers only. An unknown name throws and lists the ones it knows.
 
-// Spec object
-const provider = createProvider({
-  name: 'openai',
-  modelId: 'gpt-6-luna',
-  config: { timeout: 5000 }
+### A registry of its own
+
+A separate registry keeps a provider out of the rest of the program. Agents always use the default registry, so pass them the provider itself:
+
+```typescript
+import { Agent, createProvider, createProviderRegistry, OpenAIProvider, registerBuiltinProviders } from 'praisonai';
+
+const registry = createProviderRegistry();
+registerBuiltinProviders(registry);
+registry.register('team-a', class extends OpenAIProvider {});
+
+const llm = createProvider('team-a/my-model', {
+  registry,
+  config: { apiKey: 'none', baseUrl: 'http://localhost:8000/v1' }
 });
+
+const agent = new Agent({ instructions: 'You are helpful.', llm });
+console.log(await agent.chat('Hello'));
 ```
 
-### getDefaultRegistry
+---
 
-Get the global provider registry instance.
+## Best Practices
 
-```typescript
-import { getDefaultRegistry } from 'praisonai';
+<AccordionGroup>
+  <Accordion title="Extend before you write from scratch">
+    `OpenAIProvider`, `AnthropicProvider` and `GoogleProvider` already know streaming, tools, structured answers and retries.
+  </Accordion>
 
-const registry = getDefaultRegistry();
-console.log(registry.list()); // ['openai', 'anthropic', 'google']
-```
+  <Accordion title="Use a name of your own">
+    A new name cannot be mixed up with a vendor. Use `override` only when you mean to replace one.
+  </Accordion>
 
-### createProviderRegistry
+  <Accordion title="Pass a provider of the AI SDK directly">
+    For a community package of the AI SDK, give its model to `llm`. See [Pass a Model Object](/js/ai-sdk#pass-a-model-object).
+  </Accordion>
+</AccordionGroup>
 
-Create an isolated registry instance for multi-agent safety.
-
-```typescript
-import { createProviderRegistry, registerBuiltinProviders } from 'praisonai';
-
-const isolatedRegistry = createProviderRegistry();
-registerBuiltinProviders(isolatedRegistry);
-
-// Register custom providers only to this registry
-isolatedRegistry.register('custom', CustomProvider);
-
-// Use with createProvider
-const provider = createProvider('custom/model', { registry: isolatedRegistry });
-```
-
-### listProviders
-
-List all registered provider names.
-
-```typescript
-import { listProviders } from 'praisonai';
-
-console.log(listProviders()); // ['openai', 'anthropic', 'google']
-```
-
-### hasProvider
-
-Check if a provider is registered.
-
-```typescript
-import { hasProvider } from 'praisonai';
-
-console.log(hasProvider('openai')); // true
-console.log(hasProvider('cloudflare')); // false (until registered)
-```
-
-### unregisterProvider
-
-Remove a provider from the registry.
-
-```typescript
-import { unregisterProvider } from 'praisonai';
-
-unregisterProvider('custom-provider');
-```
-
-## Built-in Providers
-
-The following providers are registered by default:
-
-| Provider | Aliases | Environment Variable |
-|----------|---------|---------------------|
-| `openai` | `oai` | `OPENAI_API_KEY` |
-| `anthropic` | `claude` | `ANTHROPIC_API_KEY` |
-| `google` | `gemini` | `GOOGLE_API_KEY` |
-
-## Creating a Custom Provider
-
-Extend `BaseProvider` to create a custom provider:
-
-```typescript
-import { BaseProvider, ProviderConfig, GenerateTextOptions, GenerateTextResult } from 'praisonai';
-
-class OllamaProvider extends BaseProvider {
-  readonly providerId = 'ollama';
-  private baseUrl: string;
-
-  constructor(modelId: string, config?: ProviderConfig) {
-    super(modelId, config);
-    this.baseUrl = config?.baseUrl || 'http://localhost:11434';
-  }
-
-  async generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
-    const response = await fetch(`${this.baseUrl}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: this.modelId,
-        prompt: options.messages.map(m => m.content).join('\n'),
-        stream: false
-      })
-    });
-
-    const data = await response.json();
-    return {
-      text: data.response,
-      usage: {
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0
-      }
-    };
-  }
-
-  async *streamText(options: StreamTextOptions): AsyncGenerator<StreamChunk> {
-    // Streaming implementation
-  }
-
-  async generateObject<T>(options: GenerateObjectOptions<T>): Promise<GenerateObjectResult<T>> {
-    // Object generation implementation
-  }
-
-  formatTools(tools: ToolDefinition[]): any[] {
-    return tools;
-  }
-
-  formatMessages(messages: Message[]): any[] {
-    return messages;
-  }
-}
-
-// Register and use
-registerProvider('ollama', OllamaProvider);
-const provider = createProvider('ollama/llama2');
-```
-
-## Lazy Loading
-
-Providers can be registered with lazy loading for better startup performance:
-
-```typescript
-registerProvider('heavy-provider', () => {
-  // This code only runs when the provider is first used
-  const { HeavyProvider } = require('./heavy-provider');
-  return HeavyProvider;
-});
-```
-
-## Multi-Agent Safety
-
-Use isolated registries when running multiple agents that need different provider configurations:
-
-```typescript
-import { createProviderRegistry, registerBuiltinProviders, createProvider } from 'praisonai';
-
-// Agent 1's registry
-const agent1Registry = createProviderRegistry();
-registerBuiltinProviders(agent1Registry);
-agent1Registry.register('custom', Agent1CustomProvider);
-
-// Agent 2's registry
-const agent2Registry = createProviderRegistry();
-registerBuiltinProviders(agent2Registry);
-agent2Registry.register('custom', Agent2CustomProvider);
-
-// Each agent uses its own provider
-const agent1Provider = createProvider('custom/model', { registry: agent1Registry });
-const agent2Provider = createProvider('custom/model', { registry: agent2Registry });
-```
-
-## Error Handling
-
-The registry provides clear error messages:
-
-```typescript
-try {
-  createProvider('unknown-provider/model');
-} catch (error) {
-  // Error: Unknown provider: 'unknown-provider'. 
-  // Available providers: openai, anthropic, google.
-  // Register a custom provider with registerProvider('unknown-provider', YourProviderClass).
-}
-```
-
-## TypeScript Types
-
-```typescript
-import type {
-  ProviderConstructor,
-  ProviderLoader,
-  RegisterOptions,
-  IProviderRegistry,
-  ProviderInput,
-  CreateProviderOptions
-} from 'praisonai';
-```
+---
 
 ## Related
 
 <CardGroup cols={2}>
   <Card title="Providers" icon="plug" href="/js/providers">
-    Built-in LLM providers
+    Vendors, keys and packages
   </Card>
   <Card title="Provider Registry CLI" icon="terminal" href="/js/provider-registry-cli">
-    CLI management
+    See registered providers
   </Card>
 </CardGroup>
