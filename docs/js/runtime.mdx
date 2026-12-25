@@ -1,51 +1,83 @@
 ---
 title: "Runtime"
 sidebarTitle: "Runtime"
-description: "Delegate an Agent turn to a registered runtime."
+description: "Let your own engine answer each turn of an Agent"
 icon: "gears"
 ---
 
-`runtime` hands the whole turn to a registered runtime instead of running the local chat loop.
+`runtime` hands each turn of an agent to an engine that you registered, in place of the built-in loop of model and tool calls.
 
 ```mermaid
 graph LR
-    A[🤖 Agent] --> R[⚙️ resolve runtime]
-    R --> C{capabilities ok?}
-    C -->|no| E[❌ throws]
-    C -->|yes| T[▶️ run turn on runtime]
+    U[💬 Prompt] --> A[🤖 Agent]
+    A --> R[⚙️ Your runtime]
+    R --> O[✅ Answer]
 
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef step fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef err fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
+    class U config
     class A agent
-    class R,T step
-    class C step
-    class E err
+    class R process
+    class O result
 ```
+
+<Note>
+Most agents need no `runtime`. To run an agent on a managed service, or only its tools in a container, see [Placement](/js/placement).
+</Note>
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Use the builtin runtime">
-```typescript
-import { Agent } from 'praisonai';
+<Step title="Write and register a runtime">
+A runtime is a class with the methods of `AgentRuntimeProtocol`. An Agent calls `runTurn()`:
 
-const agent = new Agent({ instructions: 'Delegated', runtime: true });
-await agent.chat('Do the work');
+```typescript
+import { Agent, registerRuntime, type AgentRuntimeProtocol, type RunTurnOptions } from 'praisonai';
+
+class MyEngine implements AgentRuntimeProtocol {
+  readonly runtimeName = 'my-engine';
+  readonly runtimeVersion = '1.0.0';
+
+  capabilities() { return { streaming: false }; }
+  supports() { return true; }
+
+  async runTurn(prompt: string, options: RunTurnOptions = {}) {
+    // Call your own engine here. options.systemPrompt holds the instructions.
+    return { content: `You asked: ${prompt}`, metadata: {}, error: null };
+  }
+
+  async *streamTurn() {}
+  async executeAgent() { return {}; }
+  async *streamAgent() {}
+  async validateConfig() { return []; }
+  async healthCheck() { return { ok: true }; }
+}
+
+registerRuntime('my-engine', () => new MyEngine());
+
+const agent = new Agent({ instructions: 'You are helpful', runtime: 'my-engine' });
+console.log(await agent.chat('Hello'));
 ```
-`runtime: true` selects `DEFAULT_RUNTIME_ID` (`'praisonai'`).
 </Step>
 
-<Step title="Name a runtime and require capabilities">
+<Step title="Require a capability">
+The agent is not created when the runtime does not report what you need:
+
 ```typescript
 import { Agent } from 'praisonai';
 
-const agent = new Agent({
-  instructions: 'Streamed',
-  runtime: { runtime: 'praisonai', requiredCapabilities: ['streaming'] },
-});
+try {
+  new Agent({
+    instructions: 'You are helpful',
+    runtime: { runtime: 'praisonai', requiredCapabilities: ['streaming'] },
+  });
+} catch (error) {
+  console.log((error as Error).message); // does not provide the required capability: streaming
+}
 ```
 </Step>
 
@@ -53,51 +85,72 @@ const agent = new Agent({
 
 ---
 
-## `AgentRuntimeConfig`
+## What the Runtime Gets
 
-| Field | Type | Notes |
-|---|---|---|
-| `runtime` | `string` | Runtime id. Defaults to `DEFAULT_RUNTIME_ID` (`'praisonai'`). |
-| `requiredCapabilities` | `string[]` | Checked before the agent is built; a missing capability throws. |
-| `configOverrides` | `Record<string, unknown>` | Runtime-specific options forwarded on every turn. |
-| `metadata` | `Record<string, unknown>` | Free-form metadata. |
+`runTurn(prompt, options)` receives the prompt of this turn and:
 
-`runtime` accepts `true`, a string id, an `AgentRuntimeConfig` object (snake_case keys accepted), or an object that already satisfies `AgentRuntimeProtocol`.
+| Option | Content |
+|--------|---------|
+| `systemPrompt` | The instructions, with memories and knowledge that belong to the question |
+| `modelRef` | The model of the agent |
+| `tools`, `temperature` | As set on the agent or the call |
+| `signal` | Aborted when the caller stops, if there is one |
+| `config` | The `config` of the call |
+| your own | Everything in `configOverrides` |
 
-## When it throws
+Earlier turns are not passed on: keep them in your engine if it needs them. Return `content`, or a text in `error` to make `chat()` throw. `agent.stream()` gives the answer in one piece.
 
-<Warning>
-```text
-# a required capability the runtime does not report
-Error: Runtime 'praisonai' does not provide the required capability: streaming.
-  It reports: (none).
+---
 
-# runtime combined with backend or runOn (both say where the loop runs)
-TypeError: Agent(runtime, backend/runOn) sets where the loop runs twice. ...
+## Configuration Options
 
-# an invalid runtime type
-TypeError: Invalid runtime type: number. Expected boolean, string, object, or an AgentRuntimeProtocol instance.
-```
-</Warning>
+`runtime` takes an id, a runtime object with all methods, `true`, or these fields:
 
-`runtime` and `backend` / `runOn` answer the same question — where the loop runs — so naming both is rejected as a contradiction.
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `runtime` | `string` | `'praisonai'` | Id of a registered runtime. An unknown id throws. |
+| `requiredCapabilities` | `string[]` | `[]` | Names that `capabilities()` must report as true. |
+| `configOverrides` | `object` | `{}` | Handed to every turn. |
+| `metadata` | `object` | `{}` | Your own notes. |
 
-## Reading the resolved runtime
+`runtime: true` means `'praisonai'`, the only runtime that is registered from the start. It reports no capabilities and does not run function tools. Leave `runtime` out to get the normal agent.
 
-```typescript
-import { Agent } from 'praisonai';
+`runtime` cannot be combined with `backend` or `runOn`: both say where the agent runs.
 
-const agent = new Agent({ instructions: 'x', runtime: true });
-console.log(agent.getRuntime()); // the resolved runtime, or undefined
-```
+| Function | What it does |
+|----------|--------------|
+| `registerRuntime(id, factory)` | Adds a runtime |
+| `unregisterRuntime(id)` | Removes it |
+| `listRuntimes()` | Ids of all runtimes |
+| `isRuntimeAvailable(id)` | Whether an id is known |
+| `addRuntimeAlias(alias, id)` | A second name |
+| `agent.getRuntime()` | The runtime of an agent, or `undefined` |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Let TypeScript check the class">
+    Write `implements AgentRuntimeProtocol`. An object with missing methods is not recognised as a runtime.
+  </Accordion>
+  <Accordion title="Return errors, do not hide them">
+    Put the reason in `error`. An empty `content` looks as if the model had nothing to say.
+  </Accordion>
+  <Accordion title="Only another server? Use baseURL">
+    For a server that speaks the OpenAI API, `baseURL` on the agent is enough.
+  </Accordion>
+</AccordionGroup>
+
+---
 
 ## Related
 
 <CardGroup cols={2}>
   <Card title="Placement" icon="server" href="/js/placement">
-    backend / runOn / toolsRunOn
+    Run an agent, or its tools, somewhere else
   </Card>
   <Card title="Agent" icon="robot" href="/js/agent">
-    Constructor options
+    All options of an agent
   </Card>
 </CardGroup>
