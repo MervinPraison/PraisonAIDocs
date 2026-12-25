@@ -259,7 +259,9 @@ Ollama's protocol has known quirks. The `OllamaAdapter` compensates so your agen
 
 | Ollama behaviour | What the adapter does |
 |---|---|
-| Returns empty content after a tool call | Detects it and prompts the model for a final answer instead of ending the turn |
+| First reply has a tool call but no text | Runs the tool at once — the reply is complete ([PR #8298](https://github.com/MervinPraison/PraisonAI/pull/8298)) |
+| First reply has no tool call, though the agent has tools | Asks again with a message that names the tools (`force_tool_usage="auto"`, the Ollama default). With `"never"`, only a reply without text is asked again |
+| Returns empty content after a tool call | Ends the turn with the tool result instead of an empty answer |
 | Doesn't reliably stream tool calls | Disables streaming-with-tools for Ollama; falls back to non-streaming for that path |
 | Small models emit tool calls as JSON text | Parses the JSON and dispatches the tool call anyway (up to 2 repair attempts) on sync and async response paths |
 | Sends unsupported tool arguments during streaming | Strips them before the tool runs |
@@ -268,10 +270,13 @@ Ollama's protocol has known quirks. The `OllamaAdapter` compensates so your agen
 
 All of this fires automatically when the `llm=` string routes to the `OllamaAdapter` (any `ollama/…`, `ollama_chat/…`, or the `local` auto-discovery when it finds Ollama).
 
+The rows on missing tool calls and empty content describe replies without streaming, at the default settings. A [streamed turn](/features/streaming#stall-detection-and-tools-disabled-finalisation) does not ask again after a first reply without a tool call, and asks the model once more when content is empty after a tool call.
+
 ```mermaid
 graph TB
     Route[📝 llm='ollama_chat/…'] --> Adapter[🔌 OllamaAdapter]
-    Adapter --> Empty[🔁 Empty-response prompt]
+    Adapter --> ToolNoText[⚡ Tool call without text runs at once]
+    Adapter --> NoCall[🔁 No tool call, ask again]
     Adapter --> NoStream[⏭️ No stream with tools]
     Adapter --> Recover[🧩 JSON-text recovery]
     Adapter --> ArgFilter[🔎 Stream arg filter]
@@ -280,12 +285,77 @@ graph TB
 
     classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef adapter fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
     classDef fix fill:#F59E0B,stroke:#7C90A0,color:#fff
 
     class Route input
     class Adapter adapter
-    class Empty,NoStream,Recover,ArgFilter,Rewrite,ErrRewrite fix
+    class ToolNoText good
+    class NoCall,NoStream,Recover,ArgFilter,Rewrite,ErrRewrite fix
 ```
+
+### Tool calls without text run at once
+
+Ollama models often reply with a tool call and no text, and the agent runs that call straight away.
+
+<Tabs>
+<Tab title="Sync">
+```python
+from praisonaiagents import Agent
+
+def weather(city: str) -> str:
+    """Current weather for a city."""
+    return f"sunny in {city}"
+
+agent = Agent(
+    name="Local Assistant",
+    instructions="Answer with the tool when relevant.",
+    model="ollama_chat/llama3.2",
+    tools=[weather],
+)
+print(agent.chat("Weather in Rome?"))
+```
+</Tab>
+<Tab title="Async">
+```python
+import asyncio
+from praisonaiagents import Agent
+
+def weather(city: str) -> str:
+    """Current weather for a city."""
+    return f"sunny in {city}"
+
+agent = Agent(
+    name="Local Assistant",
+    instructions="Answer with the tool when relevant.",
+    model="ollama_chat/llama3.2",
+    tools=[weather],
+)
+print(asyncio.run(agent.achat("Weather in Rome?")))
+```
+</Tab>
+</Tabs>
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Ollama
+    participant Tool
+
+    User->>Agent: Weather in Rome?
+    Agent->>Ollama: Request
+    Ollama-->>Agent: Tool call weather(Rome), no text
+    Agent->>Tool: weather(Rome)
+    Tool-->>Agent: sunny in Rome
+    Agent->>Ollama: Request with the tool result
+    Ollama-->>Agent: It is sunny in Rome, take a hat.
+    Agent-->>User: It is sunny in Rome, take a hat.
+```
+
+<Note>
+Before [PR #8298](https://github.com/MervinPraison/PraisonAI/pull/8298), `chat()` and `achat()` dropped that first call and asked again, so the tool might never run. If the model calls a tool again in its second reply, even with the same arguments, both methods run that call too, and the turn then ends with the tool results instead of an answer written by the model.
+</Note>
 
 <Note>
 `ollama_chat/…` is now treated as Ollama by **every** internal code path — streaming, tool summarisation, and empty-response handling — not just by adapter selection. Before [PR #4823](https://github.com/MervinPraison/PraisonAI/pull/4823), the internal predicate matched only `ollama/…`, so `ollama_chat/…` could behave subtly differently even though it already routed to the `OllamaAdapter`. Now every path agrees.
@@ -326,7 +396,7 @@ Measured behaviour against a real Ollama server ([PR #4803](https://github.com/M
 The 6/6 configuration is the same one the CI contract test uses.
 
 <Note>
-`force_tool_usage` and `max_tool_repairs` are **`llm` dict entries**, not top-level `Agent(...)` kwargs. Passing them as `Agent(..., force_tool_usage="always")` raises `TypeError`. Since PraisonAI PR [#5359](https://github.com/MervinPraison/PraisonAI/pull/5359), both settings are honoured on the async path (`agent.chat(...)` / `agent.astart(...)`) as well as the sync path — before that they were silently ignored when the agent was awaited.
+`force_tool_usage` and `max_tool_repairs` are **`llm` dict entries**, not top-level `Agent(...)` kwargs. Passing them as `Agent(..., force_tool_usage="always")` raises `TypeError`. Since PraisonAI PR [#5359](https://github.com/MervinPraison/PraisonAI/pull/5359), both settings are honoured on the async path (`agent.achat(...)` / `agent.astart(...)`) as well as the sync path — before that they were silently ignored when the agent was awaited. Since [PR #8298](https://github.com/MervinPraison/PraisonAI/pull/8298), both paths also share one check for a first reply with neither text nor a tool call.
 </Note>
 
 Multi-step arithmetic (e.g. `(17+25)+(8+9)`) at this size is unreliable — 0/2 in the same measurements, one trial hung > 90 s. For chained tool calls, prefer a larger model or split the request.
