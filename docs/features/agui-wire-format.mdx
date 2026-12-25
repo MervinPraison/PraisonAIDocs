@@ -1,0 +1,240 @@
+---
+title: "AG-UI Wire Format"
+sidebarTitle: "AG-UI Wire Format"
+description: "What the AG-UI server emits and what it accepts, under AG-UI 1.0"
+icon: "plug"
+---
+
+Your agent's `POST /agui` endpoint speaks AG-UI 1.0, so frontends built on `@ag-ui/client` 1.0.x or CopilotKit can use it without any adapters.
+
+```mermaid
+graph LR
+    A[Frontend<br/>@ag-ui/client] -->|POST /agui| B[AGUI router]
+    B --> C[Agent]
+    C --> D[SSE events]
+    D -->|RUN_STARTED … RUN_FINISHED| A
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,C input
+    class B process
+    class D result
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Run an agent over AG-UI">
+```python
+from praisonaiagents import Agent, AGUI
+from fastapi import FastAPI
+import uvicorn
+
+agent = Agent(instructions="You are a helpful assistant")
+
+app = FastAPI()
+app.include_router(AGUI(agent=agent).get_router())
+
+uvicorn.run(app, host="0.0.0.0", port=8000)
+```
+</Step>
+
+<Step title="Talk to it from @ag-ui/client 1.0.8">
+```javascript
+import { HttpAgent } from "@ag-ui/client";
+
+const agent = new HttpAgent({ url: "http://localhost:8000/agui" });
+agent.addMessage({ id: "m1", role: "user", content: "Hello!" });
+
+await agent.runAgent({}, {
+  onTextMessageContentEvent: ({ event }) => process.stdout.write(event.delta),
+});
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+One run with a tool call streams these frames, in this order:
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server as POST /agui
+    participant Agent
+
+    Client->>Server: RunAgentInput (threadId, messages)
+    Server-->>Client: RUN_STARTED
+    Agent->>Server: "Let me check."
+    Server-->>Client: TEXT_MESSAGE_START / CONTENT / END (messageId=A)
+    Agent->>Server: call weather()
+    Server-->>Client: TOOL_CALL_START (parentMessageId=A)
+    Server-->>Client: TOOL_CALL_ARGS
+    Server-->>Client: TOOL_CALL_END
+    Server-->>Client: TOOL_CALL_RESULT (messageId=R)
+    Agent->>Server: "It is sunny."
+    Server-->>Client: TEXT_MESSAGE_START / CONTENT / END (messageId=B)
+    Server-->>Client: RUN_FINISHED
+```
+
+Every frame is one `data:` line holding JSON. Event `type` values are UPPERCASE and every field is camelCase:
+
+```
+data: {"type":"TOOL_CALL_START","toolCallId":"c1","toolCallName":"weather","parentMessageId":"A"}
+```
+
+---
+
+## Event Types
+
+| Event | Meaning |
+|-------|---------|
+| `RUN_STARTED` | Run began (`threadId`, `runId`) |
+| `RUN_FINISHED` | Run completed |
+| `RUN_ERROR` | Run failed — always the last frame |
+| `TEXT_MESSAGE_START` / `_CONTENT` / `_END` | Assistant text, streamed as `delta`s |
+| `TOOL_CALL_START` | Tool call opened (`toolCallId`, `toolCallName`, `parentMessageId`) |
+| `TOOL_CALL_ARGS` | Tool arguments (`delta`) |
+| `TOOL_CALL_END` | Tool call closed — once per call |
+| `TOOL_CALL_RESULT` | Tool output (`messageId`, `toolCallId`, `content`, `role: "tool"`) |
+| `STATE_SNAPSHOT`, `STATE_DELTA` | Protocol state events — not emitted by the built-in agent stream |
+| `STEP_STARTED`, `STEP_FINISHED` | Protocol step events — not emitted by the built-in agent stream |
+| `CUSTOM` | PraisonAI extras such as `praisonai.retry` or `praisonai.tool_progress` |
+
+---
+
+## Message-id Rules
+
+Each assistant turn, and each tool result, gets its own `messageId` so a client can rebuild the chat exactly.
+
+```mermaid
+graph TB
+    S{What is streamed?} -->|Text before a tool call| A[Same messageId as the call's parentMessageId]
+    S -->|Several calls in one turn| B[All share one parentMessageId]
+    S -->|A tool result| C[New messageId of its own]
+    S -->|Text or call after a result| D[New assistant messageId]
+    S -->|toolCallId already used| E[Fresh UUID sent as toolCallId]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef r fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class S q
+    class A,B,C,D,E r
+```
+
+- **Re-used tool-call ids.** Some models re-use a tool-call id across turns, or re-use one already in the `messages` history. The server then sends a fresh UUID as `toolCallId` on that call's `START`, `ARGS`, `END` and `RESULT`, so the client never attaches a result to the wrong call.
+- **Unfinished calls.** A call the model streamed but never ran is closed with `TOOL_CALL_END` before `RUN_FINISHED`, so the client never waits on it.
+
+---
+
+## Request Body
+
+The body is AG-UI `RunAgentInput`, with `messages` at the **top level**:
+
+```json
+{
+  "threadId": "t1",
+  "runId": "r1",
+  "protocolVersion": "1.0",
+  "state": {},
+  "messages": [{"id": "m1", "role": "user", "content": "hi"}],
+  "tools": [],
+  "context": [],
+  "forwardedProps": {}
+}
+```
+
+| Field | Status |
+|-------|--------|
+| `threadId` | Required |
+| `runId` | Optional — generated when omitted |
+| `messages` | Used — the last `user` message is the input |
+| `state` | Any JSON accepted; used only when it is an object |
+| `forwardedProps` | Any JSON accepted; `user_id` is read from an object |
+| `protocolVersion`, `tools`, `context` | Accepted, currently ignored |
+
+<Note>
+Frontend `tools`, `context`, resume and reasoning events are not used by the agent yet. The `threadId` and `messages` history are also not replayed into a shared Agent's memory — see [Concurrency & Thread Isolation](/deploy/servers/agui#concurrency--thread-isolation).
+</Note>
+
+---
+
+## Message Roles & Content Parts
+
+| Role | Reaches the agent? |
+|------|--------------------|
+| `user` | Yes |
+| `assistant` | Yes, with `toolCalls` |
+| `tool` | Yes, matched by `toolCallId` |
+| `system` | No — the agent uses its own instructions |
+| `developer`, `reasoning`, `activity` | No — accepted, skipped |
+
+`content` can be a string, a list of content parts, or an object (for `activity`). Parts of type `image`, `audio`, `video` or `document` reach the agent as a short note:
+
+| Part | Agent sees |
+|------|-----------|
+| `{"type": "image", "source": {"type": "url", "value": "https://example.com/a.png"}}` | `[image: https://example.com/a.png]` |
+| `{"type": "document", "source": {"type": "data", "value": "QUJD", "mimeType": "application/pdf"}}` | `[document: application/pdf]` |
+
+Consecutive `text` parts are joined without a space, matching the official client.
+
+---
+
+## Backwards Compatibility
+
+<Warning>
+The stream is **camelCase only**. Clients that read `message_id` or `tool_call_id` from events must switch to `messageId` and `toolCallId`.
+</Warning>
+
+Requests still accept snake_case — `thread_id`, `run_id`, `forwarded_props`, `tool_calls`, `tool_call_id` work alongside the camelCase names.
+
+---
+
+## Error Semantics
+
+`RUN_ERROR` ends the stream: no text, tool or `RUN_FINISHED` frame follows it, even if the agent raises after an earlier error. Recoverable problems such as retries and model fallbacks arrive as `CUSTOM` `praisonai.*` events while the run continues — see [PraisonAI custom events](/deploy/api/agui-api#praisonai-custom-events).
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Send messages at the top level">
+Put `messages` directly on the body. A `messages` list nested inside `state` is not read as conversation input.
+</Accordion>
+
+<Accordion title="Key tool results by toolCallId">
+Match each `TOOL_CALL_RESULT` to its call by `toolCallId`, and treat its `messageId` as a separate tool message.
+</Accordion>
+
+<Accordion title="Ignore unknown CUSTOM names">
+Handle the `praisonai.*` names you need and skip the rest, so new events never break your UI.
+</Accordion>
+
+<Accordion title="Treat RUN_ERROR as final">
+Stop the run's spinner on `RUN_ERROR` — there will be no `RUN_FINISHED` after it.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="AGUI Server" icon="window" href="/deploy/servers/agui">
+    Deploy an agent as an AG-UI server
+  </Card>
+  <Card title="AGUI API" icon="code" href="/deploy/api/agui-api">
+    Endpoint reference and custom events
+  </Card>
+  <Card title="Generative UI" icon="wand-magic-sparkles" href="/features/generative-ui">
+    Render agent output as UI
+  </Card>
+  <Card title="Streaming Tool Events" icon="bolt" href="/features/streaming-tool-events">
+    Tool progress while agents run
+  </Card>
+</CardGroup>
