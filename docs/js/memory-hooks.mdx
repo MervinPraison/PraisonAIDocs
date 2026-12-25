@@ -5,11 +5,7 @@ description: "Check, change or block what an Agent saves to memory"
 icon: "webhook"
 ---
 
-Memory hooks are functions that run before and after a memory is saved or searched.
-
-<Note>
-`Memory` does not call hooks by itself, and has no `hooks` option. You call them in a small store around it, as below. For hooks on tool calls and model requests, see [Hooks Manager](/js/hooks-manager).
-</Note>
+Give a `Memory` hooks, and they run before and after an entry is saved, searched, read or deleted.
 
 ```mermaid
 graph LR
@@ -35,13 +31,79 @@ graph LR
 <Step title="Do not save passwords">
 
 ```typescript
-import { Agent, Memory, createMemoryHooks } from 'praisonai';
+import { Agent, Memory } from 'praisonai';
 
-const store = new Memory();
+const memory = new Memory({
+  hooks: {
+    beforeStore: (key, value, metadata) =>
+      /password/i.test(value) ? null : { key, value, metadata }, // null: do not save
+  },
+});
+
+const agent = new Agent({ instructions: 'You remember what the user tells you.', memory });
+
+await agent.chat('My password is tiger123');
+await agent.chat('I like hiking');
+console.log(memory.getAll().map((entry) => entry.content));
+```
+
+The answers of the agent are saved as well, so they pass through the same hook.
+
+</Step>
+
+<Step title="Change what is found">
+
+```typescript
+import { Agent, Memory } from 'praisonai';
+
+const memory = new Memory({
+  hooks: {
+    // Only what the user said, not the answers of the agent
+    afterSearch: (query, results) => results.filter(({ entry }) => entry.role === 'user'),
+  },
+});
+
+const agent = new Agent({ instructions: 'You remember what the user tells you.', memory });
+
+await agent.chat('I like hiking');
+await agent.chat('What do I like?');
+```
+
+</Step>
+
+</Steps>
+
+<Note>
+Hooks change the memory, not the conversation. The agent still sees earlier messages of the same chat, and a [session](/js/sessions) saves them.
+</Note>
+
+---
+
+## Which Calls Run Hooks
+
+| Call | Hooks |
+|---|---|
+| `add()` | `beforeStore`, `afterStore` |
+| `search()` | `beforeSearch`, `afterSearch` |
+| `retrieve(id)` | `beforeRetrieve`, `afterRetrieve` |
+| `remove(id)` | `beforeDelete`, `afterDelete` |
+
+An Agent calls `add()` and `search()`. The key is the id of the entry, and the value is its text.
+
+`get()` and `delete()` answer at once and cannot wait for a hook, so they run none and log a warning. `getAll()`, `getRecent()`, `buildContext()`, `toJSON()` and `clear()` run none either.
+
+### Other Stores
+
+Only `Memory` has the `hooks` option. SQLite, Redis and the other [backends](/js/memory#choose-where-memories-are-kept) run no hooks, and an agent with `memory: { backend: 'sqlite', hooks }` logs a warning. Call the hooks in a small store around them:
+
+```typescript
+import { Agent, FileMemory, createMemoryHooks } from 'praisonai';
+
+const store = new FileMemory({ filePath: './memory.jsonl' });
 
 const hooks = createMemoryHooks({
   beforeStore: (key, value, metadata) =>
-    /password/i.test(value) ? null : { key, value, metadata }, // null: do not save
+    /password/i.test(value) ? null : { key, value, metadata },
 });
 
 const agent = new Agent({
@@ -57,71 +119,41 @@ const agent = new Agent({
 
 await agent.chat('My password is tiger123');
 await agent.chat('I like hiking');
-console.log(store.getAll().map((entry) => entry.content));
 ```
-
-The answers of the agent are saved as well, so they pass through the same hook.
-
-</Step>
-
-<Step title="Change what is found">
-
-```typescript
-import { Agent, Memory, createMemoryHooks } from 'praisonai';
-
-const store = new Memory();
-
-const hooks = createMemoryHooks({
-  // Only what the user said, not the answers of the agent
-  afterSearch: (query, results) => results.filter(({ entry }) => entry.role === 'user'),
-});
-
-const agent = new Agent({
-  instructions: 'You remember what the user tells you.',
-  memory: {
-    search: async (query, limit) => hooks.afterSearch(query, await store.search(query, limit)),
-    add: (content, role, metadata) => store.add(content, role, metadata),
-  },
-});
-
-await agent.chat('I like hiking');
-await agent.chat('What do I like?');
-```
-
-</Step>
-
-</Steps>
 
 ---
 
 ## Ready-Made Hooks
 
-Each of these returns a `MemoryHooks` object.
+Each of these returns a `MemoryHooks` object for the `hooks` option.
 
 ### Logging
 
 ```typescript
-import { createLoggingHooks } from 'praisonai';
+import { Memory, createLoggingHooks } from 'praisonai';
 
-const hooks = createLoggingHooks((message) => console.log(message));
+const memory = new Memory({ hooks: createLoggingHooks((message) => console.log(message)) });
 
-await hooks.beforeStore('preferences', 'dark mode'); // [Memory] Storing: preferences
-await hooks.afterStore('preferences', 'dark mode');  // [Memory] Stored: preferences
+await memory.add('I prefer dark mode', 'user'); // [Memory] Storing: mem_... and [Memory] Stored: mem_...
+await memory.search('dark mode');               // [Memory] Searching: dark mode and [Memory] Searched: ...
 ```
 
-It logs saving, reading and deleting. For searches, use `new MemoryHooks({ logging: true })`, which logs every hook.
+The log holds ids and search texts. For an agent, the search text is the whole message of the user.
 
 ### Validation
 
 A value that fails the check is not saved, and the reason is logged.
 
 ```typescript
-import { createValidationHooks } from 'praisonai';
+import { Memory, createValidationHooks } from 'praisonai';
 
-const hooks = createValidationHooks((key, value) =>
-  value.trim() ? true : { valid: false, reason: 'Empty text' });
+const memory = new Memory({
+  hooks: createValidationHooks((key, value) =>
+    value.trim() ? true : { valid: false, reason: 'Empty text' }),
+});
 
-console.log(await hooks.beforeStore('note', '  ')); // null
+await memory.add('  ', 'user');
+console.log(memory.size); // 0
 ```
 
 ### Encryption
@@ -130,7 +162,7 @@ You bring the functions. This one uses AES-256-GCM with a new `iv` for each valu
 
 ```typescript
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { createEncryptionHooks } from 'praisonai';
+import { Memory, createEncryptionHooks } from 'praisonai';
 
 const key = randomBytes(32); // keep the same key, or old values cannot be read
 
@@ -148,14 +180,14 @@ const decrypt = (saved: string) => {
   return JSON.parse(decipher.update(bytes.subarray(28), undefined, 'utf8') + decipher.final('utf8'));
 };
 
-const hooks = createEncryptionHooks(encrypt, decrypt);
-const saved = await hooks.beforeStore('address', '1 Main Street');
-console.log(saved?.value);                                       // unreadable
-console.log(await hooks.afterRetrieve('address', saved?.value)); // 1 Main Street
+const memory = new Memory({ hooks: createEncryptionHooks(encrypt, decrypt) });
+const { id } = await memory.add('1 Main Street', 'user');
+console.log(memory.getAll()[0].content);          // unreadable
+console.log((await memory.retrieve(id))?.content); // 1 Main Street
 ```
 
 <Warning>
-Encrypted texts cannot be searched. Use this for values that you read by their key, not for the `memory` of an Agent.
+Encrypted texts cannot be searched. Use this for entries that you read by their id, not for the `memory` of an Agent.
 </Warning>
 
 ---
@@ -163,9 +195,10 @@ Encrypted texts cannot be searched. Use this for values that you read by their k
 ## Change Hooks Later
 
 ```typescript
-import { MemoryHooks } from 'praisonai';
+import { Memory, MemoryHooks } from 'praisonai';
 
 const hooks = new MemoryHooks();
+const memory = new Memory({ hooks });
 
 hooks.addHook('beforeStore', (key, value) => ({ key, value }));
 hooks.removeHook('beforeStore');
@@ -177,21 +210,21 @@ console.log(hooks.getConfig()); // { logging: true }
 
 ## Configuration Options
 
-Options of `createMemoryHooks()` and `new MemoryHooks()`. All are optional, and may be async.
+For `hooks` of `Memory`, `createMemoryHooks()` and `new MemoryHooks()`. All are optional, and may be async.
 
 | Hook | Gets | Return |
 |---|---|---|
-| `beforeStore` | `key, value, metadata` | `{ key, value, metadata }`, or `null` for: do not save |
+| `beforeStore` | `key, value, metadata` | `{ key, value, metadata }`, or `null` for: do not save. Nothing returned means the same |
 | `afterStore` | `key, value, metadata` | Nothing |
-| `beforeRetrieve` | `key` | The key to read. `null` keeps the key |
+| `beforeRetrieve` | `key` | The key to read, or `null` for: do not read |
 | `afterRetrieve` | `key, value` | The value to use |
-| `beforeDelete` | `key` | `true` to go on, `false` to stop |
+| `beforeDelete` | `key` | `true` to go on, `false` to keep the entry |
 | `afterDelete` | `key, success` | Nothing |
-| `beforeSearch` | `query, options` | `{ query, options }`, or `null` for: do not search |
+| `beforeSearch` | `query, options` | `{ query, options }`, or `null` for: find nothing. `options.limit` is how many results |
 | `afterSearch` | `query, results` | The results to use |
-| `logging` | — | `true` logs every hook with `console.log` |
+| `logging` | — | `true` logs every hook with `console.log`. Only for `createMemoryHooks()` and `MemoryHooks` |
 
-The code that calls a hook has to respect a `null` or `false`, as in the Quick Start.
+`add()` returns the entry also when a hook cancelled it. If a hook throws, the agent still answers and logs a warning, and nothing is saved.
 
 ---
 
