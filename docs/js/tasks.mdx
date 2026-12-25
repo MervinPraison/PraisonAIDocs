@@ -79,11 +79,11 @@ const results = await team.start();
 </Steps>
 
 <Note>
-A task can also be a plain object with the same fields: `tasks: [{ name: 'analyse', description: '…', agent: analyst }]`. Teams accept `new Task(...)` and plain objects from version 1.12.0.
+A task can also be a plain object with the same fields: `tasks: [{ name: 'analyse', description: 'Analyse the sales', agent: analyst }]`.
 </Note>
 
 <Note>
-`autonomy`, `web`, `reflection` and `planning` do nothing on a task yet, and print a notice if you set them. Set them on the agent instead.
+Set `autonomy`, `web`, `reflection` and `planning` on the agent. On a task they do nothing and print a notice.
 </Note>
 
 ---
@@ -94,10 +94,12 @@ A task can also be a plain object with the same fields: `tasks: [{ name: 'analys
 
 ```mermaid
 graph TB
-    A[Rerun gate] --> B[Dependency check]
+    A[Done already?] --> B[Dependency check]
     B --> C[Start hooks]
     C --> D[Resolve agent]
-    D --> E{handler?}
+    D --> R{shouldRun?}
+    R -->|no| L
+    R -->|yes| E{handler?}
     E -->|yes| F[Run handler]
     E -->|no| G[Assemble context]
     G --> H[Memory + knowledge + images]
@@ -114,26 +116,29 @@ graph TB
     classDef run fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef done fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class A,B,C,D,E,I,G2 gate
+    class A,B,C,D,E,I,G2,R gate
     class F,G,H,J,K run
     class L done
 ```
 
 | Step | What happens |
 |------|--------------|
-| Rerun gate | A re-queued completed task is skipped unless `rerun` (or `execution.rerun`) is set. |
-| Dependency check | If a `dependsOn` task failed, `skipOnFailure` marks this one degraded; otherwise it fails. |
+| Done already? | A `Task` that has an answer from an earlier run is skipped, unless you set `rerun` on it or on `start()`. |
+| Dependency check | When a task in `dependsOn` failed, this one is not run and fails too. With `onError: 'continue'` or `skipOnFailure: true` it runs without that answer. |
 | Start hooks | Team `onTaskStart`, then the task's own `hooks.onTaskStart`. |
 | Resolve agent | With no agent but an `agentConfig`, one is built at run time named `<taskName>Agent`. |
-| `handler` | Runs **instead of the model** when provided. |
+| `shouldRun` | When it returns `false`, the task ends with an empty answer and no model call. |
+| `handler` | Your function runs instead of the model. |
 | Context | A task that names tasks in `dependsOn` or `context` gets only their results. Otherwise it gets the latest result. `retainFullContext: true` always adds every earlier result. |
-| Memory + knowledge | Recalled and folded into the prompt. |
-| Images | Per-task `images` attach as multimodal `image_url` parts. |
-| Cache | A `caching` hit returns the stored answer and skips the retries. |
-| Retries | `retryDelay` backs off `min(delay * 2^attempt, 300)` seconds. |
+| Memory + knowledge | What matches the task is added to the prompt. |
+| Images | The model gets the pictures in `images`. |
+| Cache | With `caching`, the same prompt gets the stored answer and no model call. |
+| Retries | `retryDelay` waits that many seconds before the next try. The wait doubles each time, up to 300 seconds. |
 | Guardrail | `guardrails` checks the answer. A rejected answer is tried again with the reason, until `maxRetries` tries are used. |
-| Output | `outputFile` saves the answer. `outputPydantic` / `outputConfig.pydanticModel` parse the answer and strip ` ```json ` fences. |
-| Complete | Result stored to memory, then team and task `onTaskComplete` hooks. |
+| Output | A schema is sent to the model and the answer is checked against it. `outputFile` saves the answer, and `outputVariable` gives it a name for later tasks. |
+| Complete | The answer goes to memory, then the `onTaskComplete` hooks run. |
+
+When the model call of a task fails, `start()` throws and the later tasks do not run. Set `onError: 'continue'` to go on, or read the result of every task with [`returnResult`](/js/agent-team#get-the-result-of-every-task).
 
 ---
 
@@ -151,7 +156,11 @@ Each example below runs as it is.
 | `agent` | `Agent` | by position | Agent assigned to the task. |
 | `agentConfig` | `object` | — | Build an agent at run time when none is set. |
 | `tools` | `array` | `[]` | Tools for this task only. |
-| `dependsOn` / `context` | `Task[]` | `[]` | Tasks whose results feed this one. |
+| `dependsOn` | `Task[]` | `[]` | Tasks that must succeed first. Their answers feed this one. |
+| `context` | `(Task \| string)[]` | `[]` | Tasks whose answers feed this one, or plain text to add. |
+| `outputVariable` | `string` | — | Keep the answer under this name. Later tasks use it as `{{name}}` in the description and in `when`. |
+| `variables` | `object` | — | Values for `{{name}}` in this task. |
+| `shouldRun` | `function` | — | Return `false` to leave the task out. |
 | `handler` | `function` | — | Run a function instead of the model. |
 | `hooks` | `{ onTaskStart, onTaskComplete }` | — | Per-task lifecycle callbacks. |
 
@@ -174,16 +183,36 @@ const [total, update] = await team.start();
 console.log(total); // 42
 ```
 
+Name an answer to use it in any later task:
+
+```typescript
+import { Agent, AgentTeam } from 'praisonai';
+
+const writer = new Agent({ name: 'Writer', instructions: 'You write short texts' });
+
+const team = new AgentTeam({
+  agents: [writer],
+  tasks: [
+    { name: 'pick', description: 'Name one city', agent: writer, outputVariable: 'city' },
+    { name: 'food', description: 'Name a dish from {{city}}', agent: writer },
+    { name: 'trip', description: 'Plan a day in {{city}} for {{people}} people', agent: writer },
+  ],
+  variables: { people: 4 },
+});
+
+await team.start();
+```
+
 ### Context, memory & knowledge
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `retainFullContext` | `boolean` | `false` | Carry every earlier result, not just the latest. |
+| `retainFullContext` | `boolean` | `false` | Give the task every earlier answer, not just the latest. |
 | `memory` | store | `null` | Add matching entries to the prompt and save the answer. |
-| `failOnMemoryError` | `boolean` | `false` | Re-throw memory failures instead of swallowing them. |
-| `config.memory_config` | `object` | `null` | Auto-create a per-task memory store. |
-| `knowledge` | `string \| string[] \| base` | `null` | Fold matching knowledge into the prompt. |
-| `images` | `string[]` | `[]` | Attach pictures as multimodal parts. |
+| `failOnMemoryError` | `boolean` | `false` | Fail the task when its memory cannot be written. |
+| `config.memory_config` | `object` | `null` | Create a memory for this task from these settings. |
+| `knowledge` | `string \| string[] \| base` | `null` | Add the parts that match the task to the prompt. |
+| `images` | `string[]` | `[]` | Pictures for the model: file paths or URLs. |
 
 ```typescript
 import { Agent, AgentTeam, Task } from 'praisonai';
@@ -220,8 +249,11 @@ A plain `new Memory()` only finds entries that contain the whole prompt. Give it
 |--------|------|---------|-------------|
 | `outputFile` | `string` | — | Save the answer to this file, inside the folder you run from. |
 | `createDirectory` | `boolean` | `false` | Create the file's folder when it is missing. |
-| `outputPydantic` | schema | — | Parse the answer into a typed object. |
-| `outputConfig` | `{ pydanticModel }` | — | Same parsing through its own field. |
+| `outputJson` | JSON schema | — | The model must answer with JSON of this shape. |
+| `outputPydantic` | JSON or zod schema | — | The same, for any schema form. |
+| `outputConfig` | `{ pydanticModel }` | — | The same, through its own field. |
+
+An answer that misses its schema is asked for again.
 
 ```typescript
 import { Agent, AgentTeam } from 'praisonai';
@@ -256,7 +288,8 @@ console.log(JSON.parse(name).title);
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `guardrails` | `function \| string` | — | A check to run on the answer, or a rule for a model to judge. |
-| `maxRetries` | `number` | `3` | How many tries the task gets. If all are rejected, the task fails and the run stops. |
+| `maxRetries` | `number` | `3` | How many tries the task gets. If all are rejected, the task fails and the run stops. `0` means one try, and a rejected answer throws. |
+| `onError` | `'stop' \| 'continue'` | `'stop'` | `'continue'` goes on with the other tasks when this one fails. |
 
 Return `[true, output]` to accept, or `[false, 'reason']` to try again with that reason:
 
@@ -283,12 +316,12 @@ await team.start();
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `asyncExecution` | `boolean` | `false` | Batch consecutive async tasks together. |
-| `caching` | `boolean` | `false` | Serve a repeated prompt from cache. |
-| `rerun` | `boolean` | `false` | Run again when the team reaches it a second time. |
-| `execution` | `{ rerun }` | `null` | Alternate switch for `rerun`. |
-| `retryDelay` | `number` | `0` | Seconds to back off between attempts (doubles each retry). |
-| `skipOnFailure` | `boolean` | `false` | Run even if a dependency failed. |
+| `asyncExecution` | `boolean` | `false` | Run at the same time as the async tasks next to it. |
+| `caching` | `boolean` | `false` | Answer the same prompt from a cache. |
+| `rerun` | `boolean` | `false` | Run again in a later `start()` although the task has an answer. A workflow that comes back to a task runs it again without this. |
+| `execution` | `{ rerun }` | `null` | Another way to set `rerun`. |
+| `retryDelay` | `number` | `0` | Seconds to wait before the next try. Doubles each time. |
+| `skipOnFailure` | `boolean` | `false` | Run even if a task it depends on failed, and let the others go on if this one fails. |
 
 Tasks marked `asyncExecution` that sit next to each other run at the same time. The next task waits for them:
 
@@ -315,17 +348,17 @@ await team.start();
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `isStart` | `boolean` | `false` | Entry point of a workflow graph. |
+| `isStart` | `boolean` | `false` | The first task of a workflow. |
 | `nextTasks` | `string[]` | `[]` | Tasks to run after this one. |
-| `taskType` | `string` | `"task"` | `'decision'` drives the routing table. |
-| `routing` / `condition` | `{ [decision]: string[] }` | `null` | Route by the decision the model returned. |
-| `when` | `string` | `null` | Condition gating `thenTask` / `elseTask`. |
-| `thenTask` / `elseTask` | `string` | `null` | Branch targets. |
-| `loopOver` | `string` | `null` | Variable name of an array to fan out over. |
-| `loopVar` | `string` | `"item"` | Placeholder each loop item binds to. |
-| `inputFile` | `string` | `null` | CSV file — one subtask per row. |
+| `taskType` | `string` | `"task"` | `'decision'` picks the next task from `routing`. `'loop'` runs once per row of `inputFile`. |
+| `routing` / `condition` | `{ [decision]: string[] }` | `null` | The next tasks for each decision. |
+| `when` | `string` | `null` | A condition such as `{{score}} > 80` that picks `thenTask` or `elseTask`. |
+| `thenTask` / `elseTask` | `string` | `null` | The task for each case. |
+| `loopOver` | `string` | `null` | Name of a team variable that holds a list. The task runs once per entry. |
+| `loopVar` | `string` | `"item"` | Name of the entry in the description, as `{{item}}`. |
+| `inputFile` | `string` | `null` | A CSV file. The task runs once per row. |
 
-Routing lives on [Routing](/js/routing); loops live on [Loops](/js/loops).
+These need `process: 'workflow'` on the team, except the loops. See [Routing](/js/routing) and [Loops](/js/loops).
 
 ### Human review
 
@@ -358,7 +391,7 @@ terminal.close();
 console.log(review.approved ? 'Approved' : review.reason);
 ```
 
-See [Human Review](/js/human-in-the-loop-review) for sending the question somewhere else.
+`agent.execute(task)` writes the draft. See [Human Review](/js/human-in-the-loop-review) for sending the question somewhere else.
 
 ---
 
@@ -390,10 +423,6 @@ sequenceDiagram
   Task class documentation
 </Card>
 
-<Note>
-A few Python `Task` helper methods have no TypeScript counterpart yet. Set the options above and let `team.start()` run the tasks — see the [parity baseline](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai/praisonai/_dev/parity/signatures/inventory-baseline.json) for the current method list.
-</Note>
-
 ---
 
 ## Best Practices
@@ -404,7 +433,7 @@ A few Python `Task` helper methods have no TypeScript counterpart yet. Set the o
   </Accordion>
 
   <Accordion title="Use handler for deterministic steps">
-    A `handler` runs instead of the model — perfect for math, lookups, or calling your own code.
+    A `handler` runs instead of the model. Use it for math, lookups, or your own code.
   </Accordion>
 
   <Accordion title="Chain tasks with dependsOn">
@@ -412,7 +441,7 @@ A few Python `Task` helper methods have no TypeScript counterpart yet. Set the o
   </Accordion>
 
   <Accordion title="Reach for caching on repeated prompts">
-    `caching: true` skips the model entirely on a repeat.
+    `caching: true` makes no model call for a prompt it has seen.
   </Accordion>
 </AccordionGroup>
 
