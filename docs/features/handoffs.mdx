@@ -396,6 +396,54 @@ asyncio.run(main_run())
 Because a target agent's `chat_history` is shared state, PraisonAI serialises the seed-and-chat step per target agent (a private lock attached lazily as `agent._handoff_seed_lock`). Sending both chunks above to one `specialist` no longer interleaves their seeded context. See [Multi-Agent Context Safety](/features/multi-agent-context-safety) and [Thread Safety](/features/thread-safety).
 </Note>
 
+### Async handoffs to a sync-only target
+
+A target with only `chat()` (no `achat`), such as your own adapter around another SDK, still works under `await`. The handoff runs its `chat()` on a worker thread.
+
+```python
+import asyncio
+from types import SimpleNamespace
+from praisonaiagents import Agent, handoff, HandoffConfig
+
+def my_chat(prompt, **kwargs):
+    return f"handled: {prompt}"  # call your own SDK here
+
+custom = SimpleNamespace(name="Billing", chat=my_chat, chat_history=[], tools=[])
+billing = handoff(custom, config=HandoffConfig(timeout_seconds=10))
+support = Agent(name="Support", instructions="Front-line support.", handoffs=[billing])
+
+print(asyncio.run(billing.execute_async(support, "I was charged twice")).response)
+```
+
+```mermaid
+sequenceDiagram
+    participant C1 as Caller A
+    participant W1 as Worker thread 1
+    participant T as Sync-only target
+    participant C2 as Caller B
+    participant W2 as Worker thread 2
+
+    C1->>W1: await handoff
+    W1->>T: seed history + lock, chat()
+    Note over C1: times out, gives up
+    C2->>W2: await handoff
+    W2-->>W2: waits for the lock
+    T-->>W1: chat() returns, history restored, lock released
+    W2->>T: seed history + lock, chat()
+    T-->>C2: response
+```
+
+For `execute_async`, `handoff_to_async` and `parallel_handoffs`, the worker thread:
+
+- **Holds the seeded history and its lock until `chat()` really returns.** The next handoff to the same target waits for it, whether it comes from the same event loop, another loop, or another thread.
+- **Stops once nobody is waiting.** After the time limit passes, or the caller is cancelled, the target sends no more model requests and starts no more tools.
+- **Drops work that has not started yet.** A handoff still waiting for a worker thread, for the target's history, or for the target's own turn does not run after its time limit. It raises `HandoffTimeoutError` with `target_started=False`, so it is safe to retry.
+- **Runs with the caller's context variables.** The target's turns are recorded on the caller's run, and nested handoffs see the same chain.
+
+<Note>
+A target that wraps an agent counts as started as soon as its `chat()` is called, even if the inner agent is still waiting for its own turn. In that case `target_started=True`, and the handoff is not retried. An `Agent` has `achat`, so `Agent` → `Agent` handoffs work exactly as before. Changed in PraisonAI [#8270](https://github.com/MervinPraison/PraisonAI/pull/8270), following [#8209](https://github.com/MervinPraison/PraisonAI/pull/8209). See [HandoffTimeoutError](/sdk/reference/praisonaiagents/classes/HandoffTimeoutError).
+</Note>
+
 The same fan-out is available in TypeScript via `parallel_handoffs` (aliased `parallelHandoffs`), imported top-level from `praisonai`:
 
 ```typescript
@@ -516,6 +564,7 @@ If the target agent's own LLM call fails (for example a provider auth error), th
 |------|-------------------|
 | `execute_programmatic` / `execute_async` | `HandoffResult(success=False, error=...)`, `on_error` fires |
 | Handoff tool called by the LLM | `{"error": "Error during handoff to Billing: <original exception>", "handoff_failed": True}` |
+| `handoff_to_async` / `parallel_handoffs` | Fails the handoff too — also for a sync-only target whose turn hit its own time limit ([#8270](https://github.com/MervinPraison/PraisonAI/pull/8270)) |
 | `on_complete` / memory `on_delegation` | Do **not** fire |
 
 ```python
