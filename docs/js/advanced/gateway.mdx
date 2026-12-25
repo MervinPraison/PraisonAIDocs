@@ -1,7 +1,7 @@
 ---
 title: "Gateway & Bot Module"
 sidebarTitle: "Gateway & Bot"
-description: "Build chat bots and gateway integrations for messaging platforms"
+description: "Serve agents and chat bots on one port, with token rights, approvals, hooks, metrics and gateway.yaml"
 icon: "robot"
 ---
 
@@ -79,6 +79,406 @@ class MyBot implements BotProtocol {
 </Step>
 
 </Steps>
+
+---
+
+## Serve agents with `WebSocketGateway`
+
+New in 1.13.0. One server runs your agents and chat bots on a single port. Clients stream answers over a WebSocket. The frames match the Python gateway, so Python's `GatewayClient` works with it too.
+
+```typescript
+import { Agent } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server'; // npm install ws
+
+const helper = new Agent({ name: 'helper', instructions: 'Answer briefly.' });
+
+const gateway = new WebSocketGateway({ agents: { helper } });
+await gateway.start(); // ws://127.0.0.1:8765/ws
+```
+
+Connect from Node or a browser:
+
+```typescript
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const client = new GatewayClient({ url: 'ws://127.0.0.1:8765/ws', agentId: 'helper' });
+await client.connect();
+for await (const token of client.stream('Tell me a story')) process.stdout.write(token);
+client.close();
+```
+
+<Note>
+Without a token the gateway only accepts connections from this machine. To listen on any other host, set `authToken` (or `GATEWAY_AUTH_TOKEN`) or `authScopes`.
+</Note>
+
+### Gateway options
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `host` | `string` | `'127.0.0.1'` | Address to listen on. Any other address needs a token. |
+| `port` | `number` | `8765` | `0` picks a free port. |
+| `authToken` | `string` | `GATEWAY_AUTH_TOKEN` | One token that may do everything. Clients send it as `Authorization: Bearer ...` or `?token=...`. |
+| `authScopes` | `Record<string, OperatorGrant>` | — | Each token with its own rights. See Token rights below. |
+| `sessionVisibility` | `'private' \| 'read_only'` | `'private'` | Whether other clients may watch a session. |
+| `approvalTimeout` | `number` | `120` | Seconds a tool waits for an operator's approval before it is refused. |
+| `agents` | `Record<string, Agent> \| Agent[]` | — | Agents by the id clients ask for. A list uses each agent's `name`. |
+| `channels` | `Bot[]` | — | Chat bots to run in the same process. |
+| `hooks` | `GatewayHook[]` | — | `POST /hooks/<path>` endpoints that start an agent. |
+| `allowedOrigins` | `string[]` | — | Web pages on other hosts that may connect. `'*'` needs a token. |
+| `maxConnections` | `number` | `1000` | Clients connected at the same time. |
+| `maxPayload` | `number` | 1 MiB | Largest client message, in bytes. |
+| `heartbeatInterval` | `number` | `30` | Seconds between heartbeats. |
+| `sessionTimeout` | `number` | `3600` | Seconds a session is kept after its client leaves. |
+
+### HTTP endpoints
+
+| Endpoint | Scope needed | Returns |
+|---|---|---|
+| `GET /health` | none (`read` for details) | Status of the gateway |
+| `GET /live`, `GET /ready` | none | `{ "status": "ok" }` |
+| `GET /info` | any valid token | Agents the token reaches, channels, and the token's scopes |
+| `GET /metrics` | `read` | Prometheus text |
+| `GET /api/approval/pending`, `POST /api/approval/resolve` | `approvals` | Open approval requests, and answers to them |
+| `GET /api/pairing/pending`, `POST /api/pairing/approve`, `POST /api/pairing/revoke` | `pairing` | Chat-bot user pairing |
+| `POST /hooks/<path>` | the hook's own `auth`, or `write` | Starts an agent |
+| `/ws` | any valid token | The WebSocket |
+
+After more than 10 wrong tokens in one minute, a source gets `429` with `retry_after_seconds` for five minutes.
+
+---
+
+## Token rights (`authScopes`)
+
+Give each token only what it needs. A monitoring token can read metrics; a chat app token can talk to agents; an operator can answer approvals.
+
+```typescript
+import { Agent } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const support = new Agent({ name: 'support', instructions: 'Help customers.' });
+const billing = new Agent({ name: 'billing', instructions: 'Answer billing questions.' });
+
+const gateway = new WebSocketGateway({
+  host: '0.0.0.0',
+  agents: [support, billing],
+  authScopes: {
+    [process.env.MONITOR_TOKEN!]: ['read'],                                // metrics and status only
+    [process.env.CHAT_TOKEN!]: { scopes: ['write'], agents: ['support'] }, // talks to support only
+    [process.env.OPS_TOKEN!]: ['read', 'approvals'],                       // watches and approves
+    [process.env.ADMIN_TOKEN!]: ['admin'],                                 // everything
+  },
+});
+await gateway.start();
+```
+
+| Scope | Allows |
+|---|---|
+| `read` | Watch sessions, see status and `/metrics` |
+| `write` | Send messages to agents and cancel answers |
+| `approvals` | Answer when a tool asks for approval |
+| `pairing` | Let chat-bot users in |
+| `admin` | All of the above |
+
+A grant is either a list of scopes or `{ scopes, agents }`. With `agents`, the token reaches only those agent ids; any other agent looks like it doesn't exist.
+
+<Warning>
+With `authScopes`, only the tokens listed there are valid. `authToken` is ignored unless it is also listed (the gateway logs a warning). An empty token, such as an unset environment variable, throws instead of opening the gateway.
+</Warning>
+
+---
+
+## Session visibility (`sessionVisibility: 'read_only'`)
+
+Let a supervisor or dashboard watch a live session without being able to type into it.
+
+```typescript
+import { WebSocketGateway } from 'praisonai/gateway/server';
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const gateway = new WebSocketGateway({
+  agents: { support },
+  authScopes: { [chatToken]: ['write'], [watchToken]: ['read'] },
+  sessionVisibility: 'read_only',
+});
+
+const watcher = new GatewayClient({
+  url: gateway.url, agentId: 'support', token: watchToken,
+  sessionId: chatClient.sessionId, role: 'viewer',
+  onFrame: (frame) => console.log(frame),
+});
+await watcher.connect();
+```
+
+```mermaid
+sequenceDiagram
+    participant U as 💬 Chat client (write)
+    participant G as 🔌 Gateway
+    participant A as 🤖 Agent
+    participant W as 👀 Watcher (read)
+
+    U->>G: message
+    G->>A: run turn
+    A-->>G: tokens
+    G-->>U: tokens
+    G-->>W: same tokens (read-only)
+    W->>G: message
+    G-->>W: error: read_only
+```
+
+A watcher needs the `read` scope and an existing session id. With the default `'private'`, nobody else can join a session.
+
+### Which combination fits?
+
+```mermaid
+graph TB
+    Q{Who connects?} -->|One trusted app| T1[authToken only]
+    Q -->|Several apps or people| S[authScopes]
+    S --> R1{Needs to see live chats?}
+    R1 -->|Yes| V["read + sessionVisibility: 'read_only'"]
+    R1 -->|No| P["keep 'private'"]
+    S --> R2{Answers tool approvals?}
+    R2 -->|Yes| AP[add approvals scope]
+    S --> R3{Full control?}
+    R3 -->|Yes| AD[admin]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q,R1,R2,R3 q
+    class S,T1 cfg
+    class V,P,AP,AD ok
+```
+
+| Role | `authScopes` grant | `sessionVisibility` |
+|---|---|---|
+| Admin | `['admin']` | any |
+| Chat app or bot operator | `['write']` or `{ scopes: ['write'], agents: [...] }` | `'private'` |
+| Read-only observer | `['read']` | `'read_only'` |
+| Approver | `['read', 'approvals']` | any |
+
+---
+
+## Tool approvals via connected operators
+
+Route every tool approval to whoever is connected with the `approvals` scope. The first answer wins; no answer in time, a cancelled turn, or a stopped gateway refuses the call.
+
+```typescript
+import { Agent, setApprovalBackend } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const agent = new Agent({ name: 'ops', instructions: 'Manage servers.', tools: [restartServer] });
+const gateway = new WebSocketGateway({ agents: [agent], approvalTimeout: 60 });
+
+setApprovalBackend(gateway.approvals);
+await gateway.start();
+```
+
+An operator answers over the WebSocket with `onApproval`, or over HTTP:
+
+```typescript
+const operator = new GatewayClient({
+  url: gateway.url, agentId: 'ops', token: opsToken,
+  onApproval: (request) => request.toolName !== 'delete_database', // true allows, false refuses
+});
+```
+
+```bash
+curl -H "Authorization: Bearer $OPS_TOKEN" http://127.0.0.1:8765/api/approval/pending
+curl -X POST -H "Authorization: Bearer $OPS_TOKEN" -H "content-type: application/json" \
+  -d '{"request_id":"apr-...","approved":true,"allow_always":true}' \
+  http://127.0.0.1:8765/api/approval/resolve
+```
+
+`allow_always: true` stops asking about this tool of this agent until the program ends (for file and shell tools, only about the same file or command). See [Approval](/js/approval#approvals-via-the-gateway) for local approval flows.
+
+---
+
+## Hooks (`POST /hooks/<path>`)
+
+A hook turns an incoming HTTP request, such as a GitHub or Stripe webhook, into an agent turn.
+
+```typescript
+import { Agent, Bot } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const triage = new Agent({ name: 'triage', instructions: 'Label and summarise new issues.' });
+const gateway = new WebSocketGateway({ agents: { triage }, channels: [new Bot('telegram')] });
+
+gateway.registerHook({
+  path: 'github',                         // POST /hooks/github
+  agent: 'triage',
+  auth: process.env.HOOK_TOKEN,           // Authorization: Bearer ...
+  message: 'New issue: {{ payload.issue.title }}',
+  deliverTo: 'telegram:123456789',        // send the answer to this chat
+});
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `path` | required | `github` is served at `POST /hooks/github` |
+| `agent` | first agent | Agent id to run |
+| `action` | `'agent'` | `'wake'` only keeps an existing session alive |
+| `auth` | gateway token | Bearer token for this hook |
+| `message` | whole payload | Template with `{{ payload.a.b }}` or `{a.b}` |
+| `sessionKey` | one per hook | Deliveries with the same key continue one conversation, e.g. `mail:{from}` |
+| `idempotencyKey` | whole payload | A delivery with a key seen before is ignored, e.g. `{message_id}` |
+| `deliverTo` | — | `channel:chat id` that receives the answer |
+| `deliverOnly` | `false` | Send `message` to `deliverTo` without an agent |
+| `enabled` | `true` | `false` answers 404 |
+| `secret` | — | Check the sender's HMAC signature |
+| `signatureHeader` | `X-Hub-Signature-256` | Header with the signature |
+| `signatureAlgo` | `sha256` | Hash algorithm |
+| `signatureScheme` | `'hmac_hex'` | `'hmac_base64'`, `'hmac_timestamped'`, or `'structured'` (Stripe's `t=...,v1=...`) |
+| `signatureToleranceSeconds` | `300` | Allowed clock skew for signed times. `0` skips the check |
+| `signatureOnly` | `false` | Accept the signature instead of a token (needs a timed scheme) |
+| `events` | all | Only these events, e.g. `issues.opened`. Others get `200` and are skipped |
+| `eventHeader` | `event` field | Header or payload field holding the event name |
+
+Responses are JSON:
+
+| Status | Body |
+|---|---|
+| `200` | `{ "ok": true, "action": "agent", "agent": "triage", "session": "hook:github", "delivered": true }` |
+| `200` | `{ "ok": true, "deduplicated": true }` or `{ "ok": true, "skipped": "event" }` |
+| `400` | `{ "error": "Invalid JSON. Send a JSON object payload." }` |
+| `401` | `{ "error": "unauthorized" }` or `{ "error": "invalid signature" }` |
+| `404` | `{ "error": "hook not found" }` |
+| `413` | `{ "error": "payload too large" }` (25 MiB) |
+| `500` | `{ "ok": false, "error": "the agent failed", ... }` |
+
+Payload values are wrapped in an `<external_request_payload>` block so the agent treats them as data, not instructions.
+
+<Note>
+Gateway hooks are HTTP endpoints. They are separate from agent lifecycle hooks in [Hooks Manager](/js/hooks-manager) and from [Workflow Hooks](/js/workflow-hooks).
+</Note>
+
+---
+
+## Metrics (`GET /metrics`)
+
+The gateway serves Prometheus text to any token with the `read` scope.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `messages_inbound_total` | counter | `channel` |
+| `messages_duplicate_total` | counter | `channel` |
+| `outbound_sent_total` | counter | `channel` |
+| `outbound_failed_total` | counter | `channel` |
+| `active_sessions` | gauge | — |
+| `connected_clients` | gauge | — |
+| `channel_running` | gauge | `channel` (1 or 0) |
+| `gateway_turn_latency_seconds` | histogram | `channel`, `status` |
+
+Only metrics with a value appear. Add your own:
+
+```typescript
+gateway.metrics.inc('tickets_opened_total', 1, { team: 'support' });
+gateway.metrics.setGauge('queue_depth', 4);
+gateway.metrics.observe('lookup_seconds', 0.42);
+```
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: praisonai-gateway
+    metrics_path: /metrics
+    authorization:
+      credentials: ${MONITOR_TOKEN}
+    static_configs:
+      - targets: ['127.0.0.1:8765']
+```
+
+---
+
+## `gateway.yaml` (Python-compatible)
+
+The same `gateway.yaml` the Python gateway reads also starts the TypeScript gateway.
+
+```yaml
+gateway:
+  host: "127.0.0.1"
+  port: 8765
+  auth_token: "${GATEWAY_AUTH_TOKEN}"
+
+agents:
+  personal:
+    name: "Personal Assistant"
+    instructions: "You are a friendly personal assistant."
+    llm: "gpt-6-luna"
+  support:
+    name: "Support Agent"
+    instructions: "You are a customer support agent."
+    llm: "gpt-6-luna"
+
+channels:
+  telegram:
+    token: "${TELEGRAM_BOT_TOKEN}"
+    routing:
+      dm: "personal"
+      group: "support"
+      default: "personal"
+
+hooks:
+  - path: github
+    agent: support
+    auth: "${HOOK_TOKEN}"
+    message: "New issue: {{ payload.issue.title }}"
+    deliver_to: "telegram:123456789"
+```
+
+| Top-level key | Holds |
+|---|---|
+| `gateway` | `host`, `port`, `auth_token`, `auth_scopes` or `auth.tokens`, `allowed_origins`, `max_connections`, `heartbeat_interval`, `session.timeout` (`0` = never), `hooks` |
+| `agents` | Agents by id (`agent:` with one agent also works) |
+| `channels` | Bots by name, each with `routing` (`dm`, `group`, `channel`, `default`) |
+| `hooks` | Hook list, using snake_case names of the options above |
+| `access_groups`, `guardrails`, `provider` | Shared groups, a guardrail registry, a default `provider.model` |
+
+`${NAME}` reads an environment variable, also inside longer text. Token rights in YAML:
+
+```yaml
+gateway:
+  auth:
+    tokens:
+      - token: "${OPS_TOKEN}"
+        scopes: [read, approvals]
+      - token: "${CHAT_TOKEN}"
+        scopes: [write]
+        agents: [support]
+```
+
+**Layered config:** `$include` merges other files first, in order; the including file wins. Mappings merge key by key, anything else is replaced. Includes must stay inside the folder of the first file and go at most 8 deep.
+
+```yaml
+# gateway.yaml
+$include: shared.yaml
+gateway:
+  port: 9000
+```
+
+<Warning>
+`ssl_cert` and `ssl_key` are not supported in JavaScript, and the gateway refuses to start with them. Put a TLS proxy in front instead. Python-only platforms (`agentmail`, `email`, `linear`, `local`, `signal`, `webhook`) are listed as notes and skipped.
+</Warning>
+
+### `gatewayFromConfig()`
+
+The programmatic equivalent of `praisonai-ts gateway start`:
+
+<CodeGroup>
+```typescript Code
+import { gatewayFromConfig } from 'praisonai/gateway/config';
+
+const gateway = await gatewayFromConfig('gateway.yaml', { port: 9000 });
+await gateway.start();
+```
+
+```bash CLI
+praisonai-ts gateway start --config gateway.yaml --port 9000
+```
+</CodeGroup>
+
+`gatewayFromConfig(source, options)` takes a file path or the same settings as an object. Options: `tools` (your tools by name), `findTool`, `host`, `port`. Fields with no effect are logged once. Use `readGatewayConfig()` to read the file without starting anything. See [Gateway CLI](/js/gateway-cli).
 
 ---
 
@@ -448,5 +848,11 @@ class WebSocketGateway implements GatewayProtocol {
   </Card>
   <Card title="Voice" icon="microphone" href="/js/voice">
     Voice-enabled agents
+  </Card>
+  <Card title="Gateway CLI" icon="terminal" href="/js/gateway-cli">
+    `gateway start` and `gateway doctor`
+  </Card>
+  <Card title="Approval" icon="shield-check" href="/js/approval">
+    Local and gateway approvals
   </Card>
 </CardGroup>
