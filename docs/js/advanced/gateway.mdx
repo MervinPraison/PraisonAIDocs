@@ -205,6 +205,136 @@ try {
 
 ---
 
+## Who May Do What
+
+By default there is one token, and whoever has it may do everything. `authScopes` gives each token its own rights:
+
+```typescript
+import { Agent } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const gateway = new WebSocketGateway({
+  authScopes: {
+    [process.env.APP_TOKEN!]: ['read', 'write'],
+    [process.env.OPS_TOKEN!]: ['read', 'approvals'],
+    [process.env.SUPPORT_TOKEN!]: { scopes: ['write'], agents: ['support'] } // reaches this agent only
+  },
+  agents: {
+    helper: new Agent({ instructions: 'You are a helpful assistant.' }),
+    support: new Agent({ instructions: 'You answer support questions.' })
+  }
+});
+
+await gateway.start();
+```
+
+| Scope | Allows |
+|-------|--------|
+| `read` | Watch sessions, see details in `/health` |
+| `write` | Send messages and cancel answers |
+| `approvals` | Answer when a tool asks for approval |
+| `pairing` | Let users of [bots](/js/bots) in |
+| `admin` | All of these |
+
+With `authScopes`, only the tokens listed there are valid, also on your own machine. List `GATEWAY_AUTH_TOKEN` too if you still use it. A session and its conversation belong to the token that started them. With a new token, a conversation starts afresh.
+
+### Approve Tools
+
+A tool that needs [approval](/js/approval) asks the connected operators.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Gateway
+    participant Operator
+
+    App->>Gateway: message
+    Gateway->>Operator: server_request (tool, arguments)
+    Operator-->>Gateway: server_reply (allow or deny)
+    Gateway-->>App: response (final)
+```
+
+<Steps>
+
+<Step title="Let the gateway ask">
+```typescript
+import { Agent, setApprovalBackend, tool } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const deleteFile = tool({
+  name: 'delete_file',
+  description: 'Delete a file',
+  approval: true,
+  parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+  execute: async ({ path }: { path: string }) => `Deleted ${path}`
+});
+
+const gateway = new WebSocketGateway({
+  authScopes: {
+    [process.env.APP_TOKEN!]: ['write'],
+    [process.env.OPS_TOKEN!]: ['approvals']
+  },
+  approvalTimeout: 60, // seconds
+  agents: {
+    helper: new Agent({ instructions: 'You are a helpful assistant.', tools: [deleteFile] })
+  }
+});
+
+await gateway.start();
+setApprovalBackend(gateway.approvals);
+```
+</Step>
+
+<Step title="Answer">
+```typescript
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const operator = new GatewayClient({
+  url: 'ws://127.0.0.1:8765/ws',
+  agentId: 'helper',
+  token: process.env.OPS_TOKEN,
+  onApproval: ({ toolName, arguments: args }) => toolName === 'delete_file' && String(args.path).startsWith('/tmp/')
+});
+
+await operator.connect();
+```
+</Step>
+
+</Steps>
+
+- The first answer counts. The other operators get `server_reply_ack`.
+- No answer within `approvalTimeout`, a cancelled turn and a stopped gateway refuse the tool.
+- To answer later, for example after a click, return nothing from `onApproval` and call `operator.approve(requestId, true)`.
+- An operator who connects later is asked about everything that is still open.
+- Without `authScopes`, every client that may connect is asked and may answer.
+- `setApprovalBackend()` is for the whole program, so it also covers agents outside the gateway.
+
+### Watch a Session
+
+`sessionVisibility: 'read_only'` lets other clients follow a session. They see the questions, the words and the tool calls, and cannot write. The default is `'private'`.
+
+```typescript
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const viewer = new GatewayClient({
+  url: 'ws://127.0.0.1:8765/ws',
+  agentId: 'helper',
+  token: process.env.OPS_TOKEN,
+  sessionId: 'the-session-id', // client.sessionId of the one who talks
+  role: 'viewer',
+  onFrame: (frame) => {
+    if (frame.type === 'message') console.log('Question:', frame.data.content);
+    if (frame.type === 'response') console.log('Answer:', frame.content);
+  }
+});
+
+await viewer.connect();
+```
+
+This needs the scope `read`. A token without `write` can only watch the sessions of others, also without `role`.
+
+---
+
 ## Server Options
 
 | Option | Type | Default | Description |
@@ -214,13 +344,16 @@ try {
 | `host` | `string` | `'127.0.0.1'` | Address to listen on |
 | `port` | `number` | `8765` | Port. `0` takes a free one |
 | `authToken` | `string` | `GATEWAY_AUTH_TOKEN` | Required for every other `host` |
+| `authScopes` | `Record<string, string[] \| { scopes, agents }>` | - | [What each token may do](#who-may-do-what) |
+| `approvalTimeout` | `number` | `120` | Seconds a tool waits for [approval](#approve-tools) |
+| `sessionVisibility` | `'private'` or `'read_only'` | `'private'` | Whether others may [watch a session](#watch-a-session) |
 | `allowedOrigins` | `string[]` | own address | Web pages of other sites that may connect |
 | `maxConnections` | `number` | `1000` | Clients at the same time |
 | `maxPayload` | `number` | `1048576` | Largest message in bytes |
 | `heartbeatInterval` | `number` | `30` | Seconds between checks that a client is still there |
 | `sessionTimeout` | `number` | `3600` | Seconds a session is kept after its client left |
 
-Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`, `listAgents()`, `addChannel(bot, agentId)`, `health()`.
+Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`, `listAgents()`, `addChannel(bot, agentId)`, `health()`. `approvals` is the backend for `setApprovalBackend()`.
 
 ## Client Options
 
@@ -230,10 +363,12 @@ Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`,
 | `agentId` | `string` | required | The agent to talk to |
 | `token` | `string` | - | Token of the gateway |
 | `sessionId` | `string` | new session | Continue this session |
+| `role` | `'viewer'` | - | Only watch the session `sessionId` |
+| `onApproval` | `(request) => boolean` | - | A tool asks: `true` allows it, `false` refuses it, nothing leaves it open |
 | `reconnect` | `boolean` | `true` | Connect again after a dropped connection |
 | `onFrame` | `(frame) => void` | - | Sees every message of the gateway |
 
-Methods: `connect()`, `send(text, onToken)`, `stream(text)`, `abort()` to cancel the answer, `abort(true)` to cancel waiting messages too, `close()`.
+Methods: `connect()`, `send(text, onToken)`, `stream(text)`, `abort()` to cancel the answer, `abort(true)` to cancel waiting messages too, `approve(requestId, allow)`, `close()`.
 
 The client runs in Node.js and in a browser. The Python `GatewayClient` works with this server too.
 
@@ -245,13 +380,17 @@ Send the token as `Authorization: Bearer <token>`.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/health` | GET | State. With the token also the number of sessions, clients and bots |
+| `/health` | GET | State. With a token that may `read` also the number of sessions, clients and bots |
 | `/live`, `/ready` | GET | `{"status":"ok"}`, for your host's checks |
-| `/info` | GET | Agents and channels |
+| `/info` | GET | Agents, channels and the scopes of your token |
 | `/webhooks/<platform>` | POST | Webhook of a bot. The platform's signature is checked, not the token |
 | `/api/pairing/pending` | GET | People who wait for approval |
 | `/api/pairing/approve` | POST | `{ "channel_type": "telegram", "code": "..." }` |
 | `/api/pairing/revoke` | POST | `{ "channel_type": "telegram", "channel_id": "..." }` |
+| `/api/approval/pending` | GET | Tools that wait for approval |
+| `/api/approval/resolve` | POST | `{ "request_id": "...", "approved": true }`. The agent is told the `reason` of a no. `allow_always: true` stops asking about this tool of this agent, with any arguments, until the program ends |
+
+A token without the scope a request needs gets status 403.
 
 ---
 
@@ -280,6 +419,9 @@ socket.onmessage = ({ data }) => {
 | `message` with `content`, `request_id` | `response` with status `accepted`, later `final` |
 | `abort` with `scope: 'turn'` or `'session'` | `aborted` |
 | `leave` | `left` |
+| `server_reply` with `request_id` and `value: 'allow'` or `'deny'` | `server_reply_ack` with status `resolved`, or `unknown_request` when it is not open any more |
+
+A client whose token has the scope `approvals` gets `server_request` with `request.request_id`, `request.prompt`, `request.tool_name` and `request.arguments`. A message the token does not allow gets `error` with the code `insufficient_scope`.
 
 With `capabilities: ['streaming']` you also get `token_stream`, `tool_call_stream`, `tool_result_stream`, `retry_stream`, `stream_error` and `stream_end`. The names are in `GatewayEventType` from `praisonai`.
 
