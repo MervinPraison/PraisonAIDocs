@@ -1,57 +1,70 @@
 ---
 title: "Middleware"
 sidebarTitle: "Middleware"
-description: "Intercept agent requests and responses"
+description: "Put your own code around model calls and tool calls"
 icon: "layer-group"
 ---
 
-Agents can use middleware to process requests and responses - for logging, validation, or transformation.
+Middleware is code that sits between a caller and a model or a tool. For an agent, you write it as [hooks](/js/hooks-manager).
 
 ```mermaid
 graph LR
-    subgraph "Request Pipeline"
-        A[📤 Input] --> B[🔧 Middleware]
-        B --> C[🤖 Agent]
-        C --> D[🔧 Middleware]
-        D --> E[📥 Output]
-    end
+    A[📤 Request] --> B[🔧 Your code]
+    B --> C[🧠 Model or tool]
+    C --> D[🔧 Your code]
+    D --> E[📥 Result]
 
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
+    class A input
+    class B,D tool
     class C agent
-    class A,B,D,E tool
+    class E result
 ```
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Simple Usage">
+<Step title="Around the model calls of an agent">
 ```typescript
-import { Agent, Middleware } from 'praisonai';
-
-const logger: Middleware = async (ctx, next) => {
-  console.log('Input:', ctx.input);
-  await next();
-  console.log('Output:', ctx.output);
-};
+import { Agent } from 'praisonai';
 
 const agent = new Agent({
-  instructions: 'You are helpful',
-  middleware: [logger]
+  instructions: 'You are helpful.',
+  llm: 'gpt-6-luna',
+  hooks: {
+    pre_llm_call: (context) => {
+      if (context.prompt.length > 10_000) return null; // refuse
+    },
+    post_llm_call: (context) => console.log(context.durationMs, 'ms'),
+  },
 });
+
+await agent.chat('Hello');
 ```
 </Step>
 
-<Step title="With Configuration">
+<Step title="Around the tool calls of an agent">
 ```typescript
-const validate: Middleware = async (ctx, next) => {
-  if (ctx.input.length > 1000) {
-    throw new Error('Input too long');
-  }
-  await next();
-};
+import { Agent } from 'praisonai';
+
+const getWeather = (city: string) => `Sunny in ${city}`;
+
+const agent = new Agent({
+  instructions: 'You answer questions about the weather.',
+  llm: 'gpt-6-luna',
+  tools: [getWeather],
+  hooks: {
+    pre_tool_call: (context) => console.log('Calling', context.toolName, context.args),
+    post_tool_call: (context) => console.log('Got', context.result),
+  },
+});
+
+await agent.chat('How is the weather in Paris?');
 ```
 </Step>
 
@@ -59,92 +72,107 @@ const validate: Middleware = async (ctx, next) => {
 
 ---
 
-## User Interaction Flow
+## Which One to Use
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant MW1 as Logger
-    participant Agent
-    participant MW2 as Filter
-    
-    User->>MW1: Request
-    MW1->>Agent: Log + forward
-    Agent-->>MW2: Response
-    MW2-->>User: Filter + forward
-```
+| You want to | Use |
+|---|---|
+| Watch, change or stop what an agent does | [Hooks](/js/hooks-manager) |
+| The same for every agent of a program | A [plugin](/js/advanced/plugins) |
+| Check the answer and ask again | [Guardrails](/js/guardrails) |
+| Log, limit or retry the built-in tools | [Tool middleware](#around-tools) |
+| Wrap your own calls to a model | [`applyMiddleware()`](#around-your-own-model-calls) |
+
+An `Agent` has no `middleware` option.
 
 ---
 
-## Configuration Levels
+## Around Your Own Model Calls
+
+`applyMiddleware()` runs a request through a list of middleware. You make the call yourself in the last argument, with an agent or any other client.
 
 ```typescript
-// Level 1: Array - Middleware list
-const agent = new Agent({
-  middleware: [logger, validator]
-});
+import { Agent, applyMiddleware, createAILoggingMiddleware, createCachingMiddleware, type AIMiddleware } from 'praisonai';
 
-// Level 2: Function - Simple middleware
-const agent = new Agent({
-  middleware: [
-    async (ctx, next) => {
-      console.log(ctx.input);
-      await next();
-    }
-  ]
-});
+const brief: AIMiddleware = {
+  name: 'brief',
+  transformRequest: (request) => ({ ...request, prompt: `${request.prompt}\nAnswer in one sentence.` }),
+};
 
-// Level 3: Instance - Full control
-const agent = new Agent({
-  middleware: [
-    {
-      name: 'logger',
-      handler: loggerFn,
-      order: 1
-    },
-    {
-      name: 'cache',
-      handler: cacheFn,
-      order: 2
-    }
-  ]
-});
+const middleware = [
+  brief,
+  createCachingMiddleware({ ttl: 600, keyGenerator: (request) => JSON.stringify([request.model, request.prompt]) }),
+  createAILoggingMiddleware(),
+];
+
+async function ask(prompt: string) {
+  const { text } = await applyMiddleware(middleware, { model: 'gpt-6-luna', prompt }, async (request) => {
+    const agent = new Agent({ instructions: 'You explain things.', llm: request.model });
+    return { text: await agent.chat(request.prompt ?? '') };
+  });
+  return text;
+}
+
+console.log(await ask('What is a cache?'));
+console.log(await ask('What is a cache?')); // from the cache, no second request
 ```
 
+A middleware has a `name` and any of `transformRequest(request)`, `transformResponse(response)` and `onError(error)`. Requests go through the list from first to last, and responses from last to first.
+
+| Function | What it does |
+|---|---|
+| `createCachingMiddleware({ ttl, keyGenerator, storage })` | Keeps answers for `ttl` seconds, 3600 by default, in memory or in your `storage` |
+| `createAILoggingMiddleware({ level, onRequest, onResponse, onError })` | Prints requests, answers and errors |
+
+<Warning>
+Always give `createCachingMiddleware()` a `keyGenerator`, as above. Without one, only the first 256 characters of the request count, so two long prompts with the same beginning get the same answer.
+</Warning>
+
 ---
 
-## Common Uses
+## Around Tools
 
-| Use Case | Description |
-|----------|-------------|
-| Logging | Track all requests/responses |
-| Validation | Check inputs before processing |
-| Transformation | Modify data in transit |
-| Caching | Cache frequent responses |
+These work on the tools of a [tools registry](/js/tools/registry#logs-and-limits-for-every-call), or around any function with `composeMiddleware()`.
 
----
+```typescript
+import { composeMiddleware, createRetryMiddleware, createTimeoutMiddleware } from 'praisonai';
 
-## API Reference
+const careful = composeMiddleware(
+  createRetryMiddleware(2, 200),  // 2 retries, 200 ms before the first one
+  createTimeoutMiddleware(5000),  // for each try
+);
 
-<Card title="HooksConfig" icon="code" href="/sdk/reference/typescript/classes/HooksConfig">
-  Hooks configuration (middleware pattern)
-</Card>
+let tries = 0;
+const result = await careful({ city: 'Paris' }, {}, async () => {
+  if (++tries < 2) throw new Error('busy');
+  return 'Sunny in Paris';
+});
+
+console.log(result, tries); // Sunny in Paris 2
+```
+
+| Function | What it does |
+|---|---|
+| `createLoggingMiddleware(logger)` | Logs each call and how long it took |
+| `createTimeoutMiddleware(ms)` | Gives up after `ms`, 30000 by default. The tool itself is not stopped |
+| `createRetryMiddleware(retries, delay)` | Tries again, 3 times by default, and waits twice as long each time |
+| `createRateLimitMiddleware(calls, windowMs)` | Throws when there are more calls in the window: 10 a second by default |
+| `createRedactionMiddleware(patterns)` | Replaces e-mail addresses, card, phone and social security numbers in the **result** with `[REDACTED]`. The tool still gets its input unchanged |
+| `createValidationMiddleware()` | Refuses an input above `context.limits.maxPayloadBytes` |
+| `createTracingMiddleware()` | Adds a `traceId` to the context |
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Keep middleware focused">
-    Each middleware should do one thing well.
+  <Accordion title="Put retries outside timeouts">
+    The first middleware is the outermost. With the retry first, each try gets the full time.
   </Accordion>
-  
-  <Accordion title="Order matters">
-    Middleware runs in order - put validation first.
+  <Accordion title="Do not cache answers about a person">
+    A cache does not know who asked. Put the user into the key, or leave such requests out.
   </Accordion>
-  
-  <Accordion title="Always call next()">
-    Forgetting next() breaks the chain.
+  <Accordion title="Return nothing when you only watch">
+    A hook that returns nothing leaves the call as it is.
   </Accordion>
 </AccordionGroup>
 
@@ -154,9 +182,9 @@ const agent = new Agent({
 
 <CardGroup cols={2}>
   <Card title="Hooks" icon="webhook" href="/js/hooks-manager">
-    Lifecycle hooks
+    All events of an agent
   </Card>
-  <Card title="Guardrails" icon="shield" href="/js/guardrails">
-    Input validation
+  <Card title="Tools Registry" icon="wrench" href="/js/tools/registry">
+    Built-in tools with logs and limits
   </Card>
 </CardGroup>
