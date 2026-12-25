@@ -156,9 +156,7 @@ sequenceDiagram
 
 Token bucket algorithm: tokens refill at `requests_per_minute / 60` per second; each LLM call consumes one token. Under contention, callers wait until a token is available.
 
-The limiter applies to both the initial LLM call and the follow-up after tool execution in streaming mode.
-
-The rate limiter applies to every LLM call the agent issues — single-shot, streaming, tool-iteration and reflection turns, sync and async — so a per-model token budget is never spent on a path that bypasses throttling.
+The limiter applies to every request that the agent sends, sync and async: the first one, each follow-up after tools, retries and reflection turns. A turn with two rounds of tools takes three slots. Streams count the same way since [PR #8210](https://github.com/MervinPraison/PraisonAI/pull/8210); before, a streamed turn took one slot.
 
 <Note>
 Since PraisonAI PR [#3877](https://github.com/MervinPraison/PraisonAI/pull/3877), `achat()` / `astart()` / `arun()` and managed-backend delegation all `await rate_limiter.acquire_async()` before hitting the LLM. Earlier releases could burst past `max_rpm` on async entry points.
@@ -177,6 +175,28 @@ Since PraisonAI PR [#3877](https://github.com/MervinPraison/PraisonAI/pull/3877)
 <Note>
 One `RateLimiter` can be shared across multiple agents, threads, and repeated `asyncio.run()` calls in the same process. Since PraisonAI [PR #7656](https://github.com/MervinPraison/PraisonAI/pull/7656) the limiter is no longer bound to the first event loop (which previously raised `RuntimeError` or made `achat()` return `None` in later loops), and `tokens_per_minute` now actually throttles — before, it was accepted but never enforced on an Agent.
 </Note>
+
+### Share one limiter between the Agent and its LLM
+
+You can also give the limiter to an `LLM` object. When the agent and its `LLM` share one limiter, each request is counted once.
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents.llm import LLM, RateLimiter
+
+shared = RateLimiter(requests_per_minute=60)
+llm = LLM(model="openai/gpt-4o-mini", rate_limiter=shared)
+
+agent = Agent(
+    name="Researcher",
+    instructions="Research topics.",
+    llm=llm,
+    execution=ExecutionConfig(rate_limiter=shared),
+)
+agent.start("Summarise today's AI news")
+```
+
+Before [PR #8210](https://github.com/MervinPraison/PraisonAI/pull/8210), `LLM(rate_limiter=...)` made requests to the chat completions route fail.
 
 ---
 
@@ -260,6 +280,12 @@ Agent(name="a", instructions="x",
 <Warning>
 `max_rpm=0` raises even when a valid `rate_limiter` is also provided — validation runs before precedence.
 </Warning>
+
+### When a turn ends while it waits
+
+A turn that is cancelled or reaches its [time limit](/features/execution-time-caps) stops waiting at once and takes no slot, so the next turn gets it. Since [PR #8210](https://github.com/MervinPraison/PraisonAI/pull/8210), this also holds for streams, custom LLM objects, CLI backends and [managed backends](/features/managed-backend-plugins#stopping-a-turn-on-a-managed-backend).
+
+Inside such a turn, `acquire()` raises `InterruptedError`. A limiter that you use on its own never does.
 
 ---
 
