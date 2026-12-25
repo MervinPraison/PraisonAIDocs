@@ -1,0 +1,148 @@
+---
+title: "Command Signal Handling"
+sidebarTitle: "Command Signal Handling"
+description: "Ctrl-C, a closed terminal or a killed program stops every command your agent started"
+icon: "square-slash"
+---
+
+Ctrl-C stops every command your agent is running — hooks, skill scripts, coding CLIs, the shell tool — and closing the terminal or killing the program cleans them up too.
+
+```mermaid
+graph LR
+    subgraph "Signal Flow"
+        T[⌨️ Ctrl-C / Close Terminal] --> P[🧠 Your Program]
+        P --> S[🛡️ Supervisor]
+        S --> C[📦 Command + children]
+        P -.->|program dies| S
+    end
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class T input
+    class P,S process
+    class C output
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Nothing to configure">
+Every command your agent starts is covered automatically: command hooks, skill scripts, memory hooks, verification commands, template commands, coding CLIs (Claude, Codex, Gemini, Grok) and the `shell_exec` tool.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="Worker", instructions="Do some shell work.")
+agent.start("Run the long task")   # Press Ctrl-C: the agent and its commands stop.
+```
+</Step>
+
+<Step title="What “stops” means">
+- Your code gets the usual `KeyboardInterrupt` (from `chat()` or `start()`) or `CancelledError` (from `achat()`).
+- The command and every process in its process group get `SIGINT`; anything still running after half a second gets `SIGKILL`.
+- An interrupted hook denies its tool call.
+- A child that moved to its own session (for example with `setsid`) keeps running, by design.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Program as Your program
+    participant Supervisor as /bin/sh supervisor
+    participant Command as Command + children
+
+    Program->>Command: start in its own session
+    Program->>Supervisor: start in the program's process group
+    alt Ctrl-C or closed terminal
+        User->>Supervisor: SIGINT reaches the supervisor too
+        Supervisor->>Command: SIGINT to the process group
+        Supervisor->>Command: SIGKILL after 500 ms
+    else Program ends or is killed
+        Program--xSupervisor: pipe closes
+        Supervisor->>Command: SIGINT, then SIGKILL after 500 ms
+    else Command finishes
+        Program->>Supervisor: done — exit quietly
+    end
+```
+
+Each command runs in a session of its own, so a timeout can end its whole tree. A small `/bin/sh` supervisor runs next to it in your program's process group, so the terminal's Ctrl-C reaches it even when the command was started from a worker thread. It also holds a pipe from your program: when the program dies in any way, the pipe closes and the supervisor ends the command. It adds about 0.7 ms per command and nothing at import time.
+
+| Trigger | What happens |
+|---|---|
+| Ctrl-C in the terminal | The command's process group gets `SIGINT`, then `SIGKILL` after 500 ms |
+| Terminal closed (`SIGHUP`) | The program ends, the pipe closes, the command and its children end |
+| `SIGTERM` or `SIGKILL` to the program | Same — the pipe closes and the command ends |
+| Command or hook timeout | Unchanged — the timeout still kills the whole tree |
+| Child called `setsid` | Keeps running, outside the command's session |
+
+---
+
+## Before and After
+
+Measured in [PR #8268](https://github.com/MervinPraison/PraisonAI/pull/8268):
+
+| Case | Before | After |
+|---|---|---|
+| Ctrl-C, command hook, from `start()` | Still running after 20 s | Exits in ~0.8 s, nothing left |
+| Ctrl-C, skill script, from `start()` | Still running after 20 s | Exits in ~0.8 s, nothing left |
+| Second Ctrl-C after 1 s, command hook | Still running after 20 s | Already gone, nothing left |
+| Closed terminal: hook / skill script / verification command | 2 orphan processes each | Nothing left |
+| `SIGTERM` to the program while a hook runs | 2 orphan processes | Nothing left |
+| Ctrl-C from `achat()`, command hook | 0.5 s, nothing left | 0.8 s, nothing left |
+| Ctrl-C, YAML run with `cli_backend: claude-code` | Waited up to 5 min for the CLI | CLI ends at once |
+
+---
+
+## Platform Notes
+
+| Platform | Behaviour |
+|---|---|
+| macOS / Linux | Full Ctrl-C and shutdown handling through `/bin/sh`. |
+| Windows | Unchanged: no supervisor is started. Timeouts and cancellation still end the command tree, but Ctrl-C from a worker thread, a closed terminal or a killed program may leave the command running. |
+
+If `/bin/sh` cannot be started, the command still runs and a warning says it may outlive the program.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Let Ctrl-C do the work">
+    No signal handler is needed in your code to stop hooks, skill scripts or CLIs. Catch `KeyboardInterrupt` only to clean up your own state.
+  </Accordion>
+  <Accordion title="Use setsid only for processes that must outlive the agent">
+    A dev server or watcher started with `setsid` or `setpgid` leaves the command's group and is not stopped. For long-running servers prefer [background shell execution](/features/background-shell-execution), which tracks and stops them at exit.
+  </Accordion>
+  <Accordion title="Handle cleanup inside the command on SIGINT">
+    The command gets `SIGINT` first and has half a second to tidy up before `SIGKILL`. Keep that cleanup short.
+  </Accordion>
+  <Accordion title="Python tools use a different path">
+    In-process Python tools are stopped by [cooperative tool cancellation](/features/cooperative-tool-cancellation), not by signals.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Hooks" icon="webhook" href="/features/hooks">
+    Command hooks use this handling automatically
+  </Card>
+  <Card title="Cooperative Tool Cancellation" icon="ban" href="/features/cooperative-tool-cancellation">
+    In-process cancellation for Python tools
+  </Card>
+  <Card title="PraisonAI Code CLI" icon="terminal" href="/features/praisonai-code-cli">
+    Ctrl-C with coding CLI backends
+  </Card>
+  <Card title="CLI Backend Protocol" icon="plug" href="/features/cli-backend-protocol">
+    Delegate agent turns to Claude, Codex, Gemini or Grok
+  </Card>
+</CardGroup>
