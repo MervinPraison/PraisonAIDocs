@@ -1,11 +1,11 @@
 ---
 title: "Smart Retrieval"
 sidebarTitle: "Smart Retrieval"
-description: "Hybrid search with keyword prefiltering, semantic search, and reranking"
+description: "Semantic search with reranking, filters, and rank fusion"
 icon: "magnifying-glass"
 ---
 
-Give agents sharper answers from large knowledge bases by combining keyword matching, semantic search, and reranking.
+Give agents sharper answers from large knowledge bases by reranking what semantic search finds.
 
 ```python
 from praisonaiagents import Agent
@@ -18,16 +18,12 @@ agent = Agent(
 response = agent.start("How does API authentication work?")
 ```
 
-The user asks a question; hybrid retrieval and reranking surface the best knowledge snippets.
+The user asks a question; semantic search and reranking surface the best knowledge snippets.
 
 ```mermaid
 graph LR
-    Query[User Query] --> Hybrid[Hybrid Search]
-    Hybrid --> Keyword[Keyword Match]
-    Hybrid --> Semantic[Semantic Search]
-    Keyword --> Merge[Score Fusion]
-    Semantic --> Merge
-    Merge --> Rerank[Rerank]
+    Query[User Query] --> Semantic[Semantic Search]
+    Semantic --> Rerank[Rerank]
     Rerank --> Context[Injected Context]
     Context --> Agent[Agent Answer]
 
@@ -36,23 +32,8 @@ graph LR
     classDef output fill:#10B981,stroke:#7C90A0,color:#fff
 
     class Query,Agent agent
-    class Hybrid,Keyword,Semantic,Merge,Rerank,Context tool
+    class Semantic,Rerank,Context tool
 ```
-
-## How It Works
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Agent
-    participant SmartRetrieval
-
-    User->>Agent: Request
-    Agent->>SmartRetrieval: Process
-    SmartRetrieval-->>Agent: Result
-    Agent-->>User: Response
-```
-
 
 ## Quick Start
 
@@ -76,7 +57,7 @@ response = agent.start("How does API authentication work?")
 
 <Step title="With Configuration">
 
-Use `KnowledgeConfig` for chunking, vector store, and rerank model:
+Use `KnowledgeConfig` for chunking, retrieval and reranking:
 
 ```python
 from praisonaiagents import Agent, KnowledgeConfig
@@ -86,13 +67,15 @@ agent = Agent(
     instructions="Answer from the knowledge base.",
     knowledge=KnowledgeConfig(
         sources=["docs/"],
+        chunk_size=512,
         retrieval_k=10,
         rerank=True,
-        rerank_model="cohere/rerank-english-v3.0",
     ),
 )
 response = agent.start("How does API authentication work?")
 ```
+
+Set `rerank_model` only for a store that can rerank. See [Reranking](/features/retrieval#reranking).
 
 </Step>
 </Steps>
@@ -105,36 +88,46 @@ response = agent.start("How does API authentication work?")
 sequenceDiagram
     participant User
     participant Agent
-    participant Feature as Smart Retrieval
+    participant Knowledge
+    participant Reranker
 
-    User->>Agent: Request
-    Agent->>Feature: Process request
-    Feature-->>Agent: Result
-    Agent-->>User: Response
+    User->>Agent: Question
+    Agent->>Knowledge: Semantic search
+    Knowledge-->>Agent: Candidate chunks
+    Agent->>Reranker: Rerank
+    Reranker-->>Agent: Best chunks
+    Agent-->>User: Answer
 ```
-
 
 | Stage | What it does |
 |-------|--------------|
-| **Keyword search** | Fast lexical matching (BM25-style) |
 | **Semantic search** | Embedding similarity over chunks |
-| **Score fusion** | Combines keyword and semantic scores; distinct chunks of the same document stay separate |
-| **Reranking** | Re-scores top candidates for relevance |
+| **Reranking** | Re-scores the candidates and keeps the best |
+| **Context** | Adds the best chunks to the question |
 
-Strategy selection scales with corpus size — see [Retrieval Strategies](/features/retrieval-strategies).
+For a strategy that fits your corpus size, see [Retrieval Strategies](/features/retrieval-strategies).
 
 ---
 
 ## Advanced: SmartRetriever
 
-For direct control over retrieval strategy and filters, use `SmartRetriever` with a `Knowledge` instance:
+For direct control over retrieval strategy and filters, use `SmartRetriever` with an indexed `Knowledge`:
 
 ```python
 from praisonaiagents import Knowledge
-from praisonaiagents.rag import SmartRetriever
+from praisonaiagents.rag import SimpleReranker, SmartRetriever
 
-knowledge = Knowledge(sources=["docs/"])
-retriever = SmartRetriever(knowledge=knowledge)
+knowledge = Knowledge()
+knowledge.index("./docs", user_id="alice")
+
+class DocsKnowledge:
+    """Searches Alice's entries and returns them as dicts."""
+
+    def search(self, query, **options):
+        options["user_id"] = "alice"
+        return knowledge.search(query, **options).to_legacy_format()
+
+retriever = SmartRetriever(knowledge=DocsKnowledge(), reranker=SimpleReranker())
 
 result = retriever.retrieve(
     query="API authentication method",
@@ -143,8 +136,10 @@ result = retriever.retrieve(
 )
 
 for chunk in result.chunks:
-    print(chunk.get("text", "")[:100])
+    print(chunk["text"][:100])
 ```
+
+`DocsKnowledge` is needed because `SmartRetriever` reads dicts, while `Knowledge.search()` returns a `SearchResult` object. Passing the `Knowledge` itself returns no chunks. Without a `reranker`, `strategy="reranked"` does not rerank.
 
 When any of `include_glob`, `exclude_glob`, `path_filter`, or `metadata_filters` is set, SmartRetriever pulls `max(fetch_k, top_k * 10)` chunks from the store before filtering. A document that matches the filter is not dropped just because its unfiltered score sat below `top_k`.
 
@@ -186,7 +181,30 @@ result = SubQuestionEngine().query(
 print(result.sources)
 ```
 
-`SubQuestionEngine` accepts any retriever that returns either a list of chunks or a `RetrievalResult` with a `.chunks` attribute, so `SmartRetriever` and `Knowledge`-style retrievers are interchangeable.
+`SubQuestionEngine` accepts any retriever that returns either a list of chunks or a `RetrievalResult` with a `.chunks` attribute, so you can pass your own retriever too.
+
+### Merge your own result lists
+
+`reciprocal_rank_fusion` merges ranked lists, such as one from keyword search and one from semantic search. A chunk that ranks well in several lists moves up.
+
+```python
+from praisonaiagents.knowledge import RetrievalResult, reciprocal_rank_fusion
+
+semantic = [
+    RetrievalResult(text="Refunds take 5 days.", score=0.9, doc_id="policy.md", chunk_index=0),
+    RetrievalResult(text="Refunds over $500 need approval.", score=0.8, doc_id="policy.md", chunk_index=3),
+]
+keyword = [
+    RetrievalResult(text="Refunds over $500 need approval.", score=7.1, doc_id="policy.md", chunk_index=3),
+]
+
+for hit in reciprocal_rank_fusion([semantic, keyword]):
+    print(hit.chunk_index, hit.text)
+# 3 Refunds over $500 need approval.
+# 0 Refunds take 5 days.
+```
+
+Different chunks of one document stay separate. Chunks are matched by `doc_id` and `chunk_index`, or by `doc_id` and text when no list has the index.
 
 ---
 
@@ -195,10 +213,7 @@ print(result.sources)
 An empty result can mean two very different things: the store is healthy but nothing matched, or the store is unreachable and the agent is about to answer from memory alone.
 
 ```python
-from praisonaiagents import Knowledge
-from praisonaiagents.rag import SmartRetriever
-
-retriever = SmartRetriever(knowledge=Knowledge(sources=["docs/"]))
+# Reuse the SmartRetriever built above
 result = retriever.retrieve("refund policy", top_k=5)
 
 if result.retrieval_failed:
@@ -217,13 +232,15 @@ else:
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `retrieval_failed` | `bool` | `True` when the store raised — unreachable, misconfigured, or refusing auth |
+| `retrieval_failed` | `bool` | `True` when the store raised — unreachable, misconfigured, refusing auth, or searched without a `user_id`, `agent_id` or `run_id` |
 | `error` | `str \| None` | The store's error message (also mirrored on `metadata["retrieval_error"]`) |
 
 `chunks` stays `[]` on failure, so nothing downstream breaks — these two fields are the only way to tell "nothing matched" from "the store is down".
 
+The default Chroma store does not raise when a query fails: it logs a warning and returns nothing, so `retrieval_failed` stays `False`.
+
 <Note>
-The retriever logs at `ERROR` on `praisonaiagents.rag.retriever` the first time a store call fails, so operators see it in application logs even when the caller only reads `chunks`. Store errors are per-call: concurrent `retrieve()` calls on the same `SmartRetriever` cannot see each other's error state.
+The retriever logs at `ERROR` on `praisonaiagents.rag.retriever` each time a store call fails, so operators see it in application logs even when the caller only reads `chunks`. Store errors are per-call: concurrent `retrieve()` calls on the same `SmartRetriever` cannot see each other's error state.
 </Note>
 
 ```mermaid
@@ -251,7 +268,8 @@ graph LR
 ## CLI Usage
 
 ```bash
-praisonai knowledge search "API authentication" --rerank --top-k 10
+praisonai index ./docs --user-id alice
+praisonai query "How does API authentication work?" --user-id alice --rerank --top-k 10
 ```
 
 ---
@@ -267,12 +285,12 @@ Reranking adds latency but improves relevance once you have hundreds of chunks. 
 Fetch more candidates (`retrieval_k=10–20`) so the reranker has enough to choose from, then let the agent inject the top results.
 </Accordion>
 
-<Accordion title="Use hybrid strategies at scale">
-For technical docs with exact terms, rely on automatic strategy selection — hybrid and reranked modes combine keyword and semantic signals.
+<Accordion title="Add keyword search for exact terms">
+For technical docs with exact identifiers, run your own keyword search next to the semantic one and [merge the lists](#merge-your-own-result-lists).
 </Accordion>
 
 <Accordion title="Scope by user or agent">
-Pass `user_id` or `agent_id` to `SmartRetriever.retrieve()` when isolating knowledge per tenant or sub-agent.
+Set the `user_id` or `agent_id` inside `DocsKnowledge.search()`, and give each tenant or sub-agent a retriever of its own.
 </Accordion>
 
 <Accordion title="Handle retrieval failure explicitly">
@@ -286,7 +304,7 @@ Check `result.retrieval_failed` before answering. When it's `True`, tell the use
 
 <CardGroup cols={2}>
 <Card title="Retrieval Strategies" icon="route" href="/features/retrieval-strategies">
-  Automatic strategy selection by corpus size
+  A recommended strategy by corpus size
 </Card>
 <Card title="Retrieval Configuration" icon="magnifying-glass" href="/features/retrieval">
   Configure retrieval behaviour on agents
