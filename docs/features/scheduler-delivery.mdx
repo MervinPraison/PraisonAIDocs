@@ -586,7 +586,7 @@ What happens after a crash or restart depends on what runs the job:
 
 | What runs the job | Record of sent results | After a crash or restart |
 |---|---|---|
-| `AgentScheduler`, `AsyncAgentScheduler`, `schedule start` | `~/.praisonai/state/delivery.db`. `PRAISONAI_HOME=/my/path` moves it to `/my/path/state/` | A result with the same text as one sent in the last 24 hours is skipped once |
+| `AgentScheduler`, `AsyncAgentScheduler`, `schedule start` | `~/.praisonai/state/delivery.db`. `PRAISONAI_HOME=/my/path` moves it to `/my/path/state/` | A result with the same text as one [the same job](#what-counts-as-the-same-job) sent to that chat in the last 24 hours is skipped once |
 | `praisonai gateway start` | `~/.praisonai/state/gateway_outbox.sqlite`. `PRAISONAI_HOME` does not move it | A repeated run is sent once, even if the agent words the answer differently |
 | [Cron script](#out-of-process-delivery), `schedule run`, BotOS | None | A repeating job waits for its next time. A one-time job that was cut off runs once more, so its result can arrive twice |
 
@@ -613,7 +613,7 @@ sequenceDiagram
     participant Store as delivery.db
     participant Chat as Telegram / Slack / …
 
-    Job->>Router: deliver(key, target, payload)
+    Job->>Router: deliver(key = job + chat + text, target, payload)
     Router->>Store: reserve(key)
     alt fresh key
         Store-->>Router: claimed (inflight)
@@ -631,6 +631,62 @@ sequenceDiagram
 Here, a failed send **releases** its reservation, so the next run can re-claim the key — a retry after a transient error is not silently deduplicated. `asyncio.CancelledError` (raised when a supervisor or systemd stops a send mid-flight) also releases the reservation before propagating, so a cancelled send stays retryable rather than being deduped against its own aborted attempt.
 
 If `delivery.db` cannot be opened, for example in a read-only folder, results are still sent, but a restart can send one again.
+
+### What counts as the same job
+
+Two jobs that send the same answer to the same chat both arrive. Only a restart of the *same* job skips a repeat.
+
+```python
+import time
+from praisonaiagents import Agent
+from praisonai.scheduler import AgentScheduler
+
+disks = Agent(name="Disk Checker", instructions="Say 'all good' if nothing is wrong")
+network = Agent(name="Network Checker", instructions="Say 'all good' if nothing is wrong")
+
+# Same answer, same chat: both messages arrive.
+AgentScheduler(disks, task="Check the disks", deliver="telegram:123456").start("hourly")
+AgentScheduler(network, task="Check the network", deliver="telegram:123456").start("hourly")
+
+while True:  # keep the script running
+    time.sleep(60)
+```
+
+A job is recognised by these four values together:
+
+| Value | Where it comes from |
+|---|---|
+| Job name | `praisonai schedule start <name>`. Empty for a scheduler you start from Python |
+| Agent name | `Agent(name="...")` |
+| Agent ID | `config={"agent_id": "..."}` on the scheduler, if set |
+| Task | The task text |
+
+```mermaid
+graph TB
+    Result[📝 First result after a start] --> Job{Same job name, agent<br/>name, agent ID and task?}
+    Job -->|No| Send[✅ Send]
+    Job -->|Yes| Text{Same text sent to this<br/>chat in the last 24 hours?}
+    Text -->|No| Send
+    Text -->|Yes| Skip[⏭️ Skip once]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef skip fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Result input
+    class Job,Text question
+    class Skip skip
+    class Send ok
+```
+
+If you change any of these values before a restart, it counts as a new job and its first result is sent.
+
+<Warning>
+Two Python schedulers with the same agent name, agent ID, task and chat count as one job, so one of two equal results can be skipped. Give each agent its own `name`, or start the jobs with different names in `praisonai schedule start`.
+</Warning>
+
+Before [PR #8257](https://github.com/MervinPraison/PraisonAI/pull/8257), the second of two jobs with the same answer could be skipped.
 
 ---
 
@@ -1186,7 +1242,7 @@ Delivery reuses the existing `DeliveryRouter`, so scheduled sends inherit the ga
 |-----------|---------------|
 | **Creation-time pre-flight** | Unroutable delivery tokens surface a warning the moment the schedule is created — no more silent drops on the first fire. Fire-time dead-target self-heal remains the second line of defence. See [Creation-time validation and preview](#creation-time-validation-and-preview). |
 | **Rate limiting** | Inherits the router's per-platform token-bucket limits |
-| **No repeats after a restart** | `AgentScheduler`, `schedule start` and the gateway record what they sent. The cron script and BotOS do not. See [Restart-safe delivery](#restart-safe-delivery). |
+| **No repeats after a restart** | `AgentScheduler`, `schedule start` and the gateway record what they sent. The cron script and BotOS do not. See [Restart-safe delivery](#restart-safe-delivery) and [What counts as the same job](#what-counts-as-the-same-job). |
 | **Gateway queue** | The gateway also keeps unsent results in `gateway_outbox.sqlite` and tries them again, also after a restart. |
 | **Dead-target self-heal** | The router retries and skips/marks dead targets |
 | **Graceful degradation** | When `praisonai-bot` is not installed, a single warning is logged and delivery no-ops — the scheduled run itself never fails |
