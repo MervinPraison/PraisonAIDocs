@@ -44,6 +44,10 @@ graph LR
 Mid-tool-loop steering is fully wired as of [PR #2997](https://github.com/MervinPraison/PraisonAI/pull/2997) (release after 2026-07-14). Earlier releases only checked pending steering at chat/tool boundaries, so a long multi-tool run could not be steered until the loop returned to a boundary — and `INTERRUPT`/`URGENT` priorities were silently downgraded on any mid-run injection path. Upgrade to pick up per-iteration steering + preserved priorities across LiteLLM and OpenAI-native providers, sync and async.
 </Note>
 
+<Note>
+**Normal-priority mid-tool steering** on `chat()` and on a stream from `start(stream=True)` was wired separately in [PR #8174](https://github.com/MervinPraison/PraisonAI/pull/8174) (merged 2026-12-25). Earlier releases silently dropped a normal note that arrived while the model was asking for a tool, during a tool run, or on the last allowed round. `achat()` was not affected, and high-priority notes (`HIGH`/`URGENT`/`INTERRUPT`) worked before and after.
+</Note>
+
 ## Quick Start
 
 <Steps>
@@ -146,6 +150,19 @@ Agent: (next iteration picks up guidance, re-scopes the next search)
 User: (mid-run) skip anything before 2024            [INTERRUPT]
 Agent: ✅ 500-word EU Solar Market Trends (2024+) summary
 ```
+
+Mixing a normal and an urgent note during the same tool round:
+
+```
+User: research solar market trends
+Agent: (tool loop: searching …)
+User: (mid-run) also mention battery storage                 [NORMAL 5]
+         → stays in queue; joined to the request after the search tool returns
+User: (mid-run) focus on the EU market only                   [URGENT 20]
+         → stops the current tool; delivered as that tool's result
+Agent: (next model call sees both notes; re-scopes search to EU, keeps the battery-storage ask)
+Agent: ✅ final EU-only summary with battery-storage mention
+```
 </Step>
 </Steps>
 
@@ -182,6 +199,11 @@ sequenceDiagram
 ```
 
 Steering messages are drained at the start of each chat step and each tool-loop iteration, then injected as `user` messages with a priority-aware header. The agent picks them up on its very next model call, whether it is between chat turns or deep inside a multi-tool loop.
+
+A note sent while a tool round is in progress takes one of two paths, depending on its priority:
+
+- **Normal note** (`LOW`/`NORMAL`) → stays in the queue → joined to the **next** request as a `user` message behind the tool results.
+- **High-priority note** (`HIGH`/`URGENT`/`INTERRUPT`) → interrupts the tool call → delivered to the model as **that tool call's result** (on `chat()` and `start(stream=True)`).
 
 ---
 
@@ -220,6 +242,49 @@ graph TB
 <Note>
 The between-iteration check on the OpenAI-native default sync path became genuinely operative in [PR #4301](https://github.com/MervinPraison/PraisonAI/pull/4301). Earlier releases ran the check but the `cancel_token` was dropped before reaching `OpenAIClient`, so `is_set()` was always false.
 </Note>
+
+---
+
+## What Happens When You Steer During a Tool Call
+
+```mermaid
+graph TB
+    Q{Steering mid-task — what do you need?} -->|"'By the way, also mention X'"| N[NORMAL priority 5<br/>— joins the next request<br/>behind tool results]
+    Q -->|"'Actually stop and change direction'"| H[HIGH/URGENT priority 10/20<br/>— interrupts the current tool call on chat/stream<br/>— follows the tool result on achat]
+    Q -->|"'Abort this tool NOW'"| I[INTERRUPT priority 30<br/>— same as URGENT, strongest header]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef normal fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef high fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef interrupt fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class N normal
+    class H high
+    class I interrupt
+```
+
+Where a **normal** note ends up:
+
+| Normal note sent | `chat()` and `start(stream=True)`, before PR #8174 | `chat()` and `start(stream=True)`, now | `achat()` and `achat(stream=True)` (unchanged) |
+|---|---|---|---|
+| While the model asks for a tool | lost | in the next request | in the next request |
+| During a tool, with another call to follow | lost | in the next request | in the next request |
+| In the last allowed round | lost | in the closing request | in the closing request |
+| During the final answer | first request of the next turn | the same | the same |
+
+What each row looks like in practice:
+
+- **While the model asks for a tool** — you say "also mention battery storage" while the model is picking a search; the model sees it right after the search result.
+- **During a tool, with another call to follow** — you say "cite sources" while a search runs; the next model call after the search sees it.
+- **In the last allowed round** — you say "keep it short" during the final tool round; the closing request that writes the answer sees it.
+- **During the final answer** — you say "add a table" while the answer is being written; it applies to your next message.
+
+High-priority notes (`HIGH`, `URGENT`, `INTERRUPT`) stop the tool call on `chat()` and `start(stream=True)`, and the model receives the note as that tool call's result. On `achat()` a high-priority note does **not** stop a running tool — the tool finishes and the note follows its result.
+
+<Tip>
+If two tool calls run at the same moment, one high-priority note stops at most one of them. The other tool runs, and any normal note queued behind the interrupt stays queued for the next request.
+</Tip>
 
 ---
 
@@ -328,6 +393,8 @@ agent = Agent(name="bg", message_steering=RedisSteering())
 ```
 
 Normal notes reach a running turn only from the built-in queue. With a custom backend they wait for the next `chat()` or `achat()` turn, and a stream does not deliver them. In `chat()`, `start(stream=True)` and `iter_stream()`, a note of priority HIGH or above still stops the next tool call. Its `priority` can be a `SteeringPriority`, a number or a name such as `"HIGH"`.
+
+With a custom `message_steering` object that does not use the built-in queue, a normal note does not reach the currently running turn. On `chat()` and `achat()` it is part of the next turn. On a stream from `start(stream=True)` it does not arrive at all — also when it was sent before the stream began — and stays with the custom object. Priority-based interrupts (`HIGH`+) still work if the custom object exposes `priority` on its notes (as a `SteeringPriority`, an `int`, or a string name like `"HIGH"`), because the pre-tool check reads the priority directly.
 
 ---
 
