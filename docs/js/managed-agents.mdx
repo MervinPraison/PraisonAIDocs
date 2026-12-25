@@ -1,0 +1,432 @@
+---
+title: "Managed Agents"
+sidebarTitle: "Managed Agents"
+description: "Run a whole agent, its tools and its sandbox on Anthropic"
+icon: "cloud"
+---
+
+`runOn: 'anthropic'` runs the whole agent on Anthropic's Managed Agents: the model calls, the loop, and a container with a shell, files and the web.
+
+```mermaid
+graph LR
+    A[🤖 Agent] --> R{runOn}
+    R -->|not set| L[⚙️ This process]
+    R -->|anthropic| M[☁️ Anthropic]
+    M --> C[⚙️ Container with tools]
+    C --> O[✅ Answer]
+    L --> O
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class L,M,C tool
+    class R config
+    class O success
+```
+
+<Warning>
+Anthropic bills your account for tokens and for the time a session runs. See [Anthropic's prices](https://platform.claude.com/docs/en/about-claude/pricing). The service is in beta, so its API can change.
+</Warning>
+
+## Quick Start
+
+<Steps>
+<Step title="Set your key">
+
+```bash
+npm install praisonai
+export ANTHROPIC_API_KEY=your-key
+```
+
+`CLAUDE_API_KEY` is used when `ANTHROPIC_API_KEY` is not set.
+
+</Step>
+<Step title="Run an agent on Anthropic">
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You write and run Python.',
+  runOn: 'anthropic'
+});
+
+console.log(await agent.chat('Write a script that prints the first 10 primes, and run it'));
+```
+
+The model is `claude-haiku-4-5`. Set `llm: 'claude-opus-5-6'` on the agent for another Claude model.
+
+</Step>
+<Step title="Choose the model and the container">
+
+```typescript
+import { Agent } from 'praisonai';
+import { HostedAgent } from 'praisonai/managed/anthropic';
+
+const agent = new Agent({
+  instructions: 'You analyse data with Python.',
+  backend: new HostedAgent({
+    config: {
+      model: 'claude-opus-5-6',
+      packages: { pip: ['pandas'] }
+    }
+  })
+});
+
+console.log(await agent.chat('Make a small table of planets with pandas and sort it by size'));
+```
+
+With `backend`, the model comes from `config.model`, not from the agent's `llm`.
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+The first turn creates an agent, an environment and a session on Anthropic's side, and later turns reuse them.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent as Agent (your process)
+    participant Anthropic
+    participant Container
+
+    User->>Agent: chat("Run the script")
+    Agent->>Anthropic: create agent, environment, session (first turn)
+    Agent->>Anthropic: send the message
+    Anthropic->>Container: run tools
+    Container-->>Anthropic: results
+    Anthropic-->>Agent: events
+    Agent-->>User: answer
+```
+
+What this means for your code:
+
+- The conversation is kept in the session. The next `chat()` goes on where the last one stopped.
+- One session answers one message at a time. Turns that start together wait for each other.
+- Functions in the agent's own `tools` do not run. The agent warns once. Use [custom tools](#custom-tools) instead.
+- `outputJson`, `toolChoice` and `attachments` of a single call are ignored, with a warning.
+- Sessions, with their transcripts, stay on Anthropic's side until you delete them.
+
+To keep the loop in your process and move only the tools, use `toolsRunOn`. See [Placement](/js/placement).
+
+---
+
+## Configuration Options
+
+### HostedAgent
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `config` | `ManagedConfig` | `{}` | What to create on Anthropic's side, see below |
+| `apiKey` | `string` | `ANTHROPIC_API_KEY`, else `CLAUDE_API_KEY` | Your Anthropic key |
+| `instructions` | `string` | the agent's instructions | System prompt when `config.system` is not set |
+| `onCustomTool` | `(name, input) => unknown` | - | Runs your custom tools, in your process |
+| `onToolConfirmation` | `(call) => boolean` | deny | Answers a tool call that waits for approval |
+| `timeout` | `number` | `600` | Seconds without a sign of life before a turn fails |
+| `baseUrl` | `string` | `https://api.anthropic.com` | Address of the API |
+
+### config
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `model` | `string` | `claude-haiku-4-5` | Claude model |
+| `name` | `string` | `Agent` | Name of the agent on Anthropic's side |
+| `system` | `string` | the agent's instructions | System prompt |
+| `description` | `string` | - | Description of the agent |
+| `tools` | `object[]` | `[{ type: 'agent_toolset_20260401' }]` | Shell, files and web, or your own list |
+| `mcpServers` | `object[]` | - | MCP servers that Anthropic connects to |
+| `skills` | `object[]` | - | Skills for the agent |
+| `callableAgents` | `(string \| object)[]` | - | The only agents that this one may hand work to, see [below](#hand-work-to-other-agents) |
+| `multiagent` | `object` | - | Anthropic's whole `multiagent` block, used in place of `callableAgents` |
+| `packages` | `object` | - | Packages for the container, such as `{ pip: ['pandas'] }` |
+| `networking` | `object` | `{ type: 'unrestricted' }` | What the container may reach |
+| `envName` | `string` | `praisonai-env` | Name of the environment |
+| `sessionTitle` | `string` | `PraisonAI session` | Title of new sessions |
+| `resources` | `object[]` | - | Files or repositories for the session |
+| `vaultIds` | `string[]` | - | Vaults with credentials |
+| `metadata` | `object` | - | Your own labels |
+
+Objects inside `config` are sent as they are, so they use the field names of [Anthropic's API](https://platform.claude.com/docs/en/managed-agents/overview). Fields that `config` does not have can be set with `updateAgent()`.
+
+---
+
+## Common Patterns
+
+### Custom tools
+
+A custom tool is described to Anthropic and runs in your process.
+
+```typescript
+import { Agent } from 'praisonai';
+import { HostedAgent } from 'praisonai/managed/anthropic';
+
+const agent = new Agent({
+  instructions: 'You answer questions about orders.',
+  backend: new HostedAgent({
+    config: {
+      tools: [
+        { type: 'agent_toolset_20260401' },
+        {
+          type: 'custom',
+          name: 'get_order',
+          description: 'Look up an order by its number',
+          input_schema: {
+            type: 'object',
+            properties: { id: { type: 'string' } },
+            required: ['id']
+          }
+        }
+      ]
+    },
+    onCustomTool: async (name, input) => {
+      if (name === 'get_order') return { id: input.id, status: 'shipped' };
+      throw new Error(`Unknown tool ${name}`);
+    }
+  })
+});
+
+console.log(await agent.chat('Where is order 42?'));
+```
+
+An error thrown in `onCustomTool` goes to the model as a failed tool call. The turn goes on.
+
+### Approve tool calls
+
+With the policy `always_ask`, each call waits for your answer.
+
+```typescript
+import { Agent } from 'praisonai';
+import { HostedAgent } from 'praisonai/managed/anthropic';
+
+const agent = new Agent({
+  instructions: 'You look after a folder of files.',
+  backend: new HostedAgent({
+    config: {
+      tools: [{
+        type: 'agent_toolset_20260401',
+        default_config: { permission_policy: { type: 'always_ask' } }
+      }]
+    },
+    onToolConfirmation: (call) => {
+      console.log('The agent wants to run', call.name, call.input);
+      return call.name === 'read';
+    }
+  })
+});
+
+console.log(await agent.chat('List the files in the folder'));
+```
+
+Only `true` allows the call. Without `onToolConfirmation`, calls that wait are denied.
+
+### Hand work to other agents
+
+`callableAgents` names the managed agents that this one may ask for help. All of them work in the same container.
+
+```typescript
+import { Agent } from 'praisonai';
+import { HostedAgent } from 'praisonai/managed/anthropic';
+
+const reviewer = new HostedAgent({
+  instructions: 'You review Python code. Name the line of every problem.',
+  config: { name: 'Reviewer' }
+});
+await reviewer.execute('Say hello'); // the first turn creates the agent
+const { agentId } = await reviewer.saveIds();
+
+const lead = new Agent({
+  instructions: 'You write Python. Let the reviewer check your code before you answer.',
+  backend: new HostedAgent({
+    config: {
+      model: 'claude-opus-5-6',
+      callableAgents: [{ type: 'agent', id: agentId }]
+    }
+  })
+});
+
+console.log(await lead.chat('Write a script that prints the first 10 primes'));
+```
+
+An entry is `{ type: 'agent', id, version }`, where `version` can be left out, an id alone, or `{ type: 'self' }` for copies of the agent itself. Each agent spends tokens on your account.
+
+With `callableAgents`, the agent cannot make up helpers of its own or run workflows. To allow that, set [Anthropic's `multiagent` block](https://platform.claude.com/docs/en/managed-agents/multiagent-orchestration) yourself: `multiagent: { type: 'multiagent_20261001' }` turns all of it on.
+
+### Go on in another process
+
+Save the ids, and restore them later.
+
+```typescript
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { Agent } from 'praisonai';
+import { HostedAgent } from 'praisonai/managed/anthropic';
+
+const hosted = new HostedAgent();
+if (existsSync('managed-ids.json')) {
+  hosted.restoreIds(JSON.parse(readFileSync('managed-ids.json', 'utf8')));
+}
+
+const agent = new Agent({ instructions: 'You are a helpful assistant.', backend: hosted });
+console.log(await agent.chat('What did we talk about before?'));
+
+writeFileSync('managed-ids.json', JSON.stringify(await hosted.saveIds()));
+```
+
+Without the saved ids, each new process creates another agent and environment on your Anthropic account.
+
+### Many users on a server
+
+`fork()` shares the agent and environment, and gives each user a session of their own.
+
+```typescript
+import { Agent } from 'praisonai';
+import { HostedAgent } from 'praisonai/managed/anthropic';
+
+const instructions = 'You are a helpful assistant.';
+const shared = new HostedAgent({ instructions });
+const agents = new Map<string, Agent>();
+
+function agentFor(userId: string): Agent {
+  let agent = agents.get(userId);
+  if (!agent) {
+    agent = new Agent({ instructions, backend: shared.fork() });
+    agents.set(userId, agent);
+  }
+  return agent;
+}
+
+const [ada, bob] = await Promise.all([
+  agentFor('ada').chat('My favourite colour is green'),
+  agentFor('bob').chat('My favourite colour is red')
+]);
+console.log(ada);
+console.log(bob);
+```
+
+### Stream, usage and clean-up
+
+`stream()` yields the text as it is written.
+
+```typescript
+import { HostedAgent } from 'praisonai/managed/anthropic';
+
+const hosted = new HostedAgent({ instructions: 'You write short poems.' });
+
+for await (const piece of hosted.stream('A poem about rain')) {
+  process.stdout.write(piece);
+}
+
+console.log('\nSession:', hosted.sessionId);
+console.log('Tokens:', hosted.totals);
+
+await hosted.deleteSession();
+```
+
+Stopping the loop early also stops the turn on Anthropic's side.
+
+---
+
+## Methods of HostedAgent
+
+| Method | What it does |
+|--------|--------------|
+| `execute(prompt)` | Runs one turn and returns the text |
+| `stream(prompt)` | Runs one turn and yields the text in pieces |
+| `sessionId` | Id of the current session |
+| `totals` | `{ inputTokens, outputTokens }` of this object's turns |
+| `saveIds()` / `restoreIds(ids)` | Keep the agent, environment and session for another process |
+| `resumeSession(id)` | Go on with an earlier session |
+| `resetSession()` | Start a new session on the next turn. The old one stays on Anthropic's side |
+| `resetAll()` | Forget the agent and environment too |
+| `updateAgent(fields)` | Change the agent, with the API's field names. The next turn starts a new session |
+| `interrupt()` | Stop the turn that is running |
+| `retrieveSession()` | Status, title and usage of the current session |
+| `listSessions({ limit })` | Sessions of this agent |
+| `archiveSession(id?)` | Make a session read-only |
+| `deleteSession(id?)` | Delete a session and its history for good |
+| `fork()` | Same agent and environment, own session |
+
+---
+
+## Errors
+
+A failed call throws a `ManagedAgentError` with the `status` and `type` that Anthropic gave.
+
+```typescript
+import { Agent } from 'praisonai';
+import { HostedAgent, ManagedAgentError } from 'praisonai/managed/anthropic';
+
+const hosted = new HostedAgent();
+hosted.resumeSession('sesn_that_is_gone');
+const agent = new Agent({ instructions: 'You are a helpful assistant.', backend: hosted });
+
+try {
+  console.log(await agent.chat('Hello'));
+} catch (error) {
+  if (error instanceof ManagedAgentError) {
+    console.error(error.status, error.type, error.message);
+  } else {
+    throw error;
+  }
+}
+```
+
+---
+
+## Your Own Runtime
+
+`registerManagedRuntime` adds a name for `runOn`. A runtime needs only `execute(prompt)`.
+
+```typescript
+import { Agent, registerManagedRuntime } from 'praisonai';
+
+registerManagedRuntime('echo', () => ({
+  async execute(prompt: string) {
+    return `You said: ${prompt}`;
+  }
+}));
+
+const agent = new Agent({ instructions: 'You are a helpful assistant.', runOn: 'echo' });
+console.log(await agent.chat('Hello'));
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Delete sessions you no longer need">
+Sessions and their transcripts stay on Anthropic's side until `deleteSession()`. Delete them if they hold personal data.
+</Accordion>
+
+<Accordion title="Save the ids">
+Call `saveIds()` at the end of a script and `restoreIds()` at the start. This avoids a new agent and environment on every run.
+</Accordion>
+
+<Accordion title="Limit the network of the container">
+Set `networking: { type: 'limited', allowed_hosts: ['api.example.com'] }` when the agent reads text that you do not trust. With `packages`, add `allow_package_managers: true`.
+</Accordion>
+
+<Accordion title="Give each user a session">
+Use `fork()` on a server. Users who share one `HostedAgent` share one conversation.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Placement" icon="map-pin" href="/js/placement">
+    Run only the tools somewhere else
+  </Card>
+  <Card title="Sandbox" icon="box" href="/js/sandbox">
+    Run code in isolation
+  </Card>
+</CardGroup>

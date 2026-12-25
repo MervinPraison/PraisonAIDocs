@@ -1,35 +1,23 @@
 ---
 title: "Session Management"
 sidebarTitle: "Sessions"
-description: "Give Agents conversation memory across multiple interactions"
+description: "Let an Agent continue a conversation, also after a restart"
 icon: "clock-rotate-left"
 ---
 
-Sessions give your Agents memory across multiple interactions. Users can have ongoing conversations, and Agents remember the context from previous messages.
-
-<Note>
-Looking for "reopen a previous chat"? The Agent-level [Chat History Restore](/js/history-restore) API (`getHistory` / `setHistory`) is the direct primitive. `Session` / `SessionManager` on this page is a higher-level container built around the same idea — pick this page when you want a session object with metadata, runs, and shared context across multiple agents.
-</Note>
-
-<Note>
-Python-only for now: `save_state`, `restore_state`, `add_memory`, `search_memory`, and `chat` have no TypeScript counterpart on `Session`. Use `SessionManager` and `session.addMessage(...)` shown below for persistence and history; see the SDK [parity baseline](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai/praisonai/_dev/parity/signatures/inventory-baseline.json) for the full list.
-</Note>
+Give an Agent a `sessionId` and it saves the conversation, and continues it the next time.
 
 ```mermaid
 graph LR
-    User([User]) --> Session[Session]
-    Session --> Agent[Agent]
+    User([👤 User]) --> Agent[🤖 Agent]
+    Agent <--> Store[(💾 Saved conversation)]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
 
     class Agent agent
-    class Session,User tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
+    class User,Store tool
 ```
-
-
 
 ## Quick Start
 
@@ -38,30 +26,44 @@ graph LR
 <Step title="Simple Usage">
 
 ```typescript
-import { Agent, Session } from 'praisonai';
-
-const session = new Session({ id: 'user-123' });
+import { Agent } from 'praisonai';
 
 const agent = new Agent({
-  name: 'Support Agent',
-  instructions: 'You are a helpful support agent. Use conversation history for context.',
-  session  // Agent uses this session for memory
+  instructions: 'You are a helpful support agent.',
+  sessionId: 'john-billing',
 });
 
-// First interaction
 await agent.chat('My name is John and I need help with billing');
-// Agent remembers: user's name is John, topic is billing
+```
 
-// Later interaction (same session)
-await agent.chat('What was my issue again?');
-// Agent responds: "You mentioned you need help with billing, John"
+Run another program with the same `sessionId`, and the agent knows John:
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You are a helpful support agent.',
+  sessionId: 'john-billing',
+});
+
+console.log(await agent.chat('What was my issue again?'));
 ```
 
 </Step>
 
-<Step title="With Configuration">
+<Step title="With a database">
 
-Use SessionManager or Postgres storage — see sections below.
+```typescript
+import { Agent, db } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You are a helpful support agent.',
+  sessionId: 'john-billing',
+  db: db('sqlite:./chats.db'), // or postgres://, mysql://, libsql://, redis://
+});
+
+await agent.chat('My name is John and I need help with billing');
+```
 
 </Step>
 
@@ -69,243 +71,166 @@ Use SessionManager or Postgres storage — see sections below.
 
 ---
 
-## Multi-Turn Conversations
+## Where Conversations Are Saved
+
+| You set | Saved in |
+|---|---|
+| Nothing | Memory of the program. Gone when it ends |
+| `sessionId` | A file in `~/.praisonai/cli/sessions`, as plain text that only your user can read. The agent says so once. Not on Cloudflare Workers: use a `db` there |
+| `sessionId` and `db` | The [database](/js/database) |
+
+Nothing is deleted automatically. `PRAISONAI_HOME` moves the folder. The [`session` commands](/js/sessions-cli) of the command line work on the same files.
+
+<Warning>
+Anyone who can choose the `sessionId` can read that conversation. On a server, take it from the signed-in user, not from the request. Use a `db` there: files do not follow you to another machine.
+</Warning>
+
+---
+
+## Configuration Options
 
 ```typescript
-import { Agent, Session, SessionManager } from 'praisonai';
-
-const sessionManager = new SessionManager();
+import { Agent, db } from 'praisonai';
 
 const agent = new Agent({
-  name: 'Assistant',
-  instructions: 'You are a helpful assistant.'
+  instructions: 'You are a helpful support agent.',
+  sessionId: 'john-billing',
+  db: db('sqlite:./chats.db'),
+  historyLimit: 50,
 });
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `sessionId` | `string` | a random one | Names the conversation |
+| `db` | `db(url)` | a file, if `sessionId` is set | Where to save it |
+| `historyLimit` | `number` | `100` | How many of the last messages to restore |
+| `autoRestore` | `boolean` | `true` | Load the conversation before the first `chat()` |
+| `autoPersist` | `boolean` | `true` | Save each turn. Setting it to `true` yourself also hides the message about files |
+
+Tool calls and their results are saved and restored too.
+
+<Note>
+The saved conversation is loaded once, before the first `chat()` of an agent. Two running agents with the same `sessionId` do not see each other's later turns.
+</Note>
+
+---
+
+## Common Patterns
+
+### One Agent per User
+
+```typescript
+import { Agent, db } from 'praisonai';
+
+const database = db('sqlite:./chats.db');
 
 async function chat(userId: string, message: string) {
-  // Get or create session for this user
-  const session = sessionManager.getOrCreate(userId);
-  
-  // Add user message to session
-  session.addMessage({ role: 'user', content: message });
-  
-  // Get full conversation history for context
-  const history = session.getMessagesForLLM();
-  
-  // Agent responds with full context
-  const response = await agent.chat(history);
-  
-  // Save agent response to session
-  session.addMessage({ role: 'assistant', content: response });
-  
-  return response;
-}
-
-// User conversation
-await chat('user-123', 'Hi, I want to learn TypeScript');
-await chat('user-123', 'What should I start with?');  // Agent remembers the topic
-await chat('user-123', 'Can you give me an example?'); // Agent knows context
-```
-
-## Agent with Persistent Sessions
-
-Sessions that survive server restarts:
-
-```typescript
-import { Agent, Session, createNeonPostgres, createPostgresSessionStorage } from 'praisonai';
-
-const db = createNeonPostgres({ connectionString: process.env.DATABASE_URL });
-const sessionStorage = createPostgresSessionStorage(db);
-
-const agent = new Agent({
-  name: 'Persistent Agent',
-  instructions: 'You remember all previous conversations.'
-});
-
-async function persistentChat(sessionId: string, message: string) {
-  // Load session from database
-  let sessionData = await sessionStorage.getSession(sessionId);
-  const session = new Session({ id: sessionId });
-  
-  if (sessionData) {
-    // Restore previous messages
-    const messages = await sessionStorage.getMessages(sessionId);
-    messages.forEach(m => session.addMessage(m));
-  }
-  
-  // Add new message
-  session.addMessage({ role: 'user', content: message });
-  
-  // Get Agent response
-  const response = await agent.chat(session.getMessagesForLLM());
-  session.addMessage({ role: 'assistant', content: response });
-  
-  // Persist to database
-  await sessionStorage.createSession(sessionId, { updatedAt: new Date() });
-  await sessionStorage.addMessage(sessionId, { role: 'user', content: message });
-  await sessionStorage.addMessage(sessionId, { role: 'assistant', content: response });
-  
-  return response;
-}
-```
-
-## Multi-Agent Shared Sessions
-
-Multiple Agents sharing conversation context:
-
-```typescript
-import { Agent, Session, Agents } from 'praisonai';
-
-const sharedSession = new Session({ id: 'support-case-456' });
-
-// Agent 1: Gathers information
-const intakeAgent = new Agent({
-  name: 'Intake',
-  instructions: 'Gather customer information and understand their issue.',
-  session: sharedSession
-});
-
-// Agent 2: Provides solutions (sees intake conversation)
-const solutionAgent = new Agent({
-  name: 'Solution Expert',
-  instructions: 'Review the conversation history and provide solutions.',
-  session: sharedSession
-});
-
-// Agent 3: Follows up (sees entire history)
-const followupAgent = new Agent({
-  name: 'Follow-up',
-  instructions: 'Check if the customer is satisfied based on the conversation.',
-  session: sharedSession
-});
-
-// Intake gathers info
-await intakeAgent.chat('I have a problem with my subscription');
-await intakeAgent.chat('It keeps charging me twice');
-
-// Solution agent sees the full context
-const solution = await solutionAgent.chat('Please provide a solution for this customer');
-
-// Follow-up agent sees everything
-await followupAgent.chat('Check if the customer is satisfied');
-```
-
-## Session with Run Tracking
-
-Track individual Agent executions:
-
-```typescript
-import { Agent, Session } from 'praisonai';
-
-const session = new Session();
-
-const agent = new Agent({
-  name: 'Tracked Agent',
-  instructions: 'You help with various tasks.'
-});
-
-async function trackedChat(message: string) {
-  // Create a run for this interaction
-  const run = session.createRun();
-  run.start();
-  
-  try {
-    session.addMessage({ role: 'user', content: message });
-    
-    const response = await agent.chat(session.getMessagesForLLM());
-    
-    session.addMessage({ role: 'assistant', content: response });
-    
-    run.complete({ tokensUsed: 150 });
-    
-    console.log(`Run ${run.id}: ${run.duration}ms`);
-    return response;
-  } catch (error) {
-    run.fail(error);
-    throw error;
-  }
-}
-
-// Each chat creates a trackable run
-await trackedChat('Hello');
-await trackedChat('Help me with code');
-
-// View all runs
-console.log(`Total runs: ${session.runs.length}`);
-console.log(`Total messages: ${session.messages.length}`);
-```
-
-## Session Context Window Management
-
-Handle long conversations:
-
-```typescript
-import { Agent, Session } from 'praisonai';
-
-const session = new Session({ 
-  id: 'long-conversation',
-  maxMessages: 50  // Keep last 50 messages
-});
-
-const agent = new Agent({
-  name: 'Context-Aware Agent',
-  instructions: 'You maintain context across long conversations.'
-});
-
-async function chatWithContextManagement(message: string) {
-  session.addMessage({ role: 'user', content: message });
-  
-  // Get messages optimized for context window
-  const messages = session.getMessagesForLLM({
-    maxTokens: 4000,  // Fit within context window
-    strategy: 'recent'  // Prioritize recent messages
+  const agent = new Agent({
+    instructions: 'You are a helpful assistant.',
+    sessionId: `user-${userId}`,
+    db: database,
   });
-  
-  const response = await agent.chat(messages);
-  session.addMessage({ role: 'assistant', content: response });
-  
-  return response;
+  return agent.chat(message);
 }
+
+await chat('ana', 'I want to learn TypeScript');
+await chat('ben', 'I want to bake bread');
+console.log(await chat('ana', 'What should I start with?'));
 ```
 
-## Session Metadata
+### Start Over
 
-Store user and context information:
+`clearHistory()` forgets the conversation and deletes the saved messages. `clearHistory(false)` only clears the memory of this agent.
 
 ```typescript
-import { Agent, Session } from 'praisonai';
+import { Agent } from 'praisonai';
 
-const session = new Session({
-  id: 'customer-session',
-  metadata: {
-    userId: 'user-789',
-    customerTier: 'premium',
-    language: 'en',
-    timezone: 'America/New_York'
-  }
-});
-
-const agent = new Agent({
-  name: 'Personalized Agent',
-  instructions: `You are a support agent. 
-Check session metadata for customer context.
-Premium customers get priority support.`
-});
-
-// Agent can access session metadata for personalization
-const response = await agent.chat('I need help', { session });
+const agent = new Agent({ instructions: 'You are helpful.', sessionId: 'demo' });
+await agent.chat('My name is John');
+await agent.clearHistory();
 ```
 
-## Core Concepts
+### Use Your Own Storage
 
-| Concept | Description |
-|---------|-------------|
-| **Session** | Conversation container with message history |
-| **Run** | Single Agent execution within a session |
-| **Trace** | Detailed span within a run (LLM call, tool call) |
+`getHistory()` and `setHistory()` hand you the messages. See [Chat History Restore](/js/history-restore).
+
+---
+
+## Session Objects
+
+`Session` is a container for your own data and messages. An `Agent` does not read it: use `sessionId` for conversations, and a `Session` for what your program wants to remember next to them.
+
+```typescript
+import { Session, db } from 'praisonai';
+
+const database = db('sqlite:./app.db');
+
+const session = new Session({ id: 'order-7', userId: 'ana', db: database });
+session.set('step', 'payment');
+session.addMessage({ role: 'user', content: 'I want two tickets' });
+await session.save();
+
+const later = new Session({ id: 'order-7', db: database });
+await later.load();
+console.log(later.get('step')); // payment
+```
+
+| Member | Description |
+|---|---|
+| `set(key, value)`, `get(key)` | Your values |
+| `addMessage(message)`, `getMessages()`, `getLastMessages(n)` | Messages |
+| `save()`, `load()` | Write to and read from `db` |
+| `createChild()` | A session below this one. See [Hierarchical Sessions](/js/hierarchy-session) |
+| `isExpired()` | `true` once the `ttl` option, in seconds, has passed |
+
+`SessionManager` keeps several sessions by id, in the memory of the program:
+
+```typescript
+import { SessionManager } from 'praisonai';
+
+const manager = new SessionManager();
+const session = manager.getOrCreate('user-123');
+session.addMessage({ role: 'user', content: 'Hello' });
+
+const run = session.createRun();
+run.start();
+run.complete();
+
+console.log(manager.list().length, session.runs.length); // 1 1
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+
+<Accordion title="Limit long conversations">
+Every restored message is sent to the model again and costs tokens. Lower `historyLimit`, or see [Context Manager](/js/context-manager).
+</Accordion>
+
+<Accordion title="Delete what you no longer need">
+Use `praisonai-ts session delete <id>` for files, or `deleteSession(id)` of your database.
+</Accordion>
+
+</AccordionGroup>
+
+---
 
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Memory" icon="brain" href="/js/memory">Semantic memory</Card>
-  <Card title="Redis" icon="bolt" href="/js/redis">Fast session storage</Card>
+  <Card title="Database" icon="database" href="/js/database">
+    SQLite, PostgreSQL, MySQL, Turso and Redis
+  </Card>
+  <Card title="Chat History Restore" icon="clock-rotate-left" href="/js/history-restore">
+    Save and load the messages yourself
+  </Card>
+  <Card title="Memory" icon="brain" href="/js/memory">
+    Look up facts from any conversation
+  </Card>
+  <Card title="Sessions CLI" icon="terminal" href="/js/sessions-cli">
+    List, export and delete conversations
+  </Card>
 </CardGroup>

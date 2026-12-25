@@ -1,333 +1,222 @@
 ---
 title: "Redis Integration"
-description: "Give Agents fast caching, sessions, and real-time messaging with Redis"
+sidebarTitle: "Redis"
+description: "Save Agent conversations in Redis, share cached answers and limit requests"
 icon: "bolt"
 ---
 
-Redis gives Agents fast caching, sessions, and real-time messaging.
+An Agent can save its conversations in Redis, and your code can use Redis to share answers and counters between servers.
 
 ```mermaid
 graph LR
-    Agent[Agent] --> Redis[Redis]
-    Redis --> Cache([Cache / Session])
+    A1[🤖 Agent on server 1] --> Redis[(Redis)]
+    A2[🤖 Agent on server 2] --> Redis
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
 
-    class Agent agent
-    class Redis,Cache tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
+    class A1,A2 agent
+    class Redis tool
 ```
-
-
-Redis enables your Agents to cache responses, maintain sessions across requests, and communicate in real-time. This is essential for production Agents that need speed and scalability.
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Simple Usage">
+<Step title="Install the driver">
 
-```typescript
-import { Agent, createUpstashRedis } from 'praisonai';
-
-const redis = createUpstashRedis({
-  url: process.env.UPSTASH_REDIS_REST_URL!,
-  token: process.env.UPSTASH_REDIS_REST_TOKEN!
-});
-
-const agent = new Agent({ name: 'Assistant', instructions: 'Be helpful.' });
-const cached = await redis.get('key');
-if (!cached) await redis.set('key', await agent.chat('Hello'), 3600);
+```bash
+npm install praisonai redis
+export REDIS_URL="redis://localhost:6379"
 ```
 
 </Step>
 
-<Step title="With Configuration">
+<Step title="Save conversations">
 
-Use persistent session keys and rate limiting — see sections below.
+```typescript
+import { Agent, db } from 'praisonai';
+
+const agent = new Agent({
+  name: 'Support Agent',
+  instructions: 'You are a helpful support agent.',
+  db: db(process.env.REDIS_URL!),
+  sessionId: 'user-123',
+});
+
+await agent.chat('My order 456 is late');
+```
+
+An agent with the same `sessionId`, on any server, knows what was said.
 
 </Step>
 
 </Steps>
 
+It works with Redis, Valkey and Upstash. Use `rediss://` for an encrypted connection. For Upstash, copy the `rediss://` address from its console.
+
+<Note>
+Conversations and memories have no expiry time. Turn on persistence in Redis if they must survive its restart, and do not let it evict keys.
+</Note>
+
 ---
 
-## Agent with Response Caching
+## Choose the Right Client
 
-Cache expensive Agent responses to reduce latency and API costs:
+| You want | Use |
+|---|---|
+| Save conversations | `db('redis://…')` |
+| Look up what was said in any conversation | [`memory: { backend: 'redis', userId }`](/js/memory#choose-where-memories-are-kept) |
+| Your own keys, on a server | The `redis` package, as below |
+| Your own keys, where only HTTPS works | [`createUpstashRedis()`](#upstash-over-https) |
+| Tests without a server | [`createMemoryRedis()`](#tests) |
 
-```typescript
-import { Agent, createUpstashRedis } from 'praisonai';
+---
 
-const redis = createUpstashRedis({
-  url: process.env.UPSTASH_REDIS_REST_URL!,
-  token: process.env.UPSTASH_REDIS_REST_TOKEN!
-});
+## Common Patterns
 
-const agent = new Agent({
-  name: 'Research Assistant',
-  instructions: 'Provide detailed research on topics.'
-});
+### Share Cached Answers
 
-// Agent with Redis caching
-async function cachedAgentChat(query: string) {
-  const cacheKey = `agent:response:${Buffer.from(query).toString('base64')}`;
-  
-  // Check cache first
-  const cached = await redis.get(cacheKey);
-  if (cached) {
-    console.log('⚡ Cache hit - instant response');
-    return cached;
-  }
-  
-  // Generate new response
-  const response = await agent.chat(query);
-  
-  // Cache for 1 hour
-  await redis.set(cacheKey, response, 3600);
-  
-  return response;
-}
-
-// First call: ~2s (API call)
-await cachedAgentChat('Explain quantum computing');
-// Second call: ~10ms (cached)
-await cachedAgentChat('Explain quantum computing');
-```
-
-## Agent with Persistent Sessions
-
-Maintain conversation history across server restarts:
+`cache: true` on an Agent keeps answers in the memory of one program. With Redis, all servers share them.
 
 ```typescript
-import { Agent, createUpstashRedis } from 'praisonai';
+import { createHash } from 'node:crypto';
+import { Agent } from 'praisonai';
+import { createClient } from 'redis';
 
-const redis = createUpstashRedis({ url, token });
+const redis = createClient({ url: process.env.REDIS_URL });
+await redis.connect();
 
-const agent = new Agent({
-  name: 'Support Agent',
-  instructions: 'You are a helpful support agent. Use conversation history for context.'
-});
+async function ask(question: string): Promise<string> {
+  const key = `answer:${createHash('sha256').update(question).digest('hex')}`;
+  const cached = await redis.get(key);
+  if (cached) return cached;
 
-class AgentSessionManager {
-  async chat(sessionId: string, message: string) {
-    // Load conversation history from Redis
-    const historyKey = `session:${sessionId}:history`;
-    const history = await redis.get(historyKey) || [];
-    
-    // Build context from history
-    const context = history.map((m: any) => `${m.role}: ${m.content}`).join('\n');
-    const prompt = context ? `${context}\nuser: ${message}` : message;
-    
-    // Get Agent response
-    const response = await agent.chat(prompt);
-    
-    // Save updated history
-    history.push({ role: 'user', content: message });
-    history.push({ role: 'assistant', content: response });
-    await redis.set(historyKey, history, 86400); // 24h TTL
-    
-    return response;
-  }
-  
-  async getHistory(sessionId: string) {
-    return await redis.get(`session:${sessionId}:history`) || [];
-  }
-  
-  async clearSession(sessionId: string) {
-    await redis.delete(`session:${sessionId}:history`);
-  }
+  // A new agent each time, so that no earlier question changes the answer
+  const agent = new Agent({ instructions: 'Answer questions about our shop.' });
+  const answer = await agent.chat(question);
+  await redis.set(key, answer, { EX: 3600 }); // one hour
+  return answer;
 }
 
-const sessions = new AgentSessionManager();
-
-// Conversation persists across requests
-await sessions.chat('user-123', 'My order #456 is late');
-await sessions.chat('user-123', 'Can you check the status?'); // Agent remembers context
+console.log(await ask('When do you open?'));
+console.log(await ask('When do you open?')); // no model call
+await redis.close();
 ```
 
-## Multi-Agent Communication with Pub/Sub
+<Warning>
+Only share answers that are the same for everyone. If the answer depends on the user, put the user in the key.
+</Warning>
 
-Agents can communicate in real-time:
+### Limit Requests per User
+
+`INCR` counts safely, even when many requests arrive at once.
 
 ```typescript
-import { Agent, createMemoryRedis } from 'praisonai';
+import { Agent } from 'praisonai';
+import { createClient } from 'redis';
 
-const redis = createMemoryRedis();
+const redis = createClient({ url: process.env.REDIS_URL });
+await redis.connect();
 
-// Agent 1: Monitors for tasks
-const workerAgent = new Agent({
-  name: 'Worker',
-  instructions: 'Process tasks as they arrive.'
-});
+async function limitedChat(userId: string, message: string): Promise<string> {
+  const minute = Math.floor(Date.now() / 60_000);
+  const key = `requests:${userId}:${minute}`;
+  const count = await redis.incr(key);
+  if (count === 1) await redis.expire(key, 120);
+  if (count > 10) throw new Error('Too many requests. Please wait a minute.');
 
-// Agent 2: Dispatches tasks
-const dispatcherAgent = new Agent({
-  name: 'Dispatcher',
-  instructions: 'Break down requests into tasks.'
-});
-
-// Worker subscribes to task channel
-await redis.subscribe('agent:tasks', async (message) => {
-  const task = JSON.parse(message);
-  console.log(`Worker received task: ${task.type}`);
-  
-  const result = await workerAgent.chat(`Process this task: ${task.description}`);
-  
-  // Publish result
-  await redis.publish('agent:results', JSON.stringify({
-    taskId: task.id,
-    result
-  }));
-});
-
-// Dispatcher publishes tasks
-async function dispatchWork(request: string) {
-  const breakdown = await dispatcherAgent.chat(`Break this into tasks: ${request}`);
-  const tasks = JSON.parse(breakdown);
-  
-  for (const task of tasks) {
-    await redis.publish('agent:tasks', JSON.stringify(task));
-  }
+  const agent = new Agent({ instructions: 'You are helpful.' });
+  return agent.chat(message);
 }
+
+console.log(await limitedChat('ana', 'Hello'));
+await redis.close();
 ```
 
-## Agent Rate Limiting
+To limit money instead of requests, see [Budget](/js/budget).
 
-Prevent API abuse with Redis-based rate limiting:
+### Queues and Messages
 
-```typescript
-import { Agent, createUpstashRedis } from 'praisonai';
+For work in the background, see [Jobs](/js/jobs) and [Background Tasks](/js/background-tasks). For messages between agents in one program, see [Pub/Sub](/js/pubsub).
 
-const redis = createUpstashRedis({ url, token });
+---
 
-const agent = new Agent({
-  name: 'API Agent',
-  instructions: 'You help with API queries.'
-});
+## Upstash over HTTPS
 
-async function rateLimitedChat(userId: string, message: string) {
-  const rateLimitKey = `ratelimit:${userId}`;
-  
-  // Check rate limit (10 requests per minute)
-  const count = await redis.get(rateLimitKey) || 0;
-  if (count >= 10) {
-    throw new Error('Rate limit exceeded. Please wait.');
-  }
-  
-  // Increment counter
-  await redis.set(rateLimitKey, count + 1, 60); // 60s window
-  
-  // Process request
-  return await agent.chat(message);
-}
-```
-
-## Agent State Storage
-
-Store Agent state and context:
+`createUpstashRedis()` needs no driver, and works on platforms that cannot open a Redis connection.
 
 ```typescript
 import { Agent, createTool, createUpstashRedis } from 'praisonai';
 
-const redis = createUpstashRedis({ url, token });
-
-// Tool to save Agent memory
-const saveMemory = createTool({
-  name: 'save_memory',
-  description: 'Save important information for later',
-  parameters: {
-    type: 'object',
-    properties: {
-      key: { type: 'string', description: 'Memory key' },
-      value: { type: 'string', description: 'Information to remember' }
-    },
-    required: ['key', 'value']
-  },
-  run: async ({ key, value }) => {
-    await redis.hset('agent:memory', key, value);
-    return `Saved: ${key}`;
-  }
+const redis = createUpstashRedis({
+  url: process.env.UPSTASH_REDIS_REST_URL!,
+  token: process.env.UPSTASH_REDIS_REST_TOKEN!,
+  keyPrefix: 'app',
 });
 
-// Tool to recall Agent memory
-const recallMemory = createTool({
-  name: 'recall_memory',
-  description: 'Recall previously saved information',
+const saveNote = createTool({
+  name: 'save_note',
+  description: 'Save something for later',
   parameters: {
     type: 'object',
-    properties: {
-      key: { type: 'string', description: 'Memory key to recall' }
-    },
-    required: ['key']
+    properties: { key: { type: 'string' }, value: { type: 'string' } },
+    required: ['key', 'value'],
   },
-  run: async ({ key }) => {
-    const value = await redis.hget('agent:memory', key);
-    return value || 'No memory found for this key';
-  }
+  execute: async ({ key, value }) => {
+    await redis.hset('notes', key, value);
+    return `Saved ${key}`;
+  },
+});
+
+const readNotes = createTool({
+  name: 'read_notes',
+  description: 'Read everything that was saved',
+  parameters: { type: 'object', properties: {} },
+  execute: async () => redis.hgetall('notes'),
 });
 
 const agent = new Agent({
-  name: 'Memory Agent',
-  instructions: 'You can save and recall information using your memory tools.',
-  tools: [saveMemory, recallMemory]
+  name: 'Note Agent',
+  instructions: 'Save and read notes with your tools.',
+  tools: [saveNote, readNotes],
 });
 
-await agent.chat('Remember that the user prefers dark mode');
-await agent.chat('What are the user preferences?'); // Agent recalls from Redis
+await agent.chat('Note that the user prefers dark mode');
 ```
 
-## Agent Task Queue
+| Methods | Description |
+|---|---|
+| `get(key)`, `set(key, value, ttl?)` | `ttl` in seconds. Objects are saved as JSON |
+| `delete`, `exists`, `keys`, `expire`, `ttl` | Keys |
+| `hget`, `hset`, `hgetall`, `hdel` | Hashes |
+| `lpush`, `rpush`, `lrange`, `llen` | Lists |
+| `publish(channel, message)` | Send a message. `subscribe()` throws, because HTTPS cannot listen |
 
-Queue tasks for background processing:
+## Tests
+
+`createMemoryRedis()` has the same methods and keeps everything in the program. `subscribe()` works too.
 
 ```typescript
-import { Agent, createUpstashRedis } from 'praisonai';
+import { createMemoryRedis } from 'praisonai';
 
-const redis = createUpstashRedis({ url, token });
+const redis = createMemoryRedis();
 
-const processingAgent = new Agent({
-  name: 'Processor',
-  instructions: 'Process documents thoroughly.'
-});
-
-// Add task to queue
-async function queueTask(task: any) {
-  await redis.rpush('agent:queue', task);
-  return `Task queued: ${task.id}`;
-}
-
-// Process tasks from queue
-async function processQueue() {
-  while (true) {
-    const tasks = await redis.lrange('agent:queue', 0, 0);
-    if (tasks.length === 0) break;
-    
-    const task = tasks[0];
-    await redis.lpop('agent:queue');
-    
-    const result = await processingAgent.chat(`Process: ${JSON.stringify(task)}`);
-    await redis.set(`result:${task.id}`, result);
-  }
-}
+await redis.subscribe('tasks', (message) => console.log('Got', message));
+await redis.publish('tasks', 'clean up');
+await redis.set('user', { name: 'Ana' }, 60);
+console.log(await redis.get('user')); // { name: 'Ana' }
 ```
 
-## Environment Variables
-
-```bash
-UPSTASH_REDIS_REST_URL=https://xxx.upstash.io
-UPSTASH_REDIS_REST_TOKEN=your-token
-```
+---
 
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Sessions" icon="lock" href="/js/sessions">
-    Session management
+  <Card title="Database" icon="database" href="/js/database">
+    All databases and options
   </Card>
-  <Card title="PostgreSQL" icon="database" href="/js/postgres">
-    Persistent storage
+  <Card title="Sessions" icon="clock-rotate-left" href="/js/sessions">
+    How conversations continue
   </Card>
 </CardGroup>
