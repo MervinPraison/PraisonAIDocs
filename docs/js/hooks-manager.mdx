@@ -1,29 +1,30 @@
 ---
 title: "Hooks Manager"
 sidebarTitle: "Hooks"
-description: "Intercept agent operations with pre/post hooks"
+description: "Run your own code before and after everything an agent does"
 icon: "webhook"
 ---
 
-Intercept and modify agent operations with lifecycle hooks.
-
-<Warning>
-The TS `HooksManager` (via `createHooksManager`) is a **standalone, opt-in utility**, mirroring the Python `memory.HooksManager`. Its events fire only when your own code invokes the manager — it is not auto-wired into an agent's tool/LLM loop. To gate an operation, run the manager at the point where the operation happens.
-</Warning>
+A hook is a function of yours that an agent calls at a given moment. It can watch, change or stop what happens next.
 
 ```mermaid
 graph LR
-    Agent[Agent] --> Hooks[Hooks Manager]
-    Hooks --> Ops([Operations])
+    subgraph "One turn"
+        P[📝 Prompt] --> S{🪝 agent_start}
+        S --> L{🪝 pre / post_llm_call}
+        L --> T{🪝 pre / post_tool_call}
+        T --> L
+        L --> C{🪝 agent_complete}
+        C --> R[✅ Answer]
+    end
 
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef hook fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class Agent,Hooks agent
-    class Ops tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
-
+    class P input
+    class S,L,T,C hook
+    class R result
 ```
 
 ## Quick Start
@@ -32,172 +33,283 @@ graph LR
 
 <Step title="Simple Usage">
 ```typescript
-import { createHooksManager } from 'praisonai';
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You answer in one sentence.',
+  llm: 'gpt-6-luna',
+  hooks: {
+    pre_llm_call: (context) => console.log('Asking', context.model),
+    agent_complete: (context) => console.log('Answer:', context.response),
+  },
+});
+
+await agent.chat('What is a hook?');
+```
+</Step>
+
+<Step title="With a HooksManager">
+```typescript
+import { Agent, createHooksManager, createTool } from 'praisonai';
 
 const hooks = createHooksManager();
 
-// Log all LLM calls
-hooks.register('pre_llm_call', async (context) => {
-  console.log('LLM Request:', context.prompt);
-  return context;
+hooks.register('pre_tool_call', (context) => {
+  if (context.toolName === 'delete_file') return null; // refuse this call
+}, { priority: 10 });
+
+const deleteFile = createTool({
+  name: 'delete_file',
+  description: 'Delete a file',
+  parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+  execute: async ({ path }: { path: string }) => `deleted ${path}`,
 });
 
-// Validate tool calls
-hooks.register('pre_tool_call', async (context) => {
-  if (context.toolName === 'dangerous_tool') {
-    console.warn('Blocked dangerous tool');
-    return null; // Block the operation
-  }
-  return context;
+const agent = new Agent({
+  instructions: 'You look after files.',
+  llm: 'gpt-6-luna',
+  tools: [deleteFile],
+  hooks,
 });
+
+console.log(await agent.chat('Delete old.log'));
 ```
 </Step>
 
 </Steps>
 
+The same manager can be given to several agents. `context.agentName` says which one is running.
+
+---
+
+## How It Works
+
+A handler gets one `context` object, and what it returns decides what happens.
+
+| The handler returns | Effect |
+|---|---|
+| nothing | The run goes on, with any change made to `context` |
+| the context, or a changed copy | The run goes on with it |
+| `null`, from an event that can block | A tool call is refused and the model is told so. Anything else fails the run with an error |
+| `null`, from another event | Nothing changes |
+| it throws, or takes too long | A warning is printed and the hook is skipped. With `blockOnFailure: true` it counts as `null` |
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Hook
+    participant Tool
+    Agent->>Hook: pre_tool_call { toolName, args }
+    alt returns null
+        Hook-->>Agent: refused, the model is told
+    else returns the context
+        Hook-->>Agent: args to use
+        Agent->>Tool: run
+        Tool-->>Agent: result
+        Agent->>Hook: post_tool_call { result }
+    end
+```
+
+---
+
 ## Hook Events
 
-### Operation Hooks (Python Parity)
+Every context has `agentName` and `sessionId`. The other fields are listed here, in the order of a turn.
+
+| Event | When | Fields | Can change | Can block |
+|---|---|---|---|---|
+| `run_started` | Before anything else | `prompt` | | Yes |
+| `pre_user_prompt` | The prompt arrived | `prompt` | `prompt` (also what is remembered) | Yes |
+| `agent_start` | The turn begins | `prompt` | `prompt` (only sent, not remembered) | Yes |
+| `pre_llm_call` | Before each request to the model | `model`, `prompt`, `messages`, `temperature`, `tools` | `prompt`, `messages`, `temperature` | Yes |
+| `post_llm_call` | After each request, also a failed one | the same, and `response`, `toolCalls`, `usage`, `durationMs`, or `error` | `response` | |
+| `pre_tool_call` | Before each tool call, and before approval is asked | `toolName`, `args`, `callId` | `args` | Yes |
+| `post_tool_call` | After each tool call that ran | the same, and `result` or `error`, `durationMs` | `result` | |
+| `agent_complete` | The answer passed the guardrails | `prompt`, `response` | `response` | |
+| `post_user_prompt` | The prompt was answered | `prompt`, `response` | | |
+| `run_completed` | The end of every run, also a failed or cancelled one | `prompt`, `status`, `response` or `error`, `durationMs` | | |
+
+`status` is `completed`, `error` or `cancelled`.
+
+### Events for some tools
+
+These fire together with `pre_tool_call` and `post_tool_call`, and go by the name of the tool.
+
+| Events | Tools | Extra fields |
+|---|---|---|
+| `pre_read_code`, `post_read_code` | `read_file`, `read_code` | `filePath` |
+| `pre_write_code`, `post_write_code` | `write_file`, `edit_file`, `create_file`, `apply_patch`, `write_code` | `filePath`, `content` |
+| `pre_run_command`, `post_run_command` | `execute_command`, `run_command`, `bash`, `shell` | `command` |
+| `pre_mcp_tool_use`, `post_mcp_tool_use` | Every tool of an MCP server | |
+
+A tool with another name fires only `pre_tool_call` and `post_tool_call`. Use those for a rule that must hold for every tool.
+
+### Python names
+
+The names of the Python SDK work too, in the `hooks` option of an agent: `before_agent`, `after_agent`, `before_tool`, `after_tool`, `before_llm`, `after_llm`. A name that is no event prints a warning.
+
+---
+
+## Common Patterns
+
+### Change what is sent and what comes back
 
 ```typescript
-// Code operations
-hooks.register('pre_read_code', handler);
-hooks.register('post_read_code', handler);
-hooks.register('pre_write_code', handler);
-hooks.register('post_write_code', handler);
+import { Agent } from 'praisonai';
 
-// Command operations
-hooks.register('pre_run_command', handler);
-hooks.register('post_run_command', handler);
+const agent = new Agent({
+  instructions: 'You are a support assistant.',
+  llm: 'gpt-6-luna',
+  stream: false,
+  hooks: {
+    pre_llm_call: (context) => {
+      context.prompt = `Today is ${new Date().toDateString()}.\n${context.prompt}`;
+    },
+    post_llm_call: (context) => {
+      context.response = context.response?.replace(/\b\d{16}\b/g, '****');
+    },
+  },
+});
 
-// Prompt operations
-hooks.register('pre_user_prompt', handler);
-hooks.register('post_user_prompt', handler);
-
-// MCP operations
-hooks.register('pre_mcp_tool_use', handler);
-hooks.register('post_mcp_tool_use', handler);
+console.log(await agent.chat('Which card is on file?'));
 ```
 
-### LLM/Tool Hooks (CrewAI/Agno Parity)
+<Note>
+Text that was already streamed cannot be taken back. Set `stream: false`, as here, when a hook has to change the answer before anyone sees it.
+</Note>
+
+### Check every operation
+
+`createValidationOperationHooks()` asks one function before each model call, tool call, file write and command.
 
 ```typescript
-// LLM call hooks
-hooks.register('pre_llm_call', async (ctx) => {
-  // Modify prompt, add context, etc.
-  return ctx;
-});
+import { Agent, createValidationOperationHooks } from 'praisonai';
 
-hooks.register('post_llm_call', async (ctx) => {
-  // Log response, filter content, etc.
-  return ctx;
-});
-
-// Tool call hooks  
-hooks.register('pre_tool_call', async (ctx) => {
-  // Validate arguments, block dangerous tools
-  return ctx;
-});
-
-hooks.register('post_tool_call', async (ctx) => {
-  // Log results, modify output
-  return ctx;
-});
-```
-
-### Lifecycle Hooks
-
-```typescript
-// Agent lifecycle
-hooks.register('agent_start', (ctx) => console.log('Agent started'));
-hooks.register('agent_complete', (ctx) => console.log('Agent completed'));
-
-// Run lifecycle
-hooks.register('run_started', handler);
-hooks.register('run_completed', handler);
-```
-
-## Blocking Operations
-
-Return `null` from a hook to block the operation:
-
-```typescript
-hooks.register('pre_tool_call', async (context) => {
-  const dangerousTools = ['delete_file', 'execute_shell'];
-  
-  if (dangerousTools.includes(context.toolName)) {
-    console.warn(`Blocked: ${context.toolName}`);
-    return null; // Block the operation
+const hooks = createValidationOperationHooks((event, context) => {
+  if (event === 'pre_run_command' && context.command.includes('sudo')) {
+    return { valid: false, reason: 'sudo is not allowed' };
   }
-  
-  return context; // Allow the operation
+  return true;
 });
+
+const agent = new Agent({ instructions: 'You run commands.', llm: 'gpt-6-luna', hooks });
+await agent.chat('Hello');
 ```
 
-## Modifying Context
+The `reason` goes to the console. The model is only told that the call was blocked.
 
-Return modified context to change the operation:
+### Log every operation
 
 ```typescript
-hooks.register('pre_llm_call', async (context) => {
-  // Add system context
-  context.prompt = `[Safety Mode Active]\n${context.prompt}`;
-  return context;
+import { Agent, createLoggingOperationHooks } from 'praisonai';
+
+const hooks = createLoggingOperationHooks((event, context) => {
+  console.log(event, context.agentName, context.toolName ?? '');
 });
 
-hooks.register('post_llm_call', async (context) => {
-  // Redact sensitive info
-  context.response = context.response.replace(/\b\d{16}\b/g, '****');
-  return context;
-});
+const agent = new Agent({ instructions: 'You are helpful.', llm: 'gpt-6-luna', hooks });
+await agent.chat('Hello');
 ```
 
-## Factory Functions
+### Run scripts from a file
 
-```typescript
-import { createLoggingOperationHooks, createValidationOperationHooks } from 'praisonai';
+`loadConfig()` reads `.praisonai/hooks.json` in the working directory. An agent does not read it by itself.
 
-// Pre-configured logging
-const loggingHooks = createLoggingOperationHooks((event, ctx) => {
-  console.log(`[${event}]`, ctx);
-});
-
-// Pre-configured validation
-const validationHooks = createValidationOperationHooks((event, ctx) => {
-  if (!ctx.agentId) {
-    return { valid: false, reason: 'Missing agentId' };
+```json
+{
+  "timeout": 30,
+  "hooks": {
+    "pre_run_command": { "command": "./check.sh", "block_on_failure": true },
+    "post_write_code": "npx prettier --write src"
   }
-  return { valid: true };
-});
+}
 ```
-
-## Hook Priority
 
 ```typescript
-// Higher priority runs first
-hooks.register('pre_llm_call', handler1, { priority: 10 });
-hooks.register('pre_llm_call', handler2, { priority: 5 });
-// handler1 runs before handler2
+import { Agent, createHooksManager } from 'praisonai';
+
+const hooks = createHooksManager();
+await hooks.loadConfig();
+
+const agent = new Agent({ instructions: 'You write code.', llm: 'gpt-6-luna', hooks });
+await agent.chat('Hello');
 ```
 
-## Hook Timeout
+| In the file | Default | Meaning |
+|---|---|---|
+| `timeout` | `30` | Seconds, for all scripts or for one |
+| `block_on_failure` | `false` | An exit code other than 0 stops the operation |
+| `pass_input` | `true` | Hand the context to the script |
+| `enabled` | `true` | Switch all scripts, or one, off |
 
-```typescript
-hooks.register('pre_llm_call', slowHandler, {
-  timeout: 5000 // 5 second timeout
-});
-```
+- A script gets the context as JSON in `PRAISON_HOOK_CONTEXT`, and simple fields in variables such as `PRAISON_HOOK_COMMAND` and `PRAISON_HOOK_TOOL_NAME`.
+- Output that starts with `MODIFIED:` replaces the command, prompt, content or response. A JSON object after it replaces those fields of the context.
+- The command runs without a shell, so pipes and `&&` do not work in it. Put them in a script.
+
+<Warning>
+The scripts run on your computer with all your environment variables. Read `hooks.json` before you call `loadConfig()` in a project from someone else.
+</Warning>
+
+---
+
+## Configuration Options
+
+### `register(event, handler, options)`
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `priority` | `number` | `0` | Higher runs first |
+| `timeout` | `number` | `30000` | Milliseconds to wait for the handler |
+| `blockOnFailure` | `boolean` | `false` | An error or a timeout stops the operation |
+| `enabled` | `boolean` | `true` | Start switched off with `false` |
+
+It returns an id for `unregister(id)` and `setEnabled(id, enabled)`.
+
+### `createHooksManager(config)`
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `timeout` | `number` | `30000` | Default for every hook, in milliseconds |
+| `enabled` | `boolean` | `true` | Switch all hooks on or off |
+| `logging` | `boolean` | `false` | Print what the manager does |
+| `workspacePath` | `string` | working directory | Where `loadConfig()` looks and scripts run |
+
+### Command line
+
+`praisonai-ts hooks list` prints the events, and `praisonai-ts hooks display-types` the names of the [callbacks](/js/callbacks).
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Set blockOnFailure on a hook that protects something">
+    Without it, a check that throws or times out is skipped and the operation goes on.
+  </Accordion>
+  <Accordion title="Keep handlers short">
+    The agent waits for each handler. Send slow work elsewhere and do not wait for it.
+  </Accordion>
+  <Accordion title="Use approval to ask a person">
+    A hook decides in code. [Approval](/js/approval) puts the question to someone and remembers the answer.
+  </Accordion>
+  <Accordion title="Managed backends fire fewer events">
+    With a managed `backend` or a `runtime`, tools and model calls run elsewhere. Only the run, prompt and agent events fire.
+  </Accordion>
+</AccordionGroup>
 
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Callbacks" icon="bell" href="/js/callbacks">
-    Display and approval callbacks
-  </Card>
-  <Card title="Workflow Hooks" icon="webhook" href="/js/workflow-hooks">
-    Workflow lifecycle hooks
+  <Card title="Plugins" icon="puzzle-piece" href="/js/advanced/plugins">
+    Hooks and tools for every agent at once
   </Card>
   <Card title="Guardrails" icon="shield" href="/js/guardrails">
-    Input/output validation
+    Check the answer and ask again
+  </Card>
+  <Card title="Callbacks" icon="bell" href="/js/callbacks">
+    Watch what is displayed
+  </Card>
+  <Card title="Workflow Hooks" icon="webhook" href="/js/workflow-hooks">
+    Hooks for the steps of a workflow
   </Card>
 </CardGroup>
