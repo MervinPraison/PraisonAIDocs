@@ -15,9 +15,10 @@ How you set the target decides whether the message arrives:
 | `praisonai gateway start` | `--channel telegram --channel-id 123456`, or a `deliver:` block with `channel` and `channel_id` in `gateway.yaml` |
 | [BotOS](/features/botos) in Python | `--deliver telegram:123456` or `--channel telegram --channel-id 123456` |
 | OS cron, with no bot running | `--channel telegram --channel-id 123456`, plus the script in [Out-of-process delivery](#out-of-process-delivery) |
-| OS cron, with the gateway running on the same machine | `--channel telegram --channel-id 123456`, no token needed in cron: the gateway sends it (see [Gateway Handoff](/features/scheduler-gateway-handoff)) |
+| `praisonai schedule start` with an `agents.yaml` | `deliver: "telegram:123456"` in the `schedule:` block |
+| `AgentScheduler` or `AsyncAgentScheduler` in Python | `deliver="telegram:123456"` |
 
-`AgentScheduler(deliver=...)` and `AsyncAgentScheduler(deliver=...)` run the agent, but do not send the message yet: the log shows `Bot not started` and the run counts as undelivered. `praisonai bot start` does not run scheduled jobs. Use one of the three ways above.
+The last three send with the platform's [environment variables](#environment-variables), and need no bot running. `praisonai bot start` does not run scheduled jobs.
 </Warning>
 
 When delivered through the gateway, every scheduled result is tagged `source="scheduled"`, and replies to it on Telegram are **re-framed** by [Quoted Reply Context](/features/bot-quoted-reply-context) so a benign "thanks" doesn't re-run the reported work.
@@ -109,7 +110,7 @@ praisonai schedule add "morning-brief" -s daily -m "Summarise the morning news" 
 
 ## Three Ways to Set the Target
 
-You can write the same delivery token in Python, YAML, and the CLI. See the warning at the top of this page for which one sends the message today.
+You can write the same delivery token in Python, YAML, and the CLI. A job added with the CLI and `--deliver` needs [BotOS](/features/botos) to run it. The table at the top of this page has the targets for the other ways.
 
 <Tabs>
 <Tab title="Python">
@@ -278,7 +279,7 @@ When [several bots share a platform](/features/gateway-multi-account-routing), n
 |---|---|
 | `praisonai gateway start` | `--channel telegram/work --channel-id 123456`, or `channel: telegram/work` in the `deliver:` block |
 | BotOS in Python | `--deliver telegram/work:123456` |
-| OS cron, with no bot running | Not supported. The run reports a `delivery_error` and nothing is sent |
+| OS cron, `schedule start` or `AgentScheduler` | The same target as above, while a gateway with that account [runs on the same machine](#when-a-running-gateway-sends-for-you). Without it, nothing is sent |
 
 With BotOS, a job that an agent saves from a chat with `deliver="origin"` is sent by the bot that received the message.
 
@@ -435,6 +436,18 @@ Each platform needs its token. A target with a channel but no chat ID uses the p
 
 Long results are split with the same markdown-aware `chunk_message` helper the live adapters use, so a result over the size limit is delivered as multiple messages instead of being rejected, and a long code block as several complete code blocks. See [Reply Delivery](/features/bot-reply-delivery-reliability). On Discord, a target that carries a `thread_id` is preserved via `message_reference` (with `fail_if_not_exists=false`) so the message stays in the same conversation.
 
+### When a running gateway sends for you
+
+If the variables for a platform are not set, the result goes to your running gateway, which sends it. This works when the gateway:
+
+- runs on the same machine, as the same user
+- has that channel running
+- uses the same `GATEWAY_AUTH_TOKEN` as the process that runs the job
+
+The run waits up to 45 seconds for the gateway to confirm. After that it counts as not delivered, but the gateway keeps trying. See what is waiting with `praisonai gateway outbox list`.
+
+If the variables are set, the result is sent directly and the gateway is not asked. If no gateway can take the result, nothing is stored and the log says why.
+
 ### Chat-id resolution order
 
 `_resolve_chat_id` walks three sources in order — the first non-empty value wins.
@@ -471,7 +484,7 @@ Nothing is hidden — a target that cannot be delivered is recorded as `delivery
 | Scenario | Result |
 |---|---|
 | **Unroutable token at schedule creation** (missing/malformed `channel_id`, unknown platform, empty target) | `SchedulerDelivery` logs an actionable warning with `reason` + `hint`; construction still returns so callers that only want a preview aren't blocked. A caller that wants hard-fail behaviour can raise `ScheduleTargetError` explicitly. See [Creation-time validation and preview](#creation-time-validation-and-preview). |
-| Token env unset | Run succeeds; `delivery_error` recorded (`"{TOKEN} not set for standalone delivery"`). |
+| Token env unset, and no [running gateway](#when-a-running-gateway-sends-for-you) has the channel | Run succeeds; `delivery_error` recorded (`"{TOKEN} not set for standalone delivery"`). |
 | Bare-platform target and no `{PLATFORM}_HOME_CHANNEL` + no registry entry | Run succeeds; `delivery_error` recorded. |
 | Unsupported platform **with no `standalone_sender`** on its descriptor | Run succeeds; `delivery_error` recorded. |
 | Custom / entry-point platform whose descriptor **does** declare `standalone_sender` | Delivered via the plugin's sender, with the same semantics as the bundled senders: raise → `delivery_error`, `return False` → `delivery_error`, otherwise `delivered=True`. |
@@ -516,6 +529,10 @@ Set `DISCORD_BOT_TOKEN` and either use `deliver: discord:<channel_id>` or set `D
 
 #### WhatsApp
 Set `WHATSAPP_ACCESS_TOKEN` and `WHATSAPP_PHONE_NUMBER_ID` (the same env the live adapter reads). Target with `deliver: whatsapp:<recipient_number>` or set `WHATSAPP_HOME_CHANNEL`. The payload is a plain-text WhatsApp Cloud API message POSTed to `https://graph.facebook.com/v20.0/{phone_number_id}/messages`.
+
+<Note>
+To send from an account linked in Web mode, without these variables, let BotOS run the job. See [Scheduled messages in Web mode](/features/whatsapp-bot#scheduled-messages-in-web-mode).
+</Note>
 
 <Note>
 **No reply-context from `thread_id`.** A scheduler `thread_id` is a *generic conversation identifier*, not a WhatsApp `context.message_id`. Feeding it into `context.message_id` would yield an invalid id the Cloud API rejects as a **permanent 4xx**, so the standalone sender **omits** `context` entirely — matching the live adapter (`bots/whatsapp.py`), which sets `context` only from an explicit `reply_to` inbound message id, never from `thread_id`. This is a deliberate divergence from Slack/Telegram/Discord thread mapping.
@@ -605,7 +622,7 @@ sequenceDiagram
 
 The dedup ledger lives at `~/.praisonai/state/delivery.db` (SQLite, stdlib). Set `PRAISONAI_HOME=/my/path` to relocate it — two isolated deployments under one OS account then keep separate ledgers instead of cross-suppressing each other's delivery keys. Gateway, lightweight scheduler, and out-of-process tick under one home all converge on the same file, so the guarantee is *path-independent*.
 
-Gateway-hosted jobs key each result by the **run**, not its text: a daily job that returns the same "disk ok" is sent on every run, while a run re-fired after a crash keeps its key and is sent once.
+With `AgentScheduler` and `schedule start`, each run sends its result, even if the text is the same as last time. After a restart, a result with the same text as one sent in the last 24 hours is skipped once.
 
 A failed send **releases** its reservation, so the next tick can re-claim the key — a retry after a transient error is not silently deduplicated. `asyncio.CancelledError` (raised when a supervisor or systemd stops a send mid-flight) also releases the reservation before propagating, so a cancelled send stays retryable rather than being deduped against its own aborted attempt.
 
