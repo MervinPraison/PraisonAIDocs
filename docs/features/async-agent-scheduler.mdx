@@ -841,14 +841,20 @@ A finishing run records its outcome against the exact reservation it holds, so a
 
 ## Store write durability
 
-`FileScheduleStore` never silently loses run history or reports success for a write that didn't land. Introduced in [PraisonAI PR #5901](https://github.com/MervinPraison/PraisonAI/pull/5901) (fixes [#5899](https://github.com/MervinPraison/PraisonAI/issues/5899)).
+Neither bundled store silently loses run history or reports success for a job change that didn't land.
+
+| Store | Jobs | Run history | Since |
+|-------|------|-------------|-------|
+| `ConfigYamlScheduleStore` (default) | `~/.praisonai/config.yaml` | `~/.praisonai/run_history.yaml` | [PraisonAI PR #8322](https://github.com/MervinPraison/PraisonAI/pull/8322) (fixes [#8311](https://github.com/MervinPraison/PraisonAI/issues/8311)) |
+| `FileScheduleStore` | `~/.praisonai/schedules/jobs.json` | `~/.praisonai/schedules/history.json` | [PraisonAI PR #5901](https://github.com/MervinPraison/PraisonAI/pull/5901) (fixes [#5899](https://github.com/MervinPraison/PraisonAI/issues/5899)) |
 
 ### Cross-process run history
 
-Two stores on the same `store_dir` — the scheduler daemon and a CLI process, or several gateway workers — can call `log_run()` concurrently and both records survive.
+Two stores on the same files — the gateway or scheduler daemon and a CLI process, or several gateway workers — can call `log_run()` concurrently and both records survive.
 
-- `log_run()` takes the cross-process file lock, reloads `history.json`, merges newest-first, trims to `max_history`, and writes atomically.
-- If `history.json` is unreadable (e.g. corrupt JSON), the new record stays in memory and is retried on the next `log_run()` instead of overwriting saved runs with a partial view.
+- `log_run()` takes the cross-process file lock, reloads the history file, merges newest-first, trims to `max_history`, and writes atomically.
+- If the history file is unreadable (e.g. corrupt) or the write fails, the new record stays in memory and is retried on the next `log_run()` instead of overwriting saved runs with a partial view. A record still in memory is lost if the process exits first.
+- If the lock file cannot be opened (e.g. a folder you cannot write to), `log_run()` raises `OSError` and the record is not kept.
 
 ```python
 from praisonaiagents.scheduler import FileScheduleStore
@@ -864,11 +870,13 @@ reader = FileScheduleStore(store_dir="/tmp/schedules")
 print([r.job_id for r in reader.get_history()])  # ['digest', 'morning-brief']
 ```
 
+The default store merges the same way: pass `config_path="/tmp/schedules/config.yaml"` to `ConfigYamlScheduleStore`, and the history lands in `run_history.yaml` next to it.
+
 ```mermaid
 sequenceDiagram
     participant Daemon
     participant CLI
-    participant History as history.json
+    participant History as History file
 
     Daemon->>History: log_run() → lock, reload, merge, write
     CLI->>History: log_run() → wait for lock
@@ -879,7 +887,7 @@ sequenceDiagram
 
 ### Fail-loud mutators
 
-`add(job)`, `update(job)`, `remove(job_id)`, and `remove_by_name(name)` **raise `OSError`** when the on-disk write fails (full disk, EIO, permission denied, serialisation error).
+`add(job)`, `update(job)`, `remove(job_id)`, and `remove_by_name(name)` **raise `OSError`** on both stores when the on-disk write fails (full disk, EIO, permission denied). `FileScheduleStore` also raises it for a job that cannot be serialised.
 
 - The store reloads its in-memory jobs from disk first, so `list()` / `get()` match what the next restart will see.
 - `SCHEDULE_ADD` / `SCHEDULE_REMOVE` hooks are not emitted for a failed write — see [Schedule Lifecycle Hooks](/features/schedule-lifecycle-hooks).
@@ -901,6 +909,44 @@ except OSError as e:
     # SCHEDULE_ADD did not fire, and store.list() does not contain the job
     print(f"schedule not saved: {e}")
 ```
+
+The default store behaves the same:
+
+```python
+from praisonaiagents.scheduler import ConfigYamlScheduleStore, ScheduleJob, Schedule
+
+store = ConfigYamlScheduleStore(config_path="/mnt/read-only/config.yaml")
+job = ScheduleJob(
+    name="brief",
+    schedule=Schedule(kind="every", every_seconds=3600),
+    message="Send Alice her morning brief",
+)
+
+try:
+    store.add(job)
+except OSError as e:
+    print(f"schedule not saved: {e}")
+```
+
+<Note>
+A save replaces the file, so the **folder** must be writable — on Linux and macOS, marking only `config.yaml` read-only does not block a save. If `config.yaml` is not valid YAML, the default store sees no jobs: `add()` and `update()` raise `OSError`, `remove()` and `remove_by_name()` return `False`, and the file is left untouched.
+</Note>
+
+From the terminal, the same failure is an error message and exit code `1` — see [When a save fails](/cli/schedule#when-a-save-fails).
+
+### Bad entries are preserved
+
+An entry under `schedules:` in `config.yaml` that the default store cannot read is logged and written back unchanged, and every other job still loads.
+
+Examples are a value that is not a mapping, a missing `name`, or a list as the `id`. Before PR #8322, such an entry disappeared at the next save, sometimes with the entries after it.
+
+### Removed imported jobs stay removed
+
+The default store imports jobs from the older `~/.praisonai/schedules/jobs.json` once and records every imported id under `migrated_schedules` in `config.yaml`, so a job you remove afterwards does not come back on the next start.
+
+<Note>
+A job you imported and removed **before** upgrading returns once, because its id was not recorded yet. Remove it again and it stays removed.
+</Note>
 
 ---
 
