@@ -5,117 +5,75 @@ description: "Submit and manage long-running agent jobs and recipes via HTTP API
 icon: "rocket"
 ---
 
-The `run` command manages async job execution for agents and recipes via a jobs server.
+Start a jobs server, then submit agent tasks and recipes to it and collect the results later.
 
-<Note>
-**`run` is overloaded.** `praisonai run <yaml-file>` runs the team through the modern agent runner (see [Run CLI](/cli/run)); `praisonai run <verb>` — where `<verb>` is `submit`, `status`, `result`, `cancel`, `list`, or `stream` — reaches the jobs API documented below. Reserved job verbs **win** over a same-named file in the current directory, so `praisonai run submit "…"` always reaches jobs even if a file called `submit` exists in cwd. Use an explicit path (`praisonai run ./submit`) to force the agent runner in that case.
-</Note>
+<Warning>
+The `praisonai run submit`, `status`, `result`, `stream`, `list` and `cancel` commands do not reach the jobs server at the moment. `praisonai run submit "…"` stops with `No such command`, and a single word such as `praisonai run list` is sent to the model as a prompt. Use the HTTP requests below or the [Python API](#python-api).
+</Warning>
 
 ## Quick Start
 
 ```bash
-# Start the jobs server
+# Start the jobs server in the folder with your agents.yaml
 praisonai serve jobs --port 8005
-
-# Or, using uvicorn directly (factory mode)
-python -m uvicorn praisonai.jobs.server:create_app --port 8005 --factory
-
-# Submit a job
-praisonai run submit "Analyze this data"
-
-# Submit a recipe as job
-praisonai run submit "Analyze AI trends" --recipe news-analyzer
 ```
 
-## Commands Overview
+```bash
+API=http://127.0.0.1:8005/api/v1/runs
 
-| Command | Description |
+# Submit a job. The answer has the job_id
+curl -X POST $API -H "Content-Type: application/json" \
+  -d '{"prompt": "Analyze this data"}'
+
+# Submit a recipe
+curl -X POST $API -H "Content-Type: application/json" \
+  -d '{"prompt": "Analyze AI trends", "recipe_name": "news-analyzer", "recipe_config": {"format": "json"}}'
+
+curl $API/<job_id>                  # status
+curl $API/<job_id>/result           # result, 409 until the job is complete
+curl -N $API/<job_id>/stream        # live progress
+curl $API                           # all jobs
+curl -X POST $API/<job_id>/cancel   # cancel
+```
+
+Without `agent_file` or `recipe_name`, a job runs the `agents.yaml` in the folder of the server.
+
+## Commands and HTTP Requests
+
+| Command | HTTP request that works |
 |---------|-------------|
-| `praisonai run submit` | Submit a new job |
-| `praisonai run status <id>` | Get job status |
-| `praisonai run result <id>` | Get job result |
-| `praisonai run stream <id>` | Stream job progress |
-| `praisonai run list` | List all jobs |
-| `praisonai run cancel <id>` | Cancel a job |
+| `praisonai run submit` | `POST /api/v1/runs` |
+| `praisonai run status <id>` | `GET /api/v1/runs/<id>` |
+| `praisonai run result <id>` | `GET /api/v1/runs/<id>/result` |
+| `praisonai run stream <id>` | `GET /api/v1/runs/<id>/stream` |
+| `praisonai run list` | `GET /api/v1/runs` |
+| `praisonai run cancel <id>` | `POST /api/v1/runs/<id>/cancel` |
 
-## How routing works inside `run`
+See the [Jobs API Reference](/deploy/api/async-jobs/index) for all fields.
 
-`praisonai run` inspects its first positional token to decide between the async-jobs API and the modern agent runner.
+## What `praisonai run` Does
 
-```mermaid
-graph TB
-    Start[📋 praisonai run FIRST-TOKEN] --> Flag{🔍 starts<br/>with -?}
-    Flag -->|Yes| Jobs[🤖 Jobs API<br/>argparse]
-    Flag -->|No| Verb{🔍 reserved job verb?<br/>submit/status/result/<br/>cancel/list/stream}
-    Verb -->|Yes| Jobs
-    Verb -->|No| File{"🔍 ends in .yaml/.yml?<br/>(existence not required)<br/>or otherwise an existing file?"}
-    File -->|Yes| Runner[✅ Modern agent runner<br/>run_app]
-    File -->|No| Jobs
-
-    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef jobs fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef runner fill:#10B981,stroke:#7C90A0,color:#fff
-
-    class Start input
-    class Flag,Verb,File check
-    class Jobs jobs
-    class Runner runner
-```
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant CLI as praisonai run
-    participant Router
-    participant Runner as Agent Runner
-
-    User->>CLI: praisonai run typo.yaml
-    CLI->>Router: first token = "typo.yaml"
-    Router->>Router: ends in .yaml? ✅
-    Router->>Runner: hand off (existence check happens here)
-    Runner-->>User: Error: file 'typo.yaml' not found
-    Note over User,Runner: NOT the jobs API "invalid choice" / missing-job_id
-```
-
-| You type | Route | Result |
-|----------|-------|--------|
-| `praisonai run submit "task"` | Jobs API | Submit a new job |
-| `praisonai run status run_abc123` | Jobs API | Get job status |
-| `praisonai run agents.yaml` | Agent runner | Runs the YAML workflow |
-| `praisonai run ./my_agents.yaml` | Agent runner | Same — explicit path |
-| `praisonai run typo.yaml` (file absent) | Agent runner | Runner emits a clear file-not-found error — not the async-jobs `invalid choice` |
-| `praisonai run existing_file.py` | Agent runner | Existing-file predicate wins |
-| `praisonai run ./submit` (file named `submit`) | Agent runner | Path separator dodges the reserved-verb guard |
-| `praisonai run submit` (file `submit` also exists in cwd) | Jobs API | Reserved verb wins over same-named file |
-| `praisonai run "some prompt"` | Jobs API → **exit 2 `invalid choice`** | Free-text prompts belong to `praisonai "…"`, not `praisonai run "…"` |
-
-<Note>
-Free-text prompts belong to the bare-prompt shape `praisonai "…"` (which the [CLI Dispatcher](/features/cli-dispatcher) rewrites to a modern `run` invocation), not to `praisonai run "…"`. Typing `run` explicitly with a non-file, non-verb token still falls through to the jobs argparse parser and errors with `invalid choice`.
-</Note>
-
-<Tip>
-A `.yaml`/`.yml` target is routed to the agent runner **before** the existence check, so a typo or wrong-directory path (the trap in [PraisonAI issue #5095](https://github.com/MervinPraison/PraisonAI/issues/5095)) still gets a helpful "file not found" from the runner, not a confusing jobs-CLI error. Locked by [PR #5107](https://github.com/MervinPraison/PraisonAI/pull/5107).
-</Tip>
-
-<Tip>
-The two-way handoff between the modern Typer `run` app and the legacy executor used to recurse infinitely on `praisonai run agents.yaml` (the modern runner delegates to the legacy class, which saw `run <file>.yaml` and re-dispatched back into the modern `run_app`). Since [PR #5606](https://github.com/MervinPraison/PraisonAI/pull/5606) this is guarded by an internal re-entrancy sentinel (`PRAISONAI_IN_MODERN_RUN`): when the legacy branch sees the sentinel it executes the YAML directly instead of bouncing back. Fixes [issue #5597](https://github.com/MervinPraison/PraisonAI/issues/5597). [PR #5636](https://github.com/MervinPraison/PraisonAI/pull/5636) further hardens the restore: the sentinel's prior value is captured before the guarded `PraisonAI` import so an `ImportError` surfaces cleanly as `typer.Exit(1)` instead of being masked by an `UnboundLocalError` out of the `finally` block (issue [#5632](https://github.com/MervinPraison/PraisonAI/issues/5632)).
-</Tip>
+| You type | Result |
+|----------|--------|
+| `praisonai run agents.yaml` | Runs the YAML workflow at once. See [Run CLI](/cli/run) |
+| `praisonai run "some prompt"` | Sends the prompt to an agent, like `praisonai "some prompt"` |
+| `praisonai run typo.yaml` (no such file) | The file name is sent as a prompt, so check the spelling |
 
 ## Starting the Jobs Server
 
-Before using job commands, start the jobs server:
-
 ```bash
-# Start server on default port (8005)
+# Default port (8005)
 praisonai serve jobs --port 8005
 
-# With custom host/port
-praisonai serve jobs --host 0.0.0.0 --port 8080
-
-# Or, using uvicorn directly (factory mode)
+# Advanced: use uvicorn directly (factory mode)
 python -m uvicorn praisonai.jobs.server:create_app --port 8005 --factory
 ```
+
+To listen on another host than `127.0.0.1`, set `PRAISONAI_JOBS_API_KEY` first.
+
+## Command Reference
+
+The options below belong to the `praisonai run` job commands. See the warning at the top of this page.
 
 ## Submit a Job
 

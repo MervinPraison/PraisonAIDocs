@@ -7,13 +7,13 @@ icon: "code"
 
 ```python
 from praisonaiagents import Agent
+from praisonai.api.agent_invoke import register_agent
 
-agent = Agent(name="n8n-agent", instructions="Trigger and manage n8n workflows via API.")
-agent.start("Trigger the n8n lead-processing workflow for this new contact.")
+register_agent("researcher", Agent(name="Researcher", instructions="Research the topic."))
+# n8n calls it with POST /api/v1/agents/researcher/invoke
 ```
 
-
-The n8n API integration enables n8n workflows to invoke PraisonAI agents via HTTP endpoints, allowing bidirectional automation between the platforms.
+n8n workflows call your PraisonAI agents over HTTP. You register the agents in a small Python server, and n8n calls them with an HTTP Request node.
 
 The user triggers an n8n workflow; HTTP nodes call PraisonAI agents and return structured responses.
 
@@ -21,7 +21,7 @@ The user triggers an n8n workflow; HTTP nodes call PraisonAI agents and return s
 graph LR
     subgraph "n8n → PraisonAI API Flow"
         A[🌐 n8n Workflow] --> B[📤 HTTP Request Node]
-        B --> C["🔗 /agents/{id}/invoke"]
+        B --> C["🔗 /api/v1/agents/{id}/invoke"]
         C --> D[🤖 PraisonAI Agent]
         D --> E[📊 Agent Response]
         E --> F[🔙 HTTP Response]
@@ -42,47 +42,72 @@ graph LR
 ```mermaid
 sequenceDiagram
     participant User
+    participant n8n
+    participant API as PraisonAI server
     participant Agent
-    participant Feature as n8n API Integration
 
-    User->>Agent: Request
-    Agent->>Feature: Process request
-    Feature-->>Agent: Result    Agent-->>User: Response
+    User->>n8n: Trigger the workflow
+    n8n->>API: POST /api/v1/agents/researcher/invoke
+    API->>Agent: message
+    Agent-->>API: answer
+    API-->>n8n: JSON with the result
+    n8n-->>User: Workflow result
 ```
-
 
 ## Quick Start
 
 <Steps>
-<Step title="Start PraisonAI API Server">
+<Step title="Start the server">
 ```bash
-# Start the API server with your agents (localhost default)
-praisonai serve agents.yaml --port 8005
+pip install "praisonai[api]"
 ```
 
-For a containerised n8n, the API must be reachable from another container — bind to `0.0.0.0` and set an API key:
+```python
+# server.py
+import uvicorn
+from fastapi import FastAPI
+from praisonaiagents import Agent
+from praisonai.api.agent_invoke import register_agent, router
 
-```bash
-# Public bind — REQUIRES an api key (or SystemExit at startup)
-export PRAISONAI_SERVE_API_KEY="$(openssl rand -hex 32)"
-praisonai serve agents.yaml --port 8005 --host 0.0.0.0
+register_agent("researcher", Agent(name="Researcher", instructions="Research the topic."))
+register_agent("writer", Agent(name="Writer", instructions="Write clear content."))
+
+app = FastAPI()
+app.include_router(router)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8005)
 ```
 
-<Note>
-`--auth` (with `CALL_SERVER_TOKEN`) is the legacy `praisonai/jobs/server.py` call-server flag — **not** the `serve agents` auth. For `praisonai serve agents`, use `--api-key` / `PRAISONAI_SERVE_API_KEY` instead — see [Agents Server → Security](/deploy/servers/agents#security).
-</Note>
+```bash
+export OPENAI_API_KEY="your-key"
+export CALL_SERVER_TOKEN="your-secret-token"
+python server.py
+```
+
+Every request needs this token. Without `CALL_SERVER_TOKEN` on the server, each call is answered with `503`.
+
+If n8n runs in a container, bind to `host="0.0.0.0"` and use an address that the container can reach, for example `http://host.docker.internal:8005`.
 </Step>
 
-<Step title="Configure n8n HTTP Request Node">
+<Step title="Configure the n8n HTTP Request node">
 ```json
 {
   "method": "POST",
   "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
+  "sendHeaders": true,
+  "headerParameters": {
+    "parameters": [
+      { "name": "Authorization", "value": "Bearer your-secret-token" }
+    ]
+  },
   "sendBody": true,
   "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\"}"
+  "jsonBody": "={{ JSON.stringify({ message: $json.body.query }) }}"
 }
 ```
+
+Data from a Webhook node is in `$json.body`. After other nodes, use `$json`.
 </Step>
 
 <Step title="Test the Integration">
@@ -94,6 +119,30 @@ curl -X POST "http://localhost:5678/webhook/research-workflow" \
 ```
 </Step>
 </Steps>
+
+### Serve a YAML File Instead
+
+`praisonai agents.yaml --serve` needs no Python, but it has other addresses and another request format:
+
+```bash
+praisonai agents.yaml --serve --port 8005
+
+curl -X POST http://localhost:8005/agents/researcher \
+  -H "Content-Type: application/json" \
+  -d '{"query": "Research AI trends"}'
+# {"agent": "Researcher", "query": "Research AI trends", "response": "..."}
+```
+
+| | `server.py` above | `praisonai agents.yaml --serve` |
+|---|---|---|
+| One agent | `POST /api/v1/agents/researcher/invoke` | `POST /agents/researcher` |
+| All agents in order | Not available | `POST /agents` |
+| Request field | `message` | `query` |
+| Answer field | `result` | `response` |
+| Token | `CALL_SERVER_TOKEN`, always needed | `PRAISONAI_LAUNCH_AUTH_TOKEN`. Needed when `--host` is not local |
+| `session_id`, `agent_config`, `Idempotency-Key` | Yes | No. All callers share one conversation for each agent |
+
+The rest of this page is about `server.py`. `praisonai serve agents --file agents.yaml` does not register the YAML agents under `/api/v1/agents`, so these addresses answer `404` there. See [Agents Server](/deploy/servers/agents).
 
 ---
 
@@ -118,10 +167,6 @@ Invoke a specific PraisonAI agent with input data.
   "agent_config": {
     "llm": "gpt-6-luna",
     "verbose": true
-  },
-  "context": {
-    "user_id": "user123",
-    "timestamp": "2026-04-16T12:00:00Z"
   }
 }
 ```
@@ -138,7 +183,6 @@ Invoke a specific PraisonAI agent with input data.
 |-------|------|-------------|
 | `session_id` | `string` | Optional. Pass a stable per-user or per-conversation id to persist and resume that conversation across requests. Isolation across different `session_id`s is enforced — each request gets an isolated clone of the registered agent. Omit the field to get an ephemeral per-request agent (no history load, no persistence). |
 | `agent_config` | `object` | Optional per-request overrides applied to the isolated agent clone. Keys are validated against a whitelist; an unknown or unsettable key returns **HTTP 400**. See _Supported `agent_config` keys_ below. |
-| `context` | `object` | Additional context data |
 
 <Note>
 `Idempotency-Key` is a request **header** (not a body field). See [Safe Retries](#safe-retries-idempotency-key) below.
@@ -168,7 +212,7 @@ The `llm` override now takes effect on the request it is sent with. Prior to thi
 </Note>
 
 <Warning>
-`temperature` is **not** on the whitelist — it is not a settable attribute on the resolved `Agent` in the wrapper, so passing it returns a `400`. Set model parameters like temperature through `agents.yaml` instead.
+`temperature` is **not** on the whitelist — it is not a settable attribute on the resolved `Agent` in the wrapper, so passing it returns a `400`. Set model parameters like temperature on the `Agent` that you register.
 </Warning>
 
 Rejected requests return a FastAPI error with a `400` status:
@@ -187,35 +231,32 @@ The non-FastAPI standalone path (`invoke_agent_standalone`) returns the same rej
 
 `session_id` isolates conversations per id, resumes history within an id, and runs ephemerally when omitted.
 
-```python
-# Serve the agent
-# agents.yaml is loaded and mounted on http://localhost:8005
-```
-
-```bash
-praisonai serve agents.yaml --port 8005
-```
+With `server.py` running:
 
 ```bash
 # Same session_id → continuous conversation for one user
 curl -s http://localhost:8005/api/v1/agents/researcher/invoke \
   -X POST -H "content-type: application/json" \
+  -H "Authorization: Bearer your-secret-token" \
   -d '{"message": "my name is Sam", "session_id": "user-42"}'
 
 curl -s http://localhost:8005/api/v1/agents/researcher/invoke \
   -X POST -H "content-type: application/json" \
+  -H "Authorization: Bearer your-secret-token" \
   -d '{"message": "what is my name?", "session_id": "user-42"}'
 # → "Sam"
 
 # Different session_id → isolated; never sees user-42's history
 curl -s http://localhost:8005/api/v1/agents/researcher/invoke \
   -X POST -H "content-type: application/json" \
+  -H "Authorization: Bearer your-secret-token" \
   -d '{"message": "what is my name?", "session_id": "user-99"}'
 # → no idea
 
 # No session_id at all → ephemeral; nothing is persisted
 curl -s http://localhost:8005/api/v1/agents/researcher/invoke \
   -X POST -H "content-type: application/json" \
+  -H "Authorization: Bearer your-secret-token" \
   -d '{"message": "hello"}'
 ```
 
@@ -289,7 +330,7 @@ sequenceDiagram
 ```
 
 <Note>
-Every deployment that serves `praisonai serve agents.yaml` (or embeds `router` from `praisonai.api.agent_invoke`) gets this cleanup automatically — including every n8n workflow that hits the endpoint. See [Agent Lifecycle Cleanup](/features/agent-lifecycle-cleanup) and [Agent Invoke Registry](/features/agent-invoke-registry).
+Every app that includes `router` from `praisonai.api.agent_invoke` gets this cleanup automatically — including every n8n workflow that hits the endpoint. See [Agent Lifecycle Cleanup](/features/agent-lifecycle-cleanup) and [Agent Invoke Registry](/features/agent-invoke-registry).
 </Note>
 
 ### Safe Retries (`Idempotency-Key`)
@@ -368,15 +409,16 @@ Add the header to the HTTP Request node. Use a value that stays the same across 
 {
   "method": "POST",
   "url": "http://localhost:8005/api/v1/agents/support/invoke",
+  "sendHeaders": true,
+  "headerParameters": {
+    "parameters": [
+      { "name": "Authorization", "value": "Bearer your-secret-token" },
+      { "name": "Idempotency-Key", "value": "={{ $execution.id }}-{{ $itemIndex }}" }
+    ]
+  },
   "sendBody": true,
   "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\"}",
-  "options": {
-    "headers": {
-      "Authorization": "Bearer {{ $node.parameter.auth_token }}",
-      "Idempotency-Key": "{{ $execution.id }}-{{ $itemIndex }}"
-    }
-  }
+  "jsonBody": "={{ JSON.stringify({ message: $json.query }) }}"
 }
 ```
 
@@ -466,11 +508,8 @@ See [Gateway API → Safe Retries](/features/gateway-api-endpoints) and [Async J
   "status": "success",
   "metadata": {
     "agent_id": "researcher",
-    "execution_time": 2.5,
     "message_length": 50,
-    "response_length": 200,
-    "llm_calls": 2,
-    "tool_calls": 1
+    "response_length": 200
   }
 }
 ```
@@ -479,59 +518,45 @@ See [Gateway API → Safe Retries](/features/gateway-api-endpoints) and [Async J
 
 ```json
 {
-  "error": "Agent 'unknown_agent' not found",
-  "status": "error",
-  "code": 404
+  "detail": "Agent 'unknown_agent' not found"
 }
 ```
 
+The HTTP status has the error code, here `404`. If you leave out `session_id`, the answer has `"session_id": "default"`, but nothing is stored under that name.
+
 ### GET /api/v1/agents
 
-List all available agents.
-
-**Response:**
+List the registered agents.
 
 ```json
 {
-  "agents": [
-    {
-      "id": "researcher",
-      "name": "Research Agent",
-      "description": "Conducts thorough research on given topics",
-      "status": "active"
-    },
-    {
-      "id": "writer",
-      "name": "Content Writer",
-      "description": "Creates engaging content based on research",
-      "status": "active"
-    }
-  ],
+  "agents": ["researcher", "writer"],
   "count": 2,
   "status": "success"
 }
 ```
 
-### GET /api/v1/health
+### GET /api/v1/agents/{agent_id}
 
-Check API server health status.
-
-**Response:**
+Show one agent.
 
 ```json
 {
-  "status": "healthy",
-  "timestamp": "2026-04-16T12:00:00Z",
-  "version": "1.0.0",
-  "agents_loaded": 3
+  "agent_id": "writer",
+  "status": "registered",
+  "type": "Agent",
+  "name": "Writer",
+  "instructions": "Write clear content."
 }
 ```
+
+These two need the token as well. There is no health address. To check the server, call `GET /api/v1/agents`.
 
 ---
 
 ## n8n HTTP Request Configuration
 
-### Basic Configuration
+Each node needs the `Authorization` header. In the n8n editor you can store it once as a **Header Auth** credential and pick that credential in every node.
 
 <Tabs>
 <Tab title="Simple Agent Call">
@@ -539,203 +564,101 @@ Check API server health status.
 {
   "method": "POST",
   "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
+  "sendHeaders": true,
+  "headerParameters": {
+    "parameters": [
+      { "name": "Authorization", "value": "Bearer your-secret-token" }
+    ]
+  },
   "sendBody": true,
   "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\"}"
+  "jsonBody": "={{ JSON.stringify({ message: $json.query }) }}"
 }
 ```
 </Tab>
 
-<Tab title="With Session Management">
+<Tab title="With Session">
 ```json
-// Persistent conversation — pass the real per-user session id
 {
   "method": "POST",
   "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
+  "sendHeaders": true,
+  "headerParameters": {
+    "parameters": [
+      { "name": "Authorization", "value": "Bearer your-secret-token" }
+    ]
+  },
   "sendBody": true,
   "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\", \"session_id\": \"{{ $json.user_id }}\"}"
+  "jsonBody": "={{ JSON.stringify({ message: $json.query, session_id: $json.user_id }) }}"
 }
 ```
 
-```json
-// Ephemeral / stateless — omit session_id entirely
-{
-  "method": "POST",
-  "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
-  "sendBody": true,
-  "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\"}"
-}
-```
-
-Pick the first when the workflow already has a stable per-user identifier; pick the second for one-shot processing.
+Use this when the workflow has a stable id for each user. Leave `session_id` out for one-shot work.
 </Tab>
 
-<Tab title="With Authentication">
+<Tab title="Choose the Agent">
+```json
+{
+  "method": "POST",
+  "url": "=http://localhost:8005/api/v1/agents/{{ $json.agent_type }}/invoke",
+  "sendHeaders": true,
+  "headerParameters": {
+    "parameters": [
+      { "name": "Authorization", "value": "Bearer your-secret-token" }
+    ]
+  },
+  "sendBody": true,
+  "specifyBody": "json",
+  "jsonBody": "={{ JSON.stringify({ message: $json.message }) }}"
+}
+```
+
+The leading `=` tells n8n that the field contains an expression.
+</Tab>
+
+<Tab title="Timeout and Errors">
 ```json
 {
   "method": "POST",
   "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
+  "sendHeaders": true,
+  "headerParameters": {
+    "parameters": [
+      { "name": "Authorization", "value": "Bearer your-secret-token" }
+    ]
+  },
   "sendBody": true,
   "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\"}",
+  "jsonBody": "={{ JSON.stringify({ message: $json.query }) }}",
   "options": {
-    "headers": {
-      "Authorization": "Bearer {{ $node.parameter.auth_token }}"
-    }
+    "timeout": 300000,
+    "response": { "response": { "neverError": true } }
   }
 }
 ```
+
+`timeout` is in milliseconds. With `neverError` the workflow goes on after an error status, and the reason is in `$json.detail`. To repeat a failed call, turn on **Retry On Fail** in the settings of the node and send an [`Idempotency-Key`](#safe-retries-idempotency-key).
 </Tab>
 </Tabs>
-
-### Advanced Configuration
-
-<AccordionGroup>
-<Accordion title="Dynamic Agent Selection">
-```json
-{
-  "method": "POST",
-  "url": "http://localhost:8005/api/v1/agents/{{ $json.agent_type }}/invoke",
-  "sendBody": true,
-  "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.message }}\", \"context\": {{ JSON.stringify($json.context) }}}"
-}
-```
-
-Use this pattern when you want to dynamically select which agent to call based on input data.
-</Accordion>
-
-<Accordion title="Error Handling">
-```json
-{
-  "method": "POST",
-  "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
-  "sendBody": true,
-  "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\"}",
-  "options": {
-    "timeout": 30000,
-    "retry": {
-      "enable": true,
-      "maxAttempts": 3
-    }
-  }
-}
-```
-
-Configure timeouts and retry logic for resilient workflows.
-</Accordion>
-
-<Accordion title="Response Processing">
-```json
-{
-  "method": "POST",
-  "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
-  "sendBody": true,
-  "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\"}",
-  "options": {
-    "response": {
-      "fullResponse": true,
-      "neverError": false
-    }
-  }
-}
-```
-
-Control how n8n handles the API response data.
-</Accordion>
-</AccordionGroup>
 
 ---
 
 ## Authentication
 
-### Token-Based Authentication
+Set `CALL_SERVER_TOKEN` before you start the server. Clients send it as `Authorization: Bearer <token>`.
 
-Set up authentication for secure API access:
+| Situation | Answer |
+|---|---|
+| Header missing or wrong | `401` `Unauthorized` |
+| `CALL_SERVER_TOKEN` not set on the server | `503` |
 
-<Tabs>
-<Tab title="Server Setup">
-```bash
-# Set authentication token
-export CALL_SERVER_TOKEN="your-secret-token"
-
-# Start server with auth
-praisonai serve agents.yaml --port 8005 --auth
-
-# Or in agents.yaml
-auth:
-  token: "your-secret-token"
-  required: true
-```
-</Tab>
-
-<Tab title="n8n Configuration">
-```json
-{
-  "method": "POST",
-  "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
-  "sendBody": true,
-  "specifyBody": "json",
-  "jsonBody": "{\"message\": \"{{ $json.query }}\"}",
-  "options": {
-    "headers": {
-      "Authorization": "Bearer your-secret-token"
-    }
-  }
-}
-```
-</Tab>
-
-<Tab title="Environment Variables">
-```bash
-# Production setup
-export CALL_SERVER_TOKEN="prod-token-123"
-export PRAISONAI_API_URL="https://api.yourcompany.com"
-
-# Development setup
-export CALL_SERVER_TOKEN="dev-token-456"
-export PRAISONAI_API_URL="http://localhost:8005"
-```
-</Tab>
-</Tabs>
-
-### API Key Management
-
-<AccordionGroup>
-<Accordion title="Rotation Strategy">
-Implement token rotation for enhanced security:
+To change the token, set a new value, restart the server, and update the credential in n8n:
 
 ```bash
-# Generate new token
-export NEW_TOKEN="$(openssl rand -hex 32)"
-
-# Update server configuration
-praisonai config set auth.token "$NEW_TOKEN"
-
-# Update n8n credentials
-# Manual step: Update HTTP Request node headers
+export CALL_SERVER_TOKEN="$(openssl rand -hex 32)"
+python server.py
 ```
-</Accordion>
-
-<Accordion title="Multiple Environments">
-Use different tokens for different environments:
-
-```bash
-# Production
-export CALL_SERVER_TOKEN="prod_$(date +%Y%m%d)_$(openssl rand -hex 16)"
-
-# Staging
-export CALL_SERVER_TOKEN="staging_$(date +%Y%m%d)_$(openssl rand -hex 16)"
-
-# Development
-export CALL_SERVER_TOKEN="dev_$(openssl rand -hex 16)"
-```
-</Accordion>
-</AccordionGroup>
 
 ---
 
@@ -748,9 +671,9 @@ export CALL_SERVER_TOKEN="dev_$(openssl rand -hex 16)"
 Create a research → write → publish workflow:
 
 1. **Webhook Trigger**: Receives initial request
-2. **Researcher HTTP Node**: Calls `/agents/researcher/invoke`
-3. **Writer HTTP Node**: Calls `/agents/writer/invoke` with research data
-4. **Publisher HTTP Node**: Calls `/agents/publisher/invoke` with content
+2. **Researcher HTTP Node**: Calls `/api/v1/agents/researcher/invoke`
+3. **Writer HTTP Node**: Calls `/api/v1/agents/writer/invoke` with research data
+4. **Publisher HTTP Node**: Calls `/api/v1/agents/publisher/invoke` with content
 5. **Response Node**: Returns final result
 </Tab>
 
@@ -759,21 +682,23 @@ Create a research → write → publish workflow:
 // Researcher Node
 {
   "url": "http://localhost:8005/api/v1/agents/researcher/invoke",
-  "jsonBody": "{\"message\": \"{{ $json.topic }}\"}"
+  "jsonBody": "={{ JSON.stringify({ message: $json.body.topic }) }}"
 }
 
 // Writer Node
 {
   "url": "http://localhost:8005/api/v1/agents/writer/invoke",
-  "jsonBody": "{\"message\": \"Write content based on: {{ $node.Researcher.json.result }}\"}"
+  "jsonBody": "={{ JSON.stringify({ message: 'Write content based on: ' + $json.result }) }}"
 }
 
 // Publisher Node
 {
   "url": "http://localhost:8005/api/v1/agents/publisher/invoke",
-  "jsonBody": "{\"message\": \"Publish this content: {{ $node.Writer.json.result }}\"}"
+  "jsonBody": "={{ JSON.stringify({ message: 'Publish this content: ' + $json.result }) }}"
 }
 ```
+
+Only the fields that differ are shown. Method, token and body settings are as in [the examples above](#n8n-http-request-configuration). Register each agent in `server.py`.
 </Tab>
 
 <Tab title="Test Webhook">
@@ -781,9 +706,7 @@ Create a research → write → publish workflow:
 curl -X POST "http://localhost:5678/webhook/research-pipeline" \
   -H "Content-Type: application/json" \
   -d '{
-    "topic": "Future of AI in healthcare",
-    "target_audience": "medical professionals",
-    "publishing_channels": ["blog", "linkedin"]
+    "topic": "Future of AI in healthcare"
   }'
 ```
 </Tab>
@@ -793,64 +716,18 @@ curl -X POST "http://localhost:5678/webhook/research-pipeline" \
 
 <AccordionGroup>
 <Accordion title="Smart Content Router">
-Route content to different agents based on type:
+1. Register a `classifier` agent with the instructions `Answer with one word: blog or social.`
+2. Call it from an HTTP Request node.
+3. Add a **Switch** node that compares `{{ $json.result.trim().toLowerCase() }}` with `blog` and `social`.
+4. Connect each output to the node of the agent that should do the work.
 
-```json
-// Classification Node
-{
-  "url": "http://localhost:8005/api/v1/agents/classifier/invoke",
-  "jsonBody": "{\"message\": \"Classify this content: {{ $json.content }}\"}"
-}
-
-// Switch Node Logic
-{
-  "rules": [
-    {
-      "operation": "equal",
-      "value1": "{{ $node.Classifier.json.result.type }}",
-      "value2": "blog"
-    },
-    {
-      "operation": "equal", 
-      "value1": "{{ $node.Classifier.json.result.type }}",
-      "value2": "social"
-    }
-  ]
-}
-```
+`result` is plain text, so ask the agent for one fixed word.
 </Accordion>
 
 <Accordion title="Error Recovery Workflow">
-Implement fallback logic for failed agent calls:
-
-```json
-// Primary Agent Call
-{
-  "url": "http://localhost:8005/api/v1/agents/primary/invoke",
-  "options": {
-    "timeout": 10000,
-    "neverError": true
-  }
-}
-
-// IF Node (Check for Errors)
-{
-  "conditions": {
-    "string": [
-      {
-        "value1": "{{ $json.error }}",
-        "operation": "isEmpty"
-      }
-    ]
-  }
-}
-
-// Fallback Agent Call
-{
-  "url": "http://localhost:8005/api/v1/agents/fallback/invoke",
-  "jsonBody": "{\"message\": \"{{ $json.original_request }}\"}"
-}
-```
+1. Set `neverError` on the node of the first agent, as in [Timeout and Errors](#n8n-http-request-configuration).
+2. Add an **IF** node that checks if `{{ $json.detail }}` is empty.
+3. Connect the "not empty" output to an HTTP Request node that calls a second agent.
 </Accordion>
 </AccordionGroup>
 
@@ -860,37 +737,7 @@ Implement fallback logic for failed agent calls:
 
 <AccordionGroup>
 <Accordion title="Error Handling">
-Implement robust error handling in n8n workflows:
-
-```json
-// Configure HTTP Request nodes
-{
-  "options": {
-    "timeout": 30000,
-    "retry": {
-      "enable": true,
-      "maxAttempts": 3,
-      "waitBetween": 1000
-    },
-    "response": {
-      "neverError": true
-    }
-  }
-}
-
-// Add IF nodes to check for errors
-{
-  "conditions": {
-    "string": [
-      {
-        "value1": "{{ $json.status }}",
-        "operation": "equal",
-        "value2": "error"
-      }
-    ]
-  }
-}
-```
+Turn on **Retry On Fail** together with an `Idempotency-Key`, so that a repeated call does not run the agent twice. To go on after an error, set `neverError` and check `$json.detail`. On success, `$json.status` is `success` and there is no `detail`.
 </Accordion>
 
 <Accordion title="Data Validation">
@@ -898,48 +745,24 @@ Validate data before sending to agents:
 
 When your workflow already knows *who* is talking (a user id, a customer id, a chat id), pass that stable value as `session_id`. When it doesn't, **omit the field** — the endpoint's ephemeral mode is the correct default. Do not synthesise ids per-run.
 
-```json
-// Set Node for validation — pass a stable id, or omit session_id
-{
-  "values": {
-    "message": "{{ $json.input || 'Default message' }}",
-    "session_id": "{{ $json.user_id }}",
-    "timestamp": "{{ new Date().toISOString() }}"
-  }
+```javascript
+// Code node, "Run Once for All Items"
+for (const item of $input.all()) {
+  if (!item.json.message) throw new Error('message is missing');
 }
-
-// Function Node for complex validation
-function validateInput() {
-  const required = ['message', 'user_id'];
-  const missing = required.filter(field => !items[0].json[field]);
-  
-  if (missing.length > 0) {
-    throw new Error(`Missing required fields: ${missing.join(', ')}`);
-  }
-  
-  return items[0].json;
-}
+return $input.all();
 ```
 </Accordion>
 
 <Accordion title="Performance Optimization">
-Optimize API calls for better performance:
-
-- **Batch Requests**: Group multiple agent calls when possible
-- **Parallel Execution**: Use fan-out patterns for independent calls
-- **Caching**: Store frequently used results in Set nodes
-- **Connection Pooling**: Configure HTTP node connection limits
-- **Timeouts**: Set appropriate timeouts based on agent complexity
+- Set the node's `timeout` higher than the longest answer you expect.
+- Call independent agents in parallel branches.
 </Accordion>
 
 <Accordion title="Security">
-Secure your API integration:
-
-- **Authentication**: Always use CALL_SERVER_TOKEN in production
-- **HTTPS**: Use encrypted connections for remote APIs
-- **Input Sanitization**: Validate and sanitize user inputs
-- **Rate Limiting**: Implement rate limiting on the PraisonAI server
-- **Logging**: Enable request logging for audit trails
+- Use a long random `CALL_SERVER_TOKEN`, and keep it in an n8n credential.
+- Use HTTPS when n8n and the server are on different machines.
+- Keep `host="127.0.0.1"` when both run on the same machine.
 </Accordion>
 </AccordionGroup>
 
@@ -951,45 +774,23 @@ Secure your API integration:
 
 <Tabs>
 <Tab title="Connection Errors">
-```json
-// Error: ECONNREFUSED
-{
-  "error": "connect ECONNREFUSED 127.0.0.1:8005"
-}
+**Symptom:** `connect ECONNREFUSED 127.0.0.1:8005`
 
-// Solution: Verify PraisonAI server is running
-// Check: praisonai serve agents.yaml --port 8005
-```
+**Fix:** start the server with `python server.py`. If n8n runs in a container, `localhost` is the container itself. Use an address that it can reach, and bind the server to `0.0.0.0`.
 </Tab>
 
 <Tab title="Authentication Errors">
-```json
-// Error: 401 Unauthorized
-{
-  "error": "Invalid or missing authentication token",
-  "code": 401
-}
+**Symptom:** `401` with `{"detail": "Unauthorized"}`, or `503` with `CALL_SERVER_TOKEN is not configured`.
 
-// Solution: Add Authorization header
-{
-  "headers": {
-    "Authorization": "Bearer your-secret-token"
-  }
-}
-```
+**Fix:** for `401`, send `Authorization: Bearer <token>` with the server's token. For `503`, set `CALL_SERVER_TOKEN` and restart the server.
 </Tab>
 
 <Tab title="Agent Not Found">
-```json
-// Error: Agent not found
-{
-  "error": "Agent 'unknown_agent' not found",
-  "code": 404
-}
+**Symptom:** `404` with `{"detail": "Agent 'unknown_agent' not found"}`.
 
-// Solution: Check available agents
-// GET http://localhost:8005/api/v1/agents
-```
+**Fix:** use the id that you gave to `register_agent`. `GET /api/v1/agents` lists them.
+
+A `404` with only `{"detail": "Not Found"}` means that the address is wrong, for example because the server was started with `praisonai agents.yaml --serve`. See [Serve a YAML File Instead](#serve-a-yaml-file-instead).
 </Tab>
 
 <Tab title="Conversations Mixing">
@@ -1005,7 +806,7 @@ Secure your API integration:
 
 **Cause:** a key that isn't on the whitelist — or a whitelisted key that isn't a settable attribute on the resolved `Agent`. Before v4.6.162 this was silently ignored.
 
-**Fix:** remove the offending key (for example `temperature`), or route that setting through `agents.yaml` instead. See _Supported `agent_config` keys_ above for the allowed list.
+**Fix:** remove the offending key (for example `temperature`), or set it on the `Agent` that you register. See _Supported `agent_config` keys_ above for the allowed list.
 </Tab>
 
 <Tab title="llm override ignored">
