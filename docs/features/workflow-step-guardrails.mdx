@@ -1,0 +1,327 @@
+---
+title: "Workflow Step Guardrails"
+sidebarTitle: "Step Guardrails"
+description: "Validate, retry, and replace step output the way Agents and Tasks do"
+icon: "shield-check"
+---
+
+A step guardrail checks each step's output and works the same way as a guardrail on an `Agent` or a `Task`. One guardrail function can be used in all three places.
+
+```mermaid
+graph LR
+    OUT[📝 Step Output] --> G{🛡️ Guardrail}
+    G -->|pass| NEXT[➡️ Next Step]
+    G -->|retry| RETRY[🔁 Retry with feedback]
+    G -->|fail| FAIL[❌ Step Fails]
+    RETRY --> OUT
+
+    classDef out    fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef guard  fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef next   fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fail   fill:#189AB4,stroke:#7C90A0,color:#fff
+    class OUT,RETRY out
+    class G guard
+    class NEXT next
+    class FAIL fail
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Reject short drafts">
+```python
+from praisonaiagents import Agent, AgentFlow, Task
+
+writer = Agent(name="writer", instructions="Write a one-paragraph report.")
+
+def long_enough(output):
+    if len(output.raw) < 50:
+        return (False, "Too short — expand to at least 50 characters.")
+    return (True, None)  # keep the output as it is
+
+flow = AgentFlow(steps=[
+    Task(name="report", agent=writer, action="Report on {{input}}",
+         guardrails=long_enough, max_retries=3),
+])
+flow.start("AI in 2026")
+```
+</Step>
+<Step title="Clean up the output">
+```python
+from praisonaiagents import Agent, AgentFlow, Task, GuardrailResult
+
+writer = Agent(name="writer", instructions="Write a one-paragraph report.")
+
+def polish(output):
+    text = output.raw.strip()
+    if not text:
+        return GuardrailResult(success=False, error="Empty draft")
+    return GuardrailResult(success=True, result=text)  # replaces the output
+
+flow = AgentFlow(steps=[
+    Task(name="report", agent=writer, action="Report on {{input}}",
+         guardrails=polish, max_retries=2),
+])
+flow.start("AI in 2026")
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Flow as AgentFlow
+    participant Step as Step (Task)
+    participant G as Guardrail
+    Flow->>Step: Run step
+    Step-->>Flow: Output
+    Flow->>G: output (has .raw)
+    alt pass
+        G-->>Flow: verdict (+ optional replacement)
+        Flow->>Flow: Send output to next step
+    else reject
+        G-->>Flow: reason
+        Flow->>Step: Retry with "Previous attempt feedback: reason"
+    end
+```
+
+The step's verdict is read by the same code that reads `Agent` and `Task` guardrails, so every return shape below means the same thing everywhere.
+
+---
+
+## Verdict Grammar
+
+| Guardrail returns / raises | What the step does |
+|---|---|
+| `(True, None)` or `True` | Passes, output unchanged |
+| `(True, "new text")` | Passes, output **replaced** with `"new text"` |
+| `GuardrailResult(success=True, result="new text")` | Passes, output replaced |
+| `(False, "reason")` | Retries with the reason |
+| `GuardrailResult(success=False, error="reason")` | Retries with the reason |
+| `raise GuardrailRetry("reason")` or `return GuardrailRetry("reason")` | Retries with the reason |
+| `False` | Retries, then the step fails |
+| `None` (nothing returned) | Retries, then the step fails |
+| Any other exception | Retries, then the step fails |
+| `async def` guardrail | Awaited automatically |
+| A string (text guardrail) | Judged by the step agent's model, one model call per attempt |
+
+```mermaid
+graph TB
+    Start[Need a step guardrail] --> Q1{Just pass/fail?}
+    Q1 -->|yes| Bool["return True/False or raise GuardrailRetry"]
+    Q1 -->|no, replace output| Q2{Simple replacement?}
+    Q2 -->|yes| Tuple["return (True, new_output)"]
+    Q2 -->|structured / typed| GR["return GuardrailResult(success=True, result=...)"]
+    Start --> Q3{Use an LLM to judge?}
+    Q3 -->|yes| Text["guardrails='instruction'"]
+
+    classDef q    fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef opt  fill:#F59E0B,stroke:#7C90A0,color:#fff
+    class Start,Q1,Q2,Q3 q
+    class Bool,Tuple,GR,Text opt
+```
+
+<Tabs>
+<Tab title="GuardrailRetry">
+```python
+from praisonaiagents import Agent, AgentFlow, Task, GuardrailRetry
+
+writer = Agent(name="writer", instructions="Write a final report.")
+
+def no_todos(output):
+    if "TODO" in output.raw:
+        raise GuardrailRetry("Remove TODO markers before finishing.")
+    return True
+
+flow = AgentFlow(steps=[
+    Task(name="report", agent=writer, action="Report on {{input}}",
+         guardrails=no_todos, max_retries=3),
+])
+flow.start("AI in 2026")
+```
+</Tab>
+<Tab title="async def">
+```python
+from praisonaiagents import Agent, AgentFlow, Task
+
+writer = Agent(name="writer", instructions="Write a report.")
+
+async def long_enough(output):
+    if len(output.raw) <= 50:
+        return (False, "Too short.")
+    return (True, None)
+
+flow = AgentFlow(steps=[
+    Task(name="report", agent=writer, action="Report on {{input}}",
+         guardrails=long_enough, max_retries=3),
+])
+flow.start("AI in 2026")
+```
+</Tab>
+<Tab title="Text (LLM)">
+```python
+from praisonaiagents import Agent, AgentFlow, Task
+
+writer = Agent(name="writer", instructions="Write a customer-facing summary.")
+
+flow = AgentFlow(steps=[
+    Task(name="summary", agent=writer, action="Summarise {{input}}",
+         guardrails="Must be professional, factual, and include a call to action.",
+         max_retries=2),
+])
+flow.start("Q4 results")
+```
+</Tab>
+</Tabs>
+
+---
+
+## Workflow Paths
+
+Step guardrails run on every way a workflow runs a step:
+
+```mermaid
+graph LR
+    G{🛡️ Step Guardrail} --> TOP[Top-level steps]
+    G --> ARUN[arun]
+    G --> PAR[parallel]
+    G --> LOOP[loop]
+    G --> ROUTE[route]
+    G --> WHEN[when]
+    G --> REP[repeat]
+    G --> WM[WorkflowManager.execute / aexecute]
+
+    classDef guard fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef path  fill:#189AB4,stroke:#7C90A0,color:#fff
+    class G guard
+    class TOP,ARUN,PAR,LOOP,ROUTE,WHEN,REP,WM path
+```
+
+| Path | Example |
+|---|---|
+| Top-level | `AgentFlow(steps=[step])` |
+| Async | `await AgentFlow(steps=[step]).arun("go")` |
+| `parallel` | `AgentFlow(steps=[parallel([step])])` |
+| `loop` | `AgentFlow(steps=[loop(step, over="items")])` |
+| `route` | `AgentFlow(steps=[route({"default": [step]})])` |
+| `when` | `AgentFlow(steps=[when("{{input}} == go", then_steps=[step])])` |
+| `repeat` | `AgentFlow(steps=[repeat(step, max_iterations=3)])` |
+| `WorkflowManager` | `manager.execute("flow")` / `await manager.aexecute("flow")` |
+
+---
+
+## Output Replacement
+
+When a guardrail passes on a new value, that value becomes the step's output everywhere:
+
+- the next step's input
+- workflow variables (`output_variable` and `<step>_output`)
+- the step cache
+- `output_file`
+
+| Rule | Behaviour |
+|---|---|
+| Replacement is empty (`""`, `{}`, `[]`, `0`, `False`) | Still used as the output |
+| Step has `output_pydantic` | Replacement is validated against the model; a mismatch is rejected and retried |
+| Step has `output_json` | A text replacement is parsed as JSON |
+| Output is `None` | Nothing to check; an earlier rejection stands |
+
+Empty output (`""`, `{}`, `[]`, `0`, `False`) is still passed to the guardrail. Only `None` skips it.
+
+---
+
+## Retries and Feedback
+
+- `max_retries` on the step sets how many times a rejected step runs again.
+- The guardrail receives an object with `.raw` (the output as text), the same as on an `Agent` or a `Task`.
+- The rejection reason reaches the next attempt: agent steps get `Previous attempt feedback: <reason>` added to their action, and handler steps can read `ctx.variables["validation_feedback"]`.
+- A step that passes on a retry does not report the error from an earlier attempt, and a rejected draft leaves no variables behind.
+
+```python
+from praisonaiagents import AgentFlow, Task, WorkflowContext, StepResult
+
+def write(ctx: WorkflowContext) -> StepResult:
+    feedback = ctx.variables.get("validation_feedback")
+    text = f"Report on {ctx.input}"
+    return StepResult(output=text + (" with more detail" * 5 if feedback else ""))
+
+def long_enough(output):
+    return (True, None) if len(output.raw) >= 50 else (False, "Too short.")
+
+flow = AgentFlow(steps=[
+    Task(name="report", handler=write, guardrails=long_enough, max_retries=3),
+])
+flow.start("AI")
+```
+
+---
+
+## YAML `guardrail:` on a step
+
+In a YAML workflow, a step's `guardrail:` string is a text guardrail. The step agent's model judges each attempt against it (one model call per attempt).
+
+```yaml
+steps:
+  - name: writer
+    agent: report_writer
+    guardrail: "Must be professional, factual, and include a call to action."
+    max_retries: 2
+```
+
+<Note>
+The string is not looked up as a Python function name. To use a Python function, build the step in Python with `Task(guardrails=your_function)`.
+</Note>
+
+---
+
+## Behaviour Changes (upgrading)
+
+<Warning>
+From PraisonAI PR [#8201](https://github.com/MervinPraison/PraisonAI/pull/8201):
+
+- `(True, "ok")` on a step **replaces the output with `"ok"`**. Return `(True, None)` to keep the current output.
+- A step guardrail that returns nothing or raises an unrelated exception **rejects** the output (it used to pass silently).
+- A step guardrail now runs on empty output (`""`, `{}`, `[]`, `0`, `False`).
+- A YAML step `guardrail:` string is a text guardrail (one model call per attempt), not a Python function name.
+</Warning>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Return (True, None) to keep the output">
+    Only pass a value back when you mean to replace the output. `(True, output)` and `(True, None)` both keep it unchanged.
+  </Accordion>
+  <Accordion title="Write reasons as instructions">
+    The rejection reason is shown to the agent on the next attempt. "Expand to at least 50 characters" works better than "length check failed".
+  </Accordion>
+  <Accordion title="Read output.raw">
+    `.raw` is the output as text on an `Agent`, a `Task` and a workflow step, so one function works in all three.
+  </Accordion>
+  <Accordion title="Keep text guardrails for judgement calls">
+    A text guardrail costs one model call per attempt. Use a Python function for checks like length or keywords.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Workflows" icon="diagram-project" href="/features/workflows">
+    Build multi-step agent workflows
+  </Card>
+  <Card title="Guardrails" icon="shield" href="/features/guardrails">
+    Guardrails on Agents and Tasks
+  </Card>
+  <Card title="Guardrails Concept" icon="book" href="/concepts/guardrails">
+    How guardrails fit together
+  </Card>
+  <Card title="YAML Workflows" icon="file-code" href="/features/yaml-workflows">
+    Define workflows in YAML
+  </Card>
+</CardGroup>
