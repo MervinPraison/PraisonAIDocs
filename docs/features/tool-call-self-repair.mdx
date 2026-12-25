@@ -190,7 +190,7 @@ Introspection skips `self`, `*args`, and `**kwargs`. `BaseTool` subclasses are i
 </Tab>
 
 <Tab title="Runtime error inside the tool">
-The kwargs bind cleanly and the tool body raises its own `TypeError` / `ValueError`. The runtime surfaces the original error and adds **no** parameter hint — the model needs to change the value, not the argument names:
+The kwargs bind cleanly and the tool body raises its own `TypeError` / `ValueError`. The runtime surfaces the original error and adds **no** parameter hint — the model needs to change the value, not the argument names (argument-name drift such as `Query` or `query=` is already cleaned before the tool runs — see [Argument-name normalisation](#argument-name-normalisation)):
 
 ```python
 def web_search(query: str) -> str:
@@ -205,6 +205,81 @@ agent.execute_tool("web_search", {"query": ""})
 No `expected_parameters` field and no `Expected parameters for '<tool>' — ...` suffix in the message.
 </Tab>
 </Tabs>
+
+---
+
+## Argument-name normalisation
+
+An argument's name is cleaned once per call. The cleaned name is what hooks, approval prompts, permission rules, saved "this session" scopes and finally the tool all see.
+
+```python
+from praisonaiagents import Agent
+
+def write_note(filePath: str, text: str) -> str:
+    """Save a note."""
+    return f"saved {filePath}"
+
+agent = Agent(name="Notes", instructions="Save notes.", tools=[write_note])
+agent.start("Save 'hi' to notes.txt")
+# The model may write {"FilePath ": "notes.txt", "text=": "hi"} —
+# write_note still receives filePath="notes.txt", text="hi".
+```
+
+| What the model wrote | What the tool receives |
+|---|---|
+| `Command` | `command` (case folded to the real parameter name) |
+| `command=` | `command` (trailing `=` stripped) |
+| `" command "` | `command` (surrounding whitespace stripped) |
+| `COMMAND = =` | `command` (stripped until stable) |
+| `filepath` where the parameter is `filePath` | `filePath` (case-insensitive match) |
+
+Values are not touched. When a plain Python function has no `@wraps` and no custom `__signature__`, and every argument name already matches, cleaning returns the arguments unchanged without calling `inspect.signature()` — the common case pays no overhead. A tool without a readable signature still runs with the arguments as written.
+
+```mermaid
+graph LR
+    subgraph "Argument name cleaning"
+        Raw[📨 Model arguments<br/>Command= / FilePath / 'path '] --> Clean[🧼 Clean names once]
+        Clean --> Dup{🔎 Two names<br/>fold to one?}
+        Dup -->|Yes| Refuse[❌ Refuse: 'given more than once']
+        Dup -->|No| Fan[🔀 One set of names]
+        Fan --> Hook[🪝 Hooks]
+        Fan --> Approve[🛡️ Approval]
+        Fan --> Perm[🔐 Permission rules]
+        Fan --> Tool[🛠️ Tool body]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Raw input
+    class Clean,Fan process
+    class Dup check
+    class Refuse,Hook,Approve,Perm,Tool output
+```
+
+<Note>
+**MCP tool arguments pass through unchanged.** A remote tool might care about casing or a trailing `=`, so arguments for a tool resolved via `MCP(...)` go to the server exactly as the model wrote them.
+</Note>
+
+### A call that gives the same argument twice is refused
+
+If two different names fold to the same parameter — `{"path": "a", "Path": "b"}`, `{"command": "x", "command=": "y"}` — the call is refused with:
+
+> `Argument '<name>' was given more than once; give it once.`
+
+The error is reported to the LLM as the tool's error output. The hook, approval and tool body are skipped. On the async path the error is marked non-retryable, so the retry policy does not re-fire the same call.
+
+`idempotency_key` is the one name that may appear more than once — a durable run writes it itself (see [Durable Tool Runs](/features/durable-tool-runs)).
+
+### Hooks and approvers see the clean name
+
+A `BEFORE_TOOL` hook that reads `event.tool_input["filepath"]` works whether the model wrote `filepath`, `Filepath`, or `filepath =`. A hook returning `HookResult(modified_input={"City": "B"})` lands on the tool's `city` parameter. An approval backend sees the clean names in its request arguments, and any `modified_args` it returns are cleaned the same way.
+
+<Note>
+**Since [PraisonAI PR #8253](https://github.com/MervinPraison/PraisonAI/pull/8253):** argument-name cleaning runs once on arrival, duplicate names after cleaning are refused, and MCP tool arguments are preserved as written. Before, cleaning only ran when the tool was finally called, so hooks, approval prompts and permission rules saw the raw names.
+</Note>
 
 ---
 
