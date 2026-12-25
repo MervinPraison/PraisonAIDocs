@@ -1,137 +1,175 @@
 ---
 title: "PubSub"
 sidebarTitle: "PubSub"
-description: "Publish-subscribe messaging"
-icon: "envelope"
+description: "Send messages between the parts of one program by topic"
+icon: "tower-broadcast"
 ---
 
-Agents can use publish-subscribe messaging to communicate with each other and external systems.
+With PubSub, one part of your program publishes a message on a topic, and every part that subscribed to the topic gets it.
 
 ```mermaid
 graph LR
-    Agent[Agent] --> PubSub[PubSub]
-    PubSub --> Subscribers([Subscribers])
+    A[🤖 Agent] -->|publish| T[Topic]
+    T --> L[Log]
+    T --> U[User interface]
+    T --> B[🤖 Next agent]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
 
-    class Agent agent
-    class PubSub,Subscribers tool
-    classDef agent fill:#8B0000,color:#fff
-    classDef tool fill:#189AB4,color:#fff
+    class A,B agent
+    class T,L,U tool
 ```
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Simple Usage">
+<Step title="Publish the answer of an agent">
+```typescript
+import { Agent, createPubSub } from 'praisonai';
+
+const pubsub = createPubSub();
+const writer = new Agent({ name: 'Writer', instructions: 'You write headlines' });
+
+await pubsub.subscribe('headlines', (event) => {
+  console.log(`${event.metadata?.author}: ${event.data}`);
+});
+
+const headline = await writer.chat('A headline about tea');
+await pubsub.publish('headlines', headline, { author: writer.name });
+
+await pubsub.close();
+```
+</Step>
+
+<Step title="Wait for a message">
 ```typescript
 import { createPubSub } from 'praisonai';
 
 const pubsub = createPubSub();
 
-// Subscribe to topic
-pubsub.subscribe('orders', (event) => {
-  console.log('New order:', event.data);
-});
+setTimeout(() => pubsub.publish('approval', 'yes'), 100);
 
-// Publish message
-pubsub.publish('orders', { id: '123', total: 99.99 });
-```
-</Step>
-
-<Step title="With Configuration">
-```typescript
-const agent1 = new Agent({
-  pubsub,
-  onComplete: (result) => {
-    pubsub.publish('task.done', result);
-  }
-});
-
-pubsub.subscribe('task.done', (event) => {
-  agent2.chat(`Process: ${event.data}`);
-});
+const event = await pubsub.waitFor('approval', 5000); // fails after 5 seconds
+console.log(event.data); // yes
 ```
 </Step>
 
 </Steps>
 
----
-
-## User Interaction Flow
-
-```mermaid
-sequenceDiagram
-    participant Agent1
-    participant PubSub
-    participant Agent2
-    
-    Agent1->>PubSub: publish('task.done', data)
-    PubSub->>Agent2: Notify subscriber
-    Agent2->>Agent2: Process event
-```
+An agent publishes nothing by itself: your code does. To follow what an agent does, use its [events and hooks](/js/events).
 
 ---
 
-## Configuration Levels
+## Methods
+
+| Method | Description |
+|---|---|
+| `publish(topic, data, metadata?)` | Give the message to all subscribers of this topic |
+| `subscribe(topic, handler)` | Call `handler(event)` for each message. The same handler on the same topic is added once |
+| `unsubscribe(topic, handler)` | Stop it |
+| `waitFor(topic, timeoutMs?)` | Promise of the next message. Rejects after the timeout. Without one, it waits until `close()` |
+| `close()` | Remove all handlers and end all waits |
+| `getEmitter()` | The Node.js `EventEmitter` behind it |
+
+All but `getEmitter()` are async. An event has `id`, `topic`, `data`, `createdAt` and `metadata`.
+
+## What to Expect
+
+- Messages stay in this process. Nothing is saved, and a message without a subscriber is lost.
+- A topic must match exactly. There are no wildcards.
+- `publish()` does not wait for async handlers. Catch the errors inside them, because an uncaught one can end your program.
+- An error in a handler that is not async makes `publish()` fail, and the handlers after it are not called.
+- Do not name a topic `error`: without a subscriber, publishing to it fails.
+
+---
+
+## Messages Between Agents
+
+`AgentEventBus` adds an address to each message. Give all buses the same PubSub:
 
 ```typescript
-// Level 1: Function - Simple create
+import { Agent, AgentEventBus, createPubSub } from 'praisonai';
+
 const pubsub = createPubSub();
+const researcherBus = new AgentEventBus('researcher', pubsub);
+const writerBus = new AgentEventBus('writer', pubsub);
 
-// Level 2: Dict - With options
-const pubsub = createPubSub({
-  maxListeners: 100,
-  wildcard: true
+const researcher = new Agent({ name: 'Researcher', instructions: 'You collect facts' });
+const writer = new Agent({ name: 'Writer', instructions: 'You write short texts' });
+
+const article = new Promise<string>((resolve, reject) => {
+  writerBus.on('facts', (facts) => writer.chat(`Write about: ${facts}`).then(resolve, reject));
 });
 
-// Level 3: Instance - Full control
-import { EventEmitterPubSub } from 'praisonai';
+await researcherBus.sendTo('writer', 'facts', await researcher.chat('Three facts about tea'));
+console.log(await article);
 
-const pubsub = new EventEmitterPubSub({
-  maxListeners: 100,
-  wildcard: true,
-  delimiter: '.',
-  onError: (err) => console.error(err)
-});
+await pubsub.close();
 ```
 
+| Method | Who gets it |
+|---|---|
+| `emit(type, data)` | Those that listen on this bus with `on(type, handler)` |
+| `sendTo(agentId, type, data)` | Those that listen on the bus of that agent with `on(type, handler)` |
+| `broadcast(type, data)` | Every bus on the same PubSub that uses `onBroadcast(type, (data, from) => ...)` |
+
+`createEventBus(id)` makes a bus with a PubSub of its own, so it cannot reach other buses.
+
+For steps that follow each other, an [AgentFlow](/js/agent-flow) is simpler than messages.
+
 ---
 
-## Use Cases
+## Use Your Own Message Service
 
-| Pattern | Description |
-|---------|-------------|
-| Events | Notify when things happen |
-| Decoupling | Components don't know each other |
-| Broadcasting | Send to multiple listeners |
-| Queuing | Process messages asynchronously |
+Extend `PubSub` to send messages through a service such as Redis, and give it to the buses. This one passes each message on as JSON text, as a service would:
 
----
+```typescript
+import { randomUUID } from 'node:crypto';
+import { AgentEventBus, PubSub, type EventHandler } from 'praisonai';
 
-## API Reference
+class JsonPubSub extends PubSub {
+  private handlers = new Map<string, Set<EventHandler>>();
 
-<Card title="EventEmitterPubSub" icon="code" href="/sdk/reference/typescript/classes/EventEmitterPubSub">
-  PubSub implementation
-</Card>
+  async publish(topic: string, data: any, metadata?: Record<string, any>) {
+    const text = JSON.stringify({ data, metadata }); // send this text to your service
+    const message = JSON.parse(text);
+    for (const handler of this.handlers.get(topic) ?? []) {
+      await handler({ id: randomUUID(), topic, createdAt: new Date(), ...message });
+    }
+  }
+  async subscribe(topic: string, handler: EventHandler) {
+    this.handlers.set(topic, (this.handlers.get(topic) ?? new Set()).add(handler));
+  }
+  async unsubscribe(topic: string, handler: EventHandler) {
+    this.handlers.get(topic)?.delete(handler);
+  }
+  async close() {
+    this.handlers.clear();
+  }
+}
+
+const bus = new AgentEventBus('writer', new JsonPubSub());
+await bus.on('done', (data) => console.log(data));
+await bus.emit('done', { words: 120 });
+```
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Use descriptive topics">
-    `user.created` is clearer than `event1`.
+  <Accordion title="Subscribe before you publish">
+    A subscriber gets only the messages that come after it subscribed.
   </Accordion>
-  
-  <Accordion title="Handle errors">
-    Subscribers should handle their own errors.
+
+  <Accordion title="Give waitFor() a timeout">
+    Without one, a message that never comes keeps your code waiting.
   </Accordion>
-  
-  <Accordion title="Unsubscribe when done">
-    Prevent memory leaks by cleaning up.
+
+  <Accordion title="Call close() at the end">
+    It removes the handlers and rejects the waits that are still open.
   </Accordion>
 </AccordionGroup>
 
@@ -141,9 +179,9 @@ const pubsub = new EventEmitterPubSub({
 
 <CardGroup cols={2}>
   <Card title="Events" icon="bell" href="/js/events">
-    Event system
+    Follow the work of an agent
   </Card>
-  <Card title="Teams" icon="users" href="/js/teams">
-    Multi-agent teams
+  <Card title="AgentFlow" icon="diagram-project" href="/js/agent-flow">
+    Run agents in a fixed order
   </Card>
 </CardGroup>

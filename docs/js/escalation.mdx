@@ -1,0 +1,239 @@
+---
+title: "Escalation"
+sidebarTitle: "Escalation"
+description: "Answer easy requests with one call, and give more work to hard ones"
+icon: "stairs"
+---
+
+An `EscalationPipeline` looks at a request, picks one of four stages for it, and moves up a stage if the agent's call fails.
+
+```mermaid
+graph LR
+    Q[Request] --> P{Which stage?}
+    P --> D[0 DIRECT<br/>no tools]
+    P --> H[1 HEURISTIC<br/>a few tools]
+    P --> L[2 PLANNED<br/>plan and do]
+    P --> A[3 AUTONOMOUS<br/>several turns]
+    D -->|failed| H
+    H -->|failed| L
+    L -->|failed| A
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef stage fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Q input
+    class P q
+    class D,H,L,A stage
+```
+
+## Quick Start
+
+<Steps>
+
+<Step title="Run a request">
+```typescript
+import { Agent, EscalationPipeline, stageName } from 'praisonai';
+
+const agent = new Agent({ name: 'Helper', instructions: 'You are a helpful assistant' });
+const pipeline = new EscalationPipeline({ agent });
+
+const result = await pipeline.execute('What is TypeScript?');
+
+console.log(result.response);
+console.log(stageName(result.initialStage)); // DIRECT
+```
+</Step>
+
+<Step title="With tools">
+```typescript
+import { readFile } from 'node:fs/promises';
+import { Agent, EscalationPipeline } from 'praisonai';
+
+/** Read a file of the project */
+const read_file = async (path: string) => readFile(path, 'utf8');
+/** Search the web */
+const search_web = async (query: string) => `No result for ${query}`;
+
+const tools = [read_file, search_web];
+const agent = new Agent({ name: 'Developer', instructions: 'You answer questions about code', tools });
+const pipeline = new EscalationPipeline({ agent, tools });
+
+const result = await pipeline.execute('What does package.json contain?'); // stage HEURISTIC: read_file only
+console.log(result.response);
+```
+</Step>
+
+</Steps>
+
+Give the tools to both. The pipeline picks from its own list for the stage HEURISTIC. PLANNED and AUTONOMOUS use the tools of the agent.
+
+---
+
+## The Stages
+
+| Stage | Starts here when the request | What it does | Model calls |
+|---|---|---|---|
+| `DIRECT` (0) | has none of the signs below | Answers without tools | 1 |
+| `HEURISTIC` (1) | names a file or has code in it | Answers with up to 3 tools that fit the request, or the first 3 | 1, and 1 more for each round of tools |
+| `PLANNED` (2) | asks to edit, test or build something, or has two or more words such as "compare" and "evaluate" | Asks for a short plan and its execution in one prompt, with all tools of the agent | 1, and 1 more for each round of tools |
+| `AUTONOMOUS` (3) | has several questions or steps, asks to refactor or improve, or is longer than 100 words | Works turn after turn until the task is done | Several, see [Limits](#limits) |
+
+The stage is chosen without a model call, by English words in the request. A word also counts inside a longer one: "latest" has "test" in it. Look at the choice before you pay for it:
+
+```typescript
+import { EscalationPipeline, stageName } from 'praisonai';
+
+const pipeline = new EscalationPipeline();
+
+for (const request of ['Hello', 'What does server.ts do?', 'Fix the bug', 'Refactor the login']) {
+  console.log(request, stageName(pipeline.analyze(request)));
+}
+// DIRECT, HEURISTIC, PLANNED, AUTONOMOUS
+```
+
+---
+
+## Choose the Stage Yourself
+
+```typescript
+import { Agent, EscalationPipeline, EscalationStage } from 'praisonai';
+
+const agent = new Agent({ name: 'Editor', instructions: 'You edit texts' });
+const pipeline = new EscalationPipeline({ agent });
+
+const result = await pipeline.executeAtStage('Is the latest text ok?', EscalationStage.DIRECT);
+console.log(result.response);
+```
+
+---
+
+## When Does It Move Up?
+
+Only when a call fails, such as an error of the provider. An answer that is wrong or too short counts as a success. To check the quality of an answer, use [guardrails](/js/guardrails) or a [review step](/js/workflows#write-and-review).
+
+A run that fails at every stage has made at least one call at each. With `autoEscalate: false`, the pipeline tries the same stage again, and gives up after a few tries.
+
+```typescript
+import { Agent, EscalationPipeline, stageName } from 'praisonai';
+
+const agent = new Agent({ name: 'Helper', instructions: 'You are a helpful assistant' });
+
+const pipeline = new EscalationPipeline({
+  agent,
+  config: { autoDeescalate: false },
+  onStageChange: (from, to) => console.log(`${stageName(from)} -> ${stageName(to)}`)
+});
+
+const result = await pipeline.execute('Say hello');
+if (!result.success) console.error(result.errors);
+console.log(stageName(result.finalStage), result.wasEscalated);
+```
+
+<Note>
+Without `autoDeescalate: false`, an easy task that worked is reported one stage lower: `onStageChange` is called at the end, and `finalStage` is one below the stage that answered.
+</Note>
+
+---
+
+## Limits
+
+`config` takes these options:
+
+| Option | Default | Description |
+|---|---|---|
+| `maxSteps` | `20` | Turns in the stage AUTONOMOUS |
+| `maxTimeSeconds` | `300` | Seconds for the stage AUTONOMOUS, counted from the start of the run |
+| `maxTokens` | `100000` | Tokens for the stage AUTONOMOUS, with those used before it |
+| `maxIdenticalActions` | `3` | Stop the stage AUTONOMOUS when it repeats itself this often |
+| `heuristicMaxTools` | `3` | Most tools in the stage HEURISTIC |
+| `plannedMaxSteps` | `5` | Most steps that the plan is asked to have |
+| `longPromptThreshold` | `100` | Words that make a request long |
+| `complexKeywordThreshold` | `2` | How many words such as "analyze" or "compare" make a request complex |
+| `autoEscalate` | `true` | Move up a stage after a failure |
+| `autoDeescalate` | `true` | Report an easy task one stage lower |
+
+Options of the pipeline itself:
+
+| Option | Description |
+|---|---|
+| `agent` | The agent that works. Any object with a `chat(prompt)` method will do, but then the stage AUTONOMOUS is one prompt |
+| `tools` | Tools for the stage HEURISTIC |
+| `signal` | An `AbortSignal` that stops the run. The result then has the error `Cancelled` |
+| `onStageChange` | Called with the old and the new stage |
+| `checkpointService` | Your own object whose `save(label)` keeps a copy of your files before the stage AUTONOMOUS. It returns `{ success: true, checkpoint: { id } }` |
+| `autonomousRunner` | Your own function for the stage AUTONOMOUS |
+| `observability` | Collects events, see below |
+
+---
+
+## The Result
+
+`execute()` does not throw when a call fails. Look at `success`.
+
+| Field | Description |
+|---|---|
+| `response` | The answer, or the text of the error |
+| `success`, `errors`, `warnings` | Did it work, and if not, why |
+| `initialStage`, `finalStage`, `escalations`, `wasEscalated` | The stages |
+| `signals` | What was seen in the request |
+| `tokensUsed`, `timeSeconds` | What it took |
+| `checkpointId` | The `id` from your `checkpointService`, or `null` |
+
+---
+
+## Follow a Run
+
+```typescript
+import { Agent, EscalationPipeline, ObservabilityEventType, ObservabilityHooks } from 'praisonai';
+
+const observability = new ObservabilityHooks();
+observability.on(ObservabilityEventType.STAGE_ENTER, (event) => console.log('Stage', event.data.stage));
+observability.on(ObservabilityEventType.STAGE_ESCALATE, (event) => console.log(event.data.from, '->', event.data.to));
+
+const pipeline = new EscalationPipeline({
+  agent: new Agent({ name: 'Helper', instructions: 'You edit texts. Say "Task completed" when you are done.' }),
+  observability
+});
+
+await pipeline.execute('Refactor this sentence: The tea was drunk by me.');
+console.log(observability.getEvents().length, 'events');
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Set limits before you go live">
+    One word such as "improve" starts the stage AUTONOMOUS, with up to 20 turns. Lower `maxSteps` and `maxTokens` to what a request may cost.
+  </Accordion>
+
+  <Accordion title="Tell the agent how to end">
+    Add `Say "Task completed" when you are done` to its instructions. Otherwise the stage AUTONOMOUS needs at least two more turns to see that nothing is left to do, and an agent that only repeats its answer counts as stuck: the run fails.
+  </Accordion>
+
+  <Accordion title="Use one pipeline for each run at a time">
+    A pipeline remembers the state of its run. For requests at the same time, make a new one for each.
+  </Accordion>
+
+  <Accordion title="Skip it when you know the task">
+    If all your requests are of one kind, call `agent.chat()`, or [`agent.start()` with autonomy](/js/autonomy), directly.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Autonomy" icon="robot" href="/js/autonomy">
+    Let an agent work until the task is done
+  </Card>
+  <Card title="Routing" icon="route" href="/js/routing">
+    Send a request to the right agent or model
+  </Card>
+  <Card title="Planning" icon="list-check" href="/js/planning">
+    Make a plan and follow it
+  </Card>
+</CardGroup>
