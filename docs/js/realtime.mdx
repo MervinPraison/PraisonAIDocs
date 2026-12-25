@@ -1,284 +1,274 @@
 ---
 title: "Realtime Voice Agent"
 sidebarTitle: "Realtime"
-description: "Open a real WebSocket to OpenAI's Realtime API for live voice and text"
+description: "Talk with an OpenAI model live, by voice or text"
 icon: "microphone"
 ---
 
-`RealtimeAgent` opens a real WebSocket to OpenAI's Realtime API for bidirectional audio and text.
+`RealtimeAgent` keeps a live connection to OpenAI's Realtime API, so you can speak with a model without waiting between turns.
 
 <Note>
-Looking for token-by-token **text** streaming (`agent.stream('Tell me a story')`)? That moved to [Streaming](/js/streaming). This page is the voice-first `RealtimeAgent`.
+To print a text answer word by word (`agent.stream('Tell me a story')`), see [Streaming](/js/streaming).
 </Note>
 
 ```mermaid
 graph LR
-    subgraph "Realtime Voice"
-        Mic[🎤 Audio / Text] --> A[🤖 RealtimeAgent]
-        A --> WS[🔌 WebSocket]
-        WS --> API[🧠 OpenAI Realtime]
-        API --> Out[🔊 Audio / Text back]
-    end
+    A[🎤 Voice or text] --> B[🤖 RealtimeAgent]
+    B <--> C[🧠 OpenAI Realtime]
+    B --> D[🔊 Voice and words]
 
-    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef out fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class Mic input
-    class A agent
-    class WS,API proc
-    class Out out
+    class A,B agent
+    class C tool
+    class D result
 ```
 
 ## Quick Start
 
+Set `OPENAI_API_KEY` first. Audio is charged by the token, in both directions.
+
 <Steps>
 
-<Step title="Connect and send text">
+<Step title="Send text, hear the answer">
 ```typescript
-import { RealtimeAgent } from 'praisonai';
-
-const agent = new RealtimeAgent({
-  name: 'VoiceAssistant',
-  // llm defaults to 'gpt-realtime-2.1' (OpenAI Realtime GA)
-  apiKey: process.env.OPENAI_API_KEY,
-});
-
-agent.onAudio((chunk) => playAudio(chunk));   // GA response.output_audio.delta
-agent.onMessage((text) => console.log(text)); // GA response.output_text.delta
-
-await agent.connect();          // Real WebSocket — throws on auth/network failure
-await agent.sendText('Hello!'); // Real API frames — throws if not connected
-```
-</Step>
-
-<Step title="Stream microphone audio">
-```typescript
+import { writeFileSync } from 'node:fs';
 import { RealtimeAgent } from 'praisonai';
 
 const agent = new RealtimeAgent({
   instructions: 'You are a helpful voice assistant.',
-  realtime: { voice: 'nova' },
-  apiKey: process.env.OPENAI_API_KEY,
+  realtime: { voice: 'marin' }
 });
 
-agent.onAudio((chunk) => playAudio(chunk));
+const sound: Uint8Array[] = [];
+agent.onAudio((chunk) => sound.push(chunk));              // the voice
+agent.onMessage((words) => process.stdout.write(words));  // what it says, as text
+agent.onError((error) => console.error(error.message));
+
+const done = new Promise((resolve) => agent.on('response.done', resolve));
 
 await agent.connect();
-agent.sendAudio(microphoneBuffer);  // Uint8Array | ArrayBuffer of PCM16
-agent.commitAudio();                // ask the server to process the buffer
+await agent.sendText('Hello! What can you do?');
+await done;
+await agent.disconnect();
+
+writeFileSync('answer.pcm', Buffer.concat(sound));
+```
+
+The sound is raw PCM: 16 bits, 24,000 samples a second, one channel. Listen to it with `ffplay -f s16le -ar 24000 answer.pcm`.
+</Step>
+
+<Step title="Send a recording">
+Turn the recording into PCM first: `ffmpeg -i recording.mp3 -f s16le -ar 24000 -ac 1 question.pcm`
+
+```typescript
+import { readFileSync } from 'node:fs';
+import { RealtimeAgent } from 'praisonai';
+
+const agent = new RealtimeAgent({ realtime: { vadEnabled: false } });
+
+agent.onMessage((words) => process.stdout.write(words));
+const done = new Promise((resolve) => agent.on('response.done', resolve));
+
+await agent.connect();
+agent.sendAudio(readFileSync('question.pcm'));
+agent.commitAudio();                                // the question ends here
+await agent.sendEvent({ type: 'response.create' }); // ask for an answer
+await done;
+await agent.disconnect();
 ```
 </Step>
 
+<Step title="Send a microphone">
+Call `sendAudio` with every piece of sound, as it comes. The server hears when you stop speaking and answers by itself, so you need no `commitAudio`.
+
+```typescript
+import { RealtimeAgent } from 'praisonai';
+
+const agent = new RealtimeAgent({ instructions: 'You are a helpful voice assistant.' });
+
+agent.onMessage((words) => process.stdout.write(words));
+agent.onError((error) => console.error(error.message));
+
+await agent.connect();
+process.stdin.on('data', (chunk: Buffer) => agent.sendAudio(chunk));
+process.stdin.on('end', () => agent.disconnect());
+```
+
+Pipe a microphone into it, for example on macOS: `ffmpeg -f avfoundation -i ":0" -f s16le -ar 24000 -ac 1 - | npx tsx talk.ts`
+</Step>
+
 </Steps>
-
-<Note>
-The default model is `gpt-realtime-2.1` on OpenAI's GA Realtime protocol. Passing any `llm` id containing `preview` (e.g. `gpt-4o-realtime-preview`) falls back to the legacy beta protocol.
-</Note>
-
-<Warning>
-**What happens on connect failure.** `connect()` resolves only after the WebSocket handshake actually completes. A bad API key, an unreachable host, a close during the handshake, or a timeout all **reject** — the agent never reports a fake "connected" state. Wrap `connect()` in `try/catch` and expect an honest error.
-</Warning>
 
 ---
 
 ## How It Works
 
-Both audio and text turns travel over the same live socket.
-
 ```mermaid
 sequenceDiagram
     participant User
     participant Agent as RealtimeAgent
-    participant WS as WebSocket
     participant API as OpenAI Realtime
 
     User->>Agent: connect()
-    Agent->>WS: open handshake (Authorization; OpenAI-Beta only for preview models)
-    WS->>API: wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1
-    API-->>WS: open
-    WS-->>Agent: resolve connect()
-    Agent->>API: session.update (GA: audio.input/output + voice; beta: flat fields)
-
-    User->>Agent: sendText("Hello") / sendAudio(buffer)
-    Agent->>API: conversation.item.create + response.create
-    API-->>Agent: response.output_text.delta / response.output_audio.delta<br/>(beta models: response.text.delta / response.audio.delta)
-    Agent-->>User: onMessage(text) / onAudio(chunk)
-```
-
-The protocol is picked from the model id:
-
-```mermaid
-graph LR
-    subgraph "GA vs Beta (chosen by model id)"
-        Pick{llm contains<br/>'preview'?}
-        Pick -->|No, default<br/>gpt-realtime-2.1| GA[GA protocol<br/>nested audio payload<br/>response.output_*.delta]
-        Pick -->|Yes<br/>gpt-4o-realtime-preview| Beta[Beta protocol<br/>OpenAI-Beta header<br/>response.*.delta]
+    Agent->>API: Open a WebSocket, send the settings
+    API-->>Agent: Ready
+    User->>Agent: sendText() or sendAudio()
+    Agent->>API: The turn
+    loop While it speaks
+        API-->>Agent: Pieces of sound and words
+        Agent-->>User: onAudio(), onMessage()
     end
-
-    classDef pick fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef ga fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef beta fill:#F59E0B,stroke:#7C90A0,color:#fff
-
-    class Pick pick
-    class GA ga
-    class Beta beta
+    API-->>Agent: response.done
 ```
 
-| Behaviour | What actually happens |
-|-----------|-----------------------|
-| `connect()` | Resolves only on socket `open`; rejects on error, close, or timeout |
-| `isConnected()` | Reads the live socket `readyState` — flips to `false` on a server-initiated close |
-| `sendText()` / `sendAudio()` | Send real API frames; **throw** when not connected |
-| Events | Every event is parsed off the wire; unknown server types pass through verbatim |
+`connect()` is done when the connection really stands. A wrong key, an unreachable server or a timeout rejects. The sending methods throw when there is no connection.
+
+| Method | Description |
+|--------|-------------|
+| `connect()`, `disconnect()`, `isConnected()` | Open, close and check the connection |
+| `sendText(text)` | Send a text and ask for an answer |
+| `sendAudio(bytes)` | Send a piece of sound |
+| `commitAudio()`, `clearAudio()` | End the question, or drop what was sent. Only needed with `vadEnabled: false` |
+| `onAudio(callback)` | Pieces of the voice, as `Uint8Array` |
+| `onMessage(callback)` | Pieces of the words: what is written, or what is said |
+| `onError(callback)` | Errors, answers that failed, and a lost connection |
+| `on(type, callback)`, `off(type, callback)` | Any event of the server |
+| `sendEvent(event)` | Any event to the server |
+| `getConfig()`, `updateConfig(changes)` | Read or change the settings, also during a session |
 
 ---
 
-## Events
+## Text Answers Only
 
-Register handlers by event type, or use `'*'` to receive every server event. Convenience callbacks mirror the Python agent.
-
-```typescript
-import { RealtimeAgent } from 'praisonai';
-
-const agent = new RealtimeAgent({ apiKey: process.env.OPENAI_API_KEY });
-
-// Typed event handlers
-agent.on('response.output_audio.delta', (event) => playAudio(event.data));
-agent.on('response.output_text.delta', (event) => process.stdout.write(event.data.delta));
-
-// Receive everything, including unknown server types (passed through verbatim)
-agent.on('*', (event) => console.log(event.type));
-
-// Python-parity convenience callbacks
-agent.onMessage((text) => console.log(text));   // decoded text deltas
-agent.onAudio((chunk) => playAudio(chunk));      // decoded audio bytes
-agent.onError((err) => console.error(err));
-
-await agent.connect();
-```
-
-`onMessage` / `onAudio` recognise both the GA names (`response.output_text.delta`, `response.output_audio.delta`) and the legacy beta names (`response.text.delta`, `response.audio.delta`).
-
-Known event types include `session.created`, `session.updated`, `response.output_text.delta`, `response.output_text.done`, `response.output_audio.delta`, `response.output_audio.done`, the beta `response.text.delta` / `response.text.done` / `response.audio.delta` / `response.audio.done`, `response.done`, and `error`. Any other type the server sends is emitted untouched.
-
----
-
-## Configuration Options
-
-Pass `realtime` as a config object to tune voice and audio.
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `voice` | `'alloy' \| 'echo' \| 'fable' \| 'onyx' \| 'nova' \| 'shimmer'` | `'alloy'` | Response voice |
-| `inputFormat` | `'pcm16' \| 'g711_ulaw' \| 'g711_alaw'` | `'pcm16'` | Audio input format |
-| `outputFormat` | `'pcm16' \| 'g711_ulaw' \| 'g711_alaw'` | `'pcm16'` | Audio output format |
-| `sampleRate` | `number` | `24000` | Local playback hint (not sent to the API) |
-| `vadEnabled` | `boolean` | `true` | Server-side voice activity detection |
-| `vadThreshold` | `number` | `0.5` | VAD sensitivity |
-| `timeout` | `number` | `300` | Session timeout (seconds) |
-
-Agent-level options: `llm` (default `gpt-realtime-2.1`, or `OPENAI_REALTIME_MODEL` when set), `apiKey` (falls back to `OPENAI_API_KEY`), `url` (endpoint override), `headers`, `webSocket` (inject a constructor), and `connectTimeoutMs` (default `30000`).
+`modalities: ['text']` gives written answers, which cost less than spoken ones.
 
 ```typescript
 import { RealtimeAgent } from 'praisonai';
 
 const agent = new RealtimeAgent({
-  name: 'VoiceAssistant',
-  llm: 'gpt-realtime-2.1',
-  apiKey: process.env.OPENAI_API_KEY,
-  connectTimeoutMs: 10000,
-  realtime: {
-    voice: 'nova',
-    inputFormat: 'pcm16',
-    vadEnabled: true,
-  },
+  realtime: { modalities: ['text'], maxResponseOutputTokens: 300 },
+  verbose: false
 });
+
+agent.onMessage((words) => process.stdout.write(words));
+const done = new Promise((resolve) => agent.on('response.done', resolve));
+
+await agent.connect();
+await agent.sendText('Name three rivers in France.');
+await done;
+await agent.disconnect();
 ```
 
-<Note>
-When `llm` contains `preview` (case-insensitive) — e.g. `gpt-4o-realtime-preview` — `RealtimeAgent` keeps sending the legacy `OpenAI-Beta: realtime=v1` header (and `openai-beta.realtime-v1` browser subprotocol) and the flat `session.update` payload. Any other model id uses the GA wire protocol, where formats map to `pcm16` → `{ type: 'audio/pcm', rate: 24000 }`, `g711_ulaw` → `{ type: 'audio/pcmu' }`, `g711_alaw` → `{ type: 'audio/pcma' }`.
-</Note>
+---
 
-<Card title="RealtimeAgent API Reference" icon="code" href="/sdk/reference/typescript/classes/RealtimeAgent">
-  Full class documentation
-</Card>
+## Events
+
+`on('*', ...)` receives everything the server sends. `event.data` is the whole message.
+
+```typescript
+import { RealtimeAgent } from 'praisonai';
+
+const agent = new RealtimeAgent({ verbose: false });
+
+agent.on('*', (event) => console.log(event.type));
+agent.on('response.done', (event) => {
+  console.log('tokens', event.data.response?.usage?.total_tokens);
+  void agent.disconnect();
+});
+
+await agent.connect();
+await agent.sendText('Hi');
+```
+
+| Event | When |
+|-------|------|
+| `session.created`, `session.updated` | The session is open, or its settings changed |
+| `response.output_audio.delta` | A piece of the voice |
+| `response.output_audio_transcript.delta` | A piece of what is said |
+| `response.output_text.delta` | A piece of a written answer |
+| `response.done` | The answer is finished |
+| `error` | Something went wrong |
 
 ---
 
-## Runtime Requirements
+## Configuration Options
 
-The WebSocket implementation is resolved at call time: an injected `{ webSocket }` constructor first, then `globalThis.WebSocket`, then the optional `ws` package.
+In `realtime: { ... }`:
 
-| Runtime | How it connects |
-|---------|-----------------|
-| Node ≥ 22 | Global `WebSocket` with `{ headers }` for `Authorization` (plus `OpenAI-Beta: realtime=v1` only when `llm` contains `preview`) |
-| Older Node | Install `ws` (`npm install ws`) — the fallback path picks it up |
-| Browser | No handshake headers; subprotocol credentials — the `openai-beta.realtime-v1` subprotocol is only added for `preview` models |
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `voice` | `string` | `'alloy'` | `marin` and `cedar` sound best. Also `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer` and `verse`. `nova`, `fable` and `onyx` do not exist here: `alloy` is used, with a warning |
+| `modalities` | `('text' \| 'audio')[]` | `['text', 'audio']` | `['text']` for written answers only |
+| `maxResponseOutputTokens` | `number` | No limit | Longest answer |
+| `vadEnabled` | `boolean` | `true` | The server hears when a person stops speaking |
+| `vadThreshold` | `number` | `0.5` | From 0 to 1. Higher ignores more background noise |
+| `timeout` | `number` | Never | Seconds after which the session is closed, with a message to `onError` |
+| `inputFormat`, `outputFormat` | `'pcm16' \| 'g711_ulaw' \| 'g711_alaw'` | `'pcm16'` | Kind of sound. Use `g711` for phone lines |
+| `sampleRate` | `number` | `24000` | A note for your own player. It is not sent |
 
-<Warning>
-The browser subprotocol path puts the API key in the page. Use an ephemeral key there. It is verified at wire level only.
-</Warning>
+On the agent:
 
-If no implementation is available, `connect()` throws with the three ways to fix it (upgrade Node, install `ws`, or inject a constructor) — it never pretends to connect.
+| Option | Default | Description |
+|--------|---------|-------------|
+| `llm` or `model` | `OPENAI_REALTIME_MODEL`, then `gpt-realtime-2.1` | Realtime model |
+| `instructions` | - | How the agent behaves |
+| `apiKey` | `OPENAI_API_KEY` | Key |
+| `url` | OpenAI's | Address of another server that speaks the same protocol |
+| `headers` | - | More headers for the connection |
+| `connectTimeoutMs` | `30000` | Milliseconds to wait for the connection |
+| `webSocket` | Found by itself | Your own WebSocket class |
+| `verbose` | `true` | Print when the connection opens and closes |
+
+A model with `preview` in its name uses OpenAI's older beta protocol. The callbacks work the same way.
 
 ---
 
-## Migration from beta Realtime
+## Where It Runs
 
-Existing code keeps working; check these three cases.
+| Runtime | What you need |
+|---------|---------------|
+| Node 22 or later | Nothing |
+| Older Node | `npm install ws` |
+| Browser | A short-lived key: the key is visible in the page |
 
-<AccordionGroup>
-  <Accordion title="I relied on the default model">
-    No action needed. The default moved from `gpt-4o-realtime-preview` to `gpt-realtime-2.1` and now uses the GA protocol.
-  </Accordion>
-  <Accordion title="I pinned llm: 'gpt-4o-realtime-preview'">
-    Still works — the beta path is preserved for any `preview` model. Switch to `'gpt-realtime-2.1'` or drop `llm` to use GA.
-  </Accordion>
-  <Accordion title="I listen for response.text.delta / response.audio.delta">
-    Keeps working on beta models. On GA models the server emits `response.output_text.delta` / `response.output_audio.delta`, which `onMessage` / `onAudio` already recognise. If you subscribe with `agent.on(...)` directly, register handlers for the GA names too.
-  </Accordion>
-</AccordionGroup>
+Without a WebSocket, `connect()` throws and says how to fix it.
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-  <Accordion title="Always try/catch connect()">
-    A bad key, a bad URL, or a timeout rejects. Handle the error instead of assuming a connection succeeded.
+  <Accordion title="Always listen for errors">
+    Put `connect()` in `try`/`catch`, and use `onError` for what goes wrong later.
   </Accordion>
-  <Accordion title="Send only after connect() resolves">
-    `sendText`, `sendAudio`, `commitAudio`, and `clearAudio` throw when disconnected. Await `connect()` first, and re-check `isConnected()` after a possible server close.
+
+  <Accordion title="Never put your own key in a web page">
+    Create a short-lived key on your server and give that to the browser.
   </Accordion>
-  <Accordion title="Handle unknown event types">
-    The server may send event types this SDK doesn't name. Register `'*'` so you see them all rather than dropping frames.
-  </Accordion>
-  <Accordion title="Use an ephemeral key in browsers">
-    Browsers cannot set handshake headers, so credentials travel as a subprotocol — visible in the page. Mint a short-lived key for that path.
+
+  <Accordion title="Set a limit">
+    An open session goes on listening. Set `timeout` so that a forgotten one does not cost money.
   </Accordion>
 </AccordionGroup>
-
-<Note>
-`sampleRate` is a local playback hint and is not sent to the API. The low-level `SQLiteAdapter` in `praisonai/db/sqlite` is unrelated to this agent and still degrades to a `Map` for legacy callers.
-</Note>
 
 ---
 
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Streaming" icon="wave-pulse" href="/js/streaming">
-    Token-by-token text streaming
-  </Card>
   <Card title="Voice" icon="microphone" href="/js/voice">
-    Voice interactions
+    Speech around a normal agent
   </Card>
-  <Card title="Audio" icon="volume-high" href="/js/audio">
-    Audio input and output
+  <Card title="Audio" icon="headphones" href="/js/audio">
+    Files to text and back
   </Card>
-  <Card title="Agent" icon="user" href="/js/agent">
-    Create agents
+  <Card title="Streaming" icon="wave-pulse" href="/js/streaming">
+    Text answers word by word
+  </Card>
+  <Card title="RealtimeAgent reference" icon="code" href="/sdk/reference/typescript/classes/RealtimeAgent">
+    Every method and type
   </Card>
 </CardGroup>
