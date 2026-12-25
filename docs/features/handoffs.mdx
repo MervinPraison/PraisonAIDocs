@@ -366,6 +366,10 @@ Sibling tasks spawned by `parallel_handoffs` (or any `asyncio.gather` over `hand
 A handoff rejected by a safety check (e.g. `allowed_agents` block, cycle guard, `max_depth`) does **not** consume a chain slot. The parent agent's cycle detection and `max_depth` counters remain accurate for any subsequent handoffs it attempts in the same turn.
 </Note>
 
+<Note>
+Cycle detection also covers `parallel_handoffs()` as of PraisonAI [#8209](https://github.com/MervinPraison/PraisonAI/pull/8209). If one target of the batch would close a waiting cycle back to another active agent, that call fails with `AgentTurnDeadlockError` and the others still run.
+</Note>
+
 ### Concurrent handoffs to the same target
 
 When two entries in `targets` point at the **same** specialist agent, both handoffs now run one-at-a-time on that agent. Each seeded turn is atomic, so one caller's context can never leak into another's — no user code change is needed.
@@ -423,6 +427,8 @@ for (const r of results) {
 
 <Note>
 `HandoffTimeoutError` is always retryable in TypeScript too — `error.isRetryable === true` — because a timeout may succeed on a second attempt. Cycle and depth guards (`HandoffCycleError`, `HandoffDepthError`) carry `context.cycle_path` / `context.max_depth`. The handoff context accepts the back-compat aliases `chain`, `depth`, and `max_depth`. As of PR #4836, TypeScript honours `timeoutSeconds`, `maxDepth`, and `detectCycles` per handoff — the same knobs Python exposes. See [TypeScript Handoffs](/js/handoffs).
+
+In Python (PraisonAI [#8209](https://github.com/MervinPraison/PraisonAI/pull/8209)), the engine's own retry of `HandoffTimeoutError` is skipped when `target_started=True`. TypeScript does not yet track this and keeps its previous behaviour.
 </Note>
 
 ---
@@ -505,7 +511,7 @@ Since PraisonAI [#5772](https://github.com/MervinPraison/PraisonAI/pull/5772), f
 </Note>
 
 <Note>
-**Circular calls no longer hang** (PraisonAI [#8002](https://github.com/MervinPraison/PraisonAI/pull/8002)). If two agents' turns end up waiting on each other with no time limit, one call raises `AgentTurnDeadlockError` and the model gets it as a tool error. Handoffs have a default `timeout_seconds=300`, so they queue as before. See [Turn Deadlock Detection](/features/agent-turn-deadlock).
+**Circular calls no longer hang** (PraisonAI [#8002](https://github.com/MervinPraison/PraisonAI/pull/8002), extended to parallel batches in [#8209](https://github.com/MervinPraison/PraisonAI/pull/8209)). If two agents' turns end up waiting on each other with no time limit — whether through sequential calls, a `parallel_tool_calls=True` batch, or `parallel_handoffs()` — one call raises `AgentTurnDeadlockError` and the model gets it as a tool error. Handoffs have a default `timeout_seconds=300`, so they queue as before. See [Turn Deadlock Detection](/features/agent-turn-deadlock).
 </Note>
 
 ### Sub-agent turn failures
@@ -562,6 +568,59 @@ else:
 | `duration_seconds` | `float` | Time taken for the handoff |
 | `error` | `str` | Error message if the handoff failed |
 | `outcome` | `AgentRunOutcome` | Typed outcome with `.status` and `.is_retryable()` |
+
+## Handoff timeouts
+
+A handoff that reaches its own `timeout_seconds` raises `HandoffTimeoutError`, and the engine retries it only if the target's turn had not started (PraisonAI [#8209](https://github.com/MervinPraison/PraisonAI/pull/8209)).
+
+```mermaid
+sequenceDiagram
+    participant S as Source agent
+    participant Q as Target's queue
+    participant T as Target agent
+
+    S->>Q: handoff with timeout_seconds
+    alt Target's turn had not started
+        Q-->>S: timeout (target_started=False)
+        Note over S: Engine retries (as before)
+    else Target's turn had started
+        T->>T: runs its tools
+        T-->>S: timeout (target_started=True)
+        Note over S: Engine reports once, no retry
+    end
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `target_started` | `bool` | `False` | Whether the target agent's turn had begun when `timeout_seconds` expired |
+
+- **`target_started=True`** — the target's tools may already have run (for example, it already sent an email). The handoff tool call is reported to the model once as a failure and **is not retried by the engine**. A tool-level retry policy will not repeat it either.
+- **`target_started=False`** — the handoff never reached the target (every `max_concurrent` slot was taken, or the target was still busy with another caller). The engine **still retries** it, as before.
+
+A timeout raised by the target itself (for example, its own LLM request timing out inside its turn) is a different error and is still retried as before.
+
+<Note>
+`HandoffTimeoutError.is_retryable` remains `True` for callers that read it themselves; only the engine's own repeat changes. `target_started` defaults to `False`, so code that raises `HandoffTimeoutError` itself keeps its old behaviour.
+</Note>
+
+When the LLM calls the handoff, the timeout reaches the model as a tool error. A programmatic handoff raises it to your code:
+
+```python
+from praisonaiagents import Agent, handoff, HandoffConfig, HandoffTimeoutError
+
+billing = Agent(name="Billing", instructions="Handle billing. May be slow.")
+triage = Agent(name="Triage", instructions="Route to the specialist.")
+
+to_billing = handoff(billing, config=HandoffConfig(timeout_seconds=5))
+
+try:
+    to_billing.execute_programmatic(triage, "Refund order 42")
+except HandoffTimeoutError as err:
+    if err.target_started:
+        print("Billing started — do not resend, side effects may already have happened.")
+    else:
+        print("Billing never got the call — safe to retry.")
+```
 
 ---
 
