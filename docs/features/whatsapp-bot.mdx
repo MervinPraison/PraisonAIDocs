@@ -261,7 +261,7 @@ asyncio.run(bot.start())
 WhatsApp bots render `MessagePresentation` natively — approval buttons, quick replies, and select menus become tappable Cloud API `interactive` messages, with no code change to existing agents.
 
 <Note>
-`render_presentation` uses the Cloud API in both modes. In Web mode, buttons and lists still need a Cloud API token; plain text goes over the Web session.
+Buttons and lists need Cloud mode. See [Limits in Web mode](#limits-in-web-mode).
 </Note>
 
 ```mermaid
@@ -357,7 +357,9 @@ See [Bot Presentations](/features/bot-presentations) for the portable model shar
 
 ## Proactive Messages in Web Mode
 
-In Web mode, messages your agent starts (scheduled briefs, `send_message`, alerts) go over the linked Web session. You don't need a Cloud API token.
+In Web mode, messages that your agent starts go out from the WhatsApp account you linked. You need no Cloud API token.
+
+Link the account once with `praisonai bot whatsapp --mode web`, then stop that bot. The script below uses the same saved session:
 
 ```python
 import asyncio
@@ -368,9 +370,11 @@ agent = Agent(name="ops", instructions="Send build alerts.")
 bot = WhatsAppBot(mode="web", agent=agent)
 
 async def main():
-    asyncio.create_task(bot.start())   # scan the QR code once, then the session links
-    await asyncio.sleep(30)            # give the Web session time to connect
-    await bot.send_message("15550100", "Build finished")  # sent over the Web session
+    running = asyncio.create_task(bot.start())
+    await asyncio.sleep(10)  # time to connect
+    await bot.send_message("15550100", "Build finished")
+    await bot.stop()
+    await running
 
 asyncio.run(main())
 ```
@@ -379,7 +383,7 @@ asyncio.run(main())
 graph LR
     A[🤖 Agent] --> S[send_message]
     S --> M{mode}
-    M -->|web| W[📱 WhatsAppWebAdapter]
+    M -->|web| W[📱 Linked Web session]
     M -->|cloud| C[☁️ Cloud API]
     W --> U[✅ User's WhatsApp]
     C --> U
@@ -394,33 +398,56 @@ graph LR
     class U result
 ```
 
-Long text is split at 4096 characters, and sends to each recipient are rate-limited, the same as in Cloud mode. If the Web session isn't connected or WhatsApp doesn't send a chunk, `send_message` raises `RuntimeError`. The chunk that didn't send goes to the [outbound DLQ](/features/outbound-resilience). It's never recorded as delivered. Chunks that already went out are not parked again.
+Text over 4096 characters is split into several messages, and sends are rate limited, as in Cloud mode.
 
-### Known limits (Web mode)
+If the session is not connected or a send fails, `send_message` raises `RuntimeError` and the log says why. The part that failed is kept in the [outbound DLQ](/features/outbound-resilience). Any parts after it are not sent.
 
-| Feature | Cloud mode | Web mode |
-|---|---|---|
-| Plain text `send_message` | ✅ Cloud API | ✅ Web session |
-| Long text (>4096 chars) | ✅ auto-split | ✅ auto-split |
-| Rate limiting | ✅ per recipient | ✅ per recipient |
-| `render_presentation` (buttons, lists) | ✅ native interactive | ⚠️ uses the Cloud API |
-| `reply_to` (quoted reply) | ✅ quoted header | ⚠️ sent as a plain message |
+### Scheduled messages in Web mode
 
-<Warning>
-In Web mode, `render_presentation` with buttons or lists fails unless a Cloud API token and phone number id are also configured.
-</Warning>
+Run the bot with [BotOS](/features/botos) in Python. It holds the Web session and runs your scheduled jobs:
+
+```yaml
+# botos.yaml
+agent:
+  name: assistant
+  instructions: You write short, clear briefs.
+platforms:
+  whatsapp:
+    mode: web
+```
+
+```python
+from praisonai.bots import BotOS
+
+BotOS.from_config("botos.yaml").run()
+```
+
+```bash
+praisonai schedule add "morning-brief" -s "cron:0 8 * * *" \
+  -m "Summarise the morning news" \
+  --channel whatsapp --channel-id 15550100
+```
+
+<Note>
+Every other way to run scheduled jobs sends to WhatsApp through the Cloud API. See [Standalone scheduled delivery](#standalone-scheduled-delivery-no-gateway).
+</Note>
+
+### Limits in Web mode
+
+- **Buttons and lists** (`render_presentation`) use the Cloud API. Without a Cloud API token they fail. With one, they come from your business number, and Web mode does not receive the taps. Use Cloud mode for them.
+- **Quoted replies** (`reply_to`) arrive as plain messages.
 
 ### Recipient format
 
-The recipient (`send_message`, `--channel-id`, or a scheduled `whatsapp:<recipient>`) must be one of:
+In Web mode, the recipient is one of:
 
-- a phone number: `+15550100` or `15550100`
+- a phone number with country code: `+15550100` or `15550100`
 - a WhatsApp JID: `15550100@s.whatsapp.net`, `<lid>@lid`, or `<groupid>@g.us`
 
-The bot refuses a name like `team-2024` or `family`, or an empty string, and `send_message` raises `RuntimeError`. Older versions took the digits out of a name, so `team-2024` went to the number `2024`.
+A name such as `team-2024`, or an empty recipient, is refused with `RuntimeError`. Older versions sent to the digits in the name.
 
 <Note>
-Schedules and queues saved by older versions may hold a printed JID (`User: "15550100"` … `Server: "s.whatsapp.net"`). The bot reads these as `15550100@s.whatsapp.net`, so you don't need to migrate them.
+Schedules saved by older versions may hold a WhatsApp address in a longer form (`User: "15550100"` … `Server: "s.whatsapp.net"`). They still work, so you don't need to change them.
 </Note>
 
 ---
@@ -813,9 +840,11 @@ praisonai bot whatsapp --mode web
 
 ## Standalone scheduled delivery (no gateway)
 
-You do not need a running WhatsApp Bot process to deliver a scheduled brief to WhatsApp. Add the job with `--channel whatsapp --channel-id <recipient>`, and run due jobs from cron or CI with a short script. This standalone sender uses the Cloud API, so set `WHATSAPP_ACCESS_TOKEN` and `WHATSAPP_PHONE_NUMBER_ID`. Sends are retried up to 4 times with exponential backoff on transient failures. See [Out-of-process delivery](/features/scheduler-delivery#out-of-process-delivery).
+You do not need a running WhatsApp Bot process to deliver a scheduled brief to WhatsApp. Add the job with `--channel whatsapp --channel-id <recipient>`, and run due jobs from cron or CI with a short script. Or set `deliver: "whatsapp:<recipient>"` in the `schedule:` block of an `agents.yaml` that you run with [`praisonai schedule start`](/cli/scheduler#deliver-scheduled-results-to-a-chat-channel).
 
-If a bot is running in Web mode in the same process, scheduled briefs to `whatsapp:<number>` go over its linked Web session, and you don't need those variables.
+Both send through the Cloud API, so set `WHATSAPP_ACCESS_TOKEN` and `WHATSAPP_PHONE_NUMBER_ID`, also when you have a bot in Web mode. Sends are retried up to 4 times with exponential backoff on transient failures. See [Out-of-process delivery](/features/scheduler-delivery#out-of-process-delivery).
+
+To send scheduled messages from an account linked in Web mode, see [Scheduled messages in Web mode](#scheduled-messages-in-web-mode).
 
 ---
 
