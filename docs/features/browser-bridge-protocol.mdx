@@ -32,10 +32,19 @@ graph LR
 ```js
 const ws = new WebSocket("ws://127.0.0.1:8765/ws");
 ws.addEventListener("open", () => {
-  ws.send(JSON.stringify({ type: "register", client: "extension" }));
+  ws.send(JSON.stringify({
+    type: "register",
+    client: "extension",
+    // Optional: lets the bridge check compatibility before a goal starts
+    protocol: 1,
+    version: "1.4.0",
+    commands: ["start_automation"],
+  }));
 });
 ws.addEventListener("message", (e) => console.log(JSON.parse(e.data)));
 ```
+
+See [Extension Compatibility](#extension-compatibility) for the optional fields.
 
 </Step>
 <Step title="Start a session as a CLI client (Python)">
@@ -62,7 +71,7 @@ asyncio.run(main())
 | Type | Direction | Reply |
 |------|-----------|-------|
 | `register` | Client → Server | `status: registered` or `INVALID_ROLE` |
-| `start_session` | CLI → Server | `status` or `MISSING_GOAL`, `NO_EXTENSION`, `EXTENSION_IN_USE` |
+| `start_session` | CLI → Server | `status` or `MISSING_GOAL`, `NO_EXTENSION`, `EXTENSION_INCOMPATIBLE`, `EXTENSION_IN_USE` |
 | `observation` | Extension → Server | `action` or `NO_SESSION` |
 | `stop_session` / `cancel_session` | Any → Server | Session status |
 | `ping` | Any → Server | `{"type": "pong"}` |
@@ -84,11 +93,110 @@ See [Role Registration](/features/browser/extension-architecture#role-registrati
 
 ---
 
+## Extension Compatibility
+
+After `praisonai-browser` 0.3.15, the bridge compares what an extension sends in `register` with what it needs to run a goal.
+
+```mermaid
+graph TB
+    subgraph "Extension Compatibility"
+        Reg[📥 register message] --> Has{protocol sent?}
+        Has -->|No| Unv[🟡 unverified]
+        Has -->|Yes| Match{Same protocol and<br/>start_automation listed?}
+        Match -->|Yes| OK[🟢 compatible]
+        Match -->|No| Bad[🔴 incompatible]
+        Unv --> Run[✅ Goal runs]
+        OK --> Run
+        Bad --> Err[❌ EXTENSION_INCOMPATIBLE]
+    end
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef step fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Reg input
+    class Has,Match step
+    class OK,Run ok
+    class Unv warn
+    class Bad,Err bad
+```
+
+| `register` field | Type | Required | Purpose |
+|------------------|------|----------|---------|
+| `type` | string | Yes | `"register"` |
+| `client` | string | Yes | `"extension"` or `"cli"` |
+| `protocol` | integer | No | Bridge protocol the extension speaks. This bridge uses `1` |
+| `version` | string, up to 32 printable characters | No | Shown in `/health` |
+| `commands` | list of up to 50 strings, each up to 64 characters | No | Must include `"start_automation"` when `protocol` is sent |
+
+Values of the wrong type or size are ignored, and the extension still registers. A bad `protocol` (including `true`) gives `unverified`. A valid `protocol` without a usable `commands` list gives `incompatible`.
+
+When the extension sent a valid `protocol`, the `registered` reply adds the bridge's own `protocol` and the result, `compatible` or `incompatible`:
+
+```json
+{"type": "status", "status": "registered", "role": "extension", "protocol": 1, "compatibility": "compatible"}
+```
+
+---
+
+## Health Endpoint
+
+`GET http://127.0.0.1:8765/health` lists every connected extension under `extensions`, oldest connection first.
+
+```json
+{
+  "status": "ok",
+  "connections": 2,
+  "extension_connections": 1,
+  "sessions": 0,
+  "extension_busy": false,
+  "active_session_id": null,
+  "extensions": [
+    {"version": "1.4.0", "protocol": 1, "compatibility": "compatible"}
+  ]
+}
+```
+
+| `extensions[]` field | Meaning |
+|----------------------|---------|
+| `version` | Version from `register`, or `null` |
+| `protocol` | Protocol from `register`, or `null` |
+| `compatibility` | `"compatible"`, `"incompatible"` or `"unverified"` |
+
+The list never includes page URLs, titles or goals. Bridges up to `praisonai-browser` 0.3.15 do not return `extensions`.
+
+`praisonai browser launch` reads this endpoint to pick an engine:
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as praisonai browser launch
+    participant Bridge
+    participant Ext as Extension
+
+    User->>CLI: launch "goal" --engine auto
+    CLI->>Bridge: GET /health
+    Bridge-->>CLI: compatibility: incompatible
+    CLI-->>User: 🔌 Using CDP mode (extension incompatible with this bridge, update it)
+    Note over User,Ext: Update the extension
+    Ext->>Bridge: register (protocol 1, start_automation)
+    Bridge-->>Ext: registered, compatible
+    User->>CLI: launch "goal" --engine auto
+    CLI->>Bridge: GET /health
+    Bridge-->>CLI: compatibility: compatible
+    CLI-->>User: 🧩 Using Extension mode (extension connected, compatible)
+```
+
+---
+
 ## Error Codes
 
 | Code | Meaning |
 |------|---------|
 | `NO_EXTENSION` | No registered extension socket to run the session |
+| `EXTENSION_INCOMPATIBLE` | Every connected extension is `incompatible`. Update the extension or use `--engine cdp` |
 | `INVALID_ROLE` | `register` rejected for this socket or role |
 | `UNKNOWN_TYPE` | Message `type` not recognised |
 | `MISSING_GOAL` | `start_session` without a `goal` |
@@ -98,6 +206,8 @@ See [Role Registration](/features/browser/extension-architecture#role-registrati
 | `PROCESSING_ERROR` | Unexpected server error |
 | `START_AUTOMATION_FAILED` | Could not deliver `start_automation` to the extension |
 
+The side panel runs its own goal. If its extension is `incompatible`, `start_session` returns `EXTENSION_INCOMPATIBLE` even when another compatible extension is connected.
+
 ---
 
 ## Best Practices
@@ -105,6 +215,9 @@ See [Role Registration](/features/browser/extension-architecture#role-registrati
 <AccordionGroup>
 <Accordion title="Register before start_session">
 Wait for the `registered` status before sending `start_session` on the same socket.
+</Accordion>
+<Accordion title="Send protocol and commands when registering">
+Send `protocol` and `commands` together, plus `version`. Without `protocol`, the connection stays `unverified` and goals run without a compatibility check.
 </Accordion>
 <Accordion title="Keep the socket alive">
 Send `heartbeat` about every 20 seconds from the extension.
