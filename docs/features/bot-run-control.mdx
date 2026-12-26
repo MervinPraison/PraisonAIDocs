@@ -5,7 +5,7 @@ description: "Stop a running reply, and choose what happens to messages that arr
 icon: "octagon-pause"
 ---
 
-Run control decides what happens to a chat reply that is still being worked on. On Telegram, Discord, Slack and WhatsApp, users can stop it with `/stop`. In your own bot code you can also choose what a new message does to it.
+Run control decides what happens to a chat reply that is still being worked on. On Telegram, Discord, Slack and WhatsApp, users can stop it with `/stop`. By default a new message waits for it; with [`busy_mode: interrupt`](#interrupt-on-built-in-bots) it replaces it.
 
 ```python
 import asyncio
@@ -55,27 +55,157 @@ Signal and the local terminal channel read one message at a time. There, `/stop`
 </Step>
 <Step title="Send a follow-up">
 
-The built-in bots answer a user's messages in order. A message sent while the agent is working runs after the current reply. On Telegram, `/new` waits its turn too, and a message sent after it starts the fresh conversation.
+By default, the built-in bots answer a user's messages in order. A message sent while the agent is working runs after the current reply. On Telegram, `/new` waits its turn too, and a message sent after it starts the fresh conversation.
 
 </Step>
-<Step title="Choose another behaviour in your own bot">
+<Step title="Let a new message replace the reply">
 
-Use `chat_with_run_control()`, described below.
+Set `busy_mode` to `interrupt`. See [Interrupt on Built-in Bots](#interrupt-on-built-in-bots). For other behaviour in your own bot code, use [`chat_with_run_control()`](#busy-modes-for-custom-bots).
 
 </Step>
 </Steps>
 
 ---
 
+## Interrupt on Built-in Bots
+
+A new message from the same person in the same chat cancels that person's running turn and is answered next.
+
+<Note>
+This needs a release after PraisonAI 4.12.0 ([PR #8583](https://github.com/MervinPraison/PraisonAI/pull/8583)). Up to 4.12.0, a new message always waits, whatever `busy_mode` says.
+</Note>
+
+<Steps>
+<Step title="In Python">
+
+```python
+import asyncio
+from praisonaiagents import Agent
+from praisonaiagents.bots import BotConfig
+from praisonai_bot.bots import TelegramBot
+
+agent = Agent(name="assistant", instructions="Answer the user's latest message.")
+bot = TelegramBot(
+    token="YOUR_TOKEN",
+    agent=agent,
+    config=BotConfig(
+        busy_mode="interrupt",
+        allowed_users=["123456789"],  # your Telegram user ID
+    ),
+)
+
+asyncio.run(bot.start())
+```
+
+`DiscordBot`, `SlackBot` and `WhatsAppBot` take the same `config`. Set `busy_mode` inside `BotConfig`; as a direct argument of the bot it has no effect.
+
+</Step>
+<Step title="In gateway.yaml">
+
+```yaml
+agents:
+  assistant:
+    instructions: "Answer the user's latest message."
+
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["123456789"]
+    busy_mode: interrupt   # default: queue
+```
+
+Start it with `praisonai gateway start --config gateway.yaml`. `praisonai bot start` does not read this key.
+
+</Step>
+</Steps>
+
+```text
+User: research quantum computing applications
+User: actually, focus on error correction
+Bot:  That request was cancelled before it finished.
+Bot:  Here is what I found on quantum error correction…
+```
+
+`steer` has no effect on the built-in bots. They log a warning and use `queue`. The gateway also logs and ignores unknown values.
+
+### What happens to the cut turn
+
+The answer of the cut turn is never sent, and the chat history records that the turn was cut.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Bot
+    participant Agent
+    participant History
+
+    User->>Bot: Message 1
+    Bot->>Agent: Run message 1
+    User->>Bot: Message 2
+    Bot->>Agent: Cancel the run
+    Agent-->>Bot: Stopped
+    Bot->>History: Save message 1 and a note
+    Bot-->>User: That request was cancelled before it finished.
+    Bot->>Agent: Run message 2 with the history
+    Agent-->>User: Answer to message 2
+```
+
+- If a tool had started, the bot adds: `Part of it may already be done, so check that first.`
+- The history keeps message 1. In place of the answer it has this note, so the agent can check before it repeats a step:
+
+```text
+[Stopped before an answer, because the user sent another message. Tools may already have run, so check before you repeat a step.]
+```
+
+Tool calls and their results from the cut turn are not kept. `/stop` does not save this note.
+
+### When a new message does not interrupt
+
+In these cases the running turn goes on:
+
+- A foreground subagent runs, or the context is being compacted. See [Turn Protection Window](/features/turn-protection-window).
+- The message is only an approval word: `yes`, `y`, `approve`, `approved`, `ok`, `allow`, `go`, `proceed`, `confirm`, `no`, `n`, `deny`, `denied`, `reject`, `block` or `refuse`. It may answer an open approval. The words `stop` and `cancel` do interrupt. So does a longer answer such as `yes, but use ~/Downloads`: the approval is dropped and the tool does not run. Answer with one word or a button.
+- The platform delivers the same message again, or an older message arrives late.
+- It comes from a schedule, or from an event without a known sender or chat.
+- It is a command that the bot answers itself, such as `/status`. `/stop` still ends the turn. On Discord, Slack and WhatsApp, `/retry` and commands the bot does not know go to the agent, so they do interrupt.
+- The earlier message has not started yet. If you send three messages quickly, the second can still get its own answer before the third.
+- The channel is restarting or shutting down.
+- The channel reads one message at a time, such as Signal or email.
+
+### Known limits
+
+- Short answers such as `go`, `ok` or `no` wait for the running turn, also when no approval is open.
+- WhatsApp message ids have no order, so a delayed older message counts as new there.
+- A running tool or shell command finishes first, as with `/stop`.
+- Matching is by sender and chat, so a message in one thread can cancel that person's turn in another one of the same chat.
+- A new message that reaches another gateway replica waits and does not interrupt.
+- Several WhatsApp photos sent one after the other can cut each other.
+
+---
+
 ## Busy Modes for Custom Bots
 
-A busy mode says what a new message does while the agent is working.
+A busy mode says what a new message does while the agent is working. In your own bot code, `SessionRunControl` offers all three.
 
 | Mode | What a new message does | Good for |
 |------|-------------|----------|
 | `queue` (default) | Waits, then runs next. Later messages are joined to it | Long research |
 | `interrupt` | Stops the current run and starts the new one | Quick chat |
 | `steer` | Adds guidance to the current run | Correcting a long task |
+
+```mermaid
+graph TB
+    Q{🔍 Keep the current work?} -->|No| I[⚡ interrupt]
+    Q -->|Yes| R{🔍 Change its direction?}
+    R -->|Yes| S[🧭 steer]
+    R -->|No| W[⏳ queue]
+
+    classDef choice fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef mode fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Q,R choice
+    class I,S,W mode
+```
 
 ```python
 import asyncio
@@ -100,7 +230,7 @@ asyncio.run(main())
 ```
 
 <Note>
-The built-in bots do not use busy modes. Setting `busy_mode` in `BotConfig` does not change how they handle a new message.
+The built-in bots do not use `SessionRunControl`. See [Interrupt on Built-in Bots](#interrupt-on-built-in-bots).
 </Note>
 
 - `steer` needs an agent created with `message_steering=True`. Without it, the message is queued. See [Message Steering](/features/message-steering).
@@ -152,7 +282,20 @@ print(bot._session.get_active_runs())
 |--------|---------|-------------|
 | `cancel_run(user_id, reason="user_cancel")` | `bool` | `True` if there was a run to stop |
 | `cancel_runs_where(should_cancel, reason="user_cancel")` | `int` | Stops each run that matches, and returns how many |
+| `supersede_run(user_id, chat_id, message_id="", text="")` | `bool` | With `busy_mode: interrupt`, stops this sender's run in this chat for a newer message. `True` if a run was stopped. Needs a release after PraisonAI 4.12.0 |
 | `get_active_runs()` | `list[str]` | Keys of sessions with a run in progress |
+
+`chat()` calls `supersede_run()` for you when you pass it a `chat_id` and a `message_id`. In your own code, call it like this:
+
+```python
+bot._session.supersede_run("123456789", "123456789", message_id="1042", text="Focus on Europe")
+```
+
+- It only stops the run. `text` is checked for approval words and is not sent to the agent.
+- Always pass the message id. Without one, a repeated message also stops the run.
+- It does not check who is calling. Take the ids from the platform's own event, not from message text.
+
+On `WhatsAppBot`, the session manager is `bot._session_mgr`.
 
 ### Stopping runs from a supervisor
 
