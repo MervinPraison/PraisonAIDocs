@@ -5,7 +5,7 @@ description: "Record who approved a gateway request and bind an approval to a sp
 icon: "user-check"
 ---
 
-Every resolved gateway approval records **which** operator approved it, and a request can optionally be bound to a specific reviewer so only they can resolve it.
+The gateway can record **which** operator approved a request, and a request can optionally be bound to a specific reviewer so only they can resolve it.
 
 ```mermaid
 graph LR
@@ -29,34 +29,69 @@ graph LR
 ## Quick Start
 
 <Steps>
-<Step title="Approve — attribution is automatic">
-The gateway captures the resolving operator on the audit trail. No extra code is needed on the agent side.
+<Step title="Ask an operator through the gateway">
+Give the agent the approval backend of the gateway and run the agent inside the gateway. Set `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1` before you start it, and the gateway saves who answered each request, see [Gateway Approval Durability](/features/gateway-approval-durability). Without it, only "always allow" answers are saved with a name.
 
 ```python
-from praisonaiagents import Agent
+import asyncio
+
+from praisonaiagents import Agent, tool
+from praisonai.gateway import GatewayApprovalBackend, WebSocketGateway
+
+@tool(approval=True)
+def deploy(target: str) -> str:
+    """Deploy the release candidate to a target."""
+    return f"Deployed to {target}"
 
 agent = Agent(
     name="Deployer",
     instructions="Deploy safely",
-    approval=True,
+    tools=[deploy],
+    approval=GatewayApprovalBackend(),   # waits for an operator, then denies after 120 seconds
 )
-agent.start("Deploy the release candidate to prod")
+
+async def main():
+    gateway = WebSocketGateway(port=8765)
+    gateway.register_agent(agent)
+    await gateway.start()
+
+asyncio.run(main())
 ```
+
+`approval=True` on the agent would approve every call, and nothing would be recorded.
 </Step>
 
 <Step title="Bind a request to specific reviewers">
-Pass `authorized_reviewers` so only listed operators can resolve the request.
+Set `authorized_reviewers` on the request, in a backend of your own, so only listed operators can resolve it.
 
 ```python
-from praisonaiagents.approval import ApprovalRequest
+from dataclasses import replace
 
-request = ApprovalRequest(
-    tool_name="deploy",
-    arguments={"target": "prod"},
-    risk_level="high",
-    agent_name="deployer",
-    authorized_reviewers=["operator:alice", "operator:oncall"],
+from praisonaiagents import Agent
+from praisonai.gateway import GatewayApprovalBackend
+
+# deploy is the tool of the first step
+class ReviewedDeploys(GatewayApprovalBackend):
+    async def request_approval(self, request):
+        if request.tool_name == "deploy":
+            request = replace(
+                request,
+                authorized_reviewers=["operator:alice", "operator:oncall"],
+            )
+        return await super().request_approval(request)
+
+agent = Agent(
+    name="Deployer",
+    instructions="Deploy safely",
+    tools=[deploy],
+    approval=ReviewedDeploys(),
 )
+```
+
+The names `alice` and `oncall` only exist when a proxy sends them, see below. Without a proxy, use the digest of the operator's token and write it as `operator:<digest>`. This prints the digest:
+
+```bash
+printf %s "$OPS_TOKEN" | sha256sum | cut -c1-12
 ```
 </Step>
 </Steps>
@@ -65,11 +100,11 @@ request = ApprovalRequest(
 
 ## How Resolver Identity Is Captured
 
-The `POST /approval/resolve` endpoint derives a non-secret operator identity from the authenticated request, in this precedence order.
+The `POST /api/approval/resolve` endpoint derives a non-secret operator identity from the authenticated request, in this precedence order.
 
 ```mermaid
 graph TB
-    H{X-Operator-Id<br/>header?}
+    H{X-Operator-Id header<br/>from a trusted proxy?}
     H -->|Yes| OP["operator:&lt;handle&gt;"]
     H -->|No| T{Bearer token?}
     T -->|Yes| TD["operator:&lt;12-hex&gt;"]
@@ -86,22 +121,47 @@ graph TB
 
 | Order | Source | Identity string |
 |-------|--------|-----------------|
-| 1 | `X-Operator-Id` header (trimmed to 64 chars) | `operator:<handle>` |
+| 1 | `X-Operator-Id` header (trimmed to 64 chars), only with `trust_operator_header: true` and only from a proxy in `trusted_proxies` | `operator:<handle>` |
 | 2 | Short SHA-256 digest of the bearer token | `operator:<12-hex>` |
 | 3 | Client IP | `operator:<ip>` |
 | 4 | Fallback | `gateway` |
 
 Set `X-Operator-Id` from a proxy or SSO layer so operators sharing one gateway token still get distinct audit attribution. Holders of the same token collapse to one token-digest identity by design.
 
+The gateway ignores the header unless you allow it. Name the address of the proxy in the gateway's YAML file:
+
+```yaml
+gateway:
+  trusted_proxies: ["10.0.0.5"]
+  trust_operator_header: true
+```
+
+A gateway that you start from Python does not read this file. Pass the same settings there:
+
+```python
+from praisonaiagents.gateway import GatewayConfig
+from praisonai.gateway import WebSocketGateway
+
+gateway = WebSocketGateway(
+    config=GatewayConfig(
+        port=8765,
+        trusted_proxies=["10.0.0.5"],
+        trust_operator_header=True,
+    )
+)
+```
+
+The proxy must overwrite the header of every request, so that nobody can choose a name. This is the request as the proxy sends it:
+
 ```bash
 curl -X POST -H "Authorization: Bearer $OPS_TOKEN" \
   -H "X-Operator-Id: alice" \
   -H "Content-Type: application/json" \
   -d '{"request_id": "apr-1a2b3c4d", "approved": true}' \
-  http://localhost:8080/approval/resolve
+  http://localhost:8765/api/approval/resolve
 ```
 
-The identity flows into `Resolution.resolver` and is recorded on the audit trail and the allow-always grant. When no resolver is supplied, attribution falls back to the legacy `"gateway"` / `"gateway:human"` constant.
+The identity flows into `Resolution.resolver` and is saved with an allow-always grant, and with `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1` also with each request. When no resolver is supplied, attribution falls back to the legacy `"gateway"` / `"gateway:human"` constant.
 
 ---
 
@@ -116,7 +176,7 @@ sequenceDiagram
     participant Mgr as 🛡️ ExecApprovalManager
     participant Store as 💾 SQLite
 
-    Client->>GW: POST /approval/resolve (X-Operator-Id: alice)
+    Client->>GW: POST /api/approval/resolve (X-Operator-Id: alice, set by the proxy)
     GW->>GW: derive → "operator:alice"
     GW->>Mgr: resolve(rid, Resolution(approved=True, resolver="operator:alice"))
     alt resolver not in authorized_reviewers
@@ -133,7 +193,7 @@ sequenceDiagram
 |---|---|
 | Unauthorised resolver | Receives `404` with `{"error": "Request not found, already resolved, or resolver not authorised"}` and the request stays pending |
 | First-answer-wins | Preserved between authorised reviewers via the atomic pop |
-| Durability | The binding survives a gateway restart (persisted and rehydrated by the SQLite store) |
+| Durability | With `PRAISONAI_GATEWAY_DURABLE_APPROVALS=1`, the binding survives a gateway restart (persisted and rehydrated by the SQLite store) |
 
 <Note>
 The `404` for an unauthorised resolver uses the same status as "not found" so the caller cannot enumerate request IDs.
@@ -147,7 +207,7 @@ The `404` for an unauthorised resolver uses the same status as "not found" so th
 
 <AccordionGroup>
 <Accordion title="Stamp X-Operator-Id at your proxy or SSO layer">
-Operators sharing one gateway token collapse to a single token-digest identity. Stamp `X-Operator-Id` per user upstream so each decision is attributed to an individual.
+Operators sharing one gateway token collapse to a single token-digest identity. Stamp `X-Operator-Id` per user upstream, and set `trust_operator_header: true` with the proxy in `trusted_proxies`, so each decision is attributed to an individual.
 </Accordion>
 
 <Accordion title="Use reviewer custody for high-risk requests">
