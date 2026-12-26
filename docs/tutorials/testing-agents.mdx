@@ -33,14 +33,17 @@ graph TD
 
 ## Setting Up Testing Environment
 
+```bash
+pip install "praisonaiagents[llm]" pytest pytest-asyncio
+```
+
 ### 1. Test Configuration
 
 ```python
 # tests/conftest.py
 import pytest
 import os
-from unittest.mock import Mock, patch
-from praisonaiagents import Agent, Task
+from praisonaiagents import Agent, ScriptedModel
 
 # Test configuration
 @pytest.fixture(scope="session")
@@ -58,10 +61,8 @@ def mock_llm(test_config):
     if not test_config["use_mock_llm"]:
         return None
     
-    mock = Mock()
-    mock.generate.return_value = "Mocked response"
-    mock.agenerate.return_value = "Mocked async response"
-    return mock
+    # Answers without a network or a key, one reply for each model call
+    return ScriptedModel(["Mocked response"] * 1000)
 
 # Test agent fixture
 @pytest.fixture
@@ -135,12 +136,12 @@ class TestAgent:
         agent = Agent(
             name="TestAgent",
             instructions="Test instructions",
-            llm_model="gpt-4"
+            model="gpt-6-luna"
         )
         
         assert agent.name == "TestAgent"
         assert agent.instructions == "Test instructions"
-        assert agent.llm_model == "gpt-4"
+        assert agent.llm == "gpt-6-luna"
     
     def test_agent_with_tools(self):
         """Test agent initialization with tools"""
@@ -156,44 +157,29 @@ class TestAgent:
         assert len(agent.tools) == 1
         assert agent.tools[0].name == "test_tool"
     
-    @patch('praisonaiagents.agent.agent.litellm.completion')
-    def test_agent_run_sync(self, mock_completion):
-        """Test synchronous agent execution"""
-        # Setup mock response
-        mock_completion.return_value = Mock(
-            choices=[Mock(message=Mock(content="Test response"))]
-        )
-        
+    @patch.object(Agent, "chat", return_value="Test response")
+    def test_agent_run_sync(self, mock_chat):
+        """Test synchronous agent execution without calling a model"""
         agent = Agent(name="TestAgent", instructions="Test")
         result = agent.run("Test input")
         
         assert result == "Test response"
-        mock_completion.assert_called_once()
+        mock_chat.assert_called_once()
     
-    @patch('praisonaiagents.agent.agent.litellm.acompletion')
-    async def test_agent_run_async(self, mock_acompletion):
-        """Test asynchronous agent execution"""
-        # Setup mock response
-        mock_acompletion.return_value = Mock(
-            choices=[Mock(message=Mock(content="Async test response"))]
-        )
-        
+    @pytest.mark.asyncio
+    @patch.object(Agent, "achat", new_callable=AsyncMock, return_value="Async test response")
+    async def test_agent_run_async(self, mock_achat):
+        """Test asynchronous agent execution without calling a model"""
         agent = Agent(name="TestAgent", instructions="Test")
         result = await agent.arun("Test input")
         
         assert result == "Async test response"
-        mock_acompletion.assert_called_once()
+        mock_achat.assert_called_once()
     
-    def test_agent_validation(self):
-        """Test agent input validation"""
-        with pytest.raises(ValueError):
-            Agent(name="", instructions="Test")  # Empty name
-        
-        with pytest.raises(ValueError):
-            Agent(name="Test", instructions="")  # Empty instructions
-        
-        with pytest.raises(ValueError):
-            Agent(name="Test", instructions="Test", max_tokens=-1)  # Invalid max_tokens
+    def test_agent_refuses_unknown_arguments(self):
+        """A mistyped argument is an error, not silently ignored"""
+        with pytest.raises(TypeError):
+            Agent(name="Test", instructions="Test", max_token=100)
 ```
 
 ### 2. Testing Tasks
@@ -201,8 +187,8 @@ class TestAgent:
 ```python
 # tests/unit/test_task.py
 import pytest
-from unittest.mock import Mock
-from praisonaiagents import Task, Agent
+from unittest.mock import Mock, patch
+from praisonaiagents import Agent, PraisonAIAgents, Task
 
 class TestTask:
     def test_task_creation(self):
@@ -240,17 +226,15 @@ class TestTask:
         
         assert task.context == context
     
-    @patch('praisonaiagents.task.task.Task.execute')
-    def test_task_execution(self, mock_execute):
-        """Test task execution"""
-        mock_execute.return_value = "Task completed"
-        
-        agent = Mock(spec=Agent)
-        task = Task(description="Test", agent=agent)
-        result = task.execute()
+    @patch.object(Agent, "chat", return_value="Task completed")
+    def test_task_execution(self, mock_chat):
+        """Test task execution: a task runs through its team"""
+        agent = Agent(name="Worker", instructions="Test")
+        task = Task(description="Test", agent=agent, expected_output="Anything")
+        result = PraisonAIAgents(agents=[agent], tasks=[task]).start()
         
         assert result == "Task completed"
-        mock_execute.assert_called_once()
+        mock_chat.assert_called_once()
 ```
 
 ### 3. Testing Tools
@@ -333,9 +317,10 @@ class TestMultiAgentIntegration:
         result = workflow.start()
         
         assert result is not None
-        assert len(workflow.results) == 2
+        assert all(workflow.get_task_result(i) for i in workflow.tasks)
     
     @pytest.mark.integration
+    @pytest.mark.asyncio
     async def test_async_agent_workflow(self, mock_llm):
         """Test asynchronous multi-agent workflow"""
         agents = [
@@ -349,9 +334,9 @@ class TestMultiAgentIntegration:
         ]
         
         workflow = AgentTeam(agents=agents, tasks=tasks)
-        results = await workflow.astart()
+        results = await workflow.astart(return_dict=True)
         
-        assert len(results) == 3
+        assert len(results["task_results"]) == 3
 ```
 
 ### 2. Tool Integration Testing
@@ -411,7 +396,7 @@ from praisonaiagents import Agent
 
 class TestPerformance:
     @pytest.mark.performance
-    def test_concurrent_agents(self, test_agent):
+    def test_concurrent_agents(self, mock_llm):
         """Test multiple agents running concurrently"""
         num_agents = 10
         num_requests = 5
@@ -419,7 +404,8 @@ class TestPerformance:
         def run_agent(agent_id):
             agent = Agent(
                 name=f"Agent{agent_id}",
-                instructions="Process request"
+                instructions="Process request",
+                model=mock_llm
             )
             results = []
             for i in range(num_requests):
@@ -440,7 +426,8 @@ class TestPerformance:
         assert avg_time < 5  # Average response time under 5 seconds
     
     @pytest.mark.performance
-    async def test_async_performance(self):
+    @pytest.mark.asyncio
+    async def test_async_performance(self, mock_llm):
         """Test async agent performance"""
         num_concurrent = 20
         
@@ -449,7 +436,7 @@ class TestPerformance:
             await agent.arun(f"Process request {request_id}")
             return time.time() - start
         
-        agent = Agent(name="AsyncAgent", instructions="Process quickly")
+        agent = Agent(name="AsyncAgent", instructions="Process quickly", model=mock_llm)
         
         tasks = [
             process_request(agent, i)
@@ -472,17 +459,17 @@ class TestPerformance:
 import pytest
 import psutil
 import gc
-from praisonaiagents import Agent, Memory
+from praisonaiagents import Agent
 
 class TestMemoryUsage:
     @pytest.mark.performance
-    def test_memory_leak(self):
+    def test_memory_leak(self, mock_llm):
         """Test for memory leaks in agent execution"""
         process = psutil.Process()
         initial_memory = process.memory_info().rss / 1024 / 1024  # MB
         
         # Run many agent iterations
-        agent = Agent(name="MemTestAgent", instructions="Test memory")
+        agent = Agent(name="MemTestAgent", instructions="Test memory", model=mock_llm)
         for i in range(100):
             agent.run(f"Iteration {i}")
             if i % 10 == 0:
@@ -495,20 +482,16 @@ class TestMemoryUsage:
         assert memory_increase < 100  # Less than 100MB increase
     
     @pytest.mark.performance
-    def test_conversation_memory_limit(self):
-        """Test conversation memory limits"""
-        agent = Agent(
-            name="MemoryAgent",
-            instructions="Remember conversations",
-            memory=Memory(max_messages=10)
-        )
+    def test_conversation_history_can_be_cleared(self, mock_llm):
+        """A long conversation can be dropped"""
+        agent = Agent(name="MemoryAgent", instructions="Remember conversations", model=mock_llm)
         
-        # Add many messages
         for i in range(20):
-            agent.run(f"Message {i}")
+            agent.chat(f"Message {i}")
+        assert agent.get_history_size() > 0
         
-        # Check memory is limited
-        assert len(agent.memory.messages) <= 10
+        agent.clear_history()
+        assert agent.get_history_size() == 0
 ```
 
 ## Mock Testing Strategies
@@ -516,85 +499,49 @@ class TestMemoryUsage:
 ### 1. LLM Response Mocking
 
 ```python
-# tests/mocks/llm_mock.py
-from typing import Dict, List, Any
-import random
-import time
+# tests/mocks/test_llm_mock.py
+import pytest
+from praisonaiagents import Agent, ScriptedModel
 
-class MockLLM:
-    def __init__(self, responses: Dict[str, str] = None):
-        self.responses = responses or {}
-        self.default_responses = [
-            "I understand your request.",
-            "Here's what I found.",
-            "Task completed successfully.",
-            "Processing your request."
-        ]
-        self.call_count = 0
-        self.last_prompt = None
-    
-    def generate(self, prompt: str, **kwargs) -> str:
-        self.call_count += 1
-        self.last_prompt = prompt
-        
-        # Simulate processing time
-        time.sleep(0.1)
-        
-        # Check for specific responses
-        for key, response in self.responses.items():
-            if key in prompt.lower():
-                return response
-        
-        # Return random default response
-        return random.choice(self.default_responses)
-    
-    async def agenerate(self, prompt: str, **kwargs) -> str:
-        await asyncio.sleep(0.1)
-        return self.generate(prompt, **kwargs)
+def answer(request):
+    """Choose the reply from what the agent sent"""
+    prompt = request.last_user_message.lower()
+    if "weather" in prompt:
+        return "It's sunny today with a temperature of 72°F."
+    if "calculate" in prompt:
+        return "The result is 42."
+    return "I understand your request."
 
-# Usage in tests
 @pytest.fixture
 def smart_mock_llm():
-    return MockLLM(responses={
-        "weather": "It's sunny today with a temperature of 72°F.",
-        "calculate": "The result is 42.",
-        "error": "Error: Invalid input provided."
-    })
+    return ScriptedModel([answer] * 100)
+
+def test_weather_answer(smart_mock_llm):
+    agent = Agent(name="WeatherAgent", instructions="Help", model=smart_mock_llm)
+    assert "sunny" in agent.start("What is the weather?")
 ```
+
+See [Offline Testing](/features/offline-testing) for more about `ScriptedModel`.
 
 ### 2. Tool Mocking
 
 ```python
-# tests/mocks/tool_mock.py
-class MockTool:
-    def __init__(self, name: str, return_value: Any = None, side_effect: Any = None):
-        self.name = name
-        self.return_value = return_value
-        self.side_effect = side_effect
-        self.call_count = 0
-        self.call_args_list = []
-    
-    def execute(self, **kwargs):
-        self.call_count += 1
-        self.call_args_list.append(kwargs)
-        
-        if self.side_effect:
-            if isinstance(self.side_effect, Exception):
-                raise self.side_effect
-            return self.side_effect(**kwargs)
-        
-        return self.return_value or f"Mock result from {self.name}"
+# tests/mocks/test_tool_mock.py
+from unittest.mock import create_autospec
+from praisonaiagents import Agent, ScriptedModel
 
-# Usage
-mock_search = MockTool(
-    name="search",
-    return_value="Search results for your query"
-)
+def search(query: str) -> str:
+    """Search the web."""
 
-mock_calculator = MockTool(
-    name="calculator",
-    side_effect=lambda expression: eval(expression)
-)
+def test_agent_calls_the_tool():
+    mock_search = create_autospec(search, return_value="Search results for your query")
+    model = ScriptedModel([
+        ScriptedModel.tool_call("search", {"query": "news"}),
+        "Here is the news.",
+    ])
+    agent = Agent(name="SearchAgent", instructions="Search", tools=[mock_search], model=model)
+    assert agent.start("What is new?") == "Here is the news."
+    mock_search.assert_called_once_with(query="news")
 ```
 
 ## Test Data Management
@@ -604,6 +551,7 @@ mock_calculator = MockTool(
 ```python
 # tests/factories.py
 from dataclasses import dataclass
+import random
 from typing import List, Optional
 import factory
 from faker import Faker
@@ -683,7 +631,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: [3.8, 3.9, 3.10, 3.11]
+        python-version: ["3.10", "3.11", "3.12"]
     
     steps:
     - uses: actions/checkout@v3
@@ -730,7 +678,7 @@ jobs:
 
 ### 2. Test Reporting
 
-```python
+```ini
 # tests/pytest.ini
 [pytest]
 minversion = 6.0
@@ -753,16 +701,20 @@ markers =
     flaky: Flaky tests that may fail occasionally
 
 testpaths = tests
+```
 
-# Coverage settings
-[coverage:run]
+Coverage reads its settings from a file of its own:
+
+```ini
+# .coveragerc
+[run]
 source = praisonaiagents
 omit = 
     */tests/*
     */migrations/*
     */__pycache__/*
 
-[coverage:report]
+[report]
 precision = 2
 show_missing = True
 skip_covered = False
@@ -863,6 +815,7 @@ def test_agent_responses(test_agent, input, expected):
 import pytest
 from syrupy import snapshot
 
+# Record the first snapshot with: pytest --snapshot-update
 def test_agent_output_snapshot(test_agent, snapshot):
     result = test_agent.run("Generate a report")
     assert result == snapshot
@@ -872,11 +825,14 @@ def test_agent_output_snapshot(test_agent, snapshot):
 
 ```python
 # tests/test_properties.py
-from hypothesis import given, strategies as st
+from hypothesis import given, settings, strategies as st
+from praisonaiagents import Agent, ScriptedModel
 
+@settings(deadline=None)
 @given(st.text(min_size=1, max_size=1000))
-def test_agent_handles_any_text_input(test_agent, text):
-    result = test_agent.run(text)
+def test_agent_handles_any_text_input(text):
+    agent = Agent(name="TestAgent", instructions="Test", model=ScriptedModel(["Mocked response"]))
+    result = agent.run(text)
     assert result is not None
     assert isinstance(result, str)
     assert len(result) > 0
@@ -901,8 +857,8 @@ def debug_agent_state(agent):
     
     table.add_row("Instructions", agent.instructions[:50] + "...")
     table.add_row("Tools", str(len(agent.tools)))
-    table.add_row("Memory Size", str(len(agent.memory.messages)))
-    table.add_row("Model", agent.llm_model)
+    table.add_row("History Size", str(agent.get_history_size()))
+    table.add_row("Model", str(agent.llm))
     
     rprint(table)
 
@@ -931,8 +887,8 @@ def test_complex_workflow():
 # Run with: pytest -vv --pdb --pdbcls=IPython.terminal.debugger:Pdb
 
 # Capture stdout/stderr
-def test_with_output(capsys):
-    agent.run("test")
+def test_with_output(test_agent, capsys):
+    test_agent.run("test")
     captured = capsys.readouterr()
     print(f"Stdout: {captured.out}")
     print(f"Stderr: {captured.err}")
