@@ -1,129 +1,141 @@
 ---
 title: "Gateway Attachments"
 sidebarTitle: "Gateway Attachments"
-description: "Planned wire contract for sending files to an agent over /ws — not yet implemented in the gateway"
+description: "Send small files to an agent over the gateway WebSocket"
 icon: "file-arrow-up"
 ---
 
-<Note>
-The gateway ships in the `praisonai-bot` package. `praisonai serve gateway` works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
-</Note>
-
-<Warning>
-**Not yet implemented.** The gateway does not currently accept or return files over `/ws`. A message with attachments is [refused with an error](#what-happens-today), and the agent does not run. The `/ws` handshake no longer advertises `max_attachment_bytes`, `max_attachments`, `chunk_bytes`, or `allowed_attachment_types`, even when `AttachmentConfig` is configured. The wire types below describe the planned contract; they will become functional once the attachment store, upload/download handlers and agent forwarding land. Track progress at [MervinPraison/PraisonAI#7100](https://github.com/MervinPraison/PraisonAI/issues/7100).
-</Warning>
-
-<Note>
-Looking for `agent.start(attachments=[…])`? That is a **different** feature — attaching local files to a single agent call so the model sees them as content parts. See [Attachments](/features/attachments). This page is the **gateway wire protocol**: how any custom `/ws` client hands the gateway a file over the connection and gets agent-generated files back.
-</Note>
-
-Gateway Attachments is the **planned** typed, size-bounded contract so any `/ws` client can send a file to an agent and receive agent-generated artefacts back over the same connection. The wire types and `AttachmentConfig` exist today; the ingestion path does not.
+Gateway attachments let a WebSocket client send small files to your agent together with a message.
 
 ```python
+import asyncio
+
+from praisonai_bot.gateway import WebSocketGateway
 from praisonaiagents import Agent
 
-agent = Agent(name="gateway-agent", instructions="Summarise any file a client sends over the gateway.")
-agent.start("Summarise the attached report.")
+agent = Agent(name="assistant", instructions="Summarise any file I send.")
+
+gateway = WebSocketGateway()
+gateway.register_agent(agent, agent_id="assistant")
+
+asyncio.run(gateway.start())
 ```
 
-In the planned design, an attachment travels one of two ways: **inline** base64 for small files, or **by reference** to a chunked entry in a gateway attachment store for large files. The diagram below shows the intended flow.
+The agent needs no extra setting. A user picks a file in your app, your app sends it with the message, and the agent answers about it.
 
 ```mermaid
 graph LR
-    C[📎 /ws Client] -->|hello| G[🔌 Gateway]
-    G -->|hello_ok policy| C
-    C -->|inline data base64| M[✅ AttachmentRef]
-    C -->|reserve → put_chunk → close| S[🗄️ Attachment Store]
-    S -->|ref_id| M
-    M --> A[🤖 Agent]
-    A -->|generated artefacts| C
+    U[📎 Client] -->|message + base64 file| G[🔌 Gateway]
+    G -->|local file path| A[🤖 Agent]
+    A -->|answer| R[✅ Client]
+    U -.->|planned: large file in chunks| S[🗄️ Attachment Store]
+    S -.->|planned: ref_id| G
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef gateway fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef store fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef planned fill:#F59E0B,stroke:#7C90A0,color:#fff
 
-    class C agent
+    class U,A agent
     class G gateway
-    class M ok
-    class A agent
-    class S store
-    class G cfg
+    class R ok
+    class S planned
 ```
 
-## Quick Start (planned API)
+<Note>
+**Needs a release after PraisonAI 4.12.0 (`praisonai-bot` 0.3.15).** Version 4.12.0 refuses every file with `attachments_unsupported`. Up to 4.10.0, files are dropped without an error and the agent answers the text alone. Some parts are still planned, see [Known Gaps](#known-gaps).
+</Note>
 
 <Note>
-These samples illustrate the future contract. They are **not functional end-to-end today** — the gateway refuses a message with `attachments`, and no concrete store ships.
+To attach a local file in your own Python code, without a gateway, use `agent.start(attachments=[…])`. See [Attachments](/features/attachments).
 </Note>
+
+## Quick Start
 
 <Steps>
 
-<Step title="Send a small inline file">
+<Step title="Start the gateway">
 
-Small files are planned to ride inline as base64 in an `AttachmentRef`.
+Install the gateway with `pip install -U praisonai-bot` and save this as `server.py`. The limits are optional.
 
 ```python
+import asyncio
+
+from praisonai_bot.gateway import WebSocketGateway
+from praisonaiagents import Agent
+from praisonaiagents.gateway import AttachmentConfig, GatewayConfig
+
+agent = Agent(name="assistant", instructions="Summarise any file I send.")
+
+gateway = WebSocketGateway(config=GatewayConfig(
+    attachments=AttachmentConfig(
+        max_attachments=3,
+        allowed_types=["image/", "application/pdf", "text/"],
+    ),
+))
+gateway.register_agent(agent, agent_id="assistant")
+
+asyncio.run(gateway.start())
+```
+
+Set your model key and a secret for the gateway, then run it:
+
+```bash
+export OPENAI_API_KEY="sk-..."
+export GATEWAY_AUTH_TOKEN="$(openssl rand -hex 32)"
+echo "$GATEWAY_AUTH_TOKEN"   # the client needs the same value
+python server.py
+```
+
+</Step>
+
+<Step title="Send a file">
+
+Save this as `client.py` next to a `note.txt`. In a second terminal, set `GATEWAY_AUTH_TOKEN` to the value from the first one, then run `python client.py`.
+
+```python
+import asyncio
 import base64
-from praisonaiagents.gateway import AttachmentRef, MessageParams
+import os
+from pathlib import Path
 
-raw = open("note.txt", "rb").read()
-attachment = AttachmentRef(
-    filename="note.txt",
-    mime="text/plain",
-    size=len(raw),
-    data=base64.b64encode(raw).decode("ascii"),   # inline base64
-)
+from praisonai_bot.gateway import GatewayClient
 
-message = MessageParams(
-    content="Summarise the attached note.",
-    attachments=[attachment],
-)
+
+async def main():
+    client = GatewayClient(
+        "ws://127.0.0.1:8765/ws",
+        agent_id="assistant",
+        token=os.environ["GATEWAY_AUTH_TOKEN"],
+    )
+    await client.connect()
+
+    data = Path("note.txt").read_bytes()
+    await client.send({
+        "type": "message",
+        "content": "Summarise the attached note.",
+        "attachments": [{
+            "filename": "note.txt",
+            "mime": "text/plain",
+            "size": len(data),
+            "data": base64.b64encode(data).decode(),
+        }],
+    }, queue=True)
+
+    async for event in client.events():
+        if event.type == "error":
+            print(event.data["message"])
+            break
+        if event.type == "response" and event.data["status"] == "final":
+            print(event.data["content"])
+            break
+    await client.disconnect()
+
+
+asyncio.run(main())
 ```
 
-</Step>
-
-<Step title="Send a large file by reference">
-
-Large files are planned to stream into an attachment store, then travel by `ref_id`. No concrete store, WebSocket method or HTTP route exists yet.
-
-```python
-from praisonaiagents.gateway import AttachmentRef, MessageParams
-
-# store implements AttachmentStoreProtocol (no concrete implementation ships yet)
-ref_id = store.reserve(filename="report.pdf", mime="application/pdf", size=len(blob))
-for offset in range(0, len(blob), 262144):                 # chunk_bytes from policy
-    store.put_chunk(ref_id, offset, blob[offset:offset + 262144])
-ref = store.close(ref_id)                                  # -> AttachmentRef with ref_id
-
-message = MessageParams(
-    content="Extract the tables from the attached report.",
-    attachments=[AttachmentRef(
-        filename="report.pdf",
-        mime="application/pdf",
-        size=len(blob),
-        ref_id=ref.ref_id,                                 # by reference, no inline data
-    )],
-)
-```
-
-</Step>
-
-<Step title="Configure ceilings">
-
-The ceilings can be set in Python today, but the gateway does **not** advertise or enforce them yet. `gateway.yaml` refuses a `gateway.attachments` block.
-
-```python
-from praisonaiagents.gateway import AttachmentConfig
-
-attachments = AttachmentConfig(
-    max_attachment_bytes=10 * 1024 * 1024,   # 10 MiB
-    max_attachments=10,
-    chunk_bytes=256 * 1024,                   # 256 KiB
-    allowed_types=["image/", "application/pdf"],
-)
-```
+`queue=True` holds the message until the connection is ready. For a gateway on another machine, use `wss://`, because `ws://` sends your token and files without encryption. See [Gateway HTTPS](/features/gateway-https).
 
 </Step>
 
@@ -131,164 +143,183 @@ attachments = AttachmentConfig(
 
 ---
 
-## How It Works (planned flow)
+## How It Works
 
-Intended behaviour once #7100 lands: the client reads the advertised policy, self-limits, then sends a `message` frame with `attachments`; the gateway validates each against the policy before dispatching to the agent. Today, steps involving the advertised ceilings and agent dispatch do not happen.
+The gateway checks every file first, and keeps the files on disk only while the agent works on that message.
 
 ```mermaid
 sequenceDiagram
-    participant C as /ws Client
+    participant C as Client
     participant G as Gateway
     participant A as Agent
 
     C->>G: hello
-    G-->>C: hello_ok (policy: max_attachment_bytes, max_attachments, chunk_bytes)
-    C->>C: self-limit / chunk against policy
-    C->>G: message (content + attachments)
-    G->>G: validate each AttachmentRef against policy
-    alt valid
-        G->>A: dispatch turn with attachments
-        A-->>C: response (+ generated AttachmentRef artefacts)
-    else invalid
-        G-->>C: hello_error (configuration_error, do_not_retry)
+    G-->>C: hello_ok (limits for files)
+    C->>G: message + files
+    G->>G: Check every file
+    alt All files are fine
+        G->>A: Text + temporary file paths
+        A-->>G: Answer
+        G->>G: Delete the files
+        G-->>C: response (final)
+    else One file is refused
+        G-->>C: error (code)
     end
 ```
 
-The advertised policy is part of the wider `hello_ok` contract — see [Gateway Handshake Protocol](/features/gateway-handshake-protocol).
+| Step | What happens |
+|------|--------------|
+| Text | Each file adds a line `[Attached file: report.pdf]` to the message, so the history shows that a file was sent. The name loses control characters and `[` `]`, and is cut to 100 characters |
+| File | The agent gets a temporary path with a new name. Only a safe file extension is kept |
+| Reading | The agent handles each type as described in [Attachments](/features/attachments#what-each-file-type-does) |
+| Clean-up | The files are deleted after the turn, also after an error, a stop or a timeout |
+
+---
+
+## Which Agents Take Files
+
+A normal `Agent` takes files; teams and agents on a managed backend do not.
+
+```mermaid
+graph TB
+    Q1{Is it an AgentTeam?} -->|Yes| No[⚠️ attachments_unsupported]
+    Q1 -->|No| Q2{Is backend= set?}
+    Q2 -->|Yes| No
+    Q2 -->|No| Q3{Does its entry point<br/>accept attachments?}
+    Q3 -->|No| No
+    Q3 -->|Yes| Yes[✅ Files accepted]
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Q1,Q2,Q3 question
+    class Yes ok
+    class No warn
+```
+
+- **Your own agent class:** the gateway looks at one method: async `arun`, else async `achat`, else `chat`. It must accept `attachments` or `**kwargs`.
+- **Agents on a CLI backend:** they read only images. Other files are dropped.
+- **`ImageAgent` and `VideoAgent`:** they accept files, but pass them on as generation options. The model does not read them as content.
 
 ---
 
 ## Wire Format
 
-An `AttachmentRef` carries the file two mutually exclusive ways. An **inline** attachment sets `data`:
-
-```json
-{
-  "filename": "note.txt",
-  "mime": "text/plain",
-  "size": 13,
-  "data": "SGVsbG8sIHdvcmxkIQ=="
-}
-```
-
-A **by-reference** attachment sets `ref_id` instead:
-
-```json
-{
-  "filename": "report.pdf",
-  "mime": "application/pdf",
-  "size": 4194304,
-  "ref_id": "att_8f2c1a"
-}
-```
-
-The same shape is reused outbound: agent-generated files surface as `AttachmentRef` entries a generic client fetches over the same connection, instead of relying on platform (Telegram/Slack/…) delivery.
-
-A `message` frame carries them under `attachments`:
+A file is one entry in the `attachments` list of a `message` frame:
 
 ```json
 {
   "type": "message",
-  "content": "Summarise the attached note and extract tables from the report.",
+  "content": "Summarise the attached note.",
+  "request_id": "r1",
   "attachments": [
-    {"filename": "note.txt", "mime": "text/plain", "size": 13, "data": "SGVsbG8sIHdvcmxkIQ=="},
-    {"filename": "report.pdf", "mime": "application/pdf", "size": 4194304, "ref_id": "att_8f2c1a"}
+    {"filename": "note.txt", "mime": "text/plain", "size": 13, "data": "SGVsbG8sIHdvcmxkIQ=="}
   ]
 }
 ```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `filename` | Yes | Name shown in the history |
+| `mime` | Yes | File type, for example `application/pdf` |
+| `size` | No | Size in bytes, `0` or more. The gateway measures the decoded file itself |
+| `data` | Yes | The file as base64 |
+
+An empty list counts as no files, and `content` may be empty when there is a file.
 
 ---
 
 ## Configuration Options
 
-`AttachmentConfig` describes the ceilings of the planned contract. It is the type of `GatewayConfig.attachments`, but the gateway does not currently advertise or enforce it.
+Set the limits in Python with `AttachmentConfig`, as in the Quick Start.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `max_attachment_bytes` | `int` | `10485760` (10 MiB) | Largest single attachment the gateway accepts, in bytes. `0` disables attachments. |
-| `max_attachments` | `int` | `10` | Maximum attachments on one `message` turn. `0` disables attachments. |
-| `chunk_bytes` | `int` | `262144` (256 KiB) | Advertised chunk size for streaming large files into the store. Must be `> 0`. |
-| `allowed_types` | `List[str]` | `[]` | Optional MIME allow-list (e.g. `"image/"`, `"application/pdf"`). Empty means no advertised restriction. |
+| `max_attachment_bytes` | `int` | `10485760` (10 MiB) | Largest file in bytes. Over `/ws` the limit is never above 786,432 bytes, see [Advertised Policy](#advertised-policy). `0` turns files off |
+| `max_attachments` | `int` | `10` | Most files in one message. `0` turns files off |
+| `chunk_bytes` | `int` | `262144` (256 KiB) | For the planned chunked upload. Not used or advertised today |
+| `allowed_types` | `List[str]` | `[]` | Allowed MIME types: exact (`"application/pdf"`) or a prefix that ends in `/` (`"image/"`). Empty allows every type |
 
-`AttachmentConfig.enabled` is `True` only when both `max_attachment_bytes` and `max_attachments` are positive. Set it as `GatewayConfig(attachments=...)`. `gateway.yaml` does not accept it yet.
+<Warning>
+`gateway.yaml` cannot set these limits. An `attachments` block under `gateway` stops `praisonai gateway start` with a configuration error. Without the block, files are on and every type is allowed. To limit files or turn them off, start the gateway from Python.
+</Warning>
 
 ---
 
 ## Advertised Policy
 
-The gateway does **not** advertise attachment ceilings in `hello_ok.policy`. Even when `AttachmentConfig.enabled` is `True` (the default), none of `max_attachment_bytes`, `max_attachments`, `chunk_bytes`, or `allowed_attachment_types` appear. Advertising them would tell clients to send files that are then refused, so they return only together with a wired store and ingestion path.
-
-The only policy shape today:
+The `hello_ok` answer tells the client the limits for files, if the agent takes files:
 
 ```json
 {
-  "type": "hello_ok",
-  "protocol": 1,
-  "policy": {
-    "max_payload": 1048576,
-    "max_buffered_bytes": 8388608,
-    "max_queued_frames": 1000,
-    "heartbeat_ms": 30000
-  }
+  "max_payload": 1048576,
+  "max_buffered_bytes": 1048576,
+  "max_queued_frames": 1000,
+  "heartbeat_ms": 30000,
+  "max_attachments": 3,
+  "max_attachment_bytes": 786432,
+  "allowed_attachment_types": ["image/", "application/pdf", "text/"]
 }
 ```
 
-The wider policy story lives in [Gateway Handshake Protocol](/features/gateway-handshake-protocol).
+- **No file keys:** the agent takes no files, or files are turned off. Do not send any.
+- **`allowed_attachment_types`:** only there when `allowed_types` is set.
+- **`max_attachment_bytes`:** the smaller of your setting and three quarters of `max_payload`. Base64 makes a file a third bigger, so a larger one cannot fit in one message. The text needs room too, so a file of exactly this size is already too big for the Python client.
+
+In the Python client, read them from `client.policy`. The other keys are explained in [Gateway Handshake Protocol](/features/gateway-handshake-protocol#policy-limits).
 
 ---
 
-## AttachmentStoreProtocol
+## Errors a Client Can See
 
-The planned store contract is defined in core. **No concrete implementation ships** — a durable store is follow-up work tracked in [#7100](https://github.com/MervinPraison/PraisonAI/issues/7100).
-
-```python
-from typing import BinaryIO, Protocol, runtime_checkable
-from praisonaiagents.gateway import AttachmentRef
-
-@runtime_checkable
-class AttachmentStoreProtocol(Protocol):
-    def reserve(self, filename: str, mime: str, size: int) -> str: ...   # -> ref_id
-    def put_chunk(self, ref_id: str, offset: int, data: bytes) -> None: ...
-    def close(self, ref_id: str) -> AttachmentRef: ...
-    def open(self, ref_id: str) -> BinaryIO: ...
-```
-
-The contract lives in the dependency-free core so every client agrees on one shape. The concrete durable store (filesystem / object store) will be a wrapper/bot concern, kept out of the core to preserve its no-heavy-import rule.
-
----
-
-## Validation Rules & Failure Modes
-
-These are the planned validation rules; they only take effect end-to-end once a store and forwarding are wired. Each rule rejects with a `FrameDecodeError` carrying `ConnectErrorCode.CONFIGURATION_ERROR` / `ConnectRecoveryStep.DO_NOT_RETRY` — the same structured envelope the rest of the inbound codec uses (see [Frame Codec](/features/gateway-frame-codec)).
-
-| Rejection case | Reason |
-|----------------|--------|
-| Empty `filename` or `mime` | Both must be non-empty strings |
-| Negative `size` | `size` must be `>= 0` |
-| Both `data` and `ref_id` present | Exactly one carrier is allowed |
-| Neither `data` nor `ref_id` present | Exactly one carrier is required |
-| Non-dict attachment entry | Each attachment must be an object |
-| Non-list `attachments` field | `attachments` must be a list |
-
----
-
-## What Happens Today
-
-A `message` frame with a non-empty `attachments` list gets this answer, and no turn starts:
+One bad file refuses the whole message, and the agent does not run.
 
 ```json
 {
   "type": "error",
-  "code": "attachments_unsupported",
-  "message": "This gateway does not accept attachments. Send the message again without them.",
+  "code": "attachment_too_large",
+  "message": "report.pdf: a file may have at most 786432 bytes",
   "session_id": "...",
   "request_id": "r1"
 }
 ```
 
-`request_id` is there only if the message had one. The refused message does not use it up, so the client can send the text again under the same id. A message with an empty list, or without `attachments`, runs as usual.
+| Code | When | Example message |
+|------|------|-----------------|
+| `attachments_unsupported` | The agent takes no files, or files are turned off | `This gateway does not accept attachments. Send the message again without them.` |
+| `attachment_invalid` | Not a list, a missing or wrong field, both `data` and `ref_id`, bad base64, or an empty file | `report.pdf: 'data' is not valid base64` |
+| `too_many_attachments` | More files than `max_attachments` | `At most 3 attachments per message` |
+| `attachment_ref_unsupported` | The file has a `ref_id` instead of `data` | `report.pdf: this gateway stores no files; send 'data' instead of 'ref_id'` |
+| `attachment_type_not_allowed` | The `mime` is not in `allowed_types` | `song.mp3: this file type is not allowed` |
+| `attachment_too_large` | The decoded file is over the limit | `report.pdf: a file may have at most 786432 bytes` |
 
-Up to PraisonAI 4.10.0, the files were dropped without an error and the agent answered the text alone.
+`request_id` is there only if the message had one. A refused message does not use it up, so you can send a corrected message with the same id.
+
+An accepted message does use it up. The same id with another file, or a renamed one, gets a `response` with `status: "error"` and `reason: "request-conflict"`. See [Resend outcomes](/features/gateway-client#resend-outcomes).
+
+With [operator scopes](/features/gateway-operator-scopes), the client needs `write` to send any message. Without it, the code is `insufficient_scope`.
+
+---
+
+## AttachmentStoreProtocol (planned)
+
+Large files will go through an attachment store, which the core package defines but does not ship yet.
+
+| Method | Returns | Purpose |
+|--------|---------|---------|
+| `reserve(filename, mime, size)` | `str` | Start an upload and get a `ref_id` |
+| `put_chunk(ref_id, offset, data)` | `None` | Add one part of the file |
+| `close(ref_id)` | `AttachmentRef` | Finish the upload |
+| `open(ref_id)` | `BinaryIO` | Read the stored file |
+
+---
+
+## Known Gaps
+
+- **Large files:** `ref_id` and chunked upload do not work yet, see [#7100](https://github.com/MervinPraison/PraisonAI/issues/7100).
+- **Files from the agent:** the gateway does not send files back over `/ws` yet.
+- **Restart:** a message that was waiting when the gateway restarted loses its files. Its text may still run later, without them.
 
 ---
 
@@ -296,12 +327,20 @@ Up to PraisonAI 4.10.0, the files were dropped without an error and the agent an
 
 <AccordionGroup>
 
-<Accordion title="Do not send files over /ws yet">
-The policy currently never advertises attachment keys — treat their absence as "attachments not supported" and do not send files over `/ws`.
+<Accordion title="Allow only the types your agent reads">
+By default every type is allowed. Set `allowed_types`, and the client gets a clear `attachment_type_not_allowed` for the rest. The check uses the type the client declares, not the content of the file.
 </Accordion>
 
-<Accordion title="Leave gateway.attachments out of gateway.yaml">
-The gateway does not start with a `gateway.attachments` block in the file. In Python, `GatewayConfig(attachments=...)` is accepted and has no effect until the store and agent forwarding land.
+<Accordion title="Check the size before you send">
+All files and the text share one message of `max_payload` bytes, so keep the files together below about 700 KB. The Python client raises `PayloadTooLarge` for a bigger message. If that message waits for the connection with `queue=True`, it is never sent and blocks the ones queued after it. You only see a warning in the log.
+</Accordion>
+
+<Accordion title="Send files again after a restart">
+If the gateway restarted before the agent answered, connect with a new `GatewayClient` and send the message and its files again with a new `request_id`.
+</Accordion>
+
+<Accordion title="Use a single agent for uploads">
+Teams and agents with `backend=` refuse files. Let clients that upload files connect to a normal `Agent`.
 </Accordion>
 
 </AccordionGroup>
@@ -325,7 +364,7 @@ The client that sends and receives frames over the `/ws` connection.
 </Card>
 
 <Card title="Attachments" icon="paperclip" href="/features/attachments">
-The different, `agent.start(attachments=[…])`-level feature — local files as model-visible content parts.
+What the agent does with each file type, and `agent.start(attachments=[…])` for local files.
 </Card>
 
 </CardGroup>
