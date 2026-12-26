@@ -122,7 +122,8 @@ graph TB
     Q{"Need per-user budget?"}
     Q -->|"Just a per-minute cap"| Simple["gateway.per_user_per_minute: N"]
     Q -->|"Need a cooldown lockout"| Policy["SlidingWindowRateLimitPolicy(..., lockout_seconds=N)"]
-    Q -->|"Redis / per-tenant / cost-based"| Custom["Custom RateLimitPolicyProtocol"]
+    Q -->|"One cap across workers or hosts"| Shared["gateway.admission.store"]
+    Q -->|"Per-tenant / cost-based"| Custom["Custom RateLimitPolicyProtocol"]
 
     classDef decision fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef simple fill:#10B981,stroke:#7C90A0,color:#fff
@@ -130,12 +131,12 @@ graph TB
     classDef custom fill:#189AB4,stroke:#7C90A0,color:#fff
 
     class Q decision
-    class Simple simple
+    class Simple,Shared simple
     class Policy policy
     class Custom custom
 ```
 
-The gateway and `BotOS` build their own policy from `per_user_per_minute`. They do not take a rate limit policy object. For a cooldown penalty, Redis-backed state, or per-tenant limits, check a policy in your own handler before you call the agent:
+The gateway and `BotOS` build their own policy from `per_user_per_minute`. They do not take a rate limit policy object. For a cooldown penalty, or per-tenant or cost-based limits, check a policy in your own handler before you call the agent:
 
 <Steps>
 
@@ -191,7 +192,7 @@ gateway:
 </Step>
 
 <Step title="Custom limiter">
-Implement `RateLimitPolicyProtocol` for Redis-backed, per-tenant, or cost-based limits:
+Implement `RateLimitPolicyProtocol` for per-tenant or cost-based limits. This sample keeps its counts in Redis:
 
 ```python
 import redis
@@ -279,9 +280,9 @@ print(policy.enabled)   # True when max_requests > 0
 
 ## Shared Budget Across Workers
 
-Gateway workers on one host can share one `per_user_per_minute` budget per user through a local SQLite file ([PR #7395](https://github.com/MervinPraison/PraisonAI/pull/7395), part of [#7061](https://github.com/MervinPraison/PraisonAI/issues/7061)). Without it, each worker enforces the budget on its own — a user who lands on a different worker between messages gets `N × workers` turns per minute instead of `N`.
+Share one `per_user_per_minute` budget across all your gateways, so a user who reaches a different gateway does not get a fresh allowance.
 
-Only the gateway can share the budget. `BotOS` does not read `gateway.admission`: `BotOS.from_config` logs a warning and keeps one budget per process. Start each worker from the file:
+Only the gateway can share the budget. `BotOS` does not read `gateway.admission`: `BotOS.from_config` logs a warning and keeps one budget per process. Start every gateway from the file, with `praisonai gateway start --config gateway.yaml` or from Python:
 
 ```python
 import asyncio
@@ -290,7 +291,11 @@ from praisonai_bot.gateway import WebSocketGateway
 asyncio.run(WebSocketGateway().start_with_config("gateway.yaml"))
 ```
 
-Add one block to `gateway.yaml` — every worker on this host opens the same SQLite file:
+Add one block to `gateway.yaml`:
+
+<Tabs>
+<Tab title="One host (SQLite)">
+Every worker on this host opens the same SQLite file:
 
 ```yaml
 gateway:
@@ -319,39 +324,85 @@ sequenceDiagram
 
     Note over A,B: Both workers see the same budget
 ```
+</Tab>
 
-Semantics match the in-process policy: the same 60-second window with no lockout, and the same `AdmissionRejected("Rate limit reached …", retry_after=N)` error. Internally the shared path uses `SharedRateLimitPolicy`, which uses wall-clock time so separate processes agree on windows. Expired rows are deleted as requests arrive, so the file stays small.
+<Tab title="Several hosts (Redis)">
+Every replica uses the same Redis server:
+
+```yaml
+gateway:
+  per_user_per_minute: 20
+  admission:
+    store:
+      backend: redis
+      url: "${REDIS_URL}"   # e.g. redis://:password@cache.internal:6379/0
+```
+
+Redis needs a `praisonai-bot` release after 0.3.15. The Redis client comes with the `gateway` extra:
+
+```bash
+pip install -U "praisonai-bot[gateway]"
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant A as Replica A (host 1)
+    participant B as Replica B (host 2)
+    participant Redis
+
+    User->>A: Message 1
+    A->>Redis: Count alice in this window
+    Redis-->>A: 1 of 20 · allow
+    A-->>User: Reply
+
+    User->>B: Message 2 (lands on another host)
+    B->>Redis: Count alice in this window
+    Redis-->>B: 2 of 20 · allow
+    B-->>User: Reply
+
+    Note over A,B: Both hosts see the same budget
+```
+
+Keep the URL in an environment variable, as above. `praisonai gateway config --resolved` and `--export` output a URL written directly in the file, password included. Use a `rediss://` URL (TLS) if the connection crosses an untrusted network.
+
+Give each separate deployment its own Redis database number (the `/0` at the end of the URL). Gateways on the same database share their counts.
+</Tab>
+</Tabs>
+
+Both stores follow the in-process policy: a fixed 60-second window that starts at the user's first message, no lockout, and the same `AdmissionRejected("Rate limit reached …", retry_after=N)` error. SQLite uses the host's clock. Redis keeps its own time, so hosts with different clocks still agree. Expired counts are removed, so neither store keeps growing.
 
 ```mermaid
 graph TB
-    Q{More than one gateway<br/>worker on this host?} -->|No| Skip[Leave admission out —<br/>in-process budget]
-    Q -->|Yes| Need{Same local filesystem<br/>for every worker?}
-    Need -->|Yes| Use[gateway.admission.store: local path]
-    Need -->|No, multi-host| NotYet[Not supported yet — #7061.<br/>Enforce a global cap upstream]
+    Q{More than one<br/>gateway process?} -->|No| Skip[Leave admission out —<br/>in-process budget]
+    Q -->|Yes| Need{All on one host,<br/>same local disk?}
+    Need -->|Yes| SQLite["backend: sqlite<br/>with a local path"]
+    Need -->|No, several hosts| Redis["backend: redis<br/>with a url"]
 
-    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef use fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
 
     class Q,Need question
     class Skip ok
-    class Use use
-    class NotYet warn
+    class SQLite,Redis config
 ```
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `gateway.admission` | mapping | `null` | Omit (or leave without `store`) to keep the budget in-process per worker. Only `store` is accepted inside it. |
-| `gateway.admission.store` | mapping **or** string | — | `{ backend, path }`, or a string path as shorthand for `{ backend: sqlite, path: <value> }`. |
-| `gateway.admission.store.backend` | string | `"sqlite"` | Only `"sqlite"` is supported today. |
-| `gateway.admission.store.path` | string | **required** | Local file every worker on this host can open. Network filesystems are not supported. |
+| `gateway.admission.store` | mapping **or** string | — | `{ backend, path }` for SQLite or `{ backend, url }` for Redis. A string path is shorthand for `{ backend: sqlite, path: <value> }`. |
+| `gateway.admission.store.backend` | string | `"sqlite"` | `"sqlite"` or `"redis"`. |
+| `gateway.admission.store.path` | string | **required** for `sqlite` | Local file every worker on this host can open. Network filesystems (NFS, EFS, SMB) are not supported: use Redis. |
+| `gateway.admission.store.url` | string | **required** for `redis` | Redis URL every replica can reach. It can hold a password, so errors about this key leave it out. |
 
-A bad block fails fast at startup with `Invalid gateway admission config: …` — unknown keys next to `store`, a non-`sqlite` backend, a missing or empty path, or a file SQLite cannot open. If `admission` is not a mapping, the message is `Invalid gateway/bot configuration`. Unknown keys inside `store` are ignored without a message, so check their spelling. The gateway never silently falls back to an in-process budget.
+A bad block fails fast at startup with `Invalid gateway admission config: …` — unknown keys next to `store`, a `store` that is neither a mapping nor a path, an unsupported backend, a missing or empty path or URL, a malformed Redis URL, a missing `redis` package, or a file SQLite cannot open. If `admission` is not a mapping, the message is `Invalid gateway/bot configuration`. Unknown keys inside `store` are ignored without a message, so check their spelling. The gateway never silently falls back to an in-process budget.
+
+If `REDIS_URL` is not set, the error is `gateway.admission.store.url is required for redis`.
 
 ### Store failures
 
-The shared check runs off the event loop, so waiting on another worker's lock does not stall other turns. If the store itself fails (for example `database is locked`), the turn is **rejected**, not admitted:
+The shared check runs off the event loop, so waiting on the store does not stall other turns. If the store itself fails (for example `database is locked`, or Redis is unreachable), the turn is **rejected**, not admitted:
 
 ```
 AdmissionRejected("Rate check temporarily unavailable — please retry.", retry_after=1.0)
@@ -359,13 +410,11 @@ AdmissionRejected("Rate check temporarily unavailable — please retry.", retry_
 
 with a `WARNING` on `praisonai_bot.bots._admission`: `AdmissionGate: shared rate check unavailable (<error>)`. This differs from the in-process policy, which logs and admits on policy errors — the shared path refuses briefly rather than let the budget leak. Admission resumes on its own once the store recovers.
 
+Redis is first contacted on the first turn, not at startup. The gateway starts even when the host or password is wrong, then rejects turns, so send a test message after you deploy.
+
 ### Not covered yet
 
-- **Multi-host deployments** — SQLite needs local file locking; sharing one file over NFS / EFS / SMB will not enforce the budget.
-- **`max_concurrent_runs`, `queue_depth` and debounce** — still per worker.
-- **Other backends** — `backend: redis` is not implemented.
-
-These are tracked in [#7061](https://github.com/MervinPraison/PraisonAI/issues/7061).
+`max_concurrent_runs`, `queue_depth` and debounce are still per worker, tracked in [#7061](https://github.com/MervinPraison/PraisonAI/issues/7061).
 
 ---
 
@@ -486,7 +535,7 @@ Wrappers exposing it to an **unbounded or untrusted** identity space (e.g. raw p
   </Accordion>
 
   <Accordion title="Implement the protocol for per-tenant or distributed limits">
-    `SlidingWindowRateLimitPolicy` uses in-process state. **For multiple gateway workers on one host**, point every worker at a shared SQLite file with `gateway.admission.store` — see [Shared Budget Across Workers](#shared-budget-across-workers) — no custom code needed. For multi-host gateways, per-tenant pricing, or Redis-backed distributed limits, implement `RateLimitPolicyProtocol` yourself — the seam is intentional. The `check` method is the only surface you need to implement.
+    `SlidingWindowRateLimitPolicy` uses in-process state. **For multiple gateways**, share one per-user cap with `gateway.admission.store` — SQLite on one host, Redis across hosts; see [Shared Budget Across Workers](#shared-budget-across-workers) — no custom code needed. For per-tenant pricing, or a shared lockout, implement `RateLimitPolicyProtocol` yourself — the seam is intentional. The `check` method is the only surface you need to implement.
   </Accordion>
 
   <Accordion title="Keep identity and scope cardinality bounded">
