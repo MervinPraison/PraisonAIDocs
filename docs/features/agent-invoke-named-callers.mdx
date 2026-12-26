@@ -1,0 +1,376 @@
+---
+title: "Named Callers & Request Limits"
+sidebarTitle: "Named Callers"
+description: "Give each API client its own key, its own list of agents and its own rate limit"
+icon: "users"
+---
+
+Named callers give each external client its own key, its own list of allowed agents, and its own request limit, next to the shared `CALL_SERVER_TOKEN`.
+
+```python
+from praisonaiagents import Agent
+from praisonai.api.agent_invoke import register_agent
+
+register_agent("support", Agent(name="Support", instructions="Answer support questions."))
+# PRAISONAI_CALL_CALLERS decides which client may invoke "support"
+```
+
+```mermaid
+graph LR
+    Config["⚙️ PRAISONAI_CALL_CALLERS"] --> API
+    Shared["🔑 Shared token"] --> API["🔗 Agent invoke API"]
+    N8N["👤 n8n"] --> API
+    CRM["👤 crm"] --> API
+    API --> Limit["⏱️ Limit per caller"]
+    Limit -->|n8n, crm| Support["🤖 support"]
+    Limit -->|crm| Billing["🤖 billing"]
+    API -->|shared token: every agent, no limit| Billing
+    API -->|shared token| Support
+    Support --> Result["✅ Answer"]
+    Billing --> Result
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef api fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef limit fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Shared,N8N,CRM,Support,Billing agent
+    class API api
+    class Result success
+    class Limit limit
+    class Config config
+```
+
+<Note>
+Named callers need a PraisonAI release newer than 4.12.0 ([PR #8433](https://github.com/MervinPraison/PraisonAI/pull/8433)). Version 4.12.0 and older ignore `PRAISONAI_CALL_CALLERS`.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Configure one caller">
+Save the server. Named callers need no change in its code:
+
+```python
+# server.py
+import uvicorn
+from fastapi import FastAPI
+from praisonaiagents import Agent
+from praisonai.api.agent_invoke import register_agent, router
+
+register_agent("support", Agent(name="Support", instructions="Answer support questions."))
+register_agent("billing", Agent(name="Billing", instructions="Answer billing questions."))
+
+app = FastAPI()
+app.include_router(router)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8005)
+```
+
+With `OPENAI_API_KEY` set, create a key for n8n and start the server:
+
+```bash
+pip install -U "praisonai[api]>4.12.0"
+
+export N8N_KEY="$(openssl rand -hex 32)"
+export PRAISONAI_CALL_CALLERS='{"n8n":{"key_env":"N8N_KEY","agents":["support"]}}'
+python server.py &
+```
+</Step>
+
+<Step title="Add a rate limit">
+Restart the server with `rate_per_minute` in the same JSON:
+
+```bash
+kill %1
+export PRAISONAI_CALL_CALLERS='{"n8n":{"key_env":"N8N_KEY","agents":["support"],"rate_per_minute":60}}'
+python server.py &
+```
+</Step>
+
+<Step title="Call it">
+Send the caller's own key from the same shell:
+
+```bash
+curl -X POST http://127.0.0.1:8005/api/v1/agents/support/invoke \
+     -H "Authorization: Bearer $N8N_KEY" \
+     -H "Content-Type: application/json" \
+     -d '{"message":"hi"}'
+```
+
+The same call to `billing` answers `403`, because `billing` is not in the caller's list.
+</Step>
+</Steps>
+
+---
+
+## Which Setup Fits
+
+Start with the shared token and add callers when clients need different rights.
+
+```mermaid
+graph TB
+    Start["🌐 Who calls your agents?"] --> Many{"Several clients, or one<br/>you do not fully trust?"}
+    Many -->|No| Token["CALL_SERVER_TOKEN only"]
+    Many -->|Yes| Callers["Add PRAISONAI_CALL_CALLERS"]
+    Callers --> Some{"Only some agents?"}
+    Some -->|Yes| List["agents: list the ids"]
+    Some -->|No| Star["agents: use the * wildcard"]
+    List --> Rate{"Limit the requests?"}
+    Star --> Rate
+    Rate -->|Yes| Limit["Set rate_per_minute"]
+    Rate -->|No| Done["✅ Ready"]
+    Limit --> Done
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start input
+    class Many,Some,Rate check
+    class Token,Callers,List,Star,Limit config
+    class Done success
+```
+
+---
+
+## How It Works
+
+The server finds the caller by its key, then checks the agent list and the limit before the agent runs.
+
+```mermaid
+sequenceDiagram
+    participant n8n
+    participant Verify as verify_token
+    participant Authorize as _authorize
+    participant Limiter as Rate limiter
+    participant Resolve as resolve_session_agent
+    participant Agent as support agent
+
+    n8n->>Verify: POST /api/v1/agents/support/invoke<br/>Bearer key, session_id "conv-42"
+    Verify->>Authorize: Caller "n8n"
+    Authorize->>Limiter: support is in its list
+    alt Within 60 calls per minute
+        Limiter->>Resolve: session "caller-(digest)"
+        Resolve->>Agent: Isolated agent with this history
+        Agent-->>n8n: 200, session_id "conv-42"
+    else 61st call in the same minute
+        Limiter-->>n8n: 429, Retry-After: 60
+    end
+```
+
+---
+
+## Configuration Options
+
+`PRAISONAI_CALL_CALLERS` holds a JSON object with one entry per caller name.
+
+<Warning>
+`key_env` takes the **name** of the variable that holds the key. Never put a key itself in `PRAISONAI_CALL_CALLERS`.
+</Warning>
+
+| Field | Required | Type | Default | Meaning |
+|-------|----------|------|---------|---------|
+| `key_env` | Yes | `str` | — | Name of the environment variable with this caller's key. The key must not be empty, and must differ from `CALL_SERVER_TOKEN` and from every other caller's key |
+| `agents` | Yes | `list[str]` | — | Agent ids that this caller may use. `["*"]` means every agent. An empty list allows no agent |
+| `rate_per_minute` | No | `int` (1 or more) | `None` (no limit) | Invoke calls per minute. `true`, `"60"` and `60.0` are rejected |
+
+One invalid entry closes the API for every client, including the shared token, until you correct it.
+
+---
+
+## Named Caller or Shared Token
+
+The shared token keeps full access, and a named caller sees only its own agents.
+
+| Route | Shared `CALL_SERVER_TOKEN` | Named caller |
+|-------|---------------------------|--------------|
+| `POST /api/v1/agents/{id}/invoke` | Any agent, no limit | Agents in its list; otherwise `403`. Over its limit: `429` |
+| `GET /api/v1/agents` | Every agent | Only its own agents, and `count` matches |
+| `GET /api/v1/agents/{id}` | Any agent | Agents in its list; otherwise `403` |
+| `POST /api/v1/agents/{id}/register` | `501` (not supported over HTTP) | `403` |
+| `DELETE /api/v1/agents/{id}` | Removes the agent | `403` |
+
+The `403` is the same whether or not the agent exists, so a caller cannot probe for other agent ids.
+
+<Warning>
+The list controls **which** agents a caller may use, not how they run. Any caller can override `instructions` and `llm` with [`agent_config`](/features/n8n-api#supported-agent_config-keys). Give keys only to clients that you trust with your model account, and do not rely on instructions as a safeguard.
+</Warning>
+
+---
+
+## Where to Send the Key
+
+The API accepts the key in three places and uses the first one that it finds.
+
+<Tabs>
+<Tab title="Bearer (preferred)">
+```bash
+curl http://127.0.0.1:8005/api/v1/agents \
+     -H "Authorization: Bearer $N8N_KEY"
+```
+</Tab>
+
+<Tab title="Basic">
+The password is the key, and any user name works:
+
+```bash
+curl http://127.0.0.1:8005/api/v1/agents -u "n8n:$N8N_KEY"
+```
+</Tab>
+
+<Tab title="Query parameter">
+```bash
+curl "http://127.0.0.1:8005/api/v1/agents?token=$N8N_KEY"
+```
+
+URLs often end up in access logs, so use this only when the client cannot send a header.
+</Tab>
+</Tabs>
+
+Use plain ASCII keys without spaces, such as the output of `openssl rand -hex 32`. Other keys do not work reliably as `Bearer`. Use HTTPS when a client is on another machine.
+
+---
+
+## Isolation Between Callers
+
+Callers never share chat histories, retry keys or limits.
+
+| What | How it stays separate |
+|------|-----------------------|
+| Sessions | Two callers that send the same `session_id` get separate histories. Each response returns the id that the client sent |
+| `Idempotency-Key` | Two callers can use the same key without a `409` |
+| Limits | Each caller has its own count, per server process |
+
+The caller name is part of the stored session. A renamed caller starts new conversations, and a new client with an old caller's name can resume the old ones, so do not reuse names.
+
+### How the limit counts
+
+The first call opens a 60-second window, and the first call over the limit blocks the caller for 60 seconds.
+
+- `Retry-After` gives the seconds that are left.
+- Calls that end in `400`, `404`, `409` or `500` count too. Calls that end in `401` or `403` do not.
+- Only `invoke` counts. Listing agents is free.
+
+---
+
+## Error Responses
+
+Each of these errors has a JSON body with a `detail` text.
+
+| Situation | Status | `detail` |
+|-----------|--------|----------|
+| Key missing or wrong | `401` | `Unauthorized` |
+| Agent not in the caller's list | `403` | `Not allowed for this caller` |
+| Caller over its limit | `429` with `Retry-After` | `Rate limit exceeded; retry later` |
+| `PRAISONAI_CALL_CALLERS` is invalid | `503` | Starts with `PRAISONAI_CALL_CALLERS` and names the caller when one entry is wrong |
+| No shared token and no caller configured | `503` | `CALL_SERVER_TOKEN is not configured. Set CALL_SERVER_TOKEN to enable authentication.` |
+
+Configuration errors can show a caller's name, but never the key itself. For example, when `N8N_KEY` is not set on the server:
+
+```json
+{
+  "detail": "PRAISONAI_CALL_CALLERS: caller 'n8n' is invalid: 'key_env' must name a variable that holds its key"
+}
+```
+
+<Note>
+A wrong token with non-ASCII characters now answers `401`. It caused a `500` before PR #8433.
+</Note>
+
+---
+
+## Common Patterns
+
+### Two callers, one agent each
+
+Each client reaches only its own agent:
+
+```bash
+export N8N_KEY="$(openssl rand -hex 32)"
+export CRM_KEY="$(openssl rand -hex 32)"
+export PRAISONAI_CALL_CALLERS='{
+  "n8n": {"key_env":"N8N_KEY","agents":["support"],"rate_per_minute":60},
+  "crm": {"key_env":"CRM_KEY","agents":["billing"]}
+}'
+```
+
+After a restart of the server:
+
+```bash
+curl -X POST http://127.0.0.1:8005/api/v1/agents/support/invoke \
+     -H "Authorization: Bearer $N8N_KEY" \
+     -H "Content-Type: application/json" \
+     -d '{"message":"My app does not start."}'
+
+curl -X POST http://127.0.0.1:8005/api/v1/agents/billing/invoke \
+     -H "Authorization: Bearer $CRM_KEY" \
+     -H "Content-Type: application/json" \
+     -d '{"message":"Explain my last invoice."}'
+```
+
+### Every agent, with a limit
+
+`["*"]` opens every agent, and the limit still applies:
+
+```bash
+export OPS_KEY="$(openssl rand -hex 32)"
+export PRAISONAI_CALL_CALLERS='{"ops":{"key_env":"OPS_KEY","agents":["*"],"rate_per_minute":120}}'
+```
+
+---
+
+## Other Servers
+
+The same routes run inside two PraisonAI servers, which add their own rules.
+
+| Server | What to know |
+|--------|--------------|
+| `praisonai serve agents` with a serve key | Send the serve key as `X-API-Key`, and the caller key as the Basic password or `?token=`. A caller key sent as `Bearer` gets `401`. Agents from the YAML file are not registered on these routes and answer `404`. The serve key also opens the server's own `/agents` routes, which these rules do not cover, so do not give it to third parties. See [Serve Agents Authentication](/features/serve-agents-auth) |
+| `praisonai call` on a public address | Still needs `CALL_SERVER_TOKEN` to start. Named callers do not replace it. See [Binding & Network Access](/call#binding-network-access) |
+
+`PRAISONAI_CALL_AUTH=disabled` gives every request full access, without a key or a limit. It works only when `PRAISONAI_CALL_BIND_HOST` is a localhost address; otherwise every call gets `503`.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep keys out of PRAISONAI_CALL_CALLERS">
+The JSON only names the variables. Put the keys themselves in those variables, from a secrets manager where you have one.
+</Accordion>
+
+<Accordion title="Rotate one key at a time">
+Set a new value in the variable that `key_env` names, then restart the server. Other callers keep their keys.
+</Accordion>
+
+<Accordion title="Limit every third-party client">
+Set `rate_per_minute` for each client that someone else runs. Keep the shared token for yourself, because it has no limit.
+</Accordion>
+
+<Accordion title="Lower the limit for several workers">
+Each server process counts for itself, so 4 workers can allow about 4 times the limit. A lower value reduces the total, but it can block a client whose calls all reach one worker.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="n8n API Integration" icon="code" href="/features/n8n-api">
+  Call your agents from n8n workflows
+</Card>
+<Card title="Agent Invoke Registry" icon="user" href="/features/agent-invoke-registry">
+  Register the agents that callers can use
+</Card>
+<Card title="Serve Agents Authentication" icon="shield" href="/features/serve-agents-auth">
+  Protect `praisonai serve agents` with an API key
+</Card>
+<Card title="API Server Authentication" icon="shield-check" href="/features/api-server-auth">
+  Tokens for servers created by `praisonai deploy`
+</Card>
+</CardGroup>
