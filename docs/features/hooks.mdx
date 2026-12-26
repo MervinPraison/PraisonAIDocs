@@ -419,7 +419,7 @@ Before [PR #8193](https://github.com/MervinPraison/PraisonAI/pull/8193), only th
 
 A hook's execution mode decides whether it can rewrite the payload.
 
-**Sequential hooks** run one after another and their `modified_input` is applied back to the payload. **Parallel hooks** run concurrently and cannot mutate the payload — use them for read-only observers (metrics, logging, tracing). If your hook needs to rewrite the request (redact secrets, inject headers, edit messages), register it with `sequential=True`.
+**Sequential hooks** run one after another and their `modified_input` is applied back to the payload. **Parallel hooks** run concurrently and cannot mutate the payload — use them for read-only observers (metrics, logging, tracing). If your hook needs to rewrite the request (redact secrets, inject headers, edit messages), register it with `sequential=True`. The one exception is [prompt and message text](#prompt-and-message-rewrites), which needs no flag.
 
 `priority` applies **before** the sequential/parallel split, so a lower-priority sequential hook runs before a higher-priority parallel one — a redact (`sequential=True`, `priority=10`) now runs ahead of a trace (`priority=20`), closing the redact-then-trace leak the runner previously had. See [Ordering hooks with priority](#ordering-hooks-with-priority) below.
 
@@ -427,16 +427,18 @@ A hook's execution mode decides whether it can rewrite the payload.
 graph TB
     Start([Does your hook need to mutate input?])
     Start --> Q1{Rewrites messages / redacts / edits payload?}
-    Q1 -->|Yes| A[Sequential — sequential=True]
+    Q1 -->|Yes| Q2{Only prompt or message text?}
     Q1 -->|No, read-only| B[Parallel — the default]
+    Q2 -->|Yes| C[No flag needed]
+    Q2 -->|No| A[Sequential — sequential=True]
 
     classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
 
     class Start start
-    class Q1 question
-    class A,B answer
+    class Q1,Q2 question
+    class A,B,C answer
 ```
 
 ```python
@@ -461,7 +463,61 @@ registry.register_function(
 ```
 
 <Warning>
-Registering a mutating hook without `sequential=True` looks correct but silently no-ops — the runner runs it in parallel with sibling hooks, so its `modified_input` is discarded. As of PraisonAI [PR #4034](https://github.com/MervinPraison/PraisonAI/pull/4034) the runtime **logs a warning** when a parallel hook returns a non-empty `modified_input`: `"Parallel hook '<name>' returned modified_input which is discarded; register it with sequential=True to apply it."` Watch your logs when adopting a new mutating hook.
+Outside [prompt and message text](#prompt-and-message-rewrites), registering a mutating hook without `sequential=True` looks correct but silently no-ops — the runner runs it in parallel with sibling hooks, so its `modified_input` is discarded. As of PraisonAI [PR #4034](https://github.com/MervinPraison/PraisonAI/pull/4034) the runtime **logs a warning** when a parallel hook returns a non-empty `modified_input`: `"Parallel hook '<name>' returned modified_input which is discarded; register it with sequential=True to apply it."` Watch your logs when adopting a new mutating hook.
+</Warning>
+
+### Prompt and message rewrites
+
+Hooks that rewrite the prompt or a message build on each other, so no rewrite is lost.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.hooks import add_hook, HookResult
+
+@add_hook("before_agent", priority=10)
+def redact(event):
+    return HookResult(modified_input={"prompt": event.prompt.replace("555-1234", "[phone]")})
+
+@add_hook("before_agent", priority=20)
+def shorten(event):
+    return HookResult(modified_input={"prompt": event.prompt + " Answer in one line."})
+
+agent = Agent(name="Assistant", instructions="Help users.")
+agent.start("Who owns 555-1234?")   # agent sees: Who owns [phone]? Answer in one line.
+```
+
+```mermaid
+graph LR
+    P[📝 Prompt] --> A[redact<br/>priority 10]
+    A -->|new text| B[shorten<br/>priority 20]
+    B -->|new text| R[🤖 Agent]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef hook fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class P input
+    class A,B hook
+    class R agent
+```
+
+| Event | Text field in `modified_input` |
+|-------|--------------------------------|
+| `BEFORE_AGENT` | `prompt` |
+| `MESSAGE_RECEIVED` | `content` |
+| `MESSAGE_SENDING` | `content` |
+
+- **Order.** Hooks on these events run one at a time, lowest `priority` first, so their run times add up. Put redaction before loggers: a hook that runs earlier sees the unredacted text.
+- **Return the rewrite.** Do not set `event.prompt` or `event.content` inside the hook; on its own, that change is ignored.
+- **Only the text is passed on.** To change another field for later hooks, register with `sequential=True`.
+- **Unusable rewrites are skipped.** A `modified_input` that is not a dict, or whose text is `None`, logs a warning and the text goes on without it. A redactor that cannot clean the text should return `HookResult.deny(...)`.
+- **A denial always blocks.** Later hooks still run after a denial, for example to log it, unless the denying hook has `sequential=True`.
+- **Images.** Rewriting a prompt that is a list of text and image parts turns it into plain text. Images passed with `attachments=` are kept.
+
+`add_hook` has no `sequential` option; use `registry.register_function(...)` or `@registry.on(...)` where you need it.
+
+<Warning>
+This needs a `praisonaiagents` release newer than 1.12.0 ([PR #8378](https://github.com/MervinPraison/PraisonAI/pull/8378)). Up to 1.12.0, only the last rewrite is kept unless every rewriting hook is registered with `sequential=True`, so the redaction above would be lost.
 </Warning>
 
 ### Ordering hooks with priority
@@ -470,7 +526,7 @@ Registering a mutating hook without `sequential=True` looks correct but silently
 
 Ties fall back to deterministic registration order via a monotonic `_seq` counter, so ordering is reproducible across environments and processes. Every registration API accepts `priority=`: `register_function(..., priority=100)`, `register_command(..., priority=100)`, `@registry.on(..., priority=100)`, and `add_hook(event, callback, priority=100)`. The `add_hook` default is `100` — the same bucket as `register_function` and `@on`.
 
-The runner honors priority across the parallel/sequential boundary. It walks the priority-sorted list and runs each *contiguous* run of same-mode hooks together, so a redact (`sequential=True`, `priority=10`) that must precede a trace (`priority=20`) still runs first. Adjacent parallel hooks are still gathered concurrently. A denial inside a sequential run breaks the whole chain — later groups do not run after a deny.
+The runner honors priority across the parallel/sequential boundary. It walks the priority-sorted list and runs each *contiguous* run of same-mode hooks together, so a redact (`sequential=True`, `priority=10`) that must precede a trace (`priority=20`) still runs first. Adjacent parallel hooks are still gathered concurrently, except on the [prompt and message events](#prompt-and-message-rewrites), where they run one at a time. A denial inside a sequential run breaks the whole chain — later groups do not run after a deny.
 
 ```mermaid
 graph TB
@@ -933,7 +989,7 @@ This is the same mechanism as [Per-agent event-hook isolation](#per-agent-event-
     Prefer `HooksConfig(registry=HookRegistry())` when different agents in the same process need genuinely independent hook wiring — e.g. a security agent whose `BEFORE_TOOL` audit should never fire on unrelated agents. The default registry remains the fallback, so plugins bridged into it still fire. Available since PraisonAI [PR #5247](https://github.com/MervinPraison/PraisonAI/pull/5247).
   </Accordion>
   <Accordion title="Sequential for rewriters, parallel for observers">
-    Parallel is the default and is faster. Only mark a hook `sequential=True` when it needs to mutate the payload via `modified_input`.
+    Parallel is the default and is faster. Only mark a hook `sequential=True` when it needs to mutate the payload via `modified_input`. [Prompt and message text](#prompt-and-message-rewrites) needs no flag.
   </Accordion>
   <Accordion title="Use priority to order guardrails before observers">
     Register security/redaction hooks with a lower priority (e.g. `10`) and tracers/loggers with a higher priority (e.g. `90`) so redaction always runs before the observer sees the payload. Hooks in the same bucket keep registration order. Default priority is `100`.
