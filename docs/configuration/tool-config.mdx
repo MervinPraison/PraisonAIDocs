@@ -69,10 +69,10 @@ agent = Agent(
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `timeout` | `int` | `None` | Tool execution timeout in seconds |
+| `timeout` | `int` | `None` | Seconds for one tool call. `None` means no limit. |
 | `parallel` | `bool` | `None` | **Deprecated alias** for `ExecutionConfig.parallel_tool_calls`. Prefer `execution=ExecutionConfig(parallel_tool_calls=True)`. Conflicting values across both spellings raise `TypeError`. |
 | `retry_policy` | `RetryPolicy \| dict` | `None` | Authoritative tool-retry budget, as an object or as a dict such as `{"max_attempts": 5, "retry_on": ["timeout"]}`. When set, overrides the `ExecutionConfig` retry spelling (`max_retry_limit` / `retry_*`). See [Tool Retry Policy](/features/tool-retry-policy). |
-| `output_limit` | `int` | `16000` | Maximum bytes of tool output before spilling to the artifact store |
+| `output_limit` | `int` | `16000` | Most characters of a result that the model gets. The rest is cut, or stored when `enable_artifacts` is on. |
 | `output_max_lines` | `int` | `None` | Max lines kept from a tool's output (`None` = no line cap). Sync tool loop only |
 | `output_direction` | `str` | `"both"` | Which end(s) survive the line cap and the `output_limit` char cap: `"head"`, `"tail"`, or `"both"` (with a marker between) |
 | `enable_artifacts` | `bool` | `False` | Master switch — enables artifact spillover for large tool outputs |
@@ -138,17 +138,7 @@ Dict `{"parallel": true}` (and `{"parallel": false}`) is read as an **explicit**
 
 ### Removed legacy kwargs
 
-The standalone `tool_timeout`, `parallel_tool_calls`, and `tool_retry_policy` keyword arguments on `Agent(...)` have been removed. Passing them raises `TypeError`. The error now includes an inline migration hint pointing at the `ToolConfig` field:
-
-```text
-TypeError: Agent.__init__() got an unexpected keyword argument 'tool_timeout'
-  tool_timeout: tool timeout moved into tool_config=; use
-    tool_config=ToolConfig(timeout=...).
-```
-
-Pass these settings through `tool_config=ToolConfig(...)` instead.
-
-The `TypeError` now carries a "Did you mean?" hint naming the `tool_config=ToolConfig(...)` replacement, so callers upgrading from an older release see the fix inline rather than having to search the 41-parameter signature.
+The standalone `tool_timeout`, `parallel_tool_calls`, and `tool_retry_policy` keyword arguments on `Agent(...)` have been removed. Pass these settings through `tool_config=ToolConfig(...)` instead.
 
 | Removed kwarg | New location |
 |---|---|
@@ -156,7 +146,7 @@ The `TypeError` now carries a "Did you mean?" hint naming the `tool_config=ToolC
 | `parallel_tool_calls=True` | `execution=ExecutionConfig(parallel_tool_calls=True)` (canonical) or `tool_config=ToolConfig(parallel=True)` (deprecated alias) |
 | `tool_retry_policy=RetryPolicy(...)` | `tool_config=ToolConfig(retry_policy=RetryPolicy(...))` |
 
-Passing `tool_retry_policy` and/or `tool_timeout` now names the replacement inline in the `TypeError`, so the exact error string is searchable:
+Passing one of them raises a `TypeError` that names the replacement:
 
 ```text
 Agent.__init__() got unexpected keyword argument(s): tool_retry_policy, tool_timeout
@@ -175,21 +165,21 @@ from praisonaiagents import Agent, ToolConfig
 
 agent = Agent(
     name="Assistant", 
-    tools=["web_search"],
+    tools=["search_web"],
     tool_config=ToolConfig(timeout=30)  # seconds
 )
 
-# If web_search takes >30s, it returns:
+# If search_web takes longer than 30 seconds, the model gets:
 # {"error": "Tool timed out after 30s", "timeout": True}
 ```
 
 **Timeout behavior details:**
-- Each agent has its own 2-thread tool executor (reused across calls)
+- Each agent has its own pool of 5 threads for tools with a timeout (reused across calls)
 - Timed-out tools return `{"error": "Tool timed out after Ns", "timeout": True}` rather than raising
 - Thread names are prefixed `tool-<agent_name>` — useful for debugging
 
 <Note>
-**Reliability after a timeout.** A tool that hangs past `tool_timeout` no longer holds its worker slot — the pool is recycled and the next call starts on a fresh worker. The pool has **2** workers by default; before this fix, two consecutive hangs would deadlock the pool because `future.cancel()` cannot stop a thread that has already started. On timeout the executor is now `shutdown(wait=False)` and dropped, so the next tool call spins up a fresh executor. Recycling is bounded (at most 4 orphaned executors) so repeated timeouts cannot leak an unbounded number of stuck threads. See [PR #3960](https://github.com/MervinPraison/PraisonAI/pull/3960).
+**Reliability after a timeout.** A tool that hangs past `tool_timeout` no longer holds its worker slot — the pool is recycled and the next call starts on a fresh worker. Before this fix, hanging tools could block the whole pool, because `future.cancel()` cannot stop a thread that has already started. On timeout the executor is now `shutdown(wait=False)` and dropped, so the next tool call spins up a fresh executor. Recycling is bounded (at most 4 orphaned executors) so repeated timeouts cannot leak an unbounded number of stuck threads. See [PR #3960](https://github.com/MervinPraison/PraisonAI/pull/3960).
 </Note>
 
 #### Why the change?
@@ -206,40 +196,20 @@ For complete concurrency control documentation including per-agent limits and sy
 There are **two** `ToolTimeoutError` classes in PraisonAI — they live in different modules, use different units, and are raised at different layers:
 
 - **`praisonai.agents_generator.ToolTimeoutError`** — raised by the **wrapper** (YAML/CLI `tool_timeout: N` in seconds). Carries `tool_name`, `timeout_seconds`, `background_work_may_continue`. Covered in this section.
-- **`praisonaiagents.tools.ToolTimeoutError`** — raised by the SDK **tool-call executor** (`llm={"tool_timeout_ms": N}` in milliseconds). Never actually thrown to user code — surfaced as a `ToolResult.error` with `error_kind="timeout"` and a structured envelope for the LLM. See [Tool Call Executor Timeout](/features/tool-call-executor-timeout).
+- **`praisonaiagents.tools.ToolTimeoutError`** — raised by the SDK **tool-call executor** (`model={"tool_timeout_ms": N}` in milliseconds). Never actually thrown to user code — surfaced as a `ToolResult.error` with `error_kind="timeout"` and a structured envelope for the LLM. See [Tool Call Executor Timeout](/features/tool-call-executor-timeout).
 
 Import the right one for the layer you're catching at.
 </Warning>
 
-When you set `tool_timeout` in YAML (`framework: praisonai`) **or** pass `--tool-timeout` on the CLI, the wrapper now wraps every tool callable with a timeout-enforcing shim **before** handing the agent to the SDK.
-
-This means the `tool_timeout` knob is enforced even if the downstream SDK ignores it, even if the tool is a blocking C extension, and even if the tool is a subprocess that does not honour `CancelledError`.
+When you set `tool_timeout` in YAML (`framework: praisonai`) **or** pass `--tool-timeout` on the CLI, the wrapper applies the limit to every tool. With `framework: praisonai` it passes the limit on to the agent. For the other frameworks it wraps the tool itself.
 
 The wrapper handles **sync and async tools** differently:
 - **Sync tools** run in an instance-owned `ThreadPoolExecutor` (see `_get_tool_timeout_executor` in `agents_generator.py`); on timeout the future is best-effort cancelled. A call that already started cannot be interrupted, so the worker may keep running.
 - **Async tools** are wrapped with `asyncio.wait_for(...)`, which cancels the underlying task cleanly.
 
-**Exception raised on wrapper-level timeout:** on timeout the wrapper **raises `ToolTimeoutError`** (a `TimeoutError` subclass), not a JSON dict. This preserves each tool's declared return-type contract — a typed return value is never silently downgraded to a string. Framework adapters catch it and translate it per framework.
+**Exception raised on wrapper-level timeout:** when a tool that the wrapper wraps takes too long, the wrapper **raises `ToolTimeoutError`** (a `TimeoutError` subclass), not a JSON dict. This preserves each tool's declared return-type contract — a typed return value is never silently downgraded to a string. Framework adapters catch it and translate it per framework.
 
-```python
-from praisonaiagents import Agent
-from praisonai.agents_generator import ToolTimeoutError
-
-def slow_lookup(query: str) -> str:
-    ...  # a tool that may hang
-
-agent = Agent(
-    name="Researcher",
-    instructions="Look things up.",
-    tools=[slow_lookup],
-    tool_config={"timeout": 5},  # ToolConfig(timeout=5) also works
-)
-
-try:
-    agent.start("Look up X")
-except ToolTimeoutError as e:
-    print(e.tool_name, e.timeout_seconds, e.background_work_may_continue)
-```
+An agent that you create in Python with `tool_config=ToolConfig(timeout=...)` never raises it. The model gets the error text of [Agent-Level Tool Timeout](#agent-level-tool-timeout) instead.
 
 `ToolTimeoutError` carries three attributes:
 
@@ -257,23 +227,21 @@ On any adapter whose `SUPPORTS_CORE_TOOL_TIMEOUT` flag is `True` (the built-in `
 framework: praisonai
 topic: Fetch and summarise a slow upstream API
 
-config:
-  tool_timeout: 15  # Wrapper-level + SDK-level enforcement
-
 roles:
   fetcher:
     role: API Fetcher
     goal: Pull data without wedging the crew on a slow upstream
     backstory: Reliability-focused engineer.
+    tool_timeout: 15  # seconds for each tool call
     tools:
-      - fetch_url
+      - web_crawl
     tasks:
       fetch:
         description: Fetch {topic}
         expected_output: Summarised payload, or a translated timeout message if the upstream is slow.
 ```
 
-When `fetch_url` blocks for more than 15 s, the wrapper raises `ToolTimeoutError` instead of hanging indefinitely; the framework adapter catches it and translates it into a value its framework understands, so the crew keeps moving.
+When `web_crawl` takes longer than 15 seconds, the agent gets the error text instead of a result, and goes on.
 
 **Precedence note:** Three timeout layers can apply, in different units:
 
@@ -281,13 +249,11 @@ When `fetch_url` blocks for more than 15 s, the wrapper raises `ToolTimeoutError
 |---|---|---|
 | Wrapper boundary | YAML `tool_timeout: N` / CLI `--tool-timeout N` | seconds |
 | SDK Agent executor | `Agent(tool_config=ToolConfig(timeout=N))` | seconds |
-| SDK tool-call executor | `Agent(llm={"tool_timeout_ms": N})` | **milliseconds** |
+| SDK tool-call executor | `Agent(model={"tool_timeout_ms": N})` | **milliseconds** |
 
 On `framework: praisonai`, native plain callables route through the **SDK Agent executor** row only — the **Wrapper boundary** row applies to framework tool objects or non-native frameworks (see [PR #5652](https://github.com/MervinPraison/PraisonAI/pull/5652)).
 
 When more than one applies, the **shortest effective timeout wins** in practice — whichever fires first short-circuits the tool call. The three layers are independent, so mind the units: `tool_timeout_ms: 5000` equals a 5-second wrapper `tool_timeout: 5`. See [Tool Call Executor Timeout](/features/tool-call-executor-timeout) for the millisecond layer.
-
-As of PR #3176, the wrapper's shared-tool-dict resolver picks the **smallest** declared `tool_timeout` across roles/agents (previously the largest). Combined with the executor's own short-circuit, the effective timeout is genuinely the tightest across all three layers.
 
 #### Which value the wrapper uses
 
@@ -295,8 +261,8 @@ The wrapper resolves a single effective timeout per invocation:
 
 | Source | Precedence |
 |---|---|
-| `--tool-timeout N` on the CLI | Wins outright |
-| `tool_timeout: N` inside any `roles:` or `agents:` entry in YAML | `min(N)` (tightest) across all entries, used when the CLI does not specify one; every overridden agent is warned in the logs |
+| `--tool-timeout N` on the CLI | Wins outright. The `praisonai` command uses 60 seconds when you leave it out. |
+| `tool_timeout: N` inside any `roles:` or `agents:` entry in YAML | `min(N)` (tightest) across all entries, used when you run `AgentsGenerator` from Python without a CLI value; every overridden agent is warned in the logs |
 | Nothing declared | No wrapper-layer wrapping (SDK-level timeout still applies if `tool_config` is set in Python) |
 
 Boolean YAML values (`tool_timeout: yes`, `tool_timeout: true`) are **explicitly ignored** — they used to be silently coerced to a 1-second cap because `bool` subclasses `int`. Use integers or floats (e.g. `tool_timeout: 30`).
@@ -323,7 +289,7 @@ agent = Agent(
     tool_config=ToolConfig(
         timeout=30,                                # seconds for each call
         retry_policy=RetryPolicy(max_attempts=3),  # tries for a failed call
-        output_limit=16000,                        # longest result the model gets
+        output_limit=16000,                        # most characters the model gets
     ),
     execution=ExecutionConfig(
         parallel_tool_calls=True,                  # run several calls at once
@@ -335,8 +301,9 @@ agent = Agent(
 ## Environment Variables
 
 ```bash
-# Most threads for tools with a timeout (default 32)
+# Most threads for CrewAI and AutoGen tools with a YAML or CLI timeout (default 32)
 export PRAISONAI_TOOL_TIMEOUT_WORKERS="32"
+
 # Tool Security & Filtering
 export ALLOWED_TOOLS="search,send_message"      # Whitelist specific tools (prevents collisions)
 export HERMES_ONLY_TOOLS="search,send_message"  # Deprecated alias for ALLOWED_TOOLS
@@ -364,6 +331,7 @@ See [Tool Circuit Breaker](/features/tool-circuit-breaker).
 
 ## See Also
 
+- [Custom Tools](/tools/custom) - Write your own tools
 - [Tool Timeouts](/features/tool-timeout) - What happens when a tool takes too long
 - [Tool Retry Policy](/features/tool-retry-policy) - Which failures are tried again
 - [Agent Configuration](/configuration/agent-config) - The other settings of an agent
