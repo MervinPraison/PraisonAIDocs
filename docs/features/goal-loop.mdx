@@ -16,6 +16,7 @@ graph LR
         Judge -->|continue| Nudge[📝 Continuation Nudge]
         Nudge --> Loop
         Loop -->|max_turns| Pause[⏸️ budget_paused]
+        Loop -->|deadline| Timeout[⏰ timeout]
     end
 
     classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
@@ -26,7 +27,7 @@ graph LR
     class Task input
     class Loop,Nudge process
     class Judge judge
-    class Stop,Pause stop
+    class Stop,Pause,Timeout stop
 ```
 
 ## Quick Start
@@ -88,13 +89,39 @@ agent = Agent(
 agent.run_goal("Continue the task", goal="Repo formatted, tests green, PR opened")
 ```
 
-Two cases resume:
+Unfinished runs resume, including:
 
 - **Budget-paused** — the last run hit `max_turns` (`budget_paused`).
 - **Crashed** — the process died mid-run, so the saved state is still `active`. A fresh `Agent` in a new process resumes it instead of restarting at `turns_used=0` (the behaviour before [PR #6050](https://github.com/MervinPraison/PraisonAI/pull/6050)).
+- **Timed out** — a time limit such as `deadline` stopped the run (`timeout`).
 
 <Note>
 `turns_used` is persisted across processes, so a crash does not refund the budget. Resuming with `max_turns=N` runs at most `N − turns_used` more turns — pass a larger `max_turns` if you need more.
+</Note>
+</Step>
+
+<Step title="Keep a deadline across resumes">
+
+Pass `deadline` to stop the goal at a fixed moment, however many times it is resumed.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    instructions="You are an ops assistant",
+    autonomy=True,
+    memory={"session_id": "repo-tidy", "history": True},
+)
+
+agent.run_goal(
+    "Tidy the repo and open a PR",
+    goal="A PR is open with green CI",
+    deadline="2030-01-31T17:00:00Z",
+)
+```
+
+<Note>
+For a relative cutoff, add `from datetime import datetime, timedelta, timezone`, then pass `datetime.now(timezone.utc) + timedelta(hours=1)` on the first call only and leave `deadline` out when you resume. A new `deadline` replaces the saved one, so recalculating it on every run keeps moving the cutoff.
 </Note>
 </Step>
 </Steps>
@@ -153,7 +180,7 @@ A saved run resumes only when all of these match:
 |---|---|
 | Goal | Same `goal` text (exact match) — a different goal starts fresh |
 | Session | Same `memory.session_id`, so the store resolves to the same session |
-| Status | `paused` or `active` (crashed) — finished runs are never resumed |
+| Status | `paused` or `active` (crashed or timed out) — finished runs are never resumed |
 
 ---
 
@@ -192,7 +219,8 @@ graph TB
 | `criteria` | `Optional[GoalCriteria]` | `None` | Structured acceptance criteria (recommended) |
 | `max_turns` | `int` | `20` | Judged iterations before a recoverable pause |
 | `judge_model` | `Optional[str]` | `OPENAI_MODEL_NAME` env or `"gpt-6-luna"` | Independent judge model — use a **different** model from the actor to avoid self-enhancement bias |
-| `resume` | `bool` | `True` | Resume a persisted `paused` or still-`active` (crashed mid-run) run for the same goal instead of restarting. Works across processes — a fresh Agent sees state saved by an earlier process |
+| `resume` | `bool` | `True` | Resume a persisted `paused` or still-`active` (crashed or timed out) run for the same goal instead of restarting. Works across processes — a fresh Agent sees state saved by an earlier process |
+| `deadline` | `Optional[Union[str, datetime]]` | `None` | Moment the goal must stop — a `datetime` with a time zone, or an ISO 8601 string with an offset or `Z`. Saved with the goal and kept on resume unless you pass a new one. Raises `ValueError` if it has no time zone or cannot be parsed |
 
 ---
 
@@ -204,7 +232,47 @@ The loop returns an `AutonomyResult` whose `completion_reason` tells you why it 
 |---|---|
 | `"goal_met"` | Judge returned `done` with concrete evidence — `success=True` |
 | `"budget_paused"` | `max_turns` exhausted, or the judge returned 3 consecutive unparseable responses — `success=False`, run is **recoverable** via a second `run_goal(..., resume=True)` call |
+| `"timeout"` | `deadline`, `timeout_seconds` or the agent's [`max_execution_time`](/features/execution-time-caps) was reached — `success=False`, run is **recoverable**. If `deadline` had already passed when you called, no model is called and `iterations` is `0` |
 | (other) | Falls back to the standard `run_autonomous` heuristics — see [Autonomy](/features/autonomy) |
+
+---
+
+## Deadlines vs `timeout_seconds`
+
+`deadline` limits the whole goal, `timeout_seconds` limits each `run_goal()` call, and with both the earlier limit applies.
+
+```mermaid
+graph TB
+    Q{What do you want to limit?}
+    Q -->|The whole goal, across resumes| D[deadline]
+    Q -->|Each run_goal call| T[timeout_seconds]
+    Q -->|Both| B[Pass both<br/>earlier limit applies]
+
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef option fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Q decision
+    class D,T,B option
+```
+
+| Parameter | Limit | On resume | Saved with the goal |
+|---|---|---|---|
+| `deadline` | A fixed moment | Keeps the same cutoff | ✅ Yes |
+| `timeout_seconds` | Seconds from the start of each `run_goal()` call | Starts a new clock | ❌ No |
+
+Once a deadline has passed, every resume returns `timeout` until you pass a later `deadline`; the goal then continues with its existing `turns_used`.
+
+<Warning>
+**Known limits**
+
+- `deadline` needs a `praisonaiagents` release newer than 1.12.0 — see [PR #8466](https://github.com/MervinPraison/PraisonAI/pull/8466).
+- The deadline is saved only with a session: set `memory.session_id`. Goal state is not saved when `memory` uses a `db` adapter.
+- Changing the `goal` text or passing `resume=False` starts a new goal without the saved deadline.
+- Verification hooks and the judge call are not interrupted, so a run can end late and a late verdict still counts.
+- A regular (non-`async`) tool that is already running can finish its work after the run returns `timeout`.
+- `run_until(goal=...)` does not accept `deadline` — call `run_goal()` instead.
+- The TypeScript SDK does not support `deadline` yet.
+</Warning>
 
 ---
 
@@ -317,6 +385,10 @@ Start with `max_turns=10–20` and let `resume=True` continue a paused run when 
 
 <Accordion title="Fill constraints with forbidden actions">
 `constraints` is the only field that can *block* a `done` verdict — list what must never happen.
+</Accordion>
+
+<Accordion title="Use deadline for a cutoff that survives resume">
+Pass `deadline` when the goal has a real end time, such as a shift end or an SLA. Use `timeout_seconds` to cap one `run_goal()` call.
 </Accordion>
 </AccordionGroup>
 
