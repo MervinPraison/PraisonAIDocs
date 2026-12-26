@@ -1,0 +1,299 @@
+---
+title: "n8n Webhook Listener"
+sidebarTitle: "n8n"
+description: "Let n8n workflows call your TypeScript agents, and let your agents start n8n workflows"
+icon: "diagram-project"
+---
+
+`N8NIntegration` lets an n8n workflow call your agent, and your agent start an n8n workflow.
+
+```mermaid
+graph LR
+    N[⚡ n8n workflow] -->|POST| L[🔌 Webhook listener]
+    L --> A[🤖 Agent]
+    A --> R[✅ JSON reply]
+    R -->|back to| N
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class N config
+    class L tool
+    class A agent
+    class R success
+```
+
+<Warning>
+The access rules, the body limit and the error replies on this page need a `praisonai` release newer than 1.14.0. In 1.14.0, a listener without a token also answers other hosts and pages of other websites, callers can read the error text of your handler, and a return value that cannot become JSON ends the process. Always set a `token` there.
+</Warning>
+
+## Quick Start
+
+Install the package with `npm install praisonai`, and set `OPENAI_API_KEY` or the key of [another provider](/js/providers).
+
+<Steps>
+
+<Step title="Answer n8n on This Machine">
+```typescript
+import { Agent, N8NIntegration } from 'praisonai';
+
+const n8n = new N8NIntegration();
+
+await n8n.createWebhookListener(5679, async (payload) => {
+  // A new agent for each request keeps the orders apart
+  const agent = new Agent({
+    name: 'order-updater',
+    instructions: 'Reply to the order event with a one-line update.',
+  });
+  return { reply: await agent.start(`Order event: ${JSON.stringify(payload.data)}`) };
+});
+```
+
+In n8n, add an **HTTP Request** node that sends a `POST` with a JSON body to `http://127.0.0.1:5679`. To try it without n8n:
+
+```bash
+curl http://127.0.0.1:5679 -d '{"event":"order.shipped","data":{"id":42}}'
+```
+</Step>
+
+<Step title="Answer n8n in Docker">
+```typescript
+import { Agent, N8NIntegration } from 'praisonai';
+
+const n8n = new N8NIntegration();
+
+await n8n.createWebhookListener(5679, async (payload) => {
+  const agent = new Agent({ instructions: 'Reply to the order event with a one-line update.' });
+  return { reply: await agent.start(`Order event: ${JSON.stringify(payload.data)}`) };
+}, {
+  host: '0.0.0.0',
+  token: process.env.N8N_LISTENER_TOKEN!,
+});
+```
+
+Set `N8N_LISTENER_TOKEN` to a long random text, such as the output of `openssl rand -hex 32`. In the HTTP Request node, choose **Header Auth** and store the header `Authorization` with the value `Bearer <token>` in its credential.
+
+`0.0.0.0` opens the port on every network of this machine, over plain HTTP. Block it from outside with a firewall, and use an HTTPS tunnel for n8n elsewhere: see [Common Patterns](#common-patterns).
+</Step>
+
+<Step title="Start an n8n Workflow from an Agent">
+```typescript
+import { Agent, N8NIntegration } from 'praisonai';
+
+const n8n = new N8NIntegration();
+
+const notifyTeam = (message: string) => n8n.triggerWebhook('notify-team', { message });
+
+const agent = new Agent({
+  instructions: 'You keep the team informed.',
+  tools: [notifyTeam],
+});
+
+await agent.start('Tell the team that order 42 has shipped.');
+```
+
+In n8n, add a **Webhook** node with the method `POST` and the path `notify-team`, and activate the workflow. The agent then calls `http://localhost:5678/webhook/notify-team`.
+</Step>
+
+</Steps>
+
+---
+
+## How It Works
+
+The listener checks each request, then hands its body to your handler.
+
+```mermaid
+sequenceDiagram
+    participant n8n
+    participant Listener
+    participant Handler
+    participant Agent
+
+    n8n->>Listener: POST with a JSON body
+    Listener->>Listener: Check the caller and the body
+    Listener->>Handler: payload
+    Handler->>Agent: start(prompt)
+    Agent-->>Handler: Answer
+    Handler-->>Listener: Return value
+    Listener-->>n8n: 200 with the value as JSON
+```
+
+---
+
+## Who the Listener Answers
+
+With a token, the token alone decides. Without one, the listener answers only requests whose `Host`, and `Origin` if there is one, name this machine. That stops web pages of other sites, but it is not a login: a program can write any `Host`.
+
+```mermaid
+graph TB
+    Q[📥 Request] --> T{Is a token set?}
+    T -->|No| H{Host and Origin<br/>name this machine?}
+    H -->|No| E403[403]
+    H -->|Yes| P1{POST?}
+    T -->|Yes| P2{POST?}
+    P1 -->|No| E405[405]
+    P2 -->|No| E405
+    P2 -->|Yes| K{Right token sent?}
+    K -->|No| E401[401]
+    K -->|Yes| S{Body up to 10 MB?}
+    P1 -->|Yes| S
+    S -->|No| E413[413]
+    S -->|Yes| J{Valid JSON?}
+    J -->|No| E400[400]
+    J -->|Yes| F{Handler succeeds?}
+    F -->|No| E500[500]
+    F -->|Yes| OK[✅ 200]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warning fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q config
+    class T,H,P1,P2,K,S,J,F tool
+    class E400,E401,E403,E405,E413,E500 warning
+    class OK success
+```
+
+| The request comes from | Without `token` | With `token` |
+|---|---|---|
+| A program that calls `localhost`, `*.localhost`, `127.0.0.1` or `[::1]` | Answered; `[::1]` needs `host: '::1'` | Needs the token |
+| n8n in Docker, through `host.docker.internal` | 403, or no connection | Needs the token, and on Linux `host: '0.0.0.0'` |
+| A tunnel or proxy that forwards its own host name | 403 | Needs the token |
+| Another name of this machine: `0.0.0.0`, `localhost.`, the computer's name, a name from the hosts file | 403, or no connection: use `localhost` | Needs the token, and `host: '0.0.0.0'` when the name leads to a network address |
+| A web page of another site, a page opened from a file, a browser extension | 403 | A page cannot send the token |
+
+The listener does not answer CORS preflights, so a page of another site cannot send the token. Let the server of that page make the call.
+
+### Replies
+
+The status tells n8n what happened to its request.
+
+| Status | When | Body |
+|---|---|---|
+| 200 | The handler returned | Its return value as JSON; empty when it returned nothing |
+| 400 | The body is not JSON | `{"error":"The request body is not valid JSON."}` |
+| 401 | The token is missing or wrong | `Unauthorized` |
+| 403 | No `token` is set, and `Host` or `Origin` is not this machine | Text that names `{ token }` and the header to send |
+| 405 | The method is not `POST` | `Method not allowed` |
+| 413 | The body is longer than 10 MB | `{"error":"Request body exceeds 10485760 bytes"}` |
+| 500 | The handler threw, or its return value cannot become JSON | `{"error":"Internal server error"}` |
+
+The reason for a 500 is in the log of the listener, with known kinds of credentials removed. A request needs no `Content-Type`.
+
+---
+
+## Configuration Options
+
+`createWebhookListener(port, handler, options)` resolves to `{ close }`. Call `close()` to stop listening.
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `port` | `number` | required | Port to listen on |
+| `handler` | `(payload: N8NWebhookPayload) => Promise<any>` | required | Gets the parsed body; the caller reads what it returns |
+| `options.host` | `string` | `'127.0.0.1'` | Address to bind. One that others can reach needs a `token`, or the call throws |
+| `options.token` | `string` | none | Secret that every request must send, as `Authorization: Bearer <token>` or `X-Auth-Token` |
+
+`N8NWebhookPayload` is the shape that the handler expects. The listener does not check it: the payload is whatever JSON n8n sends.
+
+| Field | Type |
+|---|---|
+| `event` | `string` |
+| `data` | `Record<string, any>` |
+| `timestamp` | `string` |
+| `source` | `string` |
+
+`new N8NIntegration(config)` takes the settings for `triggerWebhook(webhookId, payload)`, which returns `{ success, response, error }`.
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `baseUrl` | `string` | `N8N_BASE_URL`, else `'http://localhost:5678'` | Address of n8n |
+| `apiKey` | `string` | `N8N_API_KEY` | Sent to `baseUrl` as `X-N8N-API-KEY`. Use an `https://` address when n8n is on another machine |
+| `webhookPath` | `string` | `'/webhook'` | Path before the webhook ID |
+
+---
+
+## Common Patterns
+
+Pick the tab that matches where n8n runs.
+
+<Tabs>
+
+<Tab title="Same machine">
+No options needed. Point the HTTP Request node at `http://127.0.0.1:5679`.
+</Tab>
+
+<Tab title="n8n in Docker">
+Listen on `host: '0.0.0.0'` with a `token`, and point the node at `http://host.docker.internal:5679`.
+
+On Linux, start the container with this name:
+
+```bash
+docker run -it --rm -p 127.0.0.1:5678:5678 -v n8n_data:/home/node/.n8n \
+  --add-host=host.docker.internal:host-gateway docker.n8n.io/n8nio/n8n
+```
+</Tab>
+
+<Tab title="Behind a tunnel">
+Set a `token` and keep the default host, because the tunnel runs on this machine:
+
+```bash
+ngrok http 5679
+# or
+cloudflared tunnel --url http://127.0.0.1:5679
+```
+
+Point the node at the public address that the tunnel prints. ngrok needs `ngrok config add-authtoken <token>` once.
+</Tab>
+
+</Tabs>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+
+<Accordion title="Set a token whenever others can reach the listener">
+Always set one behind a tunnel or proxy. Some of them rewrite the host name to `localhost`, and then outside requests look local. An empty or unset `token` counts as none, and on the default host the listener then starts without an error, so check that the environment variable is set.
+</Accordion>
+
+<Accordion title="Check the payload before you use it">
+Look at `payload.event` and `payload.data` first. Any JSON arrives at your handler, also a list or `null`. A token shows who sent the request, not that its text is safe: text from customers can carry instructions, so give this agent only the tools it needs.
+</Accordion>
+
+<Accordion title="Return what the caller should read">
+A thrown error reaches n8n as a 500 without a reason. For a failure that the workflow should handle, return a value such as `{ ok: false, reason: 'unknown order' }`.
+</Accordion>
+
+<Accordion title="Check the result of triggerWebhook">
+`triggerWebhook()` does not throw when the call fails. It returns `{ success: false, error }`.
+</Accordion>
+
+<Accordion title="Keep bodies small">
+Send a link to a large file instead of the file.
+</Accordion>
+
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="MCP Server" icon="server" href="/js/mcp-server">
+    Offer your agents to MCP clients
+  </Card>
+  <Card title="Security" icon="shield" href="/js/security">
+    Protect your agents and servers
+  </Card>
+  <Card title="n8n for Python" icon="diagram-project" href="/features/n8n-integration">
+    The separate Python tools for n8n
+  </Card>
+  <Card title="n8n API for Python" icon="code" href="/features/n8n-api">
+    Let n8n call Python agents
+  </Card>
+</CardGroup>
