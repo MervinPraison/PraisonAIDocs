@@ -1,7 +1,7 @@
 ---
 title: "Gateway Rate Limit"
 sidebarTitle: "Rate Limit"
-description: "Bound inbound turns per identity/scope with a config-driven sliding window, or inject a custom limiter"
+description: "Limit how many turns each user may start per minute, or check a policy in your own code"
 icon: "gauge-high"
 ---
 
@@ -14,7 +14,7 @@ The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` 
 from praisonaiagents import Agent
 
 agent = Agent(name="assistant", instructions="Be helpful.")
-# Per-client gateway rate limits protect this agent from traffic spikes
+# A direct call is not limited. The limit applies to turns that come through a bot or the gateway
 agent.start("Quick question")
 ```
 
@@ -27,9 +27,9 @@ bot = BotOS(agent=agent, platforms=["telegram"], per_user_per_minute=20)
 bot.run()
 ```
 
-One line protects every connected channel — Telegram, Discord, Slack, HTTP, WebSocket.
+One line protects every platform of the bot, for example Telegram, Discord and Slack. In `gateway.yaml` the same setting also covers the gateway's HTTP API and WebSocket clients.
 
-Gateway rate limiting completes the gateway's policy-protocol family: bound how often an identity can start turns in a given scope with the built-in sliding window, or inject your own limiter.
+Gateway rate limiting completes the gateway's policy-protocol family: bound how often an identity can start turns in a given scope with the built-in window, or check a limiter in your own code.
 
 The user hits the gateway repeatedly; per-client rate limits cap requests and return clear backoff signals.
 
@@ -109,7 +109,7 @@ sequenceDiagram
 | `0.5` or `true` | `ValueError` at startup |
 
 <Note>
-`per_user_per_minute` is a 60-second sliding window with no lockout, and it composes with `max_concurrent_runs`, `max_concurrent_runs_per_scope` and `max_rss_mb` on the same [admission gate](/features/gateway-admission-control) — whichever triggers first refuses the turn. A gateway config reload re-validates the new value; a bad value rejects the reload and the previous budget stays in force.
+`per_user_per_minute` counts turns in a 60-second window with no lockout. The window starts with the first turn of the user, and the count starts again when it ends. The limit composes with `max_concurrent_runs`, `max_concurrent_runs_per_scope` and `max_rss_mb` (only in `BotOS`) on the same [admission gate](/features/gateway-admission-control) — whichever triggers first refuses the turn. A gateway config reload re-validates the new value; a bad value rejects the reload and the previous budget stays in force.
 </Note>
 </Step>
 
@@ -135,41 +135,35 @@ graph TB
     class Custom custom
 ```
 
-For a cooldown penalty, Redis-backed state, or per-tenant limits, use the policy surface:
+The gateway and `BotOS` build their own policy from `per_user_per_minute`. They do not take a rate limit policy object. For a cooldown penalty, Redis-backed state, or per-tenant limits, check a policy in your own handler before you call the agent:
 
 <Steps>
 
 <Step title="Simple sliding window">
-Five turns per minute per identity. `max_requests=0` (default) disables the gate entirely — safe for dev environments.
+Five turns per minute per user, for every platform of the bot:
 
 ```python
 from praisonaiagents import Agent
-from praisonaiagents.gateway import SlidingWindowRateLimitPolicy
 from praisonai.bots import BotOS
 
 agent = Agent(name="Support", instructions="Help users")
 
-rate_limit = SlidingWindowRateLimitPolicy(
-    max_requests=5,
-    window_seconds=60,
-)
-
 bot = BotOS(
     agent=agent,
     platforms=["telegram"],
-    rate_limit_policy=rate_limit,
+    per_user_per_minute=5,
 )
-bot.start()
+bot.run()
 ```
 </Step>
 
 <Step title="With lockout cooldown">
-After hitting the ceiling, lock out the identity for an additional cooldown period.
+After hitting the ceiling, lock out the identity for an additional cooldown period. `max_requests=0` (default) disables the policy.
 
 ```python
+import time
 from praisonaiagents import Agent
 from praisonaiagents.gateway import SlidingWindowRateLimitPolicy
-from praisonai.bots import BotOS
 
 agent = Agent(name="Support", instructions="Help users")
 
@@ -179,24 +173,20 @@ rate_limit = SlidingWindowRateLimitPolicy(
     lockout_seconds=300,   # 5-minute penalty after abuse
 )
 
-bot = BotOS(
-    agent=agent,
-    platforms=["telegram"],
-    rate_limit_policy=rate_limit,
-)
-bot.start()
+def answer(user_id: str, text: str) -> str:
+    decision = rate_limit.check(identity=user_id, scope="chat", now=time.monotonic())
+    if not decision.allowed:
+        return f"Please try again in {decision.retry_after_seconds:.0f} seconds."
+    return agent.start(text)
 ```
 </Step>
 
 <Step title="YAML configuration">
-Configure via `gateway.yaml`. For a plain per-minute cap, `gateway.per_user_per_minute: N` is all you need; use the `rate_limit` block when you need a custom window or a lockout:
+In `gateway.yaml`, `per_user_per_minute` is the only setting for the size of the limit. The window is always 60 seconds, without a lockout:
 
 ```yaml
 gateway:
-  rate_limit:
-    max_requests: 5
-    window_seconds: 60
-    lockout_seconds: 0    # 0 = no lockout, deny until window rolls over
+  per_user_per_minute: 5
 ```
 </Step>
 
@@ -205,9 +195,8 @@ Implement `RateLimitPolicyProtocol` for Redis-backed, per-tenant, or cost-based 
 
 ```python
 import redis
+import time
 from praisonaiagents.gateway import RateLimitDecision, RateLimitPolicyProtocol
-from praisonai.bots import BotOS
-from praisonaiagents import Agent
 
 redis_client = redis.Redis(host="localhost", port=6379, db=0)
 
@@ -221,11 +210,9 @@ class RedisRateLimitPolicy:
             return RateLimitDecision(allowed=False, retry_after_seconds=60.0)
         return RateLimitDecision(allowed=True)
 
-assert isinstance(RedisRateLimitPolicy(), RateLimitPolicyProtocol)
-
-agent = Agent(name="Support", instructions="Help users")
-bot = BotOS(agent=agent, platforms=["telegram"], rate_limit_policy=RedisRateLimitPolicy())
-bot.start()
+policy = RedisRateLimitPolicy()
+assert isinstance(policy, RateLimitPolicyProtocol)
+print(policy.check(identity="user-1", scope="chat", now=time.monotonic()).allowed)
 ```
 </Step>
 
@@ -243,7 +230,7 @@ sequenceDiagram
     participant Agent
 
     User->>Gateway: Inbound turn
-    Gateway->>Policy: check(identity=user_id, scope=endpoint, now=time.time())
+    Gateway->>Policy: check(identity=caller, scope=ingress, now=time.monotonic())
     alt allowed=True
         Policy-->>Gateway: RateLimitDecision(allowed=True)
         Gateway->>Agent: Run turn
@@ -251,9 +238,11 @@ sequenceDiagram
         Gateway-->>User: Reply
     else allowed=False
         Policy-->>Gateway: RateLimitDecision(allowed=False, retry_after_seconds=N)
-        Gateway-->>User: ConnectErrorCode.RATE_LIMITED + HelloError.retry_after_seconds=N
+        Gateway-->>User: Rate limit reached, please try again in Ns
     end
 ```
+
+The refusal arrives as a normal reply with this text. The HTTP API sends it with status 200 as the message of the assistant. A WebSocket client can see it in the final frame: `outcome.status` is `rejected`. The code `rate_limited` of the [handshake](/features/gateway-handshake-protocol) belongs to other limits, for connection attempts and wrong tokens.
 
 | Component | Role |
 |-----------|------|
@@ -292,18 +281,16 @@ print(policy.enabled)   # True when max_requests > 0
 
 Gateway workers on one host can share one `per_user_per_minute` budget per user through a local SQLite file ([PR #7395](https://github.com/MervinPraison/PraisonAI/pull/7395), part of [#7061](https://github.com/MervinPraison/PraisonAI/issues/7061)). Without it, each worker enforces the budget on its own — a user who lands on a different worker between messages gets `N × workers` turns per minute instead of `N`.
 
-Agent code does not change:
+Only the gateway can share the budget. `BotOS` does not read `gateway.admission`: `BotOS.from_config` logs a warning and keeps one budget per process. Start each worker from the file:
 
 ```python
-from praisonai_bot.bots import BotOS
-from praisonaiagents import Agent
+import asyncio
+from praisonai_bot.gateway import WebSocketGateway
 
-agent = Agent(name="Support", instructions="Help users")
-bot = BotOS(agent=agent, platforms=["telegram"], per_user_per_minute=20)
-bot.run()
+asyncio.run(WebSocketGateway().start_with_config("gateway.yaml"))
 ```
 
-Add one block to `gateway.yaml` — every worker on this host reads the same file:
+Add one block to `gateway.yaml` — every worker on this host opens the same SQLite file:
 
 ```yaml
 gateway:
@@ -360,7 +347,7 @@ graph TB
 | `gateway.admission.store.backend` | string | `"sqlite"` | Only `"sqlite"` is supported today. |
 | `gateway.admission.store.path` | string | **required** | Local file every worker on this host can open. Network filesystems are not supported. |
 
-A bad block fails fast at startup with `Invalid gateway admission config: …` — unknown keys, a non-mapping, a non-`sqlite` backend, a missing or empty path, or a file SQLite cannot open. The gateway never silently falls back to an in-process budget.
+A bad block fails fast at startup with `Invalid gateway admission config: …` — unknown keys next to `store`, a non-`sqlite` backend, a missing or empty path, or a file SQLite cannot open. If `admission` is not a mapping, the message is `Invalid gateway/bot configuration`. Unknown keys inside `store` are ignored without a message, so check their spelling. The gateway never silently falls back to an in-process budget.
 
 ### Store failures
 
@@ -444,15 +431,17 @@ from praisonaiagents.gateway import RateLimitDecision, RateLimitPolicyProtocol
 class TenantRateLimitPolicy:
     def __init__(self, limits: dict[str, int]):
         self._limits = limits
-        self._counts: dict[tuple, int] = {}
+        self._windows: dict[tuple, tuple] = {}  # key -> (window start, count)
 
     def check(self, *, identity: str, scope: str, now: float) -> RateLimitDecision:
         limit = self._limits.get(identity, 5)
         key = (scope, identity)
-        count = self._counts.get(key, 0) + 1
-        self._counts[key] = count
-        if count > limit:
-            return RateLimitDecision(allowed=False, retry_after_seconds=60.0)
+        start, count = self._windows.get(key, (now, 0))
+        if now - start >= 60:
+            start, count = now, 0  # a new minute
+        if count >= limit:
+            return RateLimitDecision(allowed=False, retry_after_seconds=60 - (now - start))
+        self._windows[key] = (start, count + 1)
         return RateLimitDecision(allowed=True)
 
 policy = TenantRateLimitPolicy(limits={"premium-tenant": 100, "free-tenant": 10})
@@ -476,7 +465,7 @@ Wrappers exposing it to an **unbounded or untrusted** identity space (e.g. raw p
 - **Periodic reclamation** — entries accumulate lazily; no built-in eviction.
 - **Locking on concurrent hot paths** — the policy is **not internally synchronised**.
 
-The gateway's built-in limiters (`gateway/rate_limiter.py`, `bots/_rate_limit.py`) already handle locking and reclamation — prefer those for untrusted identity spaces.
+`AuthRateLimiter` in `praisonai_bot.gateway.rate_limiter` already handles locking and reclamation. Prefer it for untrusted identity spaces.
 </Warning>
 
 <Note>
@@ -501,7 +490,7 @@ The gateway's built-in limiters (`gateway/rate_limiter.py`, `bots/_rate_limit.py
   </Accordion>
 
   <Accordion title="Keep identity and scope cardinality bounded">
-    Each `(scope, identity)` pair gets its own state entry. If your identity space is unbounded (e.g. raw IPs), entries accumulate without eviction. Either use the gateway's built-in limiters (which handle reclamation) or implement your own with periodic cleanup.
+    Each `(scope, identity)` pair gets its own state entry. If your identity space is unbounded (e.g. raw IPs), entries accumulate without eviction. Either use `AuthRateLimiter` (which handles reclamation) or implement your own with periodic cleanup.
   </Accordion>
 </AccordionGroup>
 

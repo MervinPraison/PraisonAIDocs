@@ -12,13 +12,21 @@ The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` 
 
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.gateway import RouteBinding, RouteFacts, resolve_route
 
 vip_agent = Agent(name="vip-agent", instructions="Handle VIP user requests with priority.")
 support_agent = Agent(name="support", instructions="Handle general support queries.")
-vip_agent.start("Route messages from user 123 to me, all others to support.")
+
+bindings = [RouteBinding(agent="vip-agent", peer="123")]
+match = resolve_route(bindings, RouteFacts(peer="123"), default_agent="support")
+print(match.agent)   # "vip-agent"; every other user gets "support"
 ```
 
 Route bindings let one gateway send the right message to the right agent — by who sent it, what role they have, which channel it landed in, or which bot account received it.
+
+<Warning>
+No built-in channel reports the sender's roles or the server id yet. A binding with `role:` or `guild_id:` never matches on Telegram, Discord or Slack, and `routes:` picks the agent. Bind `peer:`, `channel_id:` or `thread_id:` there. See [What Each Channel Reports](#what-each-channel-reports).
+</Warning>
 
 The user messages a channel; route bindings map that channel to the correct agent or workflow.
 
@@ -30,7 +38,7 @@ graph LR
         Resolve -->|thread match| Escal[🎯 Escalations Agent]
         Resolve -->|peer match| VIP[👑 VIP Agent]
         Resolve -->|channel match acme| Acme[🛟 Support Agent<br/>profile: acme]
-        Resolve -->|guild match globex| Globex[🛟 Support Agent<br/>profile: globex]
+        Resolve -->|channel match globex| Globex[🛟 Support Agent<br/>profile: globex]
         Resolve -->|fallback| Default[🤖 Default Agent]
     end
 
@@ -64,6 +72,8 @@ channels:
       default: general
 ```
 
+By default a channel drops direct messages from people who are not in its `allowed_users` and not paired. Add `allowed_users`, or `unknown_user_policy: allow` to answer everyone.
+
 </Step>
 
 <Step title="Send one VIP user to a dedicated agent">
@@ -90,7 +100,7 @@ channels:
 
 </Step>
 
-<Step title="Mix peer, role, channel, and chat-type">
+<Step title="Mix peer, channel, and chat-type">
 
 Stack multiple bindings — the most specific rule wins automatically.
 
@@ -102,18 +112,17 @@ channels:
       default: general
     bindings:
       - { peer: "12345678", agent: vip }
-      - { role: support, agent: support }
       - { channel_id: "-100999", agent: ops }
       - { chat_type: dm, agent: assistant }
 ```
 
-A user with id `12345678` always gets `vip`. A support-role member who DMs the bot gets `support` (role beats chat type). The `ops` channel routes to the ops agent. All other DMs go to `assistant`. Everything else falls back to `general`.
+A user with id `12345678` always gets `vip`. The `ops` channel routes to the ops agent. All other DMs go to `assistant`. Everything else falls back to `general`.
 
 </Step>
 
-<Step title="Route a whole Discord server to one tenant">
+<Step title="Route the Discord channels of one tenant">
 
-Bind one `guild_id:` and every current and future channel in that server routes to the same agent.
+Add one `channel_id:` binding for each channel of the server. All of them route to the same agent and profile.
 
 ```yaml
 channels:
@@ -122,10 +131,11 @@ channels:
     routes:
       default: general
     bindings:
-      - { guild_id: "9001", agent: support, profile: acme }
+      - { channel_id: "333", agent: support, profile: acme }
+      - { channel_id: "334", agent: support, profile: acme }
 ```
 
-A single rule handles every channel in the guild — no need to list them all, and new channels are covered automatically.
+One `guild_id:` rule for the whole server needs a channel adapter that reports the server id. The built-in Discord channel does not, so list each channel and add the new ones.
 
 </Step>
 
@@ -135,17 +145,16 @@ Layer a `thread_id:` binding on top of a channel or guild binding — a thread r
 
 ```yaml
 channels:
-  discord:
-    token: ${DISCORD_BOT_TOKEN}
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
     routes:
       default: general
     bindings:
-      - { guild_id: "9001", agent: support, profile: acme }
-      - { channel_id: "333", agent: sales,  profile: acme }    # also covers threads under 333
-      - { thread_id: "77",  agent: escalations, profile: acme } # one thread beats the channel rule
+      - { channel_id: "-100333", agent: sales, profile: acme }  # also covers the topics of this group
+      - { thread_id: "77",  agent: escalations, profile: acme } # one topic beats the channel rule
 ```
 
-A thread rule beats a channel or guild rule — the specialist agent picks up messages in that one thread, everything else falls through.
+A thread rule beats a channel or guild rule — the specialist agent picks up messages in that one thread, everything else falls through. On Discord, bind the id of the thread as `channel_id:`.
 
 </Step>
 
@@ -154,11 +163,15 @@ A thread rule beats a channel or guild rule — the specialist agent picks up me
 Add `trust:` to any binding to scope the toolset the model sees — strangers get a safe subset, your operator keeps full power.
 
 ```yaml
-gateway:
-  routes:
-    - { chat_type: dm, agent: assistant, trust: untrusted }       # safe subset for strangers
-    - { peer: "operator-123", agent: assistant, trust: trusted }  # full toolset for the operator
-    - { channel_id: "ops", agent: assistant, deny_tools: [shell, delete_file] }
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    routes:
+      default: assistant
+    bindings:
+      - { chat_type: dm, agent: assistant, trust: untrusted }       # safe subset for strangers
+      - { peer: "operator-123", agent: assistant, trust: trusted }  # full toolset for the operator
+      - { channel_id: "ops", agent: assistant, deny_tools: [execute_command, delete_file] }
 ```
 
 See [Gateway Tool Policy](/features/gateway-tool-policy) for the full security reference.
@@ -216,7 +229,22 @@ The gateway resolves the target agent in four deterministic steps:
 | 1 | Extracts `peer`, `roles`, `channel_id`, `account`, `chat_type`, `thread_id`, `guild_id`, `parent_channel_id` from the inbound message |
 | 2 | Tries every `bindings:` rule, keeps only the ones that match |
 | 3 | Sorts surviving matches: higher `priority` wins, then higher specificity, then declaration order |
-| 4 | If no binding matches, falls back to `routes[chat_type]`, then `routes["default"]`, then the literal agent id `"default"` |
+| 4 | If no binding matches, falls back to `routes[chat_type]`, then `routes["default"]`, then the literal agent id `"default"`. That last step needs an agent with this id, so always set `routes: default` |
+
+### What Each Channel Reports
+
+A binding can only match what the channel reports with the message.
+
+| Field | Telegram | Discord | Slack |
+|-------|----------|---------|-------|
+| `peer` | user id | user id | user id |
+| `chat_type` | `dm`, `group`, `channel` | `dm`, `channel` | `dm`, `channel` |
+| `channel_id` | chat id | channel id; inside a thread, the id of the thread | channel id, also inside a thread |
+| `thread_id` | topic id | not reported | `thread_ts` of the thread |
+| `account` | user id of the bot | user id of the bot | user id of the bot |
+| `role`, `guild_id` | not reported | not reported | not reported |
+
+Your own channel adapter can report the missing ones: `roles` (a list) in the metadata of the sender, `guild_id` and `parent_channel_id` in the metadata of the channel.
 
 Messages that arrive together each keep the binding they matched. See [When Two People Write at Once](/features/bot-routing#when-two-people-write-at-once).
 
@@ -245,6 +273,8 @@ graph LR
 
 If you want a specific thread to escape the parent's route, add a `thread_id:` binding — it beats the channel/guild rule via specificity.
 
+The built-in Discord channel does not report the parent of a thread, so there a channel rule does not cover the threads. Bind the id of each thread as `channel_id:`.
+
 A legacy `channel_id`-only binding still resolves exactly as before — parent-chain only widens what it matches, never narrows.
 
 ---
@@ -257,8 +287,8 @@ graph TD
     Q1 -->|Yes| Routes[Use flat <code>routes:</code> map only]
     Q1 -->|No| Q2{Do you need to route by<br/>user, role, channel, or bot account?}
     Q2 -->|Yes| Bindings[Use <code>bindings:</code><br/>keep <code>routes: default</code> as fallback]
-    Q2 -->|Not sure| Q3{Do you multiplex whole servers<br/>or route specific threads?}
-    Q3 -->|Yes| ThreadGuild[Use <code>guild_id:</code> for whole servers<br/><code>thread_id:</code> for specific threads<br/><code>channel_id:</code> covers threads below it]
+    Q2 -->|Not sure| Q3{Do you route specific threads?}
+    Q3 -->|Yes| ThreadGuild[Use <code>thread_id:</code> for specific threads<br/><code>channel_id:</code> covers threads below it]
     Q3 -->|No| Both[Use both — <code>bindings:</code> for specific cases,<br/><code>routes:</code> for fallback]
 
     classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -278,11 +308,11 @@ Each entry in the `bindings:` list is a `RouteBinding`:
 | `agent` | `str` | _required_ | Agent id to route to when this binding matches |
 | `chat_type` | `Optional[str]` | `None` | `"dm"` \| `"group"` \| `"channel"` |
 | `peer` | `Optional[str]` | `None` | Sender/user id (most specific) |
-| `role` | `Optional[str]` | `None` | Role / guild-role membership of the sender |
-| `channel_id` | `Optional[str]` | `None` | Specific chat/channel id. Also matches messages in a thread/forum-post whose parent is this id — a channel-level route naturally covers the threads beneath it. |
-| `thread_id` | `Optional[str]` | `None` | Match a specific thread / forum-post id — most specific unit. One triage-spun support thread can route to a specialist agent. |
-| `guild_id` | `Optional[str]` | `None` | Match a whole server / workspace id (Discord guild, Slack workspace). One rule covers every current and future channel in the guild. |
-| `account` | `Optional[str]` | `None` | Receiving bot account (multi-account channels) |
+| `role` | `Optional[str]` | `None` | Role / guild-role membership of the sender. Not reported by the built-in channels |
+| `channel_id` | `Optional[str]` | `None` | Specific chat/channel id. Also matches messages in a thread/forum-post whose parent is this id — a channel-level route naturally covers the threads beneath it (not on Discord). |
+| `thread_id` | `Optional[str]` | `None` | Match a specific thread / forum-post id — most specific unit. One triage-spun support thread can route to a specialist agent. Reported by Telegram and Slack. |
+| `guild_id` | `Optional[str]` | `None` | Match a whole server / workspace id (Discord guild, Slack workspace). One rule covers every current and future channel in the guild. Not reported by the built-in channels. |
+| `account` | `Optional[str]` | `None` | Receiving bot account (multi-account channels): the user id of the bot, not the name of the channel |
 | `priority` | `int` | `0` | Higher wins; ties broken by specificity then declaration order |
 | `trust` | `Optional[str]` | `None` | Trust tier — `"untrusted"` \| `"standard"` \| `"trusted"`. `untrusted` applies a conservative deny-list (no shell, no file mutation, no delegation, no self-scheduling). **Unknown values fail closed to `untrusted`**. |
 | `allow_tools` | `Optional[List[str]]` | `None` | Only these tool names are exposed on this route. `[]` exposes no tools; leave the key out for no limit. Accepts a YAML scalar or list. |
@@ -349,12 +379,13 @@ channels:
       default: support
 ```
 
-Starting this config fails immediately with the closest-agent hint:
+After the check of the channel tokens, the start stops with the closest-agent hint and exit code 78:
 
-```bash
+```text
 $ praisonai gateway start --config gateway.yaml
-ERROR: Invalid gateway/bot configuration:
-channel 'telegram' route 'dm' -> unknown agent 'personl'; did you mean 'personal'? valid agents: personal, support
+Fatal config error: Invalid gateway/bot configuration:
+1 validation error for GatewayConfigSchema
+  Value error, channel 'telegram' route 'dm' -> unknown agent 'personl'; did you mean 'personal'? valid agents: personal, support
 ```
 
 When no agent id is close enough, the hint is dropped but the valid list stays:
@@ -376,7 +407,7 @@ Validation runs **only when `agents:` is declared** (multi-agent configs). Singl
 </Note>
 
 <Tip>
-Run `praisonai gateway doctor --config gateway.yaml` to surface the same error before you start — catch the typo in CI or a pre-deploy check. See [Gateway CLI → doctor](/features/gateway-cli#pre-flight-credential-check).
+To catch the typo in CI, load the file without starting the gateway: `python -c "from praisonai_bot.gateway import WebSocketGateway; WebSocketGateway.load_gateway_config('gateway.yaml')"`. It fails with the same error. `praisonai gateway doctor` checks the channel tokens, not the agent names. See [Gateway CLI → doctor](/features/gateway-cli#pre-flight-credential-check).
 </Tip>
 
 ---
@@ -435,7 +466,7 @@ channels:
       - { peer: "12345678", agent: vip }
 ```
 
-**Support-role members (Discord) get the support agent; everyone else gets general**
+**Two members of staff (Discord) get the support agent; everyone else gets general**
 
 ```yaml
 channels:
@@ -444,7 +475,8 @@ channels:
     routes:
       default: general
     bindings:
-      - { role: support, agent: support }
+      - { peer: "111111111111111111", agent: support }
+      - { peer: "222222222222222222", agent: support }
 ```
 
 **Force an override regardless of specificity using `priority`**
@@ -477,7 +509,7 @@ channels:
 
 Strangers who DM the bot never see shell, file-mutation, delegation, or scheduling tools. Your operator (`peer: "operator-123"`) retains the full toolset. See [Gateway Tool Policy](/features/gateway-tool-policy) for the complete security reference.
 
-**Route a whole Discord server to one tenant profile**
+**Route the Discord channels of one tenant to its profile**
 
 ```yaml
 channels:
@@ -487,32 +519,34 @@ channels:
     routes:
       default: general
     bindings:
-      - { guild_id: "9001", agent: support, profile: acme }
+      - { channel_id: "333", agent: support, profile: acme }
+      - { channel_id: "334", agent: support, profile: acme }
 ```
 
 **Escalate one support thread to a specialist agent**
 
 ```yaml
 channels:
-  discord:
-    token: ${DISCORD_BOT_TOKEN}
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
     routes:
       default: general
     bindings:
-      - { channel_id: "333", agent: support }
+      - { channel_id: "-100333", agent: support }
       - { thread_id: "77",  agent: escalations }
 ```
 
-**A channel route automatically covers its threads**
+**A channel route automatically covers its threads (Slack, Telegram)**
 
 ```yaml
 channels:
-  discord:
-    token: ${DISCORD_BOT_TOKEN}
+  slack:
+    token: ${SLACK_BOT_TOKEN}
+    app_token: ${SLACK_APP_TOKEN}
     routes:
       default: general
     bindings:
-      - { channel_id: "sales", agent: sales }   # matches messages in "sales" and every thread under it
+      - { channel_id: "C0123456789", agent: sales }   # matches messages in this channel and every thread under it
 ```
 
 **Resolve a thread over a whole-server rule in Python**
@@ -551,7 +585,7 @@ bindings:
 </Accordion>
 
 <Accordion title="Prefer specificity over priority">
-Let the resolver pick by specificity — `peer` beats `role` beats `channel_id` beats `account` beats `chat_type`. Reach for `priority` only when you genuinely need to override, such as an incident-mode binding that must win regardless of user identity.
+Let the resolver pick by specificity — `thread_id` beats `peer`, `peer` beats `role` and `channel_id` (equal), these beat `guild_id` and `account` (equal), and `chat_type` comes last. Reach for `priority` only when you genuinely need to override, such as an incident-mode binding that must win regardless of user identity.
 </Accordion>
 
 <Accordion title="Use stable peer and channel ids">
@@ -559,15 +593,15 @@ Telegram numeric ids and Discord channel ids are stable. Display names and usern
 </Accordion>
 
 <Accordion title="Keep bindings short and reviewable">
-If your list grows past ~10 entries, consider grouping users by role at the platform level and binding on `role` instead of individual `peer` ids. A long list of peer bindings is hard to audit and easy to break.
+If your list grows past ~10 entries, consider giving these users a channel of their own and binding on `channel_id` instead of individual `peer` ids. A long list of peer bindings is hard to audit and easy to break.
 </Accordion>
 
 <Accordion title="Name the isolation scope on the binding, not the agent">
 The same agent can serve many customers if each route carries its own `profile`. The gateway reads `RouteMatch.profile` and keys the turn's memory namespace off the name (secret-scope / home remain follow-ups). Leaving `profile` off means the route is unscoped; a fallback match never inherits another tenant's profile, so misrouted traffic can't leak conversation history across customers.
 </Accordion>
 
-<Accordion title="Use guild_id for whole-tenant routing">
-When each tenant owns a Discord server or Slack workspace, bind on `guild_id:` instead of listing every channel. A newly-created channel in that server automatically inherits the guild's route, and pairing it with `profile:` gives each tenant its own memory namespace. See [Gateway Tenant Profiles](/features/gateway-tenant-profile).
+<Accordion title="Use guild_id only with an adapter that reports it">
+When each tenant owns a server and your channel adapter reports the server id, bind on `guild_id:` instead of listing every channel. A newly-created channel in that server then inherits the guild's route, and pairing it with `profile:` gives each tenant its own memory namespace. The built-in Discord and Slack channels do not report it: bind each `channel_id:`. See [Gateway Tenant Profiles](/features/gateway-tenant-profile).
 </Accordion>
 
 <Accordion title="Escalate to a thread, not a new channel">
@@ -597,7 +631,7 @@ For triage patterns — a general support agent spins up a thread for a hard cas
     Isolate tenants per route with the `profile:` field — a separate memory namespace per tenant.
   </Card>
   <Card title="Gateway CLI" icon="tower-broadcast" href="/features/gateway-cli">
-    `praisonai gateway doctor` surfaces route/binding typos before you start.
+    Start, check and inspect the gateway from the command line.
   </Card>
   <Card title="Gateway Readiness" icon="stethoscope" href="/features/gateway-readiness">
     Pre-flight checklist — route/binding targets resolve to declared agents.

@@ -1,7 +1,7 @@
 ---
 title: "Gateway Rate Limiting"
 sidebarTitle: "Rate Limiting"
-description: "Bound inbound gateway requests per identity/scope — sliding-window default, injectable protocol for tenant/Redis/cost-based limiters"
+description: "Limit how many requests each user may send, in the gateway or in your own code"
 icon: "gauge"
 ---
 
@@ -14,7 +14,7 @@ The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` 
 from praisonaiagents import Agent
 
 agent = Agent(name="assistant", instructions="Be helpful.")
-# Gateway rate limiting queues or rejects excess requests before the agent runs
+# A direct call is not limited. A bot or the gateway refuses excess turns before the agent runs
 agent.start("Status update?")
 ```
 Rate limiting caps how many requests a given identity can make within a time window, returning a `retry_after_seconds` hint when they exceed it.
@@ -36,7 +36,7 @@ graph LR
     subgraph "Rate Limit Decision"
         Req[📥 Request] --> P[🔍 policy.check identity scope now]
         P -->|allowed=True| OK[✅ Proceed]
-        P -->|allowed=False| RL[🛑 RATE_LIMITED + retry_after_seconds]
+        P -->|allowed=False| RL[🛑 Refuse + retry_after_seconds]
     end
 
     classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
@@ -55,12 +55,16 @@ graph LR
 ```mermaid
 sequenceDiagram
     participant User
+    participant Limit as Rate limit
     participant Agent
-    participant Feature as Gateway Rate Limiting
 
-    User->>Agent: Request
-    Agent->>Feature: Process request
-    Feature-->>Agent: Result    Agent-->>User: Response
+    User->>Limit: Request
+    alt within the limit
+        Limit->>Agent: Run turn
+        Agent-->>User: Response
+    else over the limit
+        Limit-->>User: Try again in N seconds
+    end
 ```
 
 
@@ -74,22 +78,38 @@ from praisonaiagents.gateway import SlidingWindowRateLimitPolicy
 
 policy = SlidingWindowRateLimitPolicy(
     max_requests=100,     # 100 requests per window
-    window_seconds=60,    # 60-second rolling window
+    window_seconds=60,    # 60-second window
     lockout_seconds=300,  # 5-minute cooldown after exceeding limit
 )
 ```
 </Step>
 
-<Step title="Inject into the gateway">
+<Step title="Ask the policy before you run the agent">
 ```python
-from praisonai.bots import BotOS
+import time
 from praisonaiagents import Agent
 from praisonaiagents.gateway import SlidingWindowRateLimitPolicy
 
+agent = Agent(name="SupportBot", instructions="Help users.")
 policy = SlidingWindowRateLimitPolicy(max_requests=60, window_seconds=60)
 
+def answer(user_id: str, text: str) -> str:
+    decision = policy.check(identity=user_id, scope="chat", now=time.monotonic())
+    if not decision.allowed:
+        return f"Please try again in {decision.retry_after_seconds:.0f} seconds."
+    return agent.start(text)
+```
+</Step>
+
+<Step title="Limit the users of a bot">
+The bots and the gateway take a number, not a policy object. In `gateway.yaml` the same setting is `gateway.per_user_per_minute`.
+
+```python
+from praisonai.bots import BotOS
+from praisonaiagents import Agent
+
 agent = Agent(name="SupportBot", instructions="Help users.")
-bots = BotOS(agent=agent, platforms=["telegram"], rate_limit_policy=policy)
+bots = BotOS(agent=agent, platforms=["telegram"], per_user_per_minute=60)
 bots.run()
 ```
 </Step>
@@ -104,13 +124,18 @@ Running more than one gateway worker on the same host? Add `gateway.admission.st
 
 ## Wire Response
 
-A `limited` decision maps to `ConnectErrorCode.RATE_LIMITED` on the handshake wire:
+A turn over `per_user_per_minute` gets a normal reply with the text "Rate limit reached" and the seconds to wait. On a WebSocket the final frame also has `"outcome": {"status": "rejected"}`.
+
+The gateway has separate limits for connection attempts and wrong tokens. They answer with `ConnectErrorCode.RATE_LIMITED` in the [handshake](/features/gateway-handshake-protocol):
 
 ```json
 {
   "type": "hello_error",
   "code": "rate_limited",
-  "retry_after_seconds": 42.0
+  "message": "Too many authentication attempts",
+  "next_step": "wait_then_retry",
+  "retry_after_seconds": 299,
+  "next": "wait_then_retry"
 }
 ```
 
@@ -123,7 +148,7 @@ Clients read `retry_after_seconds` and back off before reconnecting. This keeps 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `max_requests` | `int` | `0` | Maximum requests per window. **`0` disables limiting** — every request is allowed (legacy always-allow behaviour). |
-| `window_seconds` | `float` | `60.0` | Rolling window duration in seconds. Must be > 0. |
+| `window_seconds` | `float` | `60.0` | Window duration in seconds. The window starts with the first request, and the count starts again when it ends. Must be > 0. |
 | `lockout_seconds` | `float` | `0.0` | Cooldown after exceeding the ceiling. `0` means no cooldown — the key is denied until the window expires naturally. |
 
 ```python
@@ -173,14 +198,16 @@ class TenantRateLimitPolicy:
     def __init__(self, limits: dict):
         # e.g. {"tenant_a": 1000, "tenant_b": 100}
         self._limits = limits
-        self._counters: dict = {}
+        self._windows: dict = {}  # identity -> (window start, count)
 
     def check(self, *, identity: str, scope: str, now: float) -> RateLimitDecision:
         limit = self._limits.get(identity, 50)   # default 50 req/min
-        count = self._counters.get(identity, 0)
+        start, count = self._windows.get(identity, (now, 0))
+        if now - start >= 60:
+            start, count = now, 0  # a new minute
         if count >= limit:
-            return RateLimitDecision(allowed=False, retry_after_seconds=60.0)
-        self._counters[identity] = count + 1
+            return RateLimitDecision(allowed=False, retry_after_seconds=60 - (now - start))
+        self._windows[identity] = (start, count + 1)
         return RateLimitDecision(allowed=True)
 
 policy = TenantRateLimitPolicy(limits={"premium": 1000, "free": 60})
@@ -198,13 +225,13 @@ Rate limiting completes the gateway's symmetric policy-protocol family:
 
 | Protocol | What it decides |
 |----------|-----------------|
-| `SendPolicyProtocol` | Whether to send an outbound frame now |
+| `SendPolicyProtocol` | Whether an agent may send a message on its own to a target |
 | `GatewayIdlePolicyProtocol` | Whether the gateway is idle enough to scale to zero |
 | `GatewayDrainPolicyProtocol` | Timing and order of graceful drain |
 | `GatewayConcurrencyPolicyProtocol` | Bound on concurrent in-flight turns |
 | `RateLimitPolicyProtocol` **(new)** | Bound on inbound request rate per identity/scope |
 
-All five follow the same shape: pure, stateless decision over typed facts, with a frozen decision dataclass returned.
+All five follow the same shape: they get typed facts and return a decision. The caller acts on it. A rate limit policy also keeps its own counts.
 
 ---
 
@@ -213,11 +240,11 @@ All five follow the same shape: pure, stateless decision over typed facts, with 
 <AccordionGroup>
 
 <Accordion title="Start with the sliding-window default">
-`SlidingWindowRateLimitPolicy` is dependency-free and covers the common case. Only inject a custom policy when you need per-tenant fairness, shared state (Redis), or cost-based limits.
+`SlidingWindowRateLimitPolicy` is dependency-free and covers the common case. Only write a custom policy when you need per-tenant fairness, shared state (Redis), or cost-based limits.
 </Accordion>
 
 <Accordion title="Use lockout_seconds for abusive clients">
-A 5-minute lockout after 5 exceeded requests in a minute prevents a script from hammering the gateway every 60 s. The `retry_after_seconds` hint in the response lets well-behaved clients back off cleanly.
+The lockout starts with the first request over the limit. With `max_requests=5` and `lockout_seconds=300`, the sixth request in a minute locks the caller out for 5 minutes, so a script cannot come back every 60 s. The `retry_after_seconds` hint in the response lets well-behaved clients back off cleanly.
 </Accordion>
 
 <Accordion title="Return realistic retry_after_seconds">

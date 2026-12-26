@@ -11,8 +11,6 @@ Platform is now a separate repository - install with `pip install praisonai-plat
 
 API Route RBAC Enforcement protects workspace-scoped resources by requiring valid membership before allowing access to any workspace endpoints.
 
-API Route RBAC Enforcement protects workspace-scoped resources by requiring valid membership before allowing access to any workspace endpoints.
-
 ```python
 from praisonaiagents import Agent
 
@@ -49,20 +47,26 @@ graph LR
 <Steps>
 <Step title="Protected Route Access">
 ```python
+import asyncio
 from praisonai_platform.client import PlatformClient
 
 # All workspace routes now require membership
 client = PlatformClient("http://localhost:8000", token="your-jwt-token")
 
 # This will only succeed if you're a member of the workspace
-projects = await client.list_projects("ws-abc123")
+projects = asyncio.run(client.list_projects("ws-abc123"))
 ```
 </Step>
 
 <Step title="Membership Validation">
 ```python
-from praisonai_platform.api.deps import require_workspace_member
-from fastapi import Depends
+from fastapi import APIRouter, Depends
+from praisonaiagents.auth import AuthIdentity
+from praisonai_platform.api.deps import get_db, require_workspace_member
+from praisonai_platform.services.project_service import ProjectService
+from sqlalchemy.ext.asyncio import AsyncSession
+
+router = APIRouter(prefix="/workspaces")
 
 # FastAPI route with RBAC enforcement
 @router.get("/{workspace_id}/projects/")
@@ -229,8 +233,8 @@ All workspace-scoped API routes now enforce membership:
 |---------------|-------------|-------------|
 | `GET /workspaces/{id}/projects/` | ✅ | `member` |
 | `POST /workspaces/{id}/projects/` | ✅ | `member` |
-| `PATCH /workspaces/{id}/projects/{pid}` | ✅ | `member` |
-| `DELETE /workspaces/{id}/projects/{pid}` | ✅ | `admin` |
+| `PATCH /workspaces/{id}/projects/{pid}` | ✅ | `admin`, or the project lead |
+| `DELETE /workspaces/{id}/projects/{pid}` | ✅ | `admin`, or the project lead |
 
 ### Issue Tracking
 
@@ -240,7 +244,7 @@ All workspace-scoped API routes now enforce membership:
 | `POST /workspaces/{id}/issues/` | ✅ | `member` |
 | `GET /workspaces/{id}/issues/{iid}` | ✅ | `member` |
 | `PATCH /workspaces/{id}/issues/{iid}` | ✅ | `member` |
-| `DELETE /workspaces/{id}/issues/{iid}` | ✅ | `admin` |
+| `DELETE /workspaces/{id}/issues/{iid}` | ✅ | `admin`, or the member who created the issue |
 
 ### Agent Management
 
@@ -249,12 +253,12 @@ All workspace-scoped API routes now enforce membership:
 | `GET /workspaces/{id}/agents/` | ✅ | `member` |
 | `POST /workspaces/{id}/agents/` | ✅ | `member` |
 | `PATCH /workspaces/{id}/agents/{aid}` | ✅ | `member` |
-| `DELETE /workspaces/{id}/agents/{aid}` | ✅ | `admin` |
+| `DELETE /workspaces/{id}/agents/{aid}` | ✅ | `admin`, or the member who created the agent |
 
 ---
 
 <Warning>
-**Breaking Change**: If you have an existing client that mutates workspaces, members, agents, or issues as a non-admin member, those calls now return 403. Grant the calling user the `admin` (or `owner` where required) role first.
+**Breaking Change**: If you have an existing client that changes workspaces, members or projects, or deletes agents or issues that it did not create, as a non-admin member, those calls now return 403. Grant the calling user the `admin` (or `owner` where required) role first.
 </Warning>
 
 ## Owner-only Sub-checks
@@ -265,8 +269,8 @@ Beyond the base role requirements, certain operations require additional owner p
 
 | Operation | Requirement | Error Message |
 |-----------|-------------|---------------|
-| Add member with `role=owner` | Caller must be `owner` | `Only owners can add another owner` |
-| Change role to `owner` | Caller must be `owner` | `Only owners can assign the owner role` |
+| Add member with `role=owner` or `role=admin` | Caller must be `owner` | `Only owners can add admin or owner roles` |
+| Change role to `owner` or `admin` | Caller must be `owner` | `Only owners can assign admin or owner roles` |
 | Change existing `owner` role | Caller must be `owner` | `Only owners can change an owner's role` |
 | Remove existing `owner` | Caller must be `owner` | `Only owners can remove an owner` |
 | Change your own role | Always forbidden | `Cannot change your own role` |
@@ -274,7 +278,7 @@ Beyond the base role requirements, certain operations require additional owner p
 
 ### Example Owner-only Operations
 
-```python
+```text
 # These operations require the caller to be an owner:
 POST /workspaces/{id}/members {"user_id": "user-123", "role": "owner"}
 PATCH /workspaces/{id}/members/user-456 {"role": "owner"}  
@@ -328,19 +332,17 @@ When a valid user attempts to access a workspace they're not a member of:
 
 ```json
 {
-  "detail": "User is not a member of this workspace",
-  "status_code": 403
+  "detail": "Not a member of this workspace or insufficient role"
 }
 ```
 
 ### 403 Forbidden - Insufficient Role
 
-When a member lacks the required role level:
+When a member lacks the required role level, the answer is the same as for a non-member. A delete that is only open to admins and the creator answers `Insufficient permission to delete this resource`.
 
 ```json
 {
-  "detail": "Insufficient permissions. Requires admin role or higher",
-  "status_code": 403
+  "detail": "Not a member of this workspace or insufficient role"
 }
 ```
 
@@ -350,19 +352,17 @@ When an admin attempts to assign admin or owner roles:
 
 ```json
 {
-  "detail": "Only owners can assign admin or owner roles",
-  "status_code": 403
+  "detail": "Only owners can assign admin or owner roles"
 }
 ```
 
 ### 401 Unauthorized
 
-When authentication fails (invalid/missing token):
+When authentication fails. Without a token, the text is `Missing Authorization header`:
 
 ```json
 {
-  "detail": "Invalid or expired token",
-  "status_code": 401
+  "detail": "Invalid or expired token"
 }
 ```
 
@@ -425,14 +425,14 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
 ### Client Impact
 
 ```python
-# SDK automatically handles the new authorization requirements
+import asyncio
 from praisonai_platform.client import PlatformClient
 
 # This client request will now fail if user is not a workspace member
 client = PlatformClient("http://localhost:8000", token="user-token")
 
 try:
-    projects = await client.list_projects("ws-abc123")
+    projects = asyncio.run(client.list_projects("ws-abc123"))
     print("Access granted - user is a member")
 except Exception as e:
     print(f"Access denied: {e}")
@@ -465,14 +465,14 @@ Log and monitor 403 responses to identify potential security issues or UX proble
 
 ## Testing
 
-Verify RBAC enforcement with the integration test suite:
+Verify RBAC enforcement with the test suite, in a checkout of the [PraisonAI-Platform repo](https://github.com/MervinPraison/PraisonAI-Platform):
 
 ```bash
 # Run RBAC enforcement tests
-pytest tests/test_new_api_integration.py::TestRBACEnforcement -v
+pytest tests/test_client_integration.py::TestRBACEnforcement -v
 
-# Run specific workspace access tests
-pytest tests/test_new_api_integration.py -k "test_workspace_member" -v
+# Run the tests for cross-workspace access
+pytest tests/test_resource_idor.py -v
 ```
 
 Expected test scenarios:

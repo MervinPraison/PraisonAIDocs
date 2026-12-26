@@ -1,30 +1,29 @@
 ---
 title: "Gateway Freeze-Thaw Recovery"
 sidebarTitle: "Freeze-Thaw"
-description: "Detect involuntary host-suspend gaps (laptop sleep, VM pause/migrate) and drive gateway recovery on resume"
+description: "Detect that the host was suspended (laptop sleep, VM pause or migration) and react to it in your own loop"
 icon: "snowflake"
 ---
 
 ```python
-from praisonaiagents import Agent
-from praisonai.bots import BotOS, Bot
+import time
 from praisonaiagents.gateway import WallClockGapThawPolicy
 
-agent = Agent(name="assistant", instructions="Be helpful.")
-
-botos = BotOS(
-    bots=[Bot("telegram", agent=agent)],
-    thaw_policy=WallClockGapThawPolicy(),  # sensible defaults
-)
-botos.run()
+policy = WallClockGapThawPolicy()  # sensible defaults
+decision = policy.observe(monotonic_now=time.monotonic(), wall_now=time.time())
+print(decision.suspended)  # False: the first call only sets the baseline
 ```
 
-The gateway detects when the host was frozen (laptop sleep, VM pause / snapshot / live-migrate) and drives recovery on thaw — restart channel sockets when idle, refresh presence, and coalesce missed cron fires.
+`WallClockGapThawPolicy` detects that the host was frozen (laptop sleep, VM pause / snapshot / live-migrate). Your own run loop asks it on every tick and then decides what to recover: restart channel sockets when idle, refresh presence, and coalesce missed cron fires.
+
+<Note>
+This is a building block. `BotOS` and `praisonai gateway start` do not call it by themselves.
+</Note>
 
 ```mermaid
 graph LR
     subgraph "Freeze-Thaw Cycle"
-        R[🟢 Running<br/>ticks every 15s] --> F[❄️ Host Suspended<br/>monotonic stalls]
+        R[🟢 Running<br/>ticks every few seconds] --> F[❄️ Host Suspended<br/>monotonic stalls]
         F --> T[🌅 Thaw Detected<br/>wall ≫ monotonic]
         T --> X[🔁 Restart Transports<br/>idle-gated]
         T --> S[🗓️ Reconcile Schedule<br/>coalesce missed fires]
@@ -50,45 +49,47 @@ graph LR
 <Step title="Default — sensible thresholds">
 
 ```python
+import asyncio
+import time
 from praisonaiagents import Agent
-from praisonai.bots import BotOS, Bot
+from praisonai.bots import BotOS
 from praisonaiagents.gateway import WallClockGapThawPolicy
 
 agent = Agent(name="assistant", instructions="Help users")
+botos = BotOS(agent=agent, platforms=["telegram"])
+policy = WallClockGapThawPolicy()
 
-botos = BotOS(
-    bots=[Bot("telegram", agent=agent)],
-    thaw_policy=WallClockGapThawPolicy(),
-)
-botos.run()
+async def watch():
+    while True:
+        decision = policy.observe(monotonic_now=time.monotonic(), wall_now=time.time())
+        if decision.restart_transports:
+            botos.reconnect_bot("telegram")
+        await asyncio.sleep(policy.tick_interval_s / 2)
+
+async def main():
+    watcher = asyncio.create_task(watch())
+    await botos.start()
+    watcher.cancel()
+
+asyncio.run(main())
 ```
 
-The gateway compares wall-clock and monotonic time on every run-loop tick. A wall-clock jump that runs far ahead of monotonic elapsed time is a freeze — recovery fires on the next tick after resume.
+The policy compares wall-clock and monotonic time on every tick. A wall-clock jump that runs far ahead of monotonic elapsed time is a freeze, and the first tick after the resume reports it.
 
 </Step>
 
 <Step title="Tuned thresholds — slower loop, higher tolerance">
 
 ```python
-from praisonaiagents import Agent
-from praisonai.bots import BotOS, Bot
 from praisonaiagents.gateway import WallClockGapThawPolicy
 
-agent = Agent(name="assistant", instructions="Help users")
-
-thaw_policy = WallClockGapThawPolicy(
+policy = WallClockGapThawPolicy(
     tick_interval_s=30.0,
     gap_threshold_s=120.0,
 )
-
-botos = BotOS(
-    bots=[Bot("telegram", agent=agent)],
-    thaw_policy=thaw_policy,
-)
-botos.run()
 ```
 
-Match `tick_interval_s` to your run-loop cadence and set `gap_threshold_s` above your worst legitimate stall.
+Call `observe()` more often than `tick_interval_s`, for example twice per interval, and set `gap_threshold_s` above your worst legitimate stall.
 
 </Step>
 
@@ -135,7 +136,7 @@ Freeze-Thaw handles the *involuntary* suspend; Scale-to-Zero handles the *intent
 graph TB
     Q{Who suspended<br/>the host?} -->|You chose to quiesce<br/>when idle| SZ[ScaleToZeroPolicy]
     Q -->|Host suspended<br/>without asking| FT[WallClockGapThawPolicy]
-    Q -->|Both can happen| BOTH[Register both<br/>they don't overlap]
+    Q -->|Both can happen| BOTH[Use both<br/>they don't overlap]
 
     classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef opt fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -148,7 +149,7 @@ graph TB
 |-----------|-----|
 | You **choose** to quiesce the gateway when idle (dev laptop, cheap Fly.io deploy) | `ScaleToZeroPolicy` |
 | The host was suspended **without asking you** (laptop lid closed, VM live-migrated) | `WallClockGapThawPolicy` |
-| Both can happen | Register both — they don't overlap; one covers the graceful path, the other covers the involuntary path |
+| Both can happen | Use both — they don't overlap; one covers the graceful path, the other covers the involuntary path |
 
 ---
 
@@ -168,7 +169,7 @@ policy = WallClockGapThawPolicy(
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `tick_interval_s` | `float` | `15.0` | How often the run-loop is expected to call `observe()`. Must be `> 0` — raises `ValueError`. Used to decide whether monotonic "stalled" between two ticks. |
+| `tick_interval_s` | `float` | `15.0` | Upper limit for the time between two `observe()` calls. Call it more often than this, for example every `tick_interval_s / 2`: a loop that sleeps a full interval never reports a freeze. Must be `> 0` — raises `ValueError`. Used to decide whether monotonic "stalled" between two ticks. |
 | `gap_threshold_s` | `float` | `60.0` | Minimum divergence (wall-delta − monotonic-delta) before a gap counts as a real host suspend. Must be `> 0` — raises `ValueError`. Small NTP jitter and scheduler slack stay below this. |
 | `enabled` | `bool` | `True` | When `False`, `observe()` always returns `ThawDecision(suspended=False)` — a clean disable path with no code removal. |
 
@@ -185,7 +186,7 @@ policy = WallClockGapThawPolicy(
 
 ### `ThawPolicyProtocol` — custom detectors
 
-`@runtime_checkable` protocol with a single method. Implement your own detector and pass it wherever a `ThawPolicyProtocol` is accepted — `isinstance(policy, ThawPolicyProtocol)` succeeds without inheritance.
+`@runtime_checkable` protocol with a single method. Implement your own detector with the same method and call it from the same loop — `isinstance(policy, ThawPolicyProtocol)` succeeds without inheritance.
 
 ```python
 def observe(self, *, monotonic_now: float, wall_now: float) -> ThawDecision: ...
@@ -202,7 +203,7 @@ from praisonaiagents.gateway import (
 ```
 
 <Note>
-These names export from `praisonaiagents.gateway`. Top-level `praisonaiagents` does not re-export them. `BotOS` itself imports from `praisonai.bots`.
+These names export from `praisonaiagents.gateway`. Top-level `praisonaiagents` does not re-export them.
 </Note>
 
 ---
@@ -257,7 +258,7 @@ if decision.suspended:
     print(f"Host was frozen for ~{decision.gap_seconds:.0f}s")
 ```
 
-Read `ThawDecision.gap_seconds` in a hook to record how long the host was suspended.
+Read `ThawDecision.gap_seconds` in your loop to record how long the host was suspended.
 
 ---
 
@@ -265,8 +266,8 @@ Read `ThawDecision.gap_seconds` in a hook to record how long the host was suspen
 
 <AccordionGroup>
 
-<Accordion title="Match tick_interval_s to your loop cadence">
-If the run-loop ticks every 30s, set `tick_interval_s=30.0`. Otherwise a legitimate stall longer than the configured interval can look like a freeze, and the "monotonic stalled" guard loses its meaning.
+<Accordion title="Keep tick_interval_s above your loop cadence">
+If the run-loop ticks every 15s, set `tick_interval_s=30.0`. With equal values the monotonic clock advances a full interval between two ticks, so the "monotonic stalled" guard rejects every gap and no freeze is reported.
 </Accordion>
 
 <Accordion title="Keep gap_threshold_s above your worst legitimate stall">

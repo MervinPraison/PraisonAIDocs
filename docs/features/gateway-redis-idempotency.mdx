@@ -35,53 +35,56 @@ graph LR
 One gateway process dedups with the durable SQLite default. Nothing to set.
 
 ```python
+import asyncio
 from praisonaiagents import Agent
 from praisonai_bot.gateway import WebSocketGateway
 
-agent = Agent(name="Support", instructions="Help users")
-WebSocketGateway(agent=agent).start()   # store_backend defaults to durable sqlite
+gateway = WebSocketGateway()
+gateway.register_agent(Agent(name="Support", instructions="Help users"), agent_id="support")
+asyncio.run(gateway.start())   # store_backend defaults to durable sqlite
 ```
 
 </Step>
 
 <Step title="Multiple replicas — set store_backend: redis">
 
-Two or more gateway processes need a shared claim so the same webhook fanned to both is admitted only once. Set it in `gateway.yaml` and make sure a Redis URL is configured — the store reuses the gateway's push `RedisConfig`.
+Two or more gateway processes need a shared claim so the same webhook fanned to both is admitted only once. Set `hooks_idempotency` at the top level of `gateway.yaml`:
 
 ```yaml
-gateway:
-  push:
-    redis:
-      url: redis://localhost:6379   # reused for the idempotency store
+hooks_idempotency:
+  store_backend: redis            # cluster-wide exactly-once admission
+agents:
+  assistant:
+    instructions: "Summarise the new email"
+channels:
+  local: {}                       # the file needs a channel; this one needs no token
 hooks:
-  idempotency:
-    store_backend: redis            # cluster-wide exactly-once admission
-  hooks:
-    - path: gmail
-      agent: assistant
+  - path: gmail
+    agent: assistant
 ```
 
 </Step>
 
-<Step title="Or wire it in Python">
+<Step title="Start each gateway with the Redis address">
 
-Pass the same `store_backend` through the gateway's hooks config where you construct it.
+Install the Redis client on each replica: `pip install "praisonai-bot[gateway]"`.
+
+The store reuses the gateway's push `RedisConfig`. This one is set in Python, not in `gateway.yaml`.
 
 ```python
-from praisonaiagents import Agent
+import asyncio
+from praisonaiagents.gateway import GatewayConfig, PushConfig, RedisConfig
 from praisonai_bot.gateway import WebSocketGateway
 
-agent = Agent(name="Support", instructions="Help users")
-
 gateway = WebSocketGateway(
-    agent=agent,
-    config={
-        "push": {"redis": {"url": "redis://localhost:6379"}},
-        "hooks": {"idempotency": {"store_backend": "redis"}},
-    },
+    config=GatewayConfig(
+        push=PushConfig(redis=RedisConfig(url="redis://localhost:6379")),
+    ),
 )
-gateway.start()
+asyncio.run(gateway.start_with_config("gateway.yaml"))
 ```
+
+Without a Redis address the gateway logs a warning and uses the SQLite store of each process.
 
 </Step>
 </Steps>
@@ -90,7 +93,7 @@ gateway.start()
 
 ## How It Works
 
-Each replica claims the key `(platform, account, channel_id, message_id)` with a single `SET NX PX`; the first wins and the duplicate is rejected.
+Each replica claims the key of the delivery with a single `SET NX PX`; the first wins and the duplicate is rejected. The key comes from the hook's `idempotency_key` template, for example `"{message_id}"`. Without a template it is a hash of the whole payload.
 
 ```mermaid
 sequenceDiagram
@@ -145,7 +148,7 @@ Two failure modes, both surfaced under the `durability:idempotency` degraded own
 
 | Mode | When | Reason string | Recovery |
 |------|------|---------------|----------|
-| Build-time | The `redis` package is missing or Redis is unreachable at construction | `"redis idempotency backend not available (running per-replica)"` | Falls back to durable SQLite; clears when Redis is reachable on the next build / hot-reload |
+| Build-time | The `redis` package is missing or Redis is unreachable at construction | `"redis idempotency backend not available (running per-replica)"` | Falls back to durable SQLite and stays there, also after a hot reload. Restart the gateway when Redis is back. The store is built when the first webhook arrives, so the fact appears only then |
 | Runtime | Redis was reachable at build but dropped later | `"redis idempotency backend unreachable at runtime (dedup best-effort until it recovers)"` | Admits (fails open); **auto-clears** on the next successful Redis op |
 
 <Warning>
@@ -179,10 +182,10 @@ The operator selects the backend and the store reuses the gateway's push `RedisC
 
 | Option | Where | Purpose |
 |--------|-------|---------|
-| `store_backend` | `hooks.idempotency.store_backend` | Set to `redis` for cluster-wide exactly-once admission |
-| `url` | `push.redis.url` | Redis connection URL, reused by the store |
-| `host` / `port` / `db` / `password` | `push.redis.*` | Field-wise connection when no `url` is given |
-| `prefix` | `push.redis.prefix` | Namespaces keys as `{prefix}hookidem:{key}` so environments sharing one Redis do not collide |
+| `store_backend` | `hooks_idempotency.store_backend` at the top level of `gateway.yaml` | Set to `redis` for cluster-wide exactly-once admission |
+| `url` | `RedisConfig(url=...)` | Redis connection URL, reused by the store |
+| `host` / `port` / `db` / `password` | `RedisConfig(...)` | Field-wise connection when no `url` is given |
+| `prefix` | `RedisConfig(prefix=...)` | Namespaces keys as `{prefix}hookidem:{key}` (default prefix `praison:push:`) so environments sharing one Redis do not collide |
 
 <Card title="Gateway Turn Lock" icon="lock" href="/features/gateway-turn-lock">
   The sibling shared-state knob that wires the same `RedisConfig`.
@@ -194,15 +197,15 @@ The operator selects the backend and the store reuses the gateway's push `RedisC
 
 <AccordionGroup>
 <Accordion title="Enable the turn lock and idempotency together">
-For a multi-replica gateway, set both `turn_lock.backend: redis` and `hooks.idempotency.store_backend: redis` — one serialises a session's turns, the other admits each webhook exactly once.
+For a multi-replica gateway, set both `gateway.turn_lock.backend: redis` and `hooks_idempotency.store_backend: redis` — one serialises a session's turns, the other admits each webhook exactly once.
 </Accordion>
 
 <Accordion title="Reuse the gateway's push RedisConfig">
-The store auto-shares `push.redis`. Configure Redis once; do not duplicate the connection for idempotency.
+The store shares the `RedisConfig` of `PushConfig`. Configure Redis once; do not duplicate the connection for idempotency.
 </Accordion>
 
 <Accordion title="Watch for durability:idempotency">
-A `durability:idempotency` entry in `gateway doctor` / `GET /health` means dedup fell back or is best-effort. Alert on it the same way you alert on a degraded channel.
+A `durability:idempotency` entry in `praisonai gateway status` / `GET /health` means dedup fell back or is best-effort. Alert on it the same way you alert on a degraded channel.
 </Accordion>
 
 <Accordion title="Enable it before raising the replica count">

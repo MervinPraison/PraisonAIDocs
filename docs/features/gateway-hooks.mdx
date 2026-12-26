@@ -13,13 +13,20 @@ The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` 
 Inbound hooks expose a `POST /hooks/<path>` endpoint on the gateway — point any external service (GitHub Actions, Linear, Gmail push, Sentry alerts) at it and the gateway runs an agent and delivers the reply to a configured channel.
 
 ```python
+import asyncio
 from praisonaiagents import Agent
-from praisonai.gateway import Gateway
+from praisonai.gateway import WebSocketGateway
 
 agent = Agent(name="triage", instructions="Triage inbound alerts and summarise the action needed.")
-gw = Gateway(agents=[agent])
-gw.register_hook({"path": "alerts", "agent": "triage", "auth": "my-shared-secret"})
-gw.start()
+gw = WebSocketGateway()
+gw.register_agent(agent, agent_id="triage")
+gw.register_hook({
+    "path": "alerts",
+    "agent": "triage",
+    "auth": "my-shared-secret",
+    "message": "Alert: {{ payload.title }}",
+})
+asyncio.run(gw.start())
 ```
 
 
@@ -52,24 +59,31 @@ graph LR
 <Steps>
 <Step title="Define a hook and start the gateway">
 ```python
-from praisonai.gateway import Gateway
-from praisonaiagents import Agent
+import asyncio
+from praisonai.gateway import WebSocketGateway
 
-agent = Agent(
-    name="triage",
-    instructions="Triage the inbound alert and summarise the action needed."
-)
+config = {
+    "agents": {
+        "triage": {"instructions": "Triage the inbound alert and summarise the action needed."},
+    },
+    "channels": {
+        "telegram": {"token": "${TELEGRAM_BOT_TOKEN}", "routing": {"default": "triage"}},
+    },
+    "hooks": [{
+        "path": "alerts",
+        "agent": "triage",
+        "auth": "my-shared-secret",
+        "deliver_to": "telegram:123456789",
+        "message": "Alert from {{ payload.source }}: {{ payload.title }}",
+    }],
+}
 
-gw = Gateway(agents=[agent])
-gw.register_hook({
-    "path": "alerts",
-    "agent": "triage",
-    "auth": "my-shared-secret",
-    "deliver_to": "telegram:123456789",
-    "message": "Alert from {{ payload.source }}: {{ payload.title }}",
-})
-gw.start()
+asyncio.run(WebSocketGateway().start_with_config(config))
 ```
+
+<Note>
+`deliver_to` needs a running channel. `start_with_config()` starts the channels of a dict or a `gateway.yaml`. With `register_hook()` and `gw.start()` no channel runs, so a hook with `deliver_to` answers `500` with `hook reply delivery failed`.
+</Note>
 </Step>
 
 <Step title="Point your external service at the hook URL">
@@ -103,8 +117,8 @@ sequenceDiagram
 
     Ext->>GW: POST (raw body + Authorization + signature header)
     GW->>GW: Auth check
-    alt invalid token
-        GW-->>Ext: HTTP 401
+    alt missing or wrong token
+        GW-->>Ext: HTTP 401 (missing) or 403 (wrong)
     end
     GW->>Sig: verify_signature(raw_body, headers)
     alt invalid / missing signature
@@ -148,7 +162,8 @@ sequenceDiagram
 <Tabs>
 <Tab title="Python">
 ```python
-from praisonai.gateway import Gateway
+import asyncio
+from praisonai.gateway import WebSocketGateway
 from praisonaiagents import Agent
 
 agent = Agent(
@@ -156,7 +171,8 @@ agent = Agent(
     instructions="Triage the email and decide on an action."
 )
 
-gw = Gateway(agents=[agent])
+gw = WebSocketGateway()
+gw.register_agent(agent, agent_id="email-triager")
 
 gw.register_hook({
     "path": "gmail",
@@ -169,7 +185,7 @@ gw.register_hook({
     "message": "New mail from {{ payload.from }}: {{ payload.subject }}",
 })
 
-gw.start()
+asyncio.run(gw.start())
 ```
 </Tab>
 
@@ -237,9 +253,9 @@ Only these nine options are exposed through the CLI. The full `HookConfig` (HMAC
 | `session_key` | `str` | `None` | Template for the session id, e.g. `"hook:gmail:{message_id}"`. Defaults to `"hook:{path}"`. |
 | `idempotency_key` | `str` | `None` | Template for the dedup key. When unset, hashes the entire payload. |
 | `deliver_to` | `str` | `None` | `platform:target` delivery spec, e.g. `"telegram:123456789"`. Omit to skip outbound delivery. |
-| `message` | `str` | `None` | Template for the message built from the payload and sent to the agent. |
+| `message` | `str` | `None` | Template for the message built from the payload and sent to the agent. Without it the agent gets an empty message. |
 | `enabled` | `bool` | `True` | Whether the hook is active. `false` returns 404. |
-| `metadata` | `dict` | `{}` | Free-form key/value pairs passed to the agent context. |
+| `metadata` | `dict` | `{}` | Free-form key/value pairs kept with the hook. They are not passed to the agent. |
 | `secret` | `str` | `None` | HMAC signing secret. When set, the gateway verifies the provider signature over the **raw** body before any agent runs and rejects (401) a missing/invalid signature — fail-closed. |
 | `signature_header` | `str` | `None` | Header carrying the signature. Auto-defaults to `"X-Hub-Signature-256"` when `secret` is set with no explicit header. |
 | `signature_algo` | `str` | `"sha256"` | Digest for the HMAC. Any name `hashlib.new` accepts (e.g. `"sha1"`, `"sha512"`). |
@@ -247,18 +263,19 @@ Only these nine options are exposed through the CLI. The full `HookConfig` (HMAC
 | `signature_scheme` | `str` | `"hmac_hex"` | How the provider signs — `"hmac_hex"` (default, hex HMAC of the body), `"hmac_base64"` (base64 HMAC of the body), `"hmac_timestamped"` (hex HMAC of `"{timestamp}.{body}"`), or `"structured"` (Stripe-style `t=…,v1=…` composite header; any `v1` may match). Invalid values raise `ValueError`. |
 | `timestamp_header` | `str` | `None` | Header carrying the provider timestamp (unix seconds). Only valid with `hmac_timestamped` or `structured`; required for `hmac_timestamped`. For `structured`, the `t=` component is read from the signature header when omitted. |
 | `signature_tolerance_seconds` | `int` | `300` | Replay window for timestamped and structured schemes — a request outside `±` this many seconds is rejected before any agent runs. `0` disables the freshness check (not recommended). Negative values raise `ValueError`. |
+| `signature_only` | `bool` | `False` | Accept a valid signature on its own, without a bearer token. Needs `secret`, `signature_scheme` `hmac_timestamped` or `structured`, and `signature_tolerance_seconds` above `0`. When `auth` is set, its token is still required. |
 | `events` | `list[str]` | `None` | Allow-list of event types. Unmatched deliveries are ack'd (200) with no LLM turn. A string is coerced to a single-element list. |
 | `event_header` | `str` | `None` | Header carrying the event type, e.g. `"X-GitHub-Event"`. When omitted the event is read from the payload as a dotted path (defaulting to `"event"`). |
 | `coalesce` | `CoalesceConfig` \| `dict` | `None` | Opt-in burst coalescing. Deliveries whose `group_key` renders to the same value within `window_seconds` collapse into **one** agent run carrying the latest payload. `None` keeps one run per delivery. See [Burst Coalescing](#burst-coalescing). |
 | `deliver_only` | `bool` | `False` | When `True` the rendered `message` **is** the delivered content, routed straight through `deliver_to` with **no LLM turn**. |
 
-### `hooks.idempotency` (gateway-level, not per-hook)
+### `hooks_idempotency` (gateway-level, not per-hook)
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `store_backend` | `str` | `"sqlite"` | `"sqlite"` (default, durable, survives restart) — `"memory"` (per-process, zero-dep, opt-in for tests / ephemeral runs) — `"redis"` (cluster-wide exactly-once admission across replicas via `RedisIdempotencyStore`, [Issue #5154](https://github.com/MervinPraison/PraisonAI/issues/5154); reuses the gateway's push `RedisConfig` — or a `redis_url` override; falls back to durable SQLite and records a `durability:idempotency` degraded fact if the `redis` package is missing or Redis is unreachable at build time; a runtime outage fails **open** (admits) and records the degraded fact, then clears it automatically on recovery — see [Cross-Replica Idempotency](/features/gateway-redis-idempotency) and [Gateway Turn Lock](/features/gateway-turn-lock)). Unset means `"sqlite"` ([Issue #4339](https://github.com/MervinPraison/PraisonAI/issues/4339)). A genuinely unknown value (e.g. `"totally-unknown"`) falls back to `"memory"` with a debug log. |
+| `store_backend` | `str` | `"sqlite"` | `"sqlite"` (default, durable, survives restart) — `"memory"` (per-process, zero-dep, opt-in for tests / ephemeral runs) — `"redis"` (cluster-wide exactly-once admission across replicas via `RedisIdempotencyStore`, [Issue #5154](https://github.com/MervinPraison/PraisonAI/issues/5154); reuses the gateway's push `RedisConfig`; falls back to durable SQLite and records a `durability:idempotency` degraded fact if the `redis` package is missing or Redis is unreachable at build time; a runtime outage fails **open** (admits) and records the degraded fact, then clears it automatically on recovery — see [Cross-Replica Idempotency](/features/gateway-redis-idempotency) and [Gateway Turn Lock](/features/gateway-turn-lock)). Unset means `"sqlite"` ([Issue #4339](https://github.com/MervinPraison/PraisonAI/issues/4339)). A genuinely unknown value (e.g. `"totally-unknown"`) falls back to `"memory"` with a debug log. |
 
-Also accepted as siblings when `hooks:` is a list:
+Accepted places in `gateway.yaml` (`hooks:` itself must be a list):
 
 - `hooks_idempotency: { store_backend: sqlite }`
 - `idempotency: { store_backend: sqlite }`
@@ -292,7 +309,7 @@ action: agent
 message: "Triage: {{ payload.title }}"
 ```
 
-**`"wake"`** — nudges an existing session (triggers proactive delivery or a scheduled check-in) without injecting a new user message:
+**`"wake"`** — marks an existing session as active, without a new user message, an agent turn or a delivery:
 
 ```yaml
 action: wake
@@ -324,26 +341,14 @@ External services that retry on timeout (e.g. GitHub webhooks, Linear) are safe 
 The dedup store is **durable (SQLite) by default** — a webhook provider that retries **after a gateway restart within its retry window** keeps its dedup key, so the retry does not start a **duplicate agent run** (duplicate reply, duplicate tool action).
 
 <Warning>
-**Changed default ([Issue #4339](https://github.com/MervinPraison/PraisonAI/issues/4339)):** the dedup store is now durable (SQLite) by default. Previously it was in-memory, so a restart inside a provider's retry window could re-process a redelivered webhook (duplicate reply, duplicate tool action). To keep the old behaviour explicitly (for tests / ephemeral runs), set `hooks.idempotency.store_backend: memory`.
+**Changed default ([Issue #4339](https://github.com/MervinPraison/PraisonAI/issues/4339)):** the dedup store is now durable (SQLite) by default. Previously it was in-memory, so a restart inside a provider's retry window could re-process a redelivered webhook (duplicate reply, duplicate tool action). To keep the old behaviour explicitly (for tests / ephemeral runs), set `hooks_idempotency.store_backend: memory`.
 </Warning>
 
 Explicitly opt **out** to the in-memory backend for tests / ephemeral runs:
 
 ```yaml
-hooks:
-  idempotency:
-    store_backend: memory      # explicit opt-out — "sqlite" (default) | "memory"
-  hooks:
-    - path: gmail
-      agent: assistant
-      # ...
-```
-
-When `hooks:` is a top-level **list** (the common shape), use the sibling key instead:
-
-```yaml
 hooks_idempotency:
-  store_backend: memory
+  store_backend: memory      # explicit opt-out: "sqlite" (default) | "memory" | "redis"
 
 hooks:
   - path: gmail
@@ -400,12 +405,12 @@ graph TB
 - Selecting `"redis"` builds the cluster-wide `RedisIdempotencyStore` when Redis is reachable — genuine cross-replica exactly-once admission. If the `redis` package is missing or Redis is unreachable at build time, the wrapper falls back to the durable SQLite store, logs a `warning` (path-redacted), and records `durability:idempotency` with reason `"redis idempotency backend not available (running per-replica)"`. If the SQLite fallback *also* fails, the more severe `"...unavailable (running in-memory)"` fact wins — the milder "per-replica" reason never masks the loss of restart durability. See [Cross-Replica Idempotency](/features/gateway-redis-idempotency) and [Multi-replica gateways](#multi-replica-gateways-and-store_backend-redis).
 
 <Note>
-For a custom store, implement `IdempotencyStoreProtocol` and inject it — the memory and SQLite backends are the two built-ins. See the [`IdempotencyStoreProtocol` reference](/sdk/reference/praisonaiagents/classes/IdempotencyStoreProtocol).
+The built-in backends are `sqlite`, `memory` and `redis`. All of them follow `IdempotencyStoreProtocol`; the gateway has no setting for a store of your own. See the [`IdempotencyStoreProtocol` reference](/sdk/reference/praisonaiagents/classes/IdempotencyStoreProtocol).
 </Note>
 
 ### Multi-replica gateways and `store_backend: redis`
 
-`store_backend: redis` gives cluster-wide exactly-once admission via `RedisIdempotencyStore` ([Issue #5154](https://github.com/MervinPraison/PraisonAI/issues/5154)), mirroring the [`RedisTurnLock`](/features/gateway-turn-lock). A webhook fanned to multiple replicas is admitted on exactly one, keyed on `(platform, account, channel_id, message_id)`, so a duplicate delivery never runs your agent twice.
+`store_backend: redis` gives cluster-wide exactly-once admission via `RedisIdempotencyStore` ([Issue #5154](https://github.com/MervinPraison/PraisonAI/issues/5154)), mirroring the [`RedisTurnLock`](/features/gateway-turn-lock). A webhook fanned to multiple replicas is admitted on exactly one, keyed on the hook path and its `idempotency_key` (or the whole payload), so a duplicate delivery never runs your agent twice.
 
 The store reuses the gateway's push `RedisConfig` — no new operator knob — exactly as `build_turn_lock` does:
 
@@ -430,13 +435,12 @@ Or read `health()["degraded_owners"]` in-process.
 
 ```yaml
 # Multi-replica gateway with cluster-wide exactly-once inbound admission.
-# Reuses the gateway's push RedisConfig; no extra idempotency knob needed.
+# Reuses the gateway's push RedisConfig, which is set in Python.
+hooks_idempotency:
+  store_backend: redis
 hooks:
-  idempotency:
-    store_backend: redis
-  hooks:
-    - path: gmail
-      agent: assistant
+  - path: gmail
+    agent: assistant
 ```
 
 When Redis is unavailable and the store falls back, `health()` shows:
@@ -510,16 +514,19 @@ Without coalescing, five rapid pushes to one PR run the agent five times. With i
 <Tabs>
 <Tab title="Python">
 ```python
+import asyncio
 from praisonaiagents import Agent
 from praisonaiagents.gateway import CoalesceConfig
-from praisonai.gateway import Gateway
+from praisonai.gateway import WebSocketGateway
 
 reviewer = Agent(name="reviewer", instructions="Summarise what changed on this PR.")
 
-gw = Gateway(agents=[reviewer])
+gw = WebSocketGateway()
+gw.register_agent(reviewer, agent_id="reviewer")
 gw.register_hook({
     "path": "github",
     "agent": "reviewer",
+    "auth": "my-shared-secret",
     "message": "Latest push: {{ payload.head_commit.message }}",
     "coalesce": CoalesceConfig(
         group_key="{repository.full_name}#{pull_request.number}",
@@ -527,7 +534,7 @@ gw.register_hook({
         max_wait_seconds=300,
     ),
 })
-gw.start()
+asyncio.run(gw.start())
 ```
 </Tab>
 <Tab title="YAML">
@@ -535,6 +542,7 @@ gw.start()
 hooks:
   - path: github
     agent: reviewer
+    auth: my-shared-secret
     message: "Latest push: {{ payload.head_commit.message }}"
     coalesce:
       group_key: "{repository.full_name}#{pull_request.number}"
@@ -543,6 +551,10 @@ hooks:
 ```
 </Tab>
 </Tabs>
+
+<Note>
+With the default SQLite store, coalescing needs a fixed secret: set `auth` on the hook, or `GATEWAY_AUTH_TOKEN`. Otherwise the gateway answers `503` with `Set GATEWAY_AUTH_TOKEN or hook auth for durable coalescing`.
+</Note>
 
 ### How Coalescing Works
 
@@ -591,8 +603,8 @@ When a run absorbs more than one delivery, the agent sees:
 
 | Outcome | Status | Body |
 |---------|--------|------|
-| Delivery buffered into a coalesced group | **202** | `{"ok": true, "coalesced": true, "pending": N}` |
-| Pending-group cap (`10,000`) exceeded | **503** + `Retry-After: 30` | `{"ok": false, "error": "too many pending coalesced groups"}` |
+| Delivery buffered into a coalesced group | **202** | `{"ok": true, "coalesced": true, "pending": N}`, with `"state": "accepted"` when the store is `sqlite` |
+| Pending-group cap (`10,000`) exceeded | **503** + `Retry-After: 30` | `{"ok": false, "error": "too many pending coalesced groups"}`, or `"coalesced hook storage unavailable or full"` when the store is `sqlite` |
 | `coalesce` not configured, or `group_key` renders empty | 200 after the run (unchanged) | existing shape |
 
 <Warning>
@@ -600,7 +612,7 @@ Coalesced deliveries record their idempotency key **when accepted into the group
 </Warning>
 
 <Note>
-On gateway shutdown, pending coalesced groups are **cancelled, not flushed**. Their idempotency keys are already recorded, so a provider retry inside the TTL window will not re-admit them. If your provider does not retry past the quiet window, those events are lost.
+On gateway shutdown, the default `sqlite` store keeps pending coalesced groups and runs them after the next start. With `memory` or `redis` they are **cancelled, not flushed**. With `redis` their idempotency keys are already recorded, so a provider retry inside the TTL window will not re-admit them and those events are lost.
 </Note>
 
 ### Choosing Options
@@ -650,7 +662,7 @@ Plain forwarding with [`deliver_only`](#deliver-only-mode-no-llm-turn) is alread
 
 | Behaviour | Detail |
 |---|---|
-| Auth required | 401 on missing or invalid `Authorization: Bearer` header |
+| Auth required | 401 on a missing `Authorization: Bearer` header, 403 on a wrong token. A hook without its own `auth` also accepts local requests without a token when the gateway listens on `127.0.0.1` (see [Bind-Aware Auth](/features/gateway-bind-aware-auth)) |
 | Per-hook auth | `auth` field on the hook overrides the gateway's global `auth_token` |
 | Malformed JSON | 400 response, no agent run |
 | Missing agent | 500 when the hook names an agent that isn't registered (no silent fallback to another agent) |
@@ -685,6 +697,10 @@ graph TB
 ```
 
 Verification is **fail-closed** and **opt-in**: with no `secret` set, nothing changes. When `secret` is set without an explicit `signature_header`, the header defaults to `X-Hub-Signature-256` (the GitHub/webhook convention) so a bare `secret` is a working config, not a 401 trap. The default `signature_scheme` is `hmac_hex`, so existing hooks keep working unchanged.
+
+<Note>
+A signature does not replace the bearer token by itself. Many providers, such as Stripe, cannot send one. Set `signature_only: true` to accept the signature alone. It works with `hmac_timestamped` and `structured` only, because an `hmac_hex` or `hmac_base64` signature has no timestamp and could be replayed.
+</Note>
 
 <Tabs>
 <Tab title="GitHub (hmac_hex)">
@@ -721,6 +737,7 @@ hooks:
     signature_scheme: "hmac_timestamped"
     timestamp_header: "X-Timestamp"
     signature_tolerance_seconds: 300        # ±5 minutes — default
+    signature_only: true                    # no bearer token needed
 ```
 </Tab>
 
@@ -733,6 +750,7 @@ hooks:
     signature_header: "Stripe-Signature"
     signature_scheme: "structured"          # t=…,v1=… composite
     # timestamp_header omitted — t= is read from Stripe-Signature itself
+    signature_only: true                    # Stripe sends no bearer token
     deliver_to: "slack:#billing"
     message: "Stripe event {{ payload.type }} for {{ payload.data.object.customer }}"
 ```
@@ -884,11 +902,13 @@ hooks:
 ```
 
 ```python
+import os
+
 gw.register_hook({
     "path": "sentry",
     "deliver_only": True,                   # zero LLM cost, sub-second forwarding
-    "deliver_to": "telegram:${OPS_CHAT_ID}",
-    "secret": "${SENTRY_WEBHOOK_SECRET}",
+    "deliver_to": "telegram:" + os.environ["OPS_CHAT_ID"],
+    "secret": os.environ["SENTRY_WEBHOOK_SECRET"],  # ${VAR} works only in gateway.yaml
     "signature_header": "Sentry-Signature",
     "signature_algo": "sha256",
     "message": "🚨 {{ payload.project }}: {{ payload.event.title }}\n{{ payload.url }}",
@@ -931,7 +951,7 @@ hooks:
 
 1. Gmail push subscription fires `POST /hooks/gmail` with the email payload.
 2. Gateway verifies the bearer token from `$GMAIL_HOOK_SECRET`.
-3. Session key `gmail:<message_id>` scopes the conversation to this email thread.
+3. Session key `gmail:<message_id>` gives each email its own conversation.
 4. The rendered message is sent to the `email-triager` agent.
 5. The agent's reply is delivered to Telegram chat `123456789`.
 
@@ -963,7 +983,7 @@ graph TB
 
 **`action: agent`** (default) — runs a full agent turn on the templated `message`. Use when the external event carries new content the agent should process.
 
-**`action: wake`** — nudges an existing session's `_last_activity` without a new user message. Use when the external event means "this session is still alive / re-deliver any pending work".
+**`action: wake`** — nudges an existing session's `_last_activity` without a new user message. Use when the external event means "this session is still alive".
 
 ---
 
@@ -976,13 +996,15 @@ YAML hooks can live at the **top level** (`hooks:`) or nested under `gateway:` (
 hooks:
   - path: gmail
     agent: assistant
+```
 
+```yaml
 # Or nested under gateway:
 gateway:
-  host: "0.0.0.0"
-hooks:
-  - path: gmail
-    agent: assistant
+  port: 8765
+  hooks:
+    - path: gmail
+      agent: assistant
 ```
 
 Both locations are picked up at startup and at `reload_config` — a config reload **clears and re-registers** the entire hook table, so removed hooks and rotated secrets take effect without a process restart. See [Gateway Hot-Reload](/features/gateway-hot-reload).
@@ -993,7 +1015,7 @@ Both locations are picked up at startup and at `reload_config` — a config relo
 
 <AccordionGroup>
 <Accordion title="Always set an idempotency_key for event-driven sources">
-External webhooks retry on timeout. Without an `idempotency_key`, a slow agent run followed by a timeout retry will run the agent twice. Use a message or event id from the payload.
+External webhooks retry on timeout. Without an `idempotency_key` the whole payload is hashed, so a retry that differs in one field, such as a delivery time, runs the agent again. Use a message or event id from the payload.
 </Accordion>
 
 <Accordion title="Use per-hook auth tokens, not the global token">
