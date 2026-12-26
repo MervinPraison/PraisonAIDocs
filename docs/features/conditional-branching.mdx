@@ -31,20 +31,23 @@ The user triggers a flow; conditions pick the next step from runtime values.
 
 ```mermaid
 graph LR
-    subgraph "Conditional Branching"
-        A[📋 Input] --> B[🔀 Condition]
-        B --> C[✅ Then/Else]
-        C --> D[➡️ Continue]
+    subgraph "Only the chosen branch runs"
+        A[📋 Draft] --> B{🔀 review}
+        B -->|yes| C[📰 publish]
+        B -->|no| D[🚫 reject]
+        C --> E[🗄️ archive]
+        D --> E
+        E --> F[✅ Result]
     end
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
-    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
-    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
-    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef task fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
     class A input
-    class B process
-    class C success
-    class D agent
+    class B decision
+    class C,D,E task
+    class F output
 ```
 
 ## Quick Start
@@ -105,6 +108,129 @@ steps:
 Run the YAML file with `praisonai workflow run approval.yaml`. Keep `variables:`, `agents:` and `steps:` at the top level: under a `workflow:` key the file runs with 0 steps and still reports success.
 </Step>
 </Steps>
+
+## How branches run in a workflow
+
+`AgentTeam(process="workflow")` runs only the branch that a task chose, then goes on with the task after the branches.
+
+```python
+from praisonaiagents import Agent, Task, AgentTeam
+
+reviewer = Agent(name="Reviewer", instructions="Say yes or no.")
+publisher = Agent(name="Publisher", instructions="Publish the text.")
+rejector = Agent(name="Rejector", instructions="Explain the rejection.")
+archiver = Agent(name="Archiver", instructions="Record the outcome.")
+
+review = Task(
+    name="review",
+    description="Approve or reject the draft.",
+    task_type="decision",
+    condition={"yes": ["publish"], "no": ["reject"]},
+    agent=reviewer,
+)
+publish = Task(name="publish", description="Publish the draft.", agent=publisher)
+reject = Task(name="reject", description="Explain why the draft is rejected.", agent=rejector)
+archive = Task(name="archive", description="Archive the outcome.", agent=archiver)
+
+team = AgentTeam(
+    agents=[reviewer, publisher, rejector, archiver],
+    tasks=[review, publish, reject, archive],
+    process="workflow",
+)
+result = team.start("Here is the draft.")  # the output of archive
+```
+
+A "yes" runs `review`, `publish`, `archive`. A "no" runs `review`, `reject`, `archive`.
+
+| Rule | Behaviour |
+|---|---|
+| What a branch is | A task that an earlier task in the list can choose in `condition`, `then_task` or `else_task`. It runs only when it is chosen. |
+| What a branch gets | The result of the task that chose it, also when the branch has its own `context`. |
+| After the branches | The next plain task (one that no task can choose) runs once and gets the result of the chosen branch. List it after all branches. |
+| Several names in a `condition` list | Only the first name starts. To run `ticket` after `page`, set `then_task="ticket"` on `page`. |
+| Return value | `start()` and `astart()` return the result of the task that ran last. |
+| Async tasks | `astart()` waits for a task whose result chooses the next one. Async decisions without a `condition` run at the same time. |
+
+<Note>
+These rules need a `praisonaiagents` release after 1.12.0. In 1.12.0, the branch that was not chosen can also run. They describe teams where no task sets `next_tasks`; if one does, [link the tasks yourself](/features/agentteam-processes#how-workflow-mode-routes).
+</Note>
+
+### Multi-step branches
+
+Set `then_task` on the last step of every branch, with the name of the task that comes after the branches.
+
+```python
+from praisonaiagents import Agent, Task, AgentTeam
+
+reviewer = Agent(name="Reviewer", instructions="Choose a or b.")
+writer = Agent(name="Writer", instructions="Write short, clear text.")
+
+review = Task(name="review", description="Choose a (blog post) or b (newsletter) for the news.",
+              task_type="decision", condition={"a": ["a1"], "b": ["b1"]}, agent=reviewer)
+a1 = Task(name="a1", description="Outline a blog post.", agent=writer)
+a2 = Task(name="a2", description="Write the blog post.", then_task="archive", agent=writer)
+b1 = Task(name="b1", description="Outline a newsletter.", agent=writer)
+b2 = Task(name="b2", description="Write the newsletter.", then_task="archive", agent=writer)
+archive = Task(name="archive", description="Summarise the text for the archive.", agent=writer)
+
+team = AgentTeam(agents=[reviewer, writer], tasks=[review, a1, a2, b1, b2, archive], process="workflow")
+team.start("We open a new office in Leeds.")  # a: review, a1, a2, archive
+```
+
+<Warning>
+Only the first step of a branch belongs to the choice. Without `then_task`, `b2` is a plain task, so choosing "a" runs `a1`, `a2`, `b2`, `archive`. A task named in a `then_task` is a branch itself and runs only when a task chooses it.
+</Warning>
+
+### Ending the workflow from a decision
+
+A decision ends the run when its answer leads to no task.
+
+```python
+from praisonaiagents import Agent, Task, AgentTeam
+
+writer = Agent(name="Writer", instructions="Write one short paragraph.")
+editor = Agent(name="Editor", instructions="Judge texts strictly.")
+
+draft = Task(name="draft", description="Write about solar power.", agent=writer)
+review = Task(name="review", description="Is the text ready? Answer done or retry.",
+              task_type="decision", condition={"done": [""], "retry": ["revise"]}, agent=editor)
+revise = Task(name="revise", description="Improve the text.", then_task="review", agent=writer)
+review.context = [draft, revise]  # so the editor also sees the improved text
+
+team = AgentTeam(agents=[writer, editor], tasks=[draft, review, revise], process="workflow")
+result = team.start(return_dict=True)  # the results of all tasks
+```
+
+- `[""]`, `[]`, `"exit"` and a name that no task has all do this. For `[""]` and an unknown name, the INFO log names the tasks that did not start.
+- `else_task="exit"` on a `when` task does not end the run while a plain task comes later in the list. That task runs next.
+- When a decision ends the run, `start()` without `return_dict=True` returns the result of the last task in the list. If that task did not run, it returns the dict with all results.
+- `AgentTeam(...)` logs a warning for a name in `condition` (the first in each list), `then_task` or `else_task` that no task has. Check it for typing errors.
+- If the editor never says "done", the team stops at its step limit. Set `execution={"max_iter": 3}` on the team to lower the limit.
+
+### When a decision fails
+
+With `on_error="continue"`, a failed decision starts no branch and the run goes on with the next plain task.
+
+```python
+from praisonaiagents import Agent, Task, AgentTeam
+
+editor = Agent(name="Editor", instructions="Judge and edit short texts.")
+
+review = Task(name="review", description="Is this text ready? Answer yes or no.", task_type="decision",
+              condition={"yes": ["publish"], "no": ["reject"]}, on_error="continue", agent=editor)
+publish = Task(name="publish", description="Format the text as Markdown.", agent=editor)
+reject = Task(name="reject", description="List the problems of the text.", agent=editor)
+archive = Task(name="archive", description="Write one line for the log.", agent=editor)
+
+team = AgentTeam(agents=[editor], tasks=[review, publish, reject, archive], process="workflow")
+team.start("Solar power is cheap.")  # if review fails: archive runs, publish and reject do not
+```
+
+A `when` task that fails with `on_error="continue"` counts as false, so its `else_task` runs. Without `on_error="continue"`, the run stops at any failed task.
+
+<Warning>
+Do not set `on_error="continue"` on an approval or safety check. If the check fails, plain tasks still run, including later steps of a branch that no task can choose.
+</Warning>
 
 ## Condition Syntax
 
@@ -454,6 +580,12 @@ Nested conditions count toward the maximum nesting depth of 5 levels.
   </Card>
   <Card title="Workflow Routing" icon="route" href="/features/workflow-routing">
     Route based on output content
+  </Card>
+  <Card title="AgentTeam Processes" icon="diagram-project" href="/features/agentteam-processes">
+    Sequential, hierarchical and workflow teams
+  </Card>
+  <Card title="Conditional Execution" icon="code-branch" href="/concepts/conditions">
+    Conditions in AgentFlow and AgentTeam
   </Card>
   <Card title="Workflow Loops" icon="arrows-rotate" href="/features/workflow-loop">
     Iterate over collections
