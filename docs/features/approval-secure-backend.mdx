@@ -5,7 +5,7 @@ description: "Durable, actor-authorised approval backend with SQLite persistence
 icon: "shield-check"
 ---
 
-`--approval secure` is a hardened approval backend that persists decisions across restarts, authorises approvers against an allowlist, and binds each decision to an unguessable approval ID — not to a message ID that anyone could race.
+`PresentationApprovalBackend` is a hardened approval backend for chat bots. It persists decisions across restarts, authorises approvers against an allowlist, and binds each decision to an unguessable approval ID — not to a message ID that anyone could race.
 
 <Tip>
 For the high-level approval lifecycle model, see the [Approval concept page](/concepts/approval).
@@ -13,16 +13,30 @@ For the high-level approval lifecycle model, see the [Approval concept page](/co
 
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.bots import BotConfig
+from praisonai.bots import ApprovalStore, Bot, PresentationApprovalBackend
+
+backend = PresentationApprovalBackend(
+    store=ApprovalStore(path="~/.praisonai/state/approvals.sqlite"),
+    allowed_actors={"12345"},  # Telegram user ids that may decide
+    target="12345",            # the chat that receives the card
+)
 
 agent = Agent(
     name="assistant",
-    instructions="Ask before destructive tools.",
-    approval="secure",
+    instructions="Help with server tasks.",
+    tools=["execute_command"],
+    approval=backend,
 )
-agent.start("Remove stale cache files.")
+
+Bot(
+    "telegram",
+    agent=agent,
+    config=BotConfig(allowed_users=["12345"]),
+).run()
 ```
 
-The user triggers a risky tool; the secure backend stores the request until an authorised actor approves or denies via the channel callback.
+The user triggers a risky tool; the backend stores the request until an authorised actor approves or denies it with a button in the chat.
 
 ```mermaid
 graph LR
@@ -66,33 +80,19 @@ sequenceDiagram
     Agent-->>User: Result or blocked
 ```
 
-### Telegram: zero-config wiring
+### Telegram wiring
 
-When the transport is a Telegram bot, `Agent(approval="secure")` (alias `"presentation"`) is auto-wired on `TelegramBot.start()` — the bot supplies the channel renderer and target, and calls `rehydrate()` to restore pending approvals. No `register_approval_backend()` call is required. See [Telegram Durable Approval](/features/telegram-durable-approval).
+Give the agent a `PresentationApprovalBackend` object, as in the sample above. On start, the Telegram bot connects the backend to the chat and calls `rehydrate()` to restore pending approvals. `Agent(approval="secure")` and `Agent(approval="presentation")` raise a `ValueError`. See [Telegram Durable Approval](/features/telegram-durable-approval).
 
 ## Quick Start
 
 <Steps>
-<Step title="Enable via CLI">
-Run the gateway with the secure approval backend:
-
-```bash
-export PRAISONAI_APPROVAL_ACTORS="user123,admin456"
-
-praisonai run --approval secure path/to/agent.yaml
-```
-
-The alias `--approval presentation` is equivalent.
+<Step title="Create the bot">
+Copy the sample at the top of this page. Replace `12345` with your own numeric Telegram user id. In a private chat, the chat id is the same number.
 </Step>
 
-<Step title="Set Allowed Approvers">
-`PRAISONAI_APPROVAL_ACTORS` is **required and must be non-empty** when using `--approval secure`. The gateway fails closed if this variable is not set:
-
-```bash
-export PRAISONAI_APPROVAL_ACTORS="user123,user456,admin789"
-```
-
-Values are comma-separated actor (user) IDs from your chat platform.
+<Step title="Choose who may decide">
+Pass the user ids of your chat platform as `allowed_actors`. Without `allowed_actors`, everyone whose messages the bot accepts can press the buttons. An empty set lets nobody approve.
 </Step>
 
 <Step title="Programmatic Usage">
@@ -104,32 +104,24 @@ store = ApprovalStore(path="~/.praisonai/state/approvals.sqlite")
 
 backend = PresentationApprovalBackend(
     store=store,
-    allowed_actors={"user123", "admin456"},
-    timeout=300.0,
+    allowed_actors={"12345"},
+    target="12345",            # the Telegram chat that receives the card
+    timeout=300.0,             # seconds until the request counts as denied
 )
 
 agent = Agent(
     name="Secure Agent",
     instructions="Execute tasks with approval.",
+    tools=["execute_command"],
     approval=backend,
 )
-
-agent.start("Deploy the new version")
 ```
+
+Then pass `agent` to a Telegram `Bot`. The backend needs the bot to send the card, so `agent.start(...)` on its own ends with a denied request.
 </Step>
 
 <Step title="Rehydrate on Restart">
-After a restart, rehydrate pending approvals so late decisions still resolve:
-
-```python
-backend = PresentationApprovalBackend(
-    store=ApprovalStore(path="~/.praisonai/state/approvals.sqlite"),
-    allowed_actors={"admin456"},
-)
-
-rehydrated = await backend.rehydrate()
-print(f"Restored {rehydrated} pending approvals")
-```
+The Telegram bot restores pending approvals on start. A tap after a restart only records the decision: the tool does not run.
 </Step>
 </Steps>
 
@@ -139,14 +131,14 @@ print(f"Restored {rehydrated} pending approvals")
 
 The secure backend fixes several gaps in the per-channel backends (`TelegramApproval`, `SlackApproval`, etc.):
 
-| Property | Default backends | `--approval secure` |
+| Property | Per-channel backends | `PresentationApprovalBackend` |
 |----------|-----------------|---------------------|
-| Actor authorisation | ❌ Anyone can approve | ✅ `PRAISONAI_APPROVAL_ACTORS` allowlist |
+| Actor authorisation | `allowed_approvers`; without it, anyone in the chat can approve | `allowed_actors`; without it, everyone whose messages the bot accepts can approve |
 | Pending state | In-memory (lost on restart) | ✅ SQLite persistence |
 | Decision binding | By message ID | ✅ By unguessable approval ID |
 | LLM classifier in decision path | ✅ (some) | ❌ Removed |
 | Unknown decision values | Silently treated as deny | ✅ Rejected at the Telegram callback boundary (fail-closed) |
-| Full-argument review | ❌ Arguments clipped before rendering; Approve stays enabled | ✅ Full arguments shown; card downgrades to Deny-only if it exceeds the channel limit |
+| Full-argument review | ✅ Full arguments shown; Deny-only when they are too long | ✅ Full arguments shown; Deny-only when the card exceeds the channel limit |
 
 ### Unguessable Approval ID
 
@@ -189,12 +181,12 @@ graph TB
 The same tool call can therefore show Approve on Telegram but arrive Deny-only on Discord — that is the safety rule working, not a bug.
 
 <Note>
-Hardened in [PraisonAI #7082](https://github.com/MervinPraison/PraisonAI/pull/7082) (closes [#7080](https://github.com/MervinPraison/PraisonAI/issues/7080)). The Deny-only rule landed earlier in [#6923](https://github.com/MervinPraison/PraisonAI/pull/6923), but `praisonai-bot` used to cut arguments to 500 characters first, so the card always looked short enough and Approve stayed enabled on a clipped card. This applies to `--approval secure` / `--approval presentation` only — the per-channel backends (`TelegramApproval`, `SlackApproval`, `DiscordApproval`, `HTTPApproval`) still clip arguments.
+Hardened in [PraisonAI #7082](https://github.com/MervinPraison/PraisonAI/pull/7082) (closes [#7080](https://github.com/MervinPraison/PraisonAI/issues/7080)). The Deny-only rule landed earlier in [#6923](https://github.com/MervinPraison/PraisonAI/pull/6923), but `praisonai-bot` used to cut arguments to 500 characters first, so the card always looked short enough and Approve stayed enabled on a clipped card. The per-channel backends (`TelegramApproval`, `SlackApproval`, `DiscordApproval`) follow the same rule today.
 </Note>
 
 ### Persistence and Rehydration
 
-Pending approvals are written to `~/.praisonai/state/approvals.sqlite` (honouring `PRAISONAI_HOME`). On restart, `rehydrate()` restores all pending approvals with the **original `allowed_actors` re-applied** — a restored approval cannot become unrestricted just because the process restarted.
+Pending approvals are written to `~/.praisonai/state/approvals.sqlite` (honouring `PRAISONAI_HOME`). On restart, `rehydrate()` restores all pending approvals. It applies the `allowed_actors` of the new backend, so pass the same list again.
 
 ---
 
@@ -202,7 +194,7 @@ Pending approvals are written to `~/.praisonai/state/approvals.sqlite` (honourin
 
 | Flag | Description |
 |------|-------------|
-| `--approval secure` | Enable `PresentationApprovalBackend` |
+| `--approval secure` | Use `PresentationApprovalBackend`. `praisonai run` has no chat to show the card in, so nobody can answer and the tool does not run. Use a bot |
 | `--approval presentation` | Alias for `--approval secure` |
 
 ---
@@ -211,11 +203,11 @@ Pending approvals are written to `~/.praisonai/state/approvals.sqlite` (honourin
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `PRAISONAI_APPROVAL_ACTORS` | **Yes — must be non-empty** | Comma-separated user IDs allowed to approve tool calls |
+| `PRAISONAI_APPROVAL_ACTORS` | With `--approval secure`; must be non-empty | Comma-separated user IDs allowed to approve tool calls. A backend made in Python uses `allowed_actors` instead |
 | `PRAISONAI_HOME` | No | Override base directory; approval store defaults to `$PRAISONAI_HOME/state/approvals.sqlite` |
 
 <Warning>
-`PRAISONAI_APPROVAL_ACTORS` must be set and non-empty. The gateway fails closed (refuses to run) if this variable is missing or empty when `--approval secure` is active.
+With `--approval secure`, the command refuses to run while `PRAISONAI_APPROVAL_ACTORS` is missing or empty. A backend made in Python does not read this variable: always pass `allowed_actors`.
 </Warning>
 
 ---
@@ -252,8 +244,8 @@ from praisonai.bots import PresentationApprovalBackend, ApprovalStore
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Always set PRAISONAI_APPROVAL_ACTORS">
-The backend is fail-closed: without an allowlist it cannot authorise any actor and will reject all approvals. Set this variable in your deployment environment before starting the gateway.
+<Accordion title="Always pass allowed_actors">
+Without `allowed_actors`, everyone whose messages the bot accepts can approve. Name the people who may decide, and start with your own id.
 </Accordion>
 
 <Accordion title="Call rehydrate() at startup">
@@ -265,7 +257,7 @@ Passing a `store=ApprovalStore(...)` makes approvals durable across restarts. Wi
 </Accordion>
 
 <Accordion title="Scope actor IDs to one platform">
-Actor IDs are platform-specific strings (Telegram user IDs, Slack user IDs, etc.). If you run bots on multiple platforms, ensure the IDs in `PRAISONAI_APPROVAL_ACTORS` match the platform your approvers use.
+Actor IDs are platform-specific strings (Telegram user IDs, Slack user IDs, etc.). If you run bots on multiple platforms, ensure the IDs in `allowed_actors` match the platform your approvers use.
 </Accordion>
 </AccordionGroup>
 

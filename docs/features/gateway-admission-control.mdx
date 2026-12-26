@@ -26,7 +26,7 @@ bot = BotOS(
     platforms=["telegram"],
     max_concurrent_runs=32,
 )
-bot.start()
+bot.run()
 ```
 
 The user sends a chat message on a channel; admission control admits, queues, or rejects the run before the agent replies.
@@ -82,7 +82,7 @@ bot = BotOS(
     platforms=["telegram"],
     max_concurrent_runs=32,
 )
-bot.start()
+bot.run()
 ```
 </Step>
 
@@ -102,7 +102,7 @@ bot = BotOS(
     queue_depth=128,
     overflow_policy="reject",   # reject | queue | shed_oldest
 )
-bot.start()
+bot.run()
 ```
 </Step>
 
@@ -150,15 +150,15 @@ An admitted turn parked on a human approval releases its slot until the approver
 
 ## Configuration Options
 
-These fields live on `GatewayConfig` (read from `praisonaiagents/gateway/config.py`):
+Set these options under `gateway:` in `gateway.yaml`, or pass them to `BotOS(...)`. Two differ: `max_rss_mb` works only with `BotOS`, and `admission` only in `gateway.yaml`. `GatewayConfig` has fields for the first four, but setting them there does not switch the limit on.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `max_concurrent_runs` | `int` | `0` | Max concurrent inbound agent runs across all users. `0` disables the gate (legacy behaviour). |
+| `max_concurrent_runs` | `int` | `0` | Max concurrent inbound agent runs across all users. `0` means "not set": the [reliability preset](/features/gateway-reliability) decides. Without a preset the limit is 4 runs for each CPU core, at least 4 and at most 32, and further turns wait, however many there are. The reliability preset `"default"` or `"off"` removes the limit. In YAML, write `"off"` with quotes. |
 | `max_concurrent_runs_per_scope` | `int` | `0` | Optional per-tenant/per-scope sub-limit **within** the global ceiling. A tenant already at its sub-limit is queued/shed against its own slice even when a global slot is free, so a noisy tenant cannot starve quiet ones. `0` disables it (concurrency-only global behaviour). See [Per-tenant fairness](#per-tenant-fairness). |
-| `queue_depth` | `int` | `128` | Max number of inbound turns that can wait when at the ceiling. |
-| `overflow_policy` | `str` | `"reject"` | Behaviour when at the ceiling and the queue is full: `reject`, `queue`, or `shed_oldest`. |
-| `max_rss_mb` | `float` | `0.0` | Hard RSS ceiling in MiB for [memory-aware admission](#memory-aware-admission). `0` disables it (concurrency-only, legacy behaviour). |
+| `queue_depth` | `int` | `0` | Max number of inbound turns that can wait when at the ceiling. If you set `max_concurrent_runs` and leave this out, no turn waits, unless `overflow_policy` is `queue`. |
+| `overflow_policy` | `str` | `"reject"` | Behaviour when at the ceiling and the queue is full: `reject`, `queue`, or `shed_oldest`. `queue` lets turns wait beyond `queue_depth` without a bound. While `max_concurrent_runs` is not set, `reject` works like `queue`. |
+| `max_rss_mb` | `float` | `0.0` | Hard RSS ceiling in MiB for [memory-aware admission](#memory-aware-admission). `0` disables it (concurrency-only, legacy behaviour). `praisonai gateway start` refuses this key under `gateway:` and ignores it at the top level. |
 | `per_user_per_minute` | `int` | `0` | Max turns one identity may start per minute. `0` disables (default). Over the budget, the gate raises `AdmissionRejected("Rate limit reached — please try again in Ns.", retry_after=N)` before any work starts. Composes with `max_concurrent_runs`; a bad value on reload rejects the reload. See [Gateway Rate Limit](/features/gateway-rate-limit#stable-identity). |
 | `admission` | `dict` | `null` | YAML-only (`gateway.admission`, validated by the bot gateway schema — not a core `GatewayConfig` field). Shares the `per_user_per_minute` budget across workers on one host via a local SQLite file: `{ store: <local path> }`. Python callers pass `admission_store=build_admission_store(...)` to `build_admission_gate(...)`. See [Shared Budget Across Workers](/features/gateway-rate-limit#shared-budget-across-workers). |
 
@@ -303,7 +303,7 @@ Only the **rate** budget is shared today; `max_concurrent_runs`, `max_concurrent
 
 ## Memory-aware admission
 
-Set one number — `max_rss_mb` — and the gateway queues turns under soft RSS pressure and sheds them under hard pressure, **before the OOM killer fires**. Zero deps, no new subsystem — the same admission gate that enforces the concurrency ceiling folds a memory decision into every `admit()`.
+Set `max_rss_mb`, and `BotOS` refuses new turns once the process reaches that size, **before the OOM killer fires**. Zero deps, no new subsystem — the same admission gate that enforces the concurrency ceiling folds a memory decision into every `admit()`.
 
 <Note>
 `MemoryPressurePolicy` sheds *new* turns under pressure; see [Gateway Memory-Pressure Eviction](/features/gateway-memory-pressure-eviction) for reclaiming memory from *idle warm* caches before the OOM killer fires.
@@ -353,12 +353,16 @@ print(bot.admission_stats["max_rss_mb"])
 <Tab title="YAML">
 
 ```yaml
-# Top-level (canonical praisonai.yaml or gateway.yaml)
+# botos.yaml, loaded with BotOS.from_config("botos.yaml")
 max_rss_mb: 1024
 
-# Or nested under gateway:
-gateway:
-  max_rss_mb: 1024
+agent:
+  name: assistant
+  instructions: "Be helpful."
+
+platforms:
+  telegram:
+    token: "${TELEGRAM_BOT_TOKEN}"
 ```
 
 </Tab>
@@ -386,11 +390,11 @@ Given a sample's resident set size (`rss_mb`), the policy decides:
 | RSS | Decision | What the gateway does |
 |---|---|---|
 | `rss < soft_rss_mb` | **ADMIT** | Run the turn immediately. |
-| `soft_rss_mb ≤ rss < hard_rss_mb` | **QUEUE** | Apply backpressure via the existing bounded wait queue.<sup>*</sup> |
-| `rss ≥ hard_rss_mb` | **REJECT** | Shed with a polite busy ack (honours the existing `reject` / `shed_oldest` overflow policy). |
+| `soft_rss_mb ≤ rss < hard_rss_mb` | **QUEUE** | Mark the turn as waiting. It still starts at once while a run slot is free, so this only has an effect at the concurrency limit.<sup>*</sup> |
+| `rss ≥ hard_rss_mb` | **REJECT** | Refuse the new turn with a polite busy ack, whatever the overflow policy is. |
 | `rss is None` (platform can't report) | **ADMIT** | Never block on a missing signal — sampler self-disables with a single warning. |
 
-<sup>*</sup> **Memory-only mode caveat.** With no concurrency ceiling (`max_concurrent_runs=0`), there is no slot to wait on, so a soft-pressure QUEUE degrades to ADMIT — real wait-queue backpressure needs a concurrency ceiling *alongside* `max_rss_mb`. **The hard threshold always REJECTs regardless**, which is what prevents the OOM kill.
+<sup>*</sup> **Memory-only mode caveat.** With no concurrency ceiling (`reliability="off"` or `"default"`, and no `max_concurrent_runs`), there is no slot to wait on, so a soft-pressure QUEUE degrades to ADMIT — real wait-queue backpressure needs a concurrency ceiling *alongside* `max_rss_mb`. **The hard threshold always REJECTs regardless**, which is what prevents the OOM kill.
 
 ### Memory-aware configuration
 
@@ -409,10 +413,10 @@ Given a sample's resident set size (`rss_mb`), the policy decides:
 
 <AccordionGroup>
   <Accordion title="Small always-on host (a $5 VPS)">
-    Set `max_rss_mb` at ~70–80% of the box's RAM ceiling minus other resident daemons. Example: on a 1 GiB VPS running only the gateway, `max_rss_mb: 700` gives a ~630 MiB soft threshold — bursts queue, sustained pressure sheds, and the OOM killer stays quiet.
+    Set `max_rss_mb` at ~70–80% of the box's RAM ceiling minus other resident daemons. Example: on a 1 GiB VPS running only the gateway, `max_rss_mb: 700` refuses new turns from 700 MiB, so the OOM killer stays quiet.
   </Accordion>
   <Accordion title="Containerised deployment with a memory limit">
-    Set `max_rss_mb` to ~80% of the container's memory limit. The pressure ladder then queues *before* the kernel starts reclaiming pages aggressively, preserving observability and giving the graceful-drain window a chance to complete in-flight turns.
+    Set `max_rss_mb` to ~80% of the container's memory limit. New turns are then refused before the container reaches its limit, and running turns can finish.
   </Accordion>
   <Accordion title="Large host combining concurrency + memory">
     Combine `max_concurrent_runs` (concurrency ceiling) with `max_rss_mb` (memory ceiling). Concurrency handles CPU-scaled bursts; memory handles per-turn resident growth (large tool outputs, long transcripts). Either dimension can shed independently.
@@ -503,7 +507,7 @@ bot = BotOS(
     queue_depth=128,
     overflow_policy="reject",
 )
-bot.start()
+bot.run()
 ```
 
 </Tab>
@@ -659,7 +663,7 @@ The per-session turn lock is deliberately **not** released: a second turn on the
   </Accordion>
 
   <Accordion title="Leave the gate off only for single-user or local dev">
-    `max_concurrent_runs=0` (the default) disables the gate entirely — every inbound turn runs immediately. Suitable for local development or single-operator deployments where there is no shared provider quota to protect.
+    `reliability="off"` disables the concurrency limit, so every inbound turn is admitted at once. This suits local development or a single operator with no shared provider quota to protect. Leaving out `max_concurrent_runs` does not disable it: a limit that fits the number of CPU cores is used then.
   </Accordion>
 </AccordionGroup>
 
