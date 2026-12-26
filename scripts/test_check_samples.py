@@ -142,6 +142,12 @@ def test_wrong_arguments_are_refused(tmp_path, options):
     assert check(tmp_path, *options) == (2, "")
 
 
+def test_only_can_be_given_several_times(tmp_path):
+    for name in ("a.mdx", "b.mdx", "c.mdx"):
+        page(tmp_path, name, "python", "from praisonaiagents import DoesNotExist")
+    assert "2 problems in 2 files" in check(tmp_path, "--only", "a.mdx", "--only", "b.mdx")[1]
+
+
 def test_baseline_lets_known_problems_pass_and_new_ones_fail(tmp_path):
     docs, baseline = tmp_path / "docs", tmp_path / "baseline.json"
     docs.mkdir()

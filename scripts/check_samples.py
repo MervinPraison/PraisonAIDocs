@@ -381,7 +381,7 @@ def known_env(source):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("docs")
-    ap.add_argument("--only", nargs="*", help="pages to check, relative to the docs folder")
+    ap.add_argument("--only", nargs="*", action="extend", help="pages to check, relative to the docs folder")
     ap.add_argument("--json", help="also write the problems to this file")
     ap.add_argument("--baseline", help="known problems; only problems that are not in it count")
     ap.add_argument("--update-baseline", action="store_true")
