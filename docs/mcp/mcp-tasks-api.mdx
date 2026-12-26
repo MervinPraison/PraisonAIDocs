@@ -1,224 +1,365 @@
 ---
 title: "MCP Tasks API"
-description: "Durable task management for long-running operations per MCP 2025-11-25"
+sidebarTitle: "MCP Tasks API"
+description: "Run a slow MCP tool in the background, check on it, and collect the result later"
 icon: "list-check"
 ---
 
-# MCP Tasks API
+Add a `task` field to `tools/call` and the PraisonAI MCP server runs your agent or tool in the background, so your client never waits on a slow call.
 
-The Tasks API provides durable state machines for tracking long-running operations. Tasks allow clients to poll for status updates and retrieve results when operations complete.
+```mermaid
+graph LR
+    subgraph "MCP Background Task"
+        Call[📋 tools/call + task] --> Working[⚙️ working]
+        Working --> Poll[🔄 tasks/get]
+        Poll -->|still working| Poll
+        Poll -->|ended| Result[✅ tasks/result]
+        Working -.-> Cancel[🛑 tasks/cancel]
+    end
 
-## Protocol Version
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
 
-This feature implements **MCP Protocol Version 2025-11-25**.
-
-## Overview
-
-Tasks are durable state machines that:
-- Track the execution state of long-running requests
-- Support polling for status updates
-- Enable deferred result retrieval
-- Provide status notifications
-
-## Task Status Values
-
-| Status | Description |
-|--------|-------------|
-| `pending` | Task created but not yet started |
-| `working` | Task is actively being processed |
-| `input_required` | Task needs user input (elicitation) |
-| `completed` | Task finished successfully |
-| `failed` | Task failed with error |
-| `cancelled` | Task was cancelled |
-
-## Python API
-
-### Basic Usage
-
-```python
-import asyncio
-from praisonai.mcp_server.tasks import TaskManager, TaskStatus
-
-async def execute_operation(method: str, params: dict) -> str:
-    """Your async operation handler."""
-    await asyncio.sleep(1)  # Simulate work
-    return f"Result for {method}"
-
-async def main():
-    # Create task manager with executor
-    manager = TaskManager(executor=execute_operation)
-    
-    # Create a task
-    task = await manager.create_task(
-        method="tools/call",
-        params={"name": "search", "arguments": {"query": "AI"}},
-        metadata={"user": "demo"},
-        execute=True,  # Start execution immediately
-    )
-    
-    print(f"Task ID: {task.id}")
-    print(f"Status: {task.status.value}")
-    
-    # Poll for completion
-    while True:
-        current = manager.get_task(task.id)
-        if current.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
-            break
-        await asyncio.sleep(1)
-    
-    # Get result
-    final = manager.get_task(task.id)
-    print(f"Result: {final.result}")
-
-asyncio.run(main())
+    class Call input
+    class Working,Poll process
+    class Cancel warn
+    class Result output
 ```
 
-### Task Response Format
+<Note>
+Needs a `praisonai-mcp` version after 0.3.15. Up to 0.3.15 the server ignores `task`, runs the tool inline, and answers `tasks/*` with `-32601`. The Python examples below need the newer version too.
+</Note>
 
-Tasks return MCP-compliant responses:
+## Quick Start
 
-```python
-task = await manager.create_task(method="tools/call", params={})
-response = task.to_dict()
-
-# Response format:
-{
-    "taskId": "task-abc123",
-    "status": "working",
-    "statusMessage": "The operation is now in progress.",
-    "createdAt": "2025-11-25T10:30:00Z",
-    "lastUpdatedAt": "2025-11-25T10:40:00Z",
-    "ttl": 60000,
-    "pollInterval": 5000,
-    "_meta": {"user": "demo"}
-}
+<Steps>
+<Step title="Start the server">
+```bash
+pip install -U "praisonai-mcp[all]"
+export OPENAI_API_KEY=sk-...
+praisonai-mcp serve --transport http-stream --port 8080
 ```
+</Step>
 
-### Cancel a Task
-
-```python
-cancelled = await manager.cancel_task(task.id)
-print(f"Status: {cancelled.status.value}")  # "cancelled"
-print(f"Message: {cancelled.status_message}")  # "The task was cancelled by request."
-```
-
-### List Tasks
-
-```python
-# List all tasks
-tasks = manager.list_tasks()
-
-# Filter by status
-working_tasks = manager.list_tasks(status=TaskStatus.WORKING)
-
-# Filter by session
-session_tasks = manager.list_tasks(session_id="session-123")
-```
-
-## CLI Usage
-
-### List Tasks
+<Step title="Open a session">
+In a second terminal, save the session ID and define a small helper.
 
 ```bash
-praisonai mcp tasks list
-praisonai mcp tasks list --status working
-praisonai mcp tasks list --json
-```
+URL=http://127.0.0.1:8080/mcp
 
-### Get Task Status
+SESSION=$(curl -s -D - -o /dev/null $URL -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}' \
+  | tr -d '\r' | awk 'tolower($1)=="mcp-session-id:" {print $2}')
+
+mcp() { curl -s $URL -H 'Content-Type: application/json' -H "MCP-Session-Id: $SESSION" -d "$1"; echo; }
+```
+</Step>
+
+<Step title="Ask an agent to work in the background">
+`ttl` is how long to keep the task, in milliseconds.
 
 ```bash
-praisonai mcp tasks get <task-id>
-praisonai mcp tasks get <task-id> --json
+mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"praisonai.agent.run","arguments":{"task":"Write a haiku about the sea"},"task":{"ttl":600000}}}'
 ```
 
-### Cancel Task
-
-```bash
-praisonai mcp tasks cancel <task-id>
-```
-
-## MCP Protocol Messages
-
-### Creating Tasks
-
-Request with task field:
+The answer comes back at once:
 
 ```json
 {
   "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "search",
-    "arguments": {"query": "AI"},
-    "task": {"ttl": 60000}
-  }
-}
-```
-
-Response (CreateTaskResult):
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
+  "id": 2,
   "result": {
     "task": {
-      "taskId": "786512e2-9e0d-44bd-8f29-789f320fe840",
+      "taskId": "task-ca57a03f3712466e83bdc9148db08778",
       "status": "working",
-      "statusMessage": "The operation is now in progress.",
-      "createdAt": "2025-11-25T10:30:00Z",
-      "lastUpdatedAt": "2025-11-25T10:40:00Z",
-      "ttl": 60000,
+      "createdAt": "2026-12-26T10:01:44.809598Z",
+      "lastUpdatedAt": "2026-12-26T10:01:44.809615Z",
+      "ttl": 600000,
       "pollInterval": 5000
     }
   }
 }
 ```
 
-### Getting Task Status
+Save your own `taskId`:
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "method": "tasks/get",
-  "params": {"taskId": "786512e2-9e0d-44bd-8f29-789f320fe840"}
-}
+```bash
+TASK=task-ca57a03f3712466e83bdc9148db08778
 ```
+</Step>
 
-### Getting Task Result
+<Step title="Check on it">
+```bash
+mcp '{"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{"taskId":"'$TASK'"}}'
+```
 
 ```json
 {
   "jsonrpc": "2.0",
   "id": 3,
-  "method": "tasks/result",
-  "params": {"taskId": "786512e2-9e0d-44bd-8f29-789f320fe840"}
+  "result": {
+    "taskId": "task-ca57a03f3712466e83bdc9148db08778",
+    "status": "completed",
+    "createdAt": "2026-12-26T10:01:44.809598Z",
+    "lastUpdatedAt": "2026-12-26T10:02:04.811068Z",
+    "ttl": 600000,
+    "statusMessage": "The operation completed successfully.",
+    "pollInterval": 5000
+  }
 }
 ```
+</Step>
 
-### Cancelling Tasks
+<Step title="Collect the result">
+```bash
+mcp '{"jsonrpc":"2.0","id":4,"method":"tasks/result","params":{"taskId":"'$TASK'"}}'
+```
+
+You get the normal tool result, plus `_meta` naming the task:
 
 ```json
 {
   "jsonrpc": "2.0",
   "id": 4,
-  "method": "tasks/cancel",
-  "params": {"taskId": "786512e2-9e0d-44bd-8f29-789f320fe840"}
+  "result": {
+    "content": [{"type": "text", "text": "Waves fold into foam..."}],
+    "isError": false,
+    "_meta": {
+      "io.modelcontextprotocol/related-task": {
+        "taskId": "task-ca57a03f3712466e83bdc9148db08778"
+      }
+    }
+  }
+}
+```
+</Step>
+
+<Step title="Or cancel it">
+This works while the task is still `working`.
+
+```bash
+mcp '{"jsonrpc":"2.0","id":5,"method":"tasks/cancel","params":{"taskId":"'$TASK'"}}'
+```
+
+The reply is the task with `"status": "cancelled"` and `"statusMessage": "The task was cancelled by request."`.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server as PraisonAI MCP Server
+    participant Tool as Agent / Tool
+
+    Client->>Server: tools/call + task
+    Server->>Tool: Start in background
+    Server-->>Client: taskId, status working
+    loop Every pollInterval
+        Client->>Server: tasks/get
+        Server-->>Client: status
+    end
+    Tool-->>Server: Result
+    Client->>Server: tasks/result
+    Server-->>Client: Tool result + _meta
+```
+
+| Method | What you get |
+|--------|--------------|
+| `tools/call` with `task` | A new task. Without `task`, the tool runs inline as before |
+| `tasks/get` | The task's current status, at once |
+| `tasks/result` | The tool's result. Waits if the task is still running |
+| `tasks/cancel` | The cancelled task |
+
+`tasks/list` is not served.
+
+| Status | Meaning | `tasks/result` answers |
+|--------|---------|------------------------|
+| `working` | Still running | Waits for the end |
+| `completed` | The tool succeeded | The tool result |
+| `failed` | The tool reported an error | The tool result with `isError: true` |
+| `cancelled` | You cancelled it | Error `-32603` |
+
+<Note>
+`ttl` counts from the task's creation. Once it has passed, an ended task is removed; a running task is never cut short. Without a `ttl` the reply says `"ttl": null`, which means no time limit. Over HTTP, the [session](#session-binding) must also still be alive.
+</Note>
+
+<Warning>
+`tasks/cancel` changes the status at once, but it cannot stop a synchronous tool mid-call. That tool runs to its end in the background and its result is thrown away.
+</Warning>
+
+<Tip>
+Giving up on a waiting `tasks/result` request does **not** cancel the task. Ask again later, or send `tasks/cancel`.
+</Tip>
+
+---
+
+## Capabilities Advertised
+
+The `initialize` reply tells clients that tools can run as tasks:
+
+```json
+{
+  "capabilities": {
+    "tasks": {
+      "cancel": {},
+      "requests": {"tools": {"call": {}}}
+    }
+  }
 }
 ```
 
+Every tool in `tools/list` says so too:
+
+```json
+{
+  "name": "praisonai.agent.run",
+  "execution": {"taskSupport": "optional"}
+}
+```
+
+`optional` means you choose per call. Other tool fields are left out here.
+
+---
+
+## Session Binding
+
+A task belongs to the MCP session that created it; to any other session it does not exist.
+
+| Transport | Who can use a task |
+|-----------|--------------------|
+| HTTP Stream | Requests with the same `MCP-Session-Id` header |
+| HTTP Stream, no session header | Every client that sends no session header |
+| STDIO | The one connected client |
+
+<Warning>
+Always send `MCP-Session-Id` over HTTP. Clients that leave it out share one group of tasks.
+</Warning>
+
+<Note>
+An HTTP session ends after an hour without requests (`--session-ttl`, in seconds) or when the server restarts. Its tasks are then out of reach and requests get HTTP 404 `Session not found`. Keep polling, or raise `--session-ttl` for longer work.
+</Note>
+
+<Note>
+On STDIO the server handles one message at a time. A waiting `tasks/result` holds back every later message, `tasks/cancel` included, so poll with `tasks/get` until the task ends.
+</Note>
+
+---
+
+## Error Behaviour
+
+A request the server cannot accept gets a JSON-RPC error.
+
+| Situation | Code | Message |
+|-----------|------|---------|
+| `taskId` is missing, unknown, expired, or from another session | `-32602` | `Task not found` |
+| `ttl` is not a positive whole number | `-32602` | `` `task.ttl` must be a positive integer (milliseconds) `` |
+| `task` is not an object | `-32602` | `` `task` must be an object `` |
+| Cancelling a task that has ended | `-32602` | `Task has already ended: <status>` |
+| 100 tasks are still running | `-32603` | `Too many running tasks (limit 100)` |
+| Unknown tool name (no task is created) | `-32603` | `Tool not found: <name>` |
+| The key or token lacks a scope | `-32001` | `insufficient_scope` (HTTP 403) |
+
+The server keeps up to 1000 tasks in memory and drops the oldest ended ones first. A restart clears them all. Synchronous tools share a limited pool of threads (CPU count + 4, at most 32), so with many tasks some wait their turn while showing `working`.
+
+---
+
+## Scopes
+
+Starting a task and following it need different [scopes](/features/mcp-scoped-api-keys).
+
+| Method | Scope |
+|--------|-------|
+| `tools/call`, with or without `task` | `tools:call` |
+| `tasks/get`, `tasks/result` | `tasks:read` |
+| `tasks/cancel` | `tasks:write` (includes `tasks:read`) |
+
+<Warning>
+A key with only `tools:call` can start a task but gets 403 when it asks for the result. The default [OAuth](/features/mcp-server-oauth) scopes have the same gap. Add `tasks:read` to collect results, or `tasks:write` to cancel too.
+</Warning>
+
+---
+
 ## Best Practices
 
-1. **Respect pollInterval** - Use the server-provided poll interval
-2. **Handle all statuses** - Check for `completed`, `failed`, and `cancelled`
-3. **Use TTL wisely** - Set appropriate TTL for your use case
-4. **Monitor input_required** - Handle elicitation when needed
+<AccordionGroup>
+<Accordion title="Wait pollInterval between checks">
+Every task carries `pollInterval`, the suggested wait in milliseconds (5000). Checking sooner works but adds load.
+</Accordion>
+
+<Accordion title="Handle all three endings">
+Stop polling on `completed`, `failed`, and `cancelled`, not only on `completed`.
+</Accordion>
+
+<Accordion title="Set a ttl that covers the work and the pickup">
+The clock starts at creation. If the tool runs longer than its `ttl`, the task is removed as soon as it ends, and only a `tasks/result` request that is already waiting gets the result.
+</Accordion>
+
+<Accordion title="Do not rely on tasks to get past approval">
+A synchronous server tool marked `@require_approval` that is not already approved is refused, both inline and as a task. See [Approval](/features/approval).
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Python Access
+
+<AccordionGroup>
+<Accordion title="Use TaskManager in your own code">
+`TaskManager` is the class behind the server. Give it an async function and it tracks the work for you.
+
+```python
+import asyncio
+from praisonai_mcp.mcp_server import TaskManager
+
+async def execute(method: str, params: dict) -> str:
+    await asyncio.sleep(1)
+    return f"Result for {params['name']}"
+
+async def main():
+    manager = TaskManager(executor=execute)
+    task = await manager.create_task("tools/call", {"name": "demo"})
+
+    await manager.wait_for_task(task.id)
+
+    done = manager.get_task(task.id)
+    print(done.status.value, done.result)  # completed Result for demo
+
+asyncio.run(main())
+```
+
+A new task here starts as `pending`; over MCP you always see `working`. Use `await manager.cancel_task(task.id)` to cancel and `manager.list_tasks()` to list.
+</Accordion>
+
+<Accordion title="Why praisonai-mcp tasks shows nothing">
+`praisonai-mcp tasks list`, `get`, and `cancel` look only inside their own process, so they never see the tasks of a running server. Use the MCP methods above.
+</Accordion>
+
+<Accordion title="Override handle_message in your own server">
+The HTTP transport passes the session to `MCPServer.handle_message`. A subclass that overrides it must accept `session_id=None` and pass it on to `super().handle_message`.
+</Accordion>
+</AccordionGroup>
+
+---
 
 ## Related
 
-- [MCP Elicitation](/mcp/mcp-elicitation) - Request user input during tasks
-- [MCP Sampling](/mcp/mcp-sampling) - LLM completions during tasks
-- [PraisonAI MCP Server](/mcp/praisonai-mcp-server) - Full server documentation
+<CardGroup cols={2}>
+<Card title="PraisonAI MCP Server" icon="server" href="/mcp/praisonai-mcp-server">
+  Run PraisonAI as an MCP server.
+</Card>
+<Card title="Scoped API Keys" icon="key" href="/features/mcp-scoped-api-keys">
+  Give each client only the scopes it needs.
+</Card>
+<Card title="MCP Elicitation" icon="message-question" href="/mcp/mcp-elicitation">
+  Ask the user for input.
+</Card>
+<Card title="A2A Tasks" icon="diagram-project" href="/features/a2a-tasks">
+  Tasks in the A2A protocol, which is separate from MCP.
+</Card>
+</CardGroup>
