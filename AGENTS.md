@@ -382,6 +382,8 @@ EVERY code example MUST:
 3. Use realistic but simple data
 4. Be the SHORTEST way to accomplish the task
 5. Show the feature being documented, not unrelated features
+6. Compile against the current SDK if it is a TypeScript sample in docs/js/ that imports from 'praisonai'
+   (mark one that must not compile with no-check after the language; command: docs/js/development.mdx)
 ```
 
 ### 5.2 Import Patterns
@@ -606,6 +608,7 @@ Before submitting any documentation page, verify:
 - [ ] All imports included
 - [ ] Examples are minimal (shortest way)
 - [ ] No placeholder values like "your-key-here"
+- [ ] TypeScript samples in `docs/js/` pass `npm run check:docs` (see `docs/js/development.mdx`); only one that is meant not to compile is marked `no-check`
 
 ### 9.4 Diagrams
 - [ ] Color scheme matches standard
