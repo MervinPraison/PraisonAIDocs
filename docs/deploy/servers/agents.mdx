@@ -12,7 +12,7 @@ Deploy single or multi-agent systems as HTTP REST API servers.
 <Steps>
   <Step title="Install Dependencies">
     ```bash
-    pip install "praisonaiagents[os]"
+    pip install "praisonai[api]"
     ```
   </Step>
   <Step title="Set API Key">
@@ -32,13 +32,10 @@ Deploy single or multi-agent systems as HTTP REST API servers.
 
     **Expected Output:**
     ```
-    📄 Loading workflow from: agents.yaml
-    🚀 Starting PraisonAI API server...
-       Host: 127.0.0.1
-       Port: 8000
-    🚀 Multi-Agent HTTP API available at http://127.0.0.1:8000/agents
-    ✅ FastAPI server started at http://127.0.0.1:8000
-    📚 API documentation available at http://127.0.0.1:8000/docs
+    ✓ Starting agents server on 127.0.0.1:8000
+      Agents file: agents.yaml
+      Endpoint: /agents
+      Discovery: /__praisonai__/discovery
     ```
   </Step>
   <Step title="Start Server (public bind)">
@@ -120,7 +117,7 @@ agent.launch(path="/ask", port=8000, host="127.0.0.1")  # loopback default; set 
 🚀 Agent 'Assistant' available at http://127.0.0.1:8000
 ✅ FastAPI server started at http://127.0.0.1:8000
 📚 API documentation available at http://127.0.0.1:8000/docs
-🔌 Available endpoints: /ask
+🔌 Available endpoints on port 8000: /ask
 ```
 
 ### Cleaning up `.launch()` endpoints
@@ -196,7 +193,7 @@ roles:
     backstory: Expert researcher
     tasks:
       research_task:
-        description: Research the topic
+        description: "Research this topic: {topic}"
         expected_output: Research findings
   writer:
     role: Writer
@@ -207,6 +204,8 @@ roles:
         description: Write based on research
         expected_output: Written content
 ```
+
+The `query` of a request fills `{topic}`. Without `{topic}` in the file, the agents do not see the query.
 
 ```bash
 export PRAISONAI_SERVE_API_KEY="$(openssl rand -hex 32)"
@@ -225,10 +224,6 @@ praisonai serve agents --port 8000 --host 0.0.0.0
 
 # With agents file
 praisonai serve agents --file agents.yaml --port 8000
-
-# Give the server more time on slow machines
-export PRAISONAI_SERVER_READY_TIMEOUT=15
-praisonai serve agents --port 8000
 ```
 
 | Option | Default | Description |
@@ -243,7 +238,7 @@ praisonai serve agents --port 8000
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `path` | str | `/` | API endpoint path |
+| `path` | str | `/` for `Agent`, `/agents` for `AgentTeam` | API endpoint path |
 | `port` | int | `8000` | Server port |
 | `host` | str | `127.0.0.1` | Server host. Loopback by default; set `"0.0.0.0"` to expose, which requires `PRAISONAI_LAUNCH_AUTH_TOKEN`. |
 | `debug` | bool | `False` | Debug mode |
@@ -254,10 +249,10 @@ praisonai serve agents --port 8000
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/agents` | POST | Send query to all agents — runs through the cached generator (ToolResolver, tool_timeout, approval, guardrails, retry) |
-| `/agents/{agent_name}` | POST | Call a specific agent through the **same** pipeline as `/agents`. Returns `404` for an unknown name |
-| `/{path}` | POST | Send query to agent(s) |
-| `/{path}/list` | GET | List available agents |
-| `/{path}/{agent_id}` | POST | Call specific agent |
+| `/agents/{agent_name}` | POST | Runs the same whole workflow as `/agents`. The name is not used to choose an agent, and an unknown name gives no `404` |
+| `/{path}` | POST | Send query to agent(s) (`.launch()` only) |
+| `/{path}/list` | GET | List available agents (`AgentTeam.launch()` only) |
+| `/{path}/{agent_id}` | POST | Call one agent (`AgentTeam.launch()` only) |
 | `/health` | GET | Health check |
 | `/docs` | GET | Swagger UI |
 
@@ -267,7 +262,7 @@ praisonai serve agents --port 8000
 
 ### Error Responses
 
-Upstream LLM failures on `POST /agents` and `POST /agents/{agent_name}` return `502` (`code`: `model_not_entitled` or `auth`) or `503` (`code`: `rate_limit`); anything else returns an opaque `500`. Every failure includes an `error_id` that matches the server log line `serve agents request failed [<error_id>]`. See [Serve Agents Provider Errors](/features/serve-agents-provider-errors) for the full contract.
+Upstream LLM failures on `POST /agents` and `POST /agents/{agent_name}` return `502` (`code`: `model_not_entitled` or `auth`) or `503` (`code`: `rate_limit`); anything else returns an opaque `500`. Every failure includes an `error_id` that matches the server log line `serve agents request failed [<error_id>]`. See [Serve Agents Provider Errors](/features/serve-agents-provider-errors) for the full contract. When more than one task fails, an `auth` or `rate_limit` failure can also return the plain `500`; the server log shows the cause.
 
 ## Example Request/Response
 
@@ -303,7 +298,7 @@ export PRAISONAI_LAUNCH_AUTH_TOKEN="$(openssl rand -base64 32)"
 agent.launch(path="/ask", port=8000, host="0.0.0.0")  # binding non-loopback without a token auto-generates one
 ```
 
-Connect from remote (include the Bearer key when serving `agents`):
+Connect from remote. Send the key of `serve agents`, or the `PRAISONAI_LAUNCH_AUTH_TOKEN` of `launch()`:
 ```bash
 curl -X POST http://SERVER_IP:8000/ask \
   -H "Authorization: Bearer your-secret" \
@@ -334,7 +329,7 @@ sequenceDiagram
 - **Truly concurrent.** Each request builds a lightweight per-request `AgentsGenerator` that carries its own `cli_config` and borrows the cached generator's warm, immutable pieces (adapter, `config_list`, `tool_resolver`, tool-timeout thread pool). Concurrent requests never share mutable state and are **not** serialised — throughput now scales with the event loop.
 - **Cached pool ownership.** The cached generator still owns and shuts down the tool-timeout thread pool at app shutdown; per-request generators treat it as borrowed and delegate leak accounting / recycling back to the owner (`_get_tool_timeout_executor`, `_note_leaked_worker`, `_timeout_owner_key`).
 - **Graceful fallback.** If the cached generator can't be built, the server falls back to the per-request `praisonai.arun` path.
-- **Route convergence.** Both `/agents` and `/agents/{agent_name}` run through the same YAML lowering (`ToolResolver`, `tool_timeout`, `approval`, `guardrails`, retry policy). `POST /agents/{agent_name}` returns `404` for an unknown name.
+- **Route convergence.** Both `/agents` and `/agents/{agent_name}` run through the same YAML lowering (`ToolResolver`, `tool_timeout`, `approval`, `guardrails`, retry policy). The server does not use `{agent_name}` to choose an agent. To call one agent only, use `AgentTeam.launch()`, which adds one endpoint per agent.
 
 <Note>
 **What changed in PR [#3812](https://github.com/MervinPraison/PraisonAI/pull/3812).** The per-app `asyncio.Lock` that used to serialise every request on the shared `cli_config` is gone. Each request now runs on its own per-request `AgentsGenerator` that borrows the cached generator's warm pieces, so concurrent requests are no longer serialised. Behaviour is otherwise unchanged — same routes, same YAML pipeline.
@@ -405,13 +400,13 @@ Env vars still work. Set the per-run override only when you need multi-tenant is
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PRAISONAI_SERVE_API_KEY` | - | API key required to bind `praisonai serve agents` on a non-localhost host. The server exits with `SystemExit` if this is unset and no `--api-key` is passed when `--host` is not localhost. Clients authenticate with `Authorization: Bearer <key>`. |
-| `PRAISONAI_SERVER_READY_TIMEOUT` | `5.0` | Seconds to wait for the FastAPI server to become ready after `.launch()` / `praisonai serve agents`. A warning is logged if exceeded; startup continues. |
+| `PRAISONAI_SERVER_READY_TIMEOUT` | `5.0` | Seconds to wait for the FastAPI server to become ready after `.launch()`. `praisonai serve agents` does not read it. A warning is logged if exceeded; startup continues. |
 
 ## Troubleshooting
 
 | Issue | Fix |
 |-------|-----|
-| `--api-key ... is required when binding to a non-localhost host` at startup | You bound to a non-localhost host without a key. Set `PRAISONAI_SERVE_API_KEY=...` (or `--api-key ...`), or bind to `127.0.0.1` / `localhost` for a private-only server. |
+| The command prints `Starting agents server on 0.0.0.0:8000` and then stops without an error | You bound to a non-localhost host without a key. Set `PRAISONAI_SERVE_API_KEY=...` (or `--api-key ...`), or bind to `127.0.0.1` / `localhost` for a private-only server. |
 | `502` with `code: "model_not_entitled"` | Set `llm:` in `agents.yaml` or `PRAISONAI_MODEL` to a model your project can access. |
 | `502` with `code: "auth"` | Rotate the upstream LLM provider API key. |
 | `503` with `code: "rate_limit"` | Upstream LLM rate limit — back off and retry. |
@@ -419,7 +414,7 @@ Env vars still work. Set the per-run override only when you need multi-tenant is
 | No agents.yaml | `praisonai --init "topic"` |
 | Missing API key | `export OPENAI_API_KEY="your-key"` |
 | Server exits immediately on `--host 0.0.0.0` | Non-localhost bind needs auth: `export PRAISONAI_SERVE_API_KEY="your-secret"` (or pass `--api-key`) |
-| Missing deps | `pip install "praisonaiagents[os]"` |
+| Missing deps | `pip install "praisonai[api]"` |
 | Connection refused | Use `host="0.0.0.0"` for remote |
 | Firewall blocking | Open port in firewall |
 | Agent server slow to start / "did not become ready" warning | Set `PRAISONAI_SERVER_READY_TIMEOUT=10` (seconds) before launching, or check server logs for the underlying startup error. |
