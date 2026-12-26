@@ -135,8 +135,8 @@ sequenceDiagram
     GW->>Dedup: reserve idempotency key
     Note over Dedup: default: sqlite (durable) · memory for tests
     alt duplicate
-        Dedup-->>GW: already in-flight
-        GW-->>Ext: HTTP 200 (no-op)
+        Dedup-->>GW: key already reserved
+        GW-->>Ext: HTTP 200 {"ok":true,"deduplicated":true,"state":"executing | completed | uncertain"}
     end
     opt coalesce configured and group_key non-empty
         GW->>Coalescer: submit(group, payload)
@@ -309,11 +309,17 @@ action: agent
 message: "Triage: {{ payload.title }}"
 ```
 
-**`"wake"`** — marks an existing session as active, without a new user message, an agent turn or a delivery:
+**`"wake"`** — marks an existing session as active, without a new user message or an agent turn. It sends nothing unless [`deliver_only`](#deliver-only-mode-no-llm-turn) is set:
 
 ```yaml
 action: wake
 session_key: "daily:{{ payload.user_id }}"
+```
+
+The response tells you in `found` whether the gateway has an active session with that id. This needs a release with [PraisonAI PR #8572](https://github.com/MervinPraison/PraisonAI/pull/8572):
+
+```json
+{"ok": true, "action": "wake", "session": "daily:42", "found": true}
 ```
 
 ---
@@ -326,7 +332,7 @@ The gateway deduplicates concurrent and retried deliveries:
 2. When unset, the entire payload is JSON-canonicalized and hashed.
 3. The key is **reserved in-flight** atomically — concurrent identical POSTs dedup across the await boundary.
 4. The key is **committed after a successful agent run** — transient failures remain retryable.
-5. Without `coalesce`, a run cut by a [time limit or a cancel](/features/execution-time-caps) also commits the key, because its tools may have run. The sender gets `500` with `"state": "uncertain"`. A repeated delivery gets `{"ok": true, "deduplicated": true}` and does not run the agent.
+5. Without `coalesce`, a run cut by a [time limit or a cancel](/features/execution-time-caps) also commits the key, because its tools may have run. The sender gets `500` with `"state": "uncertain"`. A repeated delivery does not run the agent and [gets the same `state`](#what-a-repeated-request-gets).
 
 <Note>
 With [`coalesce`](#burst-coalescing), the key is recorded when the delivery is accepted into the group (HTTP 202), not after the run. If the run was cut, a repeated delivery gets `409` with `"state": "uncertain"` when the store is `sqlite`.
@@ -335,6 +341,38 @@ With [`coalesce`](#burst-coalescing), the key is recorded when the delivery is a
 <Note>
 External services that retry on timeout (e.g. GitHub webhooks, Linear) are safe to point directly at inbound hooks without additional dedup logic on your side.
 </Note>
+
+### What a repeated request gets
+
+A deduplicated repeat of a request that did not join a [`coalesce`](#burst-coalescing) group always gets `200` with `"ok": true`, so read `state` to learn how the first request went. This needs a release with [PraisonAI PR #8572](https://github.com/MervinPraison/PraisonAI/pull/8572):
+
+```json
+{
+  "ok": true,
+  "deduplicated": true,
+  "state": "completed",
+  "action": "agent",
+  "agent": "email-triager",
+  "session": "hook:gmail:alice@example.com",
+  "delivered": true,
+  "execution_session": "hook:[\"gmail\",\"email-triager\",\"hook:gmail:alice@example.com\"]"
+}
+```
+
+| `state` | First request |
+|---------|---------------|
+| `executing` | Still running |
+| `completed` | Succeeded. The repeat also shows its `action`, `agent`, `session`, `delivered` and `execution_session`, where the first response had them. Values over 1,024 characters are left out |
+| `uncertain` | Failed or was cut off, and its tools may have run |
+| missing | No longer known. The gateway process keeps the state of its latest 1,000 requests in memory, so it is lost after a restart, and another replica does not have it |
+
+The agent's reply is never repeated, and a repeat of a `wake` has no `found`.
+
+<Warning>
+Do not poll with repeats. The agent runs again if the first run failed and can be retried, if it is still going after 15 minutes with the `sqlite` or `redis` store, or if the key is no longer in the dedup store, for example after you change `store_backend` or restart with `memory`.
+</Warning>
+
+A gateway token [limited to certain agents](/features/gateway-operator-scopes#confining-operators-to-specific-agents-issue-6253) sees less: `found` is `false` for sessions of other agents, and a repeat shows only `state` if another agent ran or the hook is a `wake` or `deliver_only` hook. A hook with its own `auth` has no such limit.
 
 ### Dedup Store — Durable (SQLite) by default vs Memory
 
@@ -983,7 +1021,7 @@ graph TB
 
 **`action: agent`** (default) — runs a full agent turn on the templated `message`. Use when the external event carries new content the agent should process.
 
-**`action: wake`** — nudges an existing session's `_last_activity` without a new user message. Use when the external event means "this session is still alive".
+**`action: wake`** — records activity on an existing session without a new user message. Use when the external event only means "this session is still alive".
 
 ---
 
