@@ -127,9 +127,9 @@ sequenceDiagram
 | Field | Type | Meaning |
 |-------|------|---------|
 | `code` | `string` | Machine-readable error code (see table below) |
-| `retryable` | `bool` | `true` when resending the same message can succeed |
+| `retryable` | `bool` | `true` when resending the same message can succeed and no tool ran before the failure |
 | `retry_after_seconds` | `int \| null` | Provider's `Retry-After`, rounded up; `null` when unknown |
-| `message` | `string` | Fixed safe text per code, never raw `str(e)` |
+| `message` | `string` | Fixed safe text, never raw `str(e)` |
 
 <Note>
 `retry_after_seconds` is not capped. It reflects the provider's full wait, so retrying sooner would hit the provider again.
@@ -147,6 +147,7 @@ sequenceDiagram
 | `idle_timeout` | `true` | Provider stopped streaming | "The model provider stopped responding. Please retry." | Retry |
 | `context_overflow` | `false` | Prompt exceeds model context | "The conversation is too long for the model. Start a new chat." | Offer "Start a new chat" |
 | `billing` | `false` | Account out of credit | "The model provider account is out of credit." | Show top-up link |
+| `billing` | `false` | The agent reached its own [`max_budget`](/features/agent-max-budget#on-the-gateway) | "The agent has reached its budget." | Ask the operator to raise the cap |
 | `auth` | `false` | Credentials rejected (recoverable) | "The model provider rejected the credentials." | Ask the operator to re-authenticate |
 | `auth_permanent` | `false` | Credentials rejected (permanent) | "The model provider rejected the credentials." | Ask the operator to replace the key |
 | `model_not_found` | `false` | Configured model unavailable | "The configured model is not available." | Ask the operator to fix the model |
@@ -155,8 +156,16 @@ sequenceDiagram
 | `invalid_request` | `false` | 400-class request error | "The agent failed to complete this turn." | Show message, do not retry |
 | `internal` | `false` | Anything unrecognised | "The agent failed to complete this turn." | Show message, do not retry |
 
+<Warning>
+If a tool ran before the failure, `retryable` is `false` and `retry_after_seconds` is `null`. A code that is normally retryable then has the message "The agent failed to complete this turn." Sending the message again could repeat what the tool did, such as a payment.
+
+This needs a release with [PraisonAI PR #8438](https://github.com/MervinPraison/PraisonAI/pull/8438). Before it, `retryable` ignored tools that had run, and a failed model call could end with `outcome.status: "ok"`.
+</Warning>
+
+The OpenAI routes, background runs and MCP use the same messages, and so do inbound hooks whose model call failed. See [where a failed turn shows up](/features/error-handling#failed-turns-on-the-gateway).
+
 <Info>
-A wedged worker torn down by the turn executor also emits this object: `{"code": "transient", "retryable": true, "retry_after_seconds": null, "message": "A temporary error occurred. Please retry."}`. Retrying is safe — the session is re-placed.
+A wedged worker torn down by the turn executor also emits this object: `{"code": "transient", "retryable": true, "retry_after_seconds": null, "message": "A temporary error occurred. Please retry."}`. The session is re-placed, so a retry can succeed. This is the one case where `retryable` is `true` although a tool may have run.
 </Info>
 
 ---
@@ -185,8 +194,6 @@ def next_step(err):
     code = err["code"]
     if code == "context_overflow":
         return "Start a new chat"
-    if code == "billing":
-        return "Top up your credit"
     if code in ("auth", "auth_permanent"):
         return "Re-authenticate"
     return err["message"]
@@ -235,7 +242,7 @@ sequenceDiagram
 ```
 
 <Note>
-The `error` key is additive and only present on failed turns. Clients that ignore it behave exactly as before; `outcome.status` and `content` are unchanged.
+The `error` key is additive and only present on failed turns. `content` is `Error: ` followed by the same `message`. For `timeout`, `cancelled` and a wedged worker it holds other text.
 </Note>
 
 ---
