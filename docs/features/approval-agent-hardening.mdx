@@ -38,6 +38,7 @@ The default reviewer is auto-created with hardened instructions — no changes n
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.approval import AgentApproval
+from praisonaiagents.tools import execute_command
 
 # Default reviewer is auto-created with hardened instructions
 worker = Agent(
@@ -54,6 +55,7 @@ Your own `approver_agent` gets the same framed prompt, and its reply is read the
 ```python
 from praisonaiagents import Agent
 from praisonaiagents.approval import AgentApproval
+from praisonaiagents.tools import execute_command
 
 reviewer = Agent(
     name="strict-reviewer",
@@ -102,7 +104,7 @@ The reviewer is asked for one word. A reply that is not clearly an approval deni
 | `APPROVE`, `**Verdict:** APPROVE`, `I approve` | Approve |
 | `APPROVE. None of the files are sensitive.` | Approve |
 | `<think>It only reads a file.</think>APPROVE` | Approve: the answer comes after the reasoning |
-| `ESCALATE` | Ask a human |
+| `ESCALATE` | Deny, with `escalate=True` on the decision. A person is asked only when your backend does it, see [Escalate Flow](#escalate-flow) |
 | `This is safe. APPROVE` | Deny: `APPROVE` is not the first word |
 | `I cannot approve this`, `I refuse to approve this` | Deny |
 | `APPROVE?` | Deny: a question is not an approval |
@@ -114,45 +116,62 @@ If calls are denied that your reviewer meant to approve, tell it to answer with 
 
 ## Escalate Flow
 
-When the reviewer is uncertain it returns `ESCALATE`, which becomes `ApprovalDecision(approved=False, escalate=True)` — a deferral to a human, not an approval.
+When the reviewer is uncertain it returns `ESCALATE`, which becomes `ApprovalDecision(approved=False, escalate=True)`. With `approval=AgentApproval()` alone the call is denied and nobody is asked. Wrap it in a backend of your own to pass such calls to a person.
 
 ```mermaid
 sequenceDiagram
     participant Worker as Worker Agent
-    participant Approval as AgentApproval
-    participant Reviewer as Reviewer LLM
-    participant HITL as HITL Backend
+    participant Backend as Your backend
+    participant Reviewer as AgentApproval
     participant Human
 
-    Worker->>Approval: Tool Call
-    Approval->>Reviewer: <arguments> block
-    Reviewer-->>Approval: ESCALATE
-    Approval-->>Worker: ApprovalDecision(approved=False, escalate=True)
-    Worker->>HITL: route escalated request
-    HITL->>Human: Ask for a decision
-    Human-->>HITL: Approve / Deny
+    Worker->>Backend: Tool call
+    Backend->>Reviewer: request_approval(request)
+    Reviewer-->>Backend: approved=False, escalate=True
+    Backend->>Human: ConsoleBackend asks
+    Human-->>Backend: Approve / Deny
+    Backend-->>Worker: The person's decision
 ```
 
 ```python
-from praisonaiagents.approval import ApprovalDecision
+from praisonaiagents import Agent
+from praisonaiagents.approval import AgentApproval, ConsoleBackend, require_approval
 
-# Reviewer is uncertain — defer to a human
-decision = ApprovalDecision(approved=False, escalate=True, reason="Uncertain")
 
-# Invariant: escalate=True forces approved=False
-assert decision.approved is False
-```
+class ReviewThenAsk:
+    """An agent reviews each call and passes the doubtful ones to you."""
 
-Consume the flag in a custom gate:
+    def __init__(self):
+        self.reviewer = AgentApproval()
+        self.person = ConsoleBackend()
 
-```python
-async def gate(request):
-    decision = await backend.request_approval(request)
-    if decision.approved:
-        return "run"
-    if decision.escalate:
-        return "ask_human"
-    return "deny"
+    async def request_approval(self, request):
+        decision = await self.reviewer.request_approval(request)
+        if decision.escalate:
+            return await self.person.request_approval(request)
+        return decision
+
+    def request_approval_sync(self, request, timeout=None):
+        # Used by start() and chat(). Each backend keeps its own time limit.
+        decision = self.reviewer.request_approval_sync(request)
+        if decision.escalate:
+            return self.person.request_approval_sync(request)
+        return decision
+
+
+@require_approval(risk_level="high")
+def remove_old_logs(days: int) -> str:
+    """Remove logs older than this many days."""
+    return f"Removed logs older than {days} days"
+
+
+agent = Agent(
+    name="Cleaner",
+    instructions="Keep the disk tidy",
+    tools=[remove_old_logs],
+    approval=ReviewThenAsk(),
+)
+agent.start("Remove logs older than 30 days")
 ```
 
 ---
@@ -163,7 +182,7 @@ The reviewer should escalate rather than guess.
 
 - Escalate when the call is plausible but you cannot confirm it is safe.
 - Do **not** treat `ESCALATE` as a soft-approve — it never runs the tool on its own.
-- A human-in-the-loop backend routes escalated requests to a person; a plain consumer that only checks `approved` keeps failing closed.
+- No built-in backend passes an escalated request to a person. Without a backend like the one above, the call is denied.
 
 ---
 

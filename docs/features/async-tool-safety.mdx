@@ -16,7 +16,7 @@ A third parity gap closed in [PR #4858](https://github.com/MervinPraison/Praison
 
 - **Doom-loop approval override** — a critical doom-loop verdict on `achat()` / `astart()` now routes through the same approval pipeline as `chat()` / `start()`, so a `PermissionManager` rule (`doom_loop: allow`), YAML permission, or interactive backend continue can override the stop. The async path uses `approve_async(...)` natively, so event-loop-bound approval backends work.
 
-[PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016) closes the last ordering gap: the full pipeline — middleware, `BEFORE_TOOL`, loop detection, tool validator, approval, policy, tool, result guardrails, `AFTER_TOOL` — now runs in that exact order on both paths, and every step sees the final arguments (any `BEFORE_TOOL` `modified_input` is already applied).
+[PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016) closes the last ordering gap: the full pipeline — middleware, `BEFORE_TOOL`, loop detection, tool validator, approval, policy, tool, result guardrails, `AFTER_TOOL` — now runs in that exact order on both paths, and each step up to the tool sees the arguments as the steps before it left them. An approval or a tool guardrail can still change them after the tool validator has looked. After a change by an approval the permission rules are checked again; the validator is not. `AFTER_TOOL` gets the arguments as they were before the approval.
 
 ```python
 from praisonaiagents import Agent
@@ -43,7 +43,7 @@ graph LR
     User[👤 User] --> Agent[🤖 Agent]
     Agent --> MW[🧩 Middleware]
     MW --> BT[🪝 BEFORE_TOOL]
-    BT --> Safety[🛡️ Loop guard → Validator → Approval → Policy]
+    BT --> Safety[🛡️ Loop detection → Validator → Approval → Policy]
     Safety --> Tool[🔧 Tool]
     Tool --> RG[🛡️ Result guardrails]
     RG --> AT[🪝 AFTER_TOOL]
@@ -62,14 +62,14 @@ graph LR
     class Tool tool
 ```
 
-This diagram is identical for `chat()` and `achat()`.
+These steps are the same for `chat()` and `achat()`. [Loop Guard](/features/loop-guard) runs before the validator on `chat()`, and just before the tool on `achat()`, so there an approval can be asked for a call that it then stops.
 
 <Note>
 `Agent._tool_executor` teardown on `astop()` and concurrent sync tool submission now share one underlying `threading.Lock` via `DualLock` ([PR #5338](https://github.com/MervinPraison/PraisonAI/pull/5338)). Previously a sync `submit()` and an async cleanup could race and leave a submitted future stranded on an executor that had already been shut down. See [Thread Safety](/features/thread-safety).
 </Note>
 
 <Note>
-**Sync vs async tool failures (as of [PR #6109](https://github.com/MervinPraison/PraisonAI/pull/6109)):** on both `agent.chat()` and `await agent.achat()` a tool that **raises** ends the turn with `ToolExecutionError`. A tool that **returns** `{"error": "..."}` is handed back to the model as a normal tool result the model can self-correct against — same on both paths. See [Error Handling → Tool Failure Behavior](/features/error-handling#tool-failure-behavior).
+**Sync vs async tool failures (as of [PR #6109](https://github.com/MervinPraison/PraisonAI/pull/6109)):** on both `agent.chat()` and `await agent.achat()` a tool that **raises** is reported to the model once as `{"error": "..."}`, and the turn goes on. A tool that **returns** `{"error": "..."}` is handed back to the model as a normal tool result the model can self-correct against — same on both paths. See [Error Handling → Tool Failure Behavior](/features/error-handling#tool-failure-behavior).
 </Note>
 
 <Note>
@@ -102,7 +102,9 @@ graph LR
 <Step title="Async Tool with Approval">
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.approval import require_approval
 
+@require_approval(risk_level="high")
 def risky_tool():
     """Tool that requires approval"""
     return "Executed risky operation"
@@ -111,7 +113,6 @@ agent = Agent(
     name="Safety Agent",
     instructions="Execute tools safely",
     tools=[risky_tool],
-    require_approval=True  # Now works in async mode too
 )
 
 # Approval prompt will appear during async execution
@@ -128,7 +129,7 @@ def special_tool():
 
 agent = Agent(name="Tool Agent")
 
-# Task-specific tools override agent tools in async mode
+# Task tools are added to the agent's tools
 task = Task(
     description="Use special tool",
     agent=agent,
@@ -196,7 +197,8 @@ sequenceDiagram
 | **MCP tool safety pipeline on async** (breaker + loop guard + time limit + retry + output limit, non-blocking) | ✅ | ✅ (parity restored in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016)) |
 | **`tool_search` / `tool_describe` / `tool_call` bridge tools on `achat()`** | ✅ | ✅ (parity restored in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016)) |
 | **AFTER_TOOL duration includes hook time** | ✅ | ✅ (parity restored in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016)) |
-| **Hook time kept out of the tool time limit** | ✅ | ✅ |
+| **`BEFORE_TOOL` / `AFTER_TOOL` time kept out of the tool time limit** | ✅ | ✅ |
+| **`ON_RETRY` hook and the wait before a retry kept out of the tool time limit** | — they count | ✅ (they count with tool middleware) |
 | **Approval time kept out of the tool time limit** | — it counts | ✅ (added in [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016))[^clock-8016] |
 
 [^order-8016]: Before [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016) the async path ran `BEFORE_TOOL` / `AFTER_TOOL` *outside* your `wrap_tool_call` middleware and checked a few gates in a different order. Both paths now share one order, and on `achat()` the hooks run inside middleware just like on `chat()`. If an async hook relied on the old order, move that check into middleware — see [Hooks → Migration](/features/hooks).
@@ -250,17 +252,22 @@ User approval prompts now appear during async tool execution.[^tool-approve-asyn
 
 ```python
 from praisonaiagents import Agent
+from praisonaiagents.approval import require_approval
+
+@require_approval(risk_level="high")
+def dangerous_operation():
+    """Delete all files."""
+    return "Deleted"
 
 agent = Agent(
     name="Approved Agent",
     tools=[dangerous_operation],
-    require_approval=True
 )
 
 # Approval workflow works in async mode
 async def safe_execution():
     response = await agent.achat("Delete all files")
-    # User sees: "Agent wants to use dangerous_operation. Approve? (y/n)"
+    # The approval panel asks: "Allow dangerous_operation?"
     return response
 ```
 
@@ -390,7 +397,7 @@ See [Loop Guard](/features/loop-guard) for the full threshold table, tool classi
 
 ### Retry parity on the async path
 
-Raised exceptions on `agent.achat(...)` / `agent.execute_tool_async(...)` are now retried under `ToolConfig(retry_policy=RetryPolicy(...))`, matching the sync path (PR #4141) — caller errors (`ValueError`, `TypeError`, `AttributeError`, `LookupError`, and file-path errors such as `FileNotFoundError` / `PermissionError`) and `ToolExecutionError(is_retryable=False)` (including Loop Guard HALT) stay terminal. Once retries are exhausted, the raised exception surfaces as `ToolExecutionError` (not an error dict), matching the sync path ([PR #6109](https://github.com/MervinPraison/PraisonAI/pull/6109)). See [Tool Retry Policy](/features/tool-retry-policy) for the full policy reference.
+Raised timeouts, connection errors and errors in `retry_on` (such as rate limits) on `agent.achat(...)` / `agent.execute_tool_async(...)` are now retried under `ToolConfig(retry_policy=RetryPolicy(...))`, matching the sync path (PR #4141) — caller errors (`ValueError`, `TypeError`, `AttributeError`, `LookupError`, and file-path errors such as `FileNotFoundError` / `PermissionError`) and `ToolExecutionError(is_retryable=False)` (including Loop Guard HALT) stay terminal. Once retries are exhausted, the model gets the error as the tool result, matching the sync path ([PR #6109](https://github.com/MervinPraison/PraisonAI/pull/6109)). See [Tool Retry Policy](/features/tool-retry-policy) for the full policy reference.
 
 The reverse direction — **not** retrying when the tool asked not to be retried — is also at parity as of PR [#4299](https://github.com/MervinPraison/PraisonAI/pull/4299). `@tool(restart_safe=False)` / `.idempotent = False` runs exactly once on `agent.achat(...)` / `agent.execute_tool_async(...)`, matching the sync path. See [Tool Retry & Backoff → Retrying Non-Idempotent Tools](/features/tool-retry-backoff#retrying-non-idempotent-tools) for the full veto rules.
 
@@ -553,11 +560,10 @@ graph LR
 
 *In Python, configure with `tool_config=ToolConfig(timeout=…)`.*
 
-**Exception raised on wrapper-level timeout:**
+**What your code gets on a timeout:**
 
 ```python
 from praisonaiagents import Agent
-from praisonai.agents_generator import ToolTimeoutError
 
 def slow_lookup(query: str) -> str:
     ...  # a tool that may hang
@@ -569,11 +575,11 @@ agent = Agent(
     tool_config={"timeout": 5},  # ToolConfig(timeout=5) also works
 )
 
-try:
-    agent.start("Look up X")
-except ToolTimeoutError as e:
-    print(e.tool_name, e.timeout_seconds, e.background_work_may_continue)
+result = agent.execute_tool("slow_lookup", {"query": "X"})
+print(result["error"])  # Tool timed out after 5s
 ```
+
+With a plain `Agent` a timeout is an error result, as above: the model reads it and the turn goes on. `praisonai.agents_generator.ToolTimeoutError` is for tools that the YAML and CLI wrapper wraps, such as CrewAI and LangChain tools.
 
 To catch the executor-level version instead, use `from praisonaiagents.tools import ToolTimeoutError` — see [Tool Call Executor Timeout](/features/tool-call-executor-timeout).
 
@@ -595,20 +601,7 @@ See [Tool Configuration](/configuration/tool-config#wrapper-level-tool-timeout) 
 
 ## Task-Scoped Tools
 
-The `tools_override` parameter allows tasks to provide their own tool set for async execution:
-
-```python
-from praisonaiagents.agent.execution_mixin import execute_tool_async
-
-# Internal usage (SDK implementation detail)
-result = await execute_tool_async(
-    agent=agent,
-    tool_call=tool_call,
-    tools_override=task.tools  # Task tools take precedence
-)
-```
-
-For users, this manifests as task-specific tools being available during async chat:
+A task can bring its own tools. They are added to the agent's tools while the task runs, with `AgentTeam.start()` and `astart()`:
 
 ```python
 from praisonaiagents import Agent, Task
@@ -684,8 +677,14 @@ When using approval in async environments, ensure your event loop can handle use
 ```python
 import asyncio
 from praisonaiagents import Agent
+from praisonaiagents.approval import require_approval
 
-agent = Agent(require_approval=True, tools=[my_tool])
+@require_approval(risk_level="high")
+def my_tool():
+    """A tool that needs an approval."""
+    return "done"
+
+agent = Agent(name="Worker", tools=[my_tool])
 
 async def safe_async_execution():
     # Approval prompts work in async context
@@ -732,8 +731,8 @@ async def monitored_workflow():
 The runtime hops sync guardrails to a worker thread (`asyncio.to_thread`) on the async path, so a blocking network lookup inside a guardrail no longer stalls the event loop. Use a normal function: an `async def` guardrail on a tool blocks every call. See [Per-Tool Guardrails](/features/per-tool-guardrails).
 </Accordion>
 
-<Accordion title="Task Tools Override Agent Tools">
-Design task tools to be self-contained since they override agent tools:
+<Accordion title="Task Tools Are Added to the Agent's Tools">
+During the task the model can use the tools of the agent and those of the task:
 
 ```python
 from praisonaiagents import Agent, Task
@@ -742,16 +741,16 @@ from praisonaiagents import Agent, Task
 def general_tool():
     return "General purpose"
 
-# Task-specific tools (will override agent tools)  
+# Task-specific tools
 def specialized_tool():
     return "Task-specific operation"
 
-agent = Agent(tools=[general_tool])
+agent = Agent(name="Worker", tools=[general_tool])
 
 task = Task(
     description="Specialized work",
     agent=agent,
-    tools=[specialized_tool]  # Only this tool available during task
+    tools=[specialized_tool]  # Added for this task
 )
 ```
 </Accordion>

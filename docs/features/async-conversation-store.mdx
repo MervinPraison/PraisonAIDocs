@@ -8,13 +8,18 @@ icon: "database"
 Async conversation stores provide non-blocking persistence for conversation sessions and messages, enabling high-performance multi-agent systems.
 
 ```python
-from praisonaiagents import Agent
+import asyncio
+from praisonaiagents import Agent, db
 
 agent = Agent(
     name="Assistant",
     instructions="Help users with their tasks.",
+    memory={
+        "db": db(database_url="sqlite:///chat.db", conversation_options={"mode": "async"}),
+        "session_id": "chat-1",
+    },
 )
-agent.start("Continue our conversation from yesterday.")
+asyncio.run(agent.achat("Continue our conversation from yesterday."))
 ```
 
 The user resumes a long chat; the async store loads session history without blocking other agents on the same event loop.
@@ -41,27 +46,26 @@ graph LR
 
 <Steps>
 <Step title="Use Built-in Async Store">
-Use a built-in async conversation store with automatic resource management:
+Set `mode` to `async` and give the database to the agent:
 
 ```python
-from praisonaiagents import Agent
-from praisonai.persistence.conversation import AsyncPostgresConversationStore
+import asyncio
+from praisonaiagents import Agent, db
 
 async def main():
-    async with AsyncPostgresConversationStore(
-        url="postgresql://user:pass@localhost/db"
-    ) as store:
-        agent = Agent(
-            name="Assistant",
-            instructions="Help users with their tasks",
-            conversation_store=store
-        )
-        
-        result = await agent.start("Hello, how are you?")
-        print(result)
+    agent = Agent(
+        name="Assistant",
+        instructions="Help users with their tasks",
+        memory={
+            "db": db(
+                database_url="postgresql://user:pass@localhost/db",
+                conversation_options={"mode": "async"},
+            ),
+            "session_id": "chat-1",
+        },
+    )
+    print(await agent.achat("Hello, how are you?"))
 
-# Run the async agent
-import asyncio
 asyncio.run(main())
 ```
 </Step>
@@ -70,31 +74,68 @@ asyncio.run(main())
 Create a custom async store by inheriting from `AsyncConversationStore`:
 
 ```python
-from praisonai.persistence.conversation import AsyncConversationStore, ConversationSession, ConversationMessage
-from typing import List, Optional
+import asyncio
+from praisonaiagents import Agent
+from praisonai.db.adapter import PraisonAIDB
+from praisonai.persistence.conversation import AsyncConversationStore
 
 class CustomAsyncStore(AsyncConversationStore):
-    async def create_session(self, session: ConversationSession) -> ConversationSession:
-        # Your async implementation
+    """Keeps everything in memory. Put your database calls in these methods."""
+
+    def __init__(self):
+        self.sessions = {}
+        self.messages = {}
+
+    async def create_session(self, session):
+        self.sessions[session.session_id] = session
         return session
-    
-    async def get_session(self, session_id: str) -> Optional[ConversationSession]:
-        # Your async implementation
-        return None
-    
-    async def add_message(self, session_id: str, message: ConversationMessage) -> ConversationMessage:
-        # Your async implementation
+
+    async def get_session(self, session_id):
+        return self.sessions.get(session_id)
+
+    async def update_session(self, session):
+        self.sessions[session.session_id] = session
+        return session
+
+    async def delete_session(self, session_id):
+        self.messages.pop(session_id, None)
+        return self.sessions.pop(session_id, None) is not None
+
+    async def list_sessions(self, user_id=None, agent_id=None, limit=100, offset=0):
+        found = [
+            s for s in self.sessions.values()
+            if (user_id is None or s.user_id == user_id)
+            and (agent_id is None or s.agent_id == agent_id)
+        ]
+        return found[offset:offset + limit]
+
+    async def add_message(self, session_id, message):
+        self.messages.setdefault(session_id, []).append(message)
         return message
-    
-    # ... implement other required methods
-    
-    async def close(self) -> None:
-        # Clean up async resources
+
+    async def get_messages(self, session_id, limit=None, before=None, after=None):
+        found = [
+            m for m in self.messages.get(session_id, [])
+            if (before is None or m.created_at < before)
+            and (after is None or m.created_at > after)
+        ]
+        return found if limit is None else found[:limit]
+
+    async def delete_messages(self, session_id, message_ids=None):
+        old = self.messages.get(session_id, [])
+        kept = [] if message_ids is None else [m for m in old if m.id not in message_ids]
+        self.messages[session_id] = kept
+        return len(old) - len(kept)
+
+    async def close(self):
         pass
 
-# Use your custom store
 store = CustomAsyncStore()
-agent = Agent(name="Assistant", conversation_store=store)
+agent = Agent(
+    name="Assistant",
+    memory={"db": PraisonAIDB._from_stores(conversation_store=store), "session_id": "chat-1"},
+)
+asyncio.run(agent.achat("Hello"))
 ```
 </Step>
 </Steps>
@@ -168,7 +209,7 @@ updated_session = await store.upsert_session(session)  # Creates or updates
 When implementing a custom async store, inherit from `AsyncConversationStore`:
 
 ```python
-from praisonai.persistence.conversation import AsyncConversationStore
+from praisonai.persistence.conversation import AsyncConversationStore, ConversationSession
 
 class MyAsyncStore(AsyncConversationStore):
     # MUST inherit AsyncConversationStore for proper orchestrator dispatch
@@ -187,7 +228,7 @@ class MyAsyncStore(AsyncConversationStore):
 
 ```python
 import asyncio
-from praisonai.persistence.conversation import AsyncPostgresConversationStore
+from praisonai.persistence.conversation.async_postgres import AsyncPostgresConversationStore
 from praisonai.db.adapter import PraisonAIDB  # no DeprecationWarning; _from_stores is a classmethod on this class
 
 async def main():
@@ -207,7 +248,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`PraisonAIDB._from_stores(...)` is a low-level API for when you already hold an async store; for the common case use `from praisonaiagents import db` with `database_url=`. Async calls then run the sync store in a thread; add `conversation_options={"mode": "async"}` to use the async store.
+`PraisonAIDB._from_stores(...)` is a low-level API for when you already hold an async store; for the common case use `from praisonaiagents import db` with `database_url=`. Async calls then run the sync store in a thread; add `conversation_options={"mode": "async"}` to use the async store. This works for SQLite, PostgreSQL and MySQL; other stores have no async version and ignore it.
 
 From a **sync** caller you can still use `db.export_session(...)` / `db.import_session(...)` — since PR #5380 they dispatch correctly against an async store instead of leaking un-awaited coroutines. The async twins are for code already running inside an event loop.
 

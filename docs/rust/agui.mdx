@@ -1,53 +1,161 @@
 ---
-title: "AGUI"
-sidebarTitle: "AGUI"
-description: "Agent Graphical User Interface"
+title: "AG-UI"
+sidebarTitle: "AG-UI"
+description: "Send agent events to a frontend that speaks the AG-UI protocol"
 icon: "window-maximize"
 ---
 
-AGUI provides a graphical interface for agent configuration and testing.
+`AGUIEvent` and `AGUIRunInput` turn an agent's stream into the events of the [AG-UI protocol](https://docs.ag-ui.com), which frontends such as CopilotKit read.
 
 ```mermaid
 graph LR
-    subgraph "AGUI"
-        C[⚙️ Configure] --> T[🧪 Test]
-        T --> D[🚀 Deploy]
-    end
-    
-    classDef step fill:#6366F1,stroke:#7C90A0,color:#fff
-    class C,T,D step
+    F[🖥️ Frontend] -->|AGUIRunInput| S[🌐 Your HTTP server]
+    S --> A[🤖 Agent]
+    A -->|AGUIEvent as SSE| F
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class F input
+    class S process
+    class A agent
 ```
+
+<Note>
+The crate has the types of the protocol and no web server. Use the server you like, for example `axum`, and send the text below as the body of a `text/event-stream` answer.
+</Note>
 
 ## Quick Start
 
 <Steps>
-<Step title="Launch AGUI">
-```bash
-praisonai gui
+<Step title="Add the crates">
+```toml
+[dependencies]
+praisonai = "0.5"
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
 ```
 </Step>
 
-<Step title="Configure Agent">
-Use the visual editor to:
-- Set name and instructions
-- Add tools
-- Configure settings
-</Step>
+<Step title="Turn a run into AG-UI events">
+```rust
+use futures::{Stream, StreamExt};
+use praisonai::{AGUIEvent, AGUIRole, AGUIRunInput, Agent, AgentEvent};
 
-<Step title="Test and Export">
-Test your agent in the UI, then export the configuration.
+/// The events of one run, as the body of a `text/event-stream` answer.
+fn agui_events(agent: &Agent, input: AGUIRunInput) -> impl Stream<Item = String> + Send + 'static {
+    let run = input.run_id.unwrap_or_else(|| "run-1".to_string());
+    let thread = input.thread_id.unwrap_or_else(|| run.clone());
+    let question = input
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == AGUIRole::User)
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+
+    let started = AGUIEvent::run_started(run.clone()).with("threadId", thread.clone());
+    let answer = agent.execute_stream(&question).filter_map(move |event| {
+        let event = match event {
+            Ok(AgentEvent::TextDelta(text)) => Some(AGUIEvent::text_delta(run.clone(), text)),
+            Ok(AgentEvent::Completed(_)) => {
+                Some(AGUIEvent::run_finished(run.clone()).with("threadId", thread.clone()))
+            }
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("{error}");
+                Some(AGUIEvent::run_error(run.clone(), "The agent failed"))
+            }
+        };
+        async move { event }
+    });
+
+    futures::stream::once(async move { started })
+        .chain(answer)
+        .map(|event| format!("data: {}\n\n", serde_json::to_string(&event).expect("valid JSON")))
+}
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let agent = Agent::simple("Be brief")?;
+
+    // What a frontend sends as the body of its POST request
+    let body = r#"{"threadId": "chat-1", "runId": "run-7",
+                   "messages": [{"id": "1", "role": "user", "content": "Say hello"}]}"#;
+    let input: AGUIRunInput = serde_json::from_str(body)?;
+
+    let mut events = std::pin::pin!(agui_events(&agent, input));
+    while let Some(event) = events.next().await {
+        print!("{event}");
+    }
+    Ok(())
+}
+```
+
+It prints:
+
+```text
+data: {"type":"RUN_STARTED","threadId":"chat-1","runId":"run-7"}
+
+data: {"type":"TEXT_MESSAGE_CHUNK","delta":"Hello!","messageId":"run-7","runId":"run-7"}
+
+data: {"type":"RUN_FINISHED","threadId":"chat-1","runId":"run-7"}
+```
 </Step>
 </Steps>
+
+---
+
+## Events
+
+| Constructor | JSON `type` | Fields it sets |
+|-------------|-------------|----------------|
+| `AGUIEvent::run_started(run)` | `RUN_STARTED` | `runId`, and `threadId` with the same value |
+| `AGUIEvent::text_delta(run, text)` | `TEXT_MESSAGE_CHUNK` | `runId`, `delta`, and `messageId` with the run ID |
+| `AGUIEvent::run_finished(run)` | `RUN_FINISHED` | `runId`, and `threadId` with the same value |
+| `AGUIEvent::run_error(run, text)` | `RUN_ERROR` | `runId`, `message` |
+
+`.with(field, value)` sets another field or replaces one, for example `.with("threadId", "chat-1")`.
+
+All text of a run has the same `messageId`, so a frontend shows the text before and after a tool call as one message. To separate them, give each message its own ID with `.with("messageId", id)`.
+
+## Run Input
+
+| Field of `AGUIRunInput` | JSON name | Type |
+|-------------------------|-----------|------|
+| `run_id` | `runId` | `Option<String>` |
+| `thread_id` | `threadId` | `Option<String>` |
+| `messages` | `messages` | `Vec<AGUIMessage>`, each with `role`, `content` and `name` |
+| `state` | `state` | `Option<Value>` |
+| `forwarded_props` | `forwardedProps` | `Option<Value>` |
+
+The IDs of the messages, their tool calls, and the fields `tools` and `context` of the request are not kept. A message with an image is an error.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep one agent for each conversation">
+The sample sends only the last question to the agent. An agent remembers its own conversation, so two people who share one agent would share the history.
+</Accordion>
+
+<Accordion title="Do not send error texts to the browser">
+An error can hold an address or a part of a request. Write it to your log and send a short text, as the sample does.
+</Accordion>
+</AccordionGroup>
 
 ---
 
 ## Related
 
 <CardGroup cols={2}>
-  <Card title="Agent UI" icon="window" href="/rust/agent-ui-agui">
-    Custom UIs
+  <Card title="User Interfaces" icon="window" href="/rust/agent-ui-agui">
+    Which way to connect a user interface
   </Card>
-  <Card title="CLI" icon="terminal" href="/rust/cli">
-    Command line
+  <Card title="Streaming" icon="stream" href="/rust/streaming">
+    The events of a running agent
   </Card>
 </CardGroup>
