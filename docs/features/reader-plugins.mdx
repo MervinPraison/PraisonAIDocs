@@ -1,0 +1,283 @@
+---
+title: "Reader Plugins"
+sidebarTitle: "Reader Plugins"
+description: "Ship a file reader as a separate pip package and have AutoReader, DirectoryReader and GlobReader pick it up automatically"
+icon: "plug"
+---
+
+Install a package that declares a `praisonai.readers` entry point and PraisonAI's readers use it for its file extension — no registration code in your app.
+
+```mermaid
+graph LR
+    subgraph "Reader Plugin"
+        A[📦 Your package] --> B[🔌 praisonai.readers entry point]
+        B --> C[📖 AutoReader]
+        C --> D[🤖 Agent tool]
+    end
+
+    classDef pkg fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef entry fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class A pkg
+    class B,C entry
+    class D agent
+```
+
+<Note>
+This needs a `praisonai` release after 4.12.0 ([PR #8431](https://github.com/MervinPraison/PraisonAI/pull/8431)).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Read the new format from an Agent">
+Give the agent a tool that calls `AutoReader`. Once the plugin from the next steps is installed, this tool reads `.epub` files. Put any EPUB file you have at `books/short-story.epub`.
+
+```python
+from pathlib import Path
+from praisonaiagents import Agent
+from praisonai.adapters import AutoReader
+
+BOOKS = Path("books").resolve()
+
+def read_document(path: str) -> str:
+    """Read a file from the books folder and return its text."""
+    file = Path(path).resolve()
+    if not file.is_relative_to(BOOKS):
+        return "Only files in ./books can be read."
+    return "\n".join(doc.content for doc in AutoReader().load(str(file)))
+
+agent = Agent(
+    name="Librarian",
+    instructions="Summarise the file the user names.",
+    tools=[read_document],
+)
+
+agent.start("Summarise ./books/short-story.epub")
+```
+</Step>
+
+<Step title="Write the reader">
+One class with a `load()` method that returns a list of `Document` objects.
+
+```python
+# praisonai-reader-epub/praisonai_reader_epub.py
+from praisonaiagents.knowledge.readers import Document
+
+class EpubReader:
+    name = "epub"
+    supported_extensions = ["epub"]
+
+    def load(self, source, *, metadata=None):
+        # Import heavy libraries here, not at the top of the file
+        import ebooklib
+        from ebooklib import epub
+        from lxml import html
+
+        book = epub.read_epub(source)
+        pages = [item.get_content() for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT)]
+        text = "\n".join(html.fromstring(page).text_content() for page in pages if page.strip())
+        return [Document(content=text, metadata={**(metadata or {}), "source": source})]
+
+    def can_handle(self, source):
+        return source.lower().endswith(".epub")
+```
+</Step>
+
+<Step title="Declare the entry point">
+Point the `praisonai.readers` group at your class.
+
+```toml
+# praisonai-reader-epub/pyproject.toml
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "praisonai-reader-epub"
+version = "0.1.0"
+dependencies = ["praisonai>4.12.0", "ebooklib", "lxml"]
+
+[project.entry-points."praisonai.readers"]
+epub = "praisonai_reader_epub:EpubReader"
+
+[tool.setuptools]
+py-modules = ["praisonai_reader_epub"]
+```
+</Step>
+
+<Step title="Install and check it">
+Install the package, then load one file and see which reader owns the extension.
+
+```bash
+pip install ./praisonai-reader-epub
+```
+
+```python
+from praisonai.adapters import AutoReader
+from praisonaiagents.knowledge.readers import get_reader_registry
+
+print(AutoReader().load("books/short-story.epub")[:1])
+print(get_reader_registry().list_extensions().get("epub"))  # epub
+```
+
+If the last line prints `None`, no reader owns `.epub`. Look for a warning in the log, then check `supported_extensions` and your `praisonai` version.
+</Step>
+</Steps>
+
+<Warning>
+Install reader plugins with `pip`. [`praisonai plugins add`](/features/plugins-add) checks only the `praisonai.plugins` group, so it cannot confirm a reader: it may exit with code 1 even though the package was installed.
+</Warning>
+
+---
+
+## How It Works
+
+The first load finds the installed plugins; later loads skip that step.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant AutoReader
+    participant Plugins as Installed plugins
+    participant EpubReader
+
+    User->>Agent: Summarise short-story.epub
+    Agent->>AutoReader: load("short-story.epub")
+    AutoReader->>Plugins: find praisonai.readers (first load only)
+    Plugins-->>AutoReader: EpubReader for .epub
+    AutoReader->>EpubReader: load("short-story.epub")
+    EpubReader-->>AutoReader: Document list
+    AutoReader-->>Agent: Text
+    Agent-->>User: Summary
+```
+
+| Situation | What happens |
+|---|---|
+| **When plugins are found** | On the first `load()` of `AutoReader`, `DirectoryReader` or `GlobReader`. This imports the installed reader plugins, because it needs their extensions. An app that reads no files does no extra work. |
+| **Found again** | Only after `get_reader_registry().clear()`, on the next load. Restart the app after you install a new plugin. |
+| **Name already in use** | Built-in readers and readers your app registered are kept, and the plugin is skipped with only a `DEBUG` log line. For example, a plugin called `text` never replaces the built-in one. If two plugins share a name, only one is used. |
+| **Extension already in use** | The plugin stays registered, but only for its free extensions. A plugin that declares `["pdf", "epub"]` gets `.epub` only, with no log line. |
+| **Broken plugin** | If it fails to import, it is skipped with a `WARNING` that names it: `Reader plugin 'epub' skipped: ...`. Other plugins still load. If the class cannot be created without arguments, a warning is logged when a file is read and the file is skipped. |
+| **Extensions as a string** | `supported_extensions = "epub"` is rejected with a warning. Use a list: `["epub"]`. Empty entries such as `""` and `"."` are ignored. |
+| **Two plugins, one extension** | The plugin whose entry-point name comes first in the alphabet gets it. |
+
+---
+
+## Reader or Knowledge Adapter?
+
+A reader turns files into documents; a knowledge adapter decides where documents are stored and searched.
+
+```mermaid
+graph TB
+    Start([🤔 What do you want to add?]) --> Q1{Read or store?}
+    Q1 -->|Read a new file format| Reader[🔌 Reader Plugin]
+    Q1 -->|Store and search documents| Adapter[🗄️ Custom Knowledge Adapter]
+
+    classDef start fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef answer fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Q1 question
+    class Reader,Adapter answer
+```
+
+For the second path, see [Custom Knowledge Adapters](/features/knowledge-custom-adapters).
+
+---
+
+## Reader Contract
+
+PraisonAI creates your class with **no arguments** when the first matching file is read, then reuses that one object. Keep each file's data in local variables inside `load()`, not on the object.
+
+| Member | Type | Purpose |
+|---|---|---|
+| `name` | `str` | The reader's name. Use the entry-point name in lower case, which is what PraisonAI registers. |
+| `supported_extensions` | `list[str]` | File extensions the reader claims. Only the last part of a file name counts, so use `gz`, not `tar.gz`. |
+| `load(source, *, metadata=None)` | `list[Document]` | Reads one file. |
+| `can_handle(source)` | `bool` | Part of the reader protocol. The three readers choose by extension and do not call it. |
+
+### Reserved names and extensions
+
+Built-in readers always keep these, even when `markitdown` is not installed.
+
+| Reserved | Values |
+|---|---|
+| **Names** | `text`, `markitdown`, `directory`, `glob`, `url`, `auto` |
+| **Text extensions** | `txt`, `text`, `log` |
+| **MarkItDown extensions** | `pdf`, `doc`, `docx`, `ppt`, `pptx`, `xls`, `xlsx`, `html`, `htm`, `md`, `markdown`, `csv`, `json`, `xml`, `jpg`, `jpeg`, `png`, `gif`, `bmp`, `tiff`, `webp`, `mp3`, `wav`, `ogg`, `m4a`, `flac` |
+
+---
+
+## Common Patterns
+
+Every reader that takes many files uses your plugin too.
+
+<Tabs>
+<Tab title="Folder">
+```python
+from praisonai.adapters import DirectoryReader
+
+docs = DirectoryReader().load("./books")
+```
+</Tab>
+<Tab title="Pattern">
+```python
+from praisonai.adapters import AutoReader
+
+docs = AutoReader().load("books/*.epub")
+```
+</Tab>
+</Tabs>
+
+---
+
+## Known Limits
+
+<Warning>
+`Agent(knowledge=...)`, `Knowledge` and `praisonai knowledge add` do **not** use reader plugins. Only `AutoReader`, `DirectoryReader` and `GlobReader` do, so give the agent a tool as shown in the Quick Start.
+</Warning>
+
+- URLs always go to the built-in URL reader, even when they end in your extension.
+- If a plugin reads files through these readers while it is being imported, and another thread imports it at the same moment, both could hang. This is very unlikely.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Import heavy libraries inside load()">
+The first load of any file imports your module. Heavy imports at the top would slow down apps that never open your format.
+</Accordion>
+
+<Accordion title="Handle bad files inside load()">
+An error raised in `load()` is not caught, so one damaged file stops a whole `DirectoryReader` or `GlobReader` run. Built-in file readers log the error and return `[]`; do the same if your users read folders.
+</Accordion>
+
+<Accordion title="Pick a unique name">
+A name that is already in use is skipped quietly. Add a prefix if unsure, for example `acme-epub`.
+</Accordion>
+
+<Accordion title="Write extensions in lower case, without the dot">
+`".EPUB"` works too, but `"epub"` is easier to read.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Custom Knowledge Adapters" icon="puzzle-piece" href="/features/knowledge-custom-adapters">
+Add a custom store for documents — a different registry.
+</Card>
+<Card title="Readers Module" icon="file-import" href="/sdk/praisonai/readers">
+Reference for the built-in readers.
+</Card>
+<Card title="Plugin Registry" icon="list" href="/features/plugin-registry">
+How PraisonAI finds entry points in general.
+</Card>
+</CardGroup>
