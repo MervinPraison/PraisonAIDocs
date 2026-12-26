@@ -113,7 +113,7 @@ Place plugins in `~/.praisonai/plugins/` (user-wide) or `./.praisonai/plugins/` 
 </Note>
 
 <Warning>
-`plugins.enable()` auto-discovers filesystem and entry-point plugins only when `PRAISONAI_ALLOW_PLUGIN_DISCOVERY=true` (or `1`/`yes`). Without this env var, `plugins.enable()` still bridges plugins you register manually via `PluginManager.register(...)`, but no directory or entry-point scan runs.
+`plugins.enable()` loads plugin files from the plugin folders only when `PRAISONAI_ALLOW_PLUGIN_DISCOVERY=true` (or `1`/`yes`). Installed entry-point plugins load without it, unless `PRAISONAI_NO_PLUGINS` is set. Plugins that you register with `PluginManager.register(...)` always work.
 </Warning>
 
 ---
@@ -500,8 +500,12 @@ Or grant it in code:
 from praisonaiagents.plugins import get_plugin_manager
 
 manager = get_plugin_manager()
-manager.set_plugin_options({"my_logger": {"allow_surfaces": ["after_llm"]}})
+manager.set_plugin_options({"my_logger": {"allow_surfaces": ["after_llm"]}}, replace=False)
 ```
+
+`replace=False` keeps the options of your other plugins. Without it the call removes them. The options of `my_logger` itself are replaced as a whole, so repeat those you want to keep.
+
+If your config file has a `plugins:` section, call this after you made the first agent. The section is read then, and it replaces all options set before.
 
 A changed grant applies to hooks that are already wired, without a restart.
 
@@ -512,7 +516,7 @@ Plugin 'my_logger' requested conversation hook 'before_llm' but is not granted; 
 ```
 
 <Warning>
-**In a cloned repo**, `plugins.<name>.allow_conversation: true` and `allow_surfaces: [...]` are ignored from a project `.praisonai/config.yaml` with a warning — put them in your user config (`~/.praisonai/config.yaml`) or call `PluginManager.set_plugin_options({...})` in code. A project file may still set `allow_conversation: false`. See [Project-File Trust](/features/project-file-trust).
+**In a cloned repo**, `plugins.<name>.allow_conversation: true` and `allow_surfaces: [...]` are ignored from a project `.praisonai/config.yaml` with a warning — put them in your user config (`~/.praisonai/config.yaml`) or call `PluginManager.set_plugin_options({...}, replace=False)` in code. A project file may still set `allow_conversation: false`. See [Project-File Trust](/features/project-file-trust).
 </Warning>
 
 ### What "first-party" means
@@ -705,7 +709,8 @@ Each collector dispatches on the declared `plugin.info.plugin_type` and iterates
 A `PluginType.GUARDRAIL` plugin returns a guardrail object from `as_guardrail()`. The object joins the Agent's `GuardrailChain` and sees `validate_tool_result` — the raw tool output, before the model paraphrases it.
 
 ```python
-from praisonaiagents import Agent, Plugin, PluginInfo, PluginType
+from praisonaiagents import Agent, Plugin, PluginInfo
+from praisonaiagents.plugins import PluginType
 from praisonaiagents.plugins import get_plugin_manager
 
 class PIIGuardrail:
@@ -743,7 +748,8 @@ The same effect through `after_llm` (the pre-PR pattern) **could not intercept t
 A `PluginType.POLICY` plugin returns `Policy` objects from `get_policies()`. They are added to the Agent's `PolicyEngine` (one is created if the Agent has no `policy=`).
 
 ```python
-from praisonaiagents import Agent, Plugin, PluginInfo, PluginType
+from praisonaiagents import Agent, Plugin, PluginInfo
+from praisonaiagents.plugins import PluginType
 from praisonaiagents.plugins import get_plugin_manager
 from praisonaiagents.policy import Policy, PolicyRule, PolicyAction
 
@@ -776,7 +782,8 @@ agent.start("Please delete /etc/passwd")
 A `PluginType.SKILL` plugin returns filesystem path strings from `get_skills()`. They are appended to the Agent's `_skills` so `SkillManager` loads them as real `SKILL.md` skills.
 
 ```python
-from praisonaiagents import Agent, Plugin, PluginInfo, PluginType
+from praisonaiagents import Agent, Plugin, PluginInfo
+from praisonaiagents.plugins import PluginType
 from praisonaiagents.plugins import get_plugin_manager
 
 class PdfSkillPlugin(Plugin):
@@ -1100,16 +1107,11 @@ graph TB
 
 Subclass `Plugin` and override a lifecycle method to transform prompts, messages, or responses. Call `plugins.enable()` — or set `PRAISONAI_PLUGINS=true` / `[plugins] enabled = true` and let Agent construction wire it — to activate the method at runtime.
 
-Create `~/.praisonai/plugins/pii_redactor.py`:
+Register the plugin in your code and grant it the hook:
 
 ```python
-"""
-Plugin Name: PII Redactor
-Description: Scrubs SSNs from LLM responses
-Version: 1.0.0
-"""
 import re
-from praisonaiagents import Plugin, PluginInfo, PluginHook
+from praisonaiagents import Agent, Plugin, PluginHook, PluginInfo, plugins
 
 class PIIRedactor(Plugin):
     @property
@@ -1117,26 +1119,18 @@ class PIIRedactor(Plugin):
         return PluginInfo(
             name="pii_redactor",
             version="1.0.0",
-            description="Scrubs SSNs from LLM responses",
-            hooks=[PluginHook.AFTER_LLM],
+            description="Scrubs SSNs from answers",
+            hooks=[PluginHook.AFTER_AGENT],
         )
 
-    def after_llm(self, response: str, usage: dict) -> str:
+    def after_agent(self, response, context):
         return re.sub(r"\b\d{3}-\d{2}-\d{4}\b", "[SSN]", response)
 
-def create_plugin():
-    return PIIRedactor()
-```
-
-Load and enable:
-
-```python
-from praisonaiagents import Agent, plugins
-
-plugins.enable()   # bridges lifecycle methods into the runtime hook registry
+plugins.get_plugin_manager().register(PIIRedactor())
+plugins.enable(options_by_name={"pii_redactor": {"allow_surfaces": ["after_agent"]}})
 
 agent = Agent(name="Assistant", instructions="Help users.")
-agent.start("My SSN is 123-45-6789")   # response is redacted before the user sees it
+agent.start("My SSN is 123-45-6789")   # the answer is redacted before the user sees it
 ```
 
 Every lifecycle method may also be `async def` — the dispatcher awaits it. Reach for it when a hook does I/O, such as warming a cache at registration:
@@ -1160,7 +1154,7 @@ class AsyncWarmup(Plugin):
 See [Sync or Async Hook Methods](#sync-or-async-hook-methods) for how async hooks run.
 
 <Warning>
-`PIIRedactor` uses `after_llm`, a conversation-content hook. If you install it from pip (third-party), it won't fire until you grant `plugins.pii_redactor.allow_conversation: true` — see [Conversation-Content Capability Gate](#security-conversation-content-capability-gate).
+`PIIRedactor` uses `after_agent`, a conversation-content hook. Without the `allow_surfaces` grant it does not fire — see [Conversation-Content Capability Gate](#security-conversation-content-capability-gate).
 </Warning>
 
 ### Scoped Cleanup (`PluginScope`) & Dependencies (`PluginInfo.requires`)
@@ -1751,7 +1745,7 @@ The bundled `GatewayForensicsPlugin` in `praisonai-plugins` fires as designed on
 Override `before_message`, `after_message`, `message_sent`, or `message_undelivered` to react to every hop of a message's lifecycle — per-user policy, per-channel redaction, delivery telemetry, or dead-letter escalation.
 
 <Warning>
-All four `message_*` methods are conversation-content hooks. A third-party plugin overriding them needs `allow_conversation: true` before they fire — see [Conversation-Content Capability Gate](#security-conversation-content-capability-gate). Bundled and first-party plugins are granted automatically.
+All four `message_*` methods are conversation-content hooks. A third-party plugin overriding them needs `allow_conversation: true`, or the hook's name in `allow_surfaces`, before they fire — see [Conversation-Content Capability Gate](#security-conversation-content-capability-gate). Bundled and first-party plugins are granted automatically.
 </Warning>
 
 <Tip>
@@ -1988,7 +1982,8 @@ Lead with the outcome: rate-limit a channel, log every delivery, or capture perm
 <CodeGroup>
 
 ```python rate-limit a channel
-from praisonaiagents import FunctionPlugin, PluginHook, PluginDecision
+from praisonaiagents import FunctionPlugin, PluginHook
+from praisonaiagents.plugins import PluginDecision
 from praisonaiagents.plugins import get_plugin_manager
 
 counts = {}
@@ -2236,7 +2231,7 @@ A bare `enabled: true` is now **preserved** — enabling a plugin while it is se
 
 ### Per-plugin option blocks
 
-Reserved keys (`enabled`, `auto_discover`, `directories`, `allow_project_plugins`) configure the plugin *system*; **any other key whose value is a mapping is treated as a per-plugin option map** delivered to that plugin's `on_config` hook. Inside a per-plugin block, `allow_conversation` is also framework-reserved — the manager reads it to gate conversation-content hooks and does **not** forward it to `on_config`.
+Reserved keys (`enabled`, `auto_discover`, `directories`, `allow_project_plugins`) configure the plugin *system*; **any other key whose value is a mapping is treated as a per-plugin option map** delivered to that plugin's `on_config` hook. Inside a per-plugin block, the manager reads `allow_conversation` and `allow_surfaces` to gate conversation-content hooks. `on_config` receives the whole block, these keys included.
 
 ```yaml
 # ~/.praisonai/config.yaml
@@ -2400,7 +2395,7 @@ Every method in this table may be declared either `def` or `async def` — see [
 | `before_agent(prompt, ctx)` | `BEFORE_AGENT` | 🔐 | Return a different `str` → rewrites the prompt the agent sees |
 | `after_agent(response, ctx)` | `AFTER_AGENT` | 🔐 | Return a `str` → rewrites the final response returned to the caller. Return `PluginDecision.deny(reason)` / `.block(reason)` / a denying `HookResult`, or raise `GuardrailBlocked(reason)` → caller gets `"[Response blocked by hook: <reason>]"`. `None` → no-op. Non-string (structured / Pydantic) outputs are left unchanged. See [Output Guardrails](#output-guardrails). |
 | `before_llm(messages, params)` | `BEFORE_LLM` | 🔐 | Return `(new_messages, ...)` → replaces `data.messages` |
-| `after_llm(response, usage)` | `AFTER_LLM` | 🔐 | Return a `str` → rewrites `data.response` |
+| `after_llm(response, usage)` | `AFTER_LLM` | 🔐 | Observational: the agent ignores the return value. Use `after_agent` to rewrite the answer |
 | `before_tool(name, args)` | `BEFORE_TOOL` | — | Return a `dict` → replaces `data.tool_input` |
 | `after_tool(name, result)` | `AFTER_TOOL` | — | Return value → rewrites `data.tool_output` (redact/scrub). Return `PluginDecision.deny(reason)` / raise `GuardrailBlocked` → block; the model sees the block reason instead of the tool output. `None` → passthrough. Applies to sync `chat()` and async `achat()`. |
 | `before_tool_definitions(defs)` | `BEFORE_TOOL_DEFINITIONS` | — | Return a `list` → replaces `data.tool_definitions` |
@@ -2417,13 +2412,13 @@ Every method in this table may be declared either `def` or `async def` — see [
 | `cli_backend_execute(context)` | `CLI_BACKEND_EXECUTE` | — | Observational (`backend`, `command` — redacted, `content`, `error`, `transport`, `praisonai_llm_http`, `session_id`) |
 
 <Note>
-🔐 marks the eight [conversation-content hooks](#security-conversation-content-capability-gate). For a third-party plugin they fire only after `allow_conversation: true`; first-party plugins are granted automatically.
+🔐 marks the eight [conversation-content hooks](#security-conversation-content-capability-gate). For a third-party plugin they fire only after `allow_conversation: true`, or the hook's name in `allow_surfaces`; first-party plugins are granted automatically.
 </Note>
 
 `on_config` and `on_auth` write their returned dict back onto the payload even when the target attribute starts as `None` — so a plugin can inject credentials the first time they're requested, not only edit an existing dict.
 
 <Note>
-**`after_tool` is now a redaction / block seam, not an observer** (PraisonAI PRs [#3968](https://github.com/MervinPraison/PraisonAI/issues/3968) / [#3969](https://github.com/MervinPraison/PraisonAI/pull/3969)). A `Plugin.after_tool` return value is written back to the effective tool result before it reaches the model — mirroring `before_tool` (arg rewrite) and `after_llm` (response rewrite). Return a scrubbed value to redact, `PluginDecision.deny("reason")` to suppress, or raise `GuardrailBlocked("reason")` for the same effect via the exception form. See [Redact / Block Tool Output](/features/redact-tool-output).
+**`after_tool` is now a redaction / block seam, not an observer** (PraisonAI PRs [#3968](https://github.com/MervinPraison/PraisonAI/issues/3968) / [#3969](https://github.com/MervinPraison/PraisonAI/pull/3969)). A `Plugin.after_tool` return value is written back to the effective tool result before it reaches the model — mirroring `before_tool` (arg rewrite). Return a scrubbed value to redact, `PluginDecision.deny("reason")` to suppress, or raise `GuardrailBlocked("reason")` for the same effect via the exception form. See [Redact / Block Tool Output](/features/redact-tool-output).
 </Note>
 
 ### Sync or Async Hook Methods
@@ -2523,7 +2518,7 @@ See [Hook Events → CLI Backend Events](/features/hook-events#cli-backend-event
 Guardrail and policy plugins can now stop an action before it happens, not just rewrite it — refuse a dangerous tool call, drop a spam message, or decline an LLM request.
 
 <Warning>
-A third-party guardrail that hooks `before_llm` or `before_message` — both conversation-content hooks — is silently skipped until granted `allow_conversation: true`. Blocking on `before_tool` / `after_tool` needs no grant. See [Conversation-Content Capability Gate](#security-conversation-content-capability-gate).
+A third-party guardrail that hooks `before_llm` or `before_message` — both conversation-content hooks — is silently skipped until granted `allow_conversation: true`, or the hook's name in `allow_surfaces`. Blocking on `before_tool` / `after_tool` needs no grant. See [Conversation-Content Capability Gate](#security-conversation-content-capability-gate).
 </Warning>
 
 ```mermaid
@@ -2764,7 +2759,7 @@ print(agent.start("What is my SSN?"))   # [Response blocked by hook: PII in resp
 - **Stacked plugins compose.** `AFTER_AGENT` plugins run sequentially in registration order (same as `MESSAGE_SENDING`), so each sees the previous rewrite; the first denial wins.
 - **Blocked text is not kept.** The matching in-memory assistant turn is replaced with the final value, so later turns, auto-memory and self-learning never see the withheld or unredacted text.
 - **Non-string outputs pass through.** Structured / Pydantic responses are left unchanged.
-- **Needs the conversation grant.** Non-bundled plugins must set `allow_conversation: true` or `after_agent` never fires — see [Conversation-Content Capability Gate](#security-conversation-content-capability-gate).
+- **Needs the conversation grant.** Non-bundled plugins must set `allow_conversation: true`, or the hook's name in `allow_surfaces`. Otherwise `after_agent` never fires — see [Conversation-Content Capability Gate](#security-conversation-content-capability-gate).
 
 <Warning>
 `after_agent` gates the **returned value** only. Interaction callbacks, verbose display, streamed output and session/DB persistence run before it and are not retroactively withheld.
