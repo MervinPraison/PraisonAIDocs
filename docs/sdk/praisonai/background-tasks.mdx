@@ -13,31 +13,44 @@ Background tasks allow you to run recipes and agents asynchronously without bloc
 ### Running a Recipe in Background
 
 ```python
+import threading
 from praisonai import recipe
 
+done = threading.Event()
+
+def finished(task):
+    print(f"Status: {task.status.value}")
+    print(f"Result: {task.result}")
+    done.set()
+
 # Submit recipe as background task
-task = recipe.run_background(
+handle = recipe.run_background(
     "my-recipe",
     input={"query": "What is AI?"},
     config={"max_tokens": 1000},
     session_id="session_123",
     timeout_sec=300,
+    on_complete=finished,
 )
 
-print(f"Task ID: {task.task_id}")
-print(f"Session: {task.session_id}")
+print(f"Task ID: {handle.task_id}")
+print(f"Session: {handle.session_id}")
 
-# Check status
-status = await task.status()
-print(f"Status: {status}")
-
-# Wait for completion
-result = await task.wait(timeout=600)
-print(f"Result: {result}")
-
-# Cancel if needed
-await task.cancel()
+# Your program can do other work here
+done.wait(timeout=600)
 ```
+
+To cancel the task, use the shared runner:
+
+```python
+from praisonaiagents.background import get_background_runner
+
+get_background_runner().cancel_task_sync(handle.task_id)
+```
+
+<Warning>
+In 4.12.0, `wait()` and `cancel()` of the returned handle stop with an `AttributeError`. Use `on_complete` and the shared runner as shown on this page.
+</Warning>
 
 ### Async callers (FastAPI / Jupyter)
 
@@ -45,13 +58,15 @@ await task.cancel()
 
 ```python
 from praisonai import recipe
+from praisonaiagents.background import get_background_runner
 
 async def handler():
-    task = await recipe.arun_background(
+    handle = await recipe.arun_background(
         "my-recipe",
         input={"query": "What is AI?"},
         config={"max_tokens": 1000},
     )
+    task = get_background_runner().get_task(handle.task_id)
     return await task.wait()
 ```
 
@@ -73,8 +88,8 @@ The `run_background()` function returns a `BackgroundTaskHandle` with these meth
 | `recipe_name` | Name of the recipe being executed |
 | `session_id` | Session ID for conversation continuity |
 | `status()` | Get current task status (async) |
-| `wait(timeout)` | Wait for completion and return result (async) |
-| `cancel()` | Cancel the running task (async) |
+| `wait(timeout)` | Wait for completion and return result (async). Fails in 4.12.0, see the warning above. |
+| `cancel()` | Cancel the running task (async). Fails in 4.12.0, see the warning above. |
 
 ### Task Status Values
 
@@ -87,44 +102,40 @@ The `run_background()` function returns a `BackgroundTaskHandle` with these meth
 ### Using with Agents Directly
 
 ```python
+import asyncio
 from praisonaiagents import Agent
-from praisonaiagents.background import BackgroundRunner
+from praisonaiagents.background import BackgroundConfig, BackgroundRunner
 
-# Create agent
-agent = Agent(
-    instructions="You are a helpful assistant",
-    
-)
+async def main():
+    agent = Agent(instructions="You are a helpful assistant")
+    runner = BackgroundRunner(config=BackgroundConfig(max_concurrent_tasks=5))
 
-# Create background runner
-runner = BackgroundRunner(max_concurrent_tasks=5)
+    task = await runner.submit_agent(
+        agent,
+        "Analyze this data",
+        name="analysis-task",
+        timeout=300,
+    )
+    print(await task.wait(timeout=300))
 
-# Submit task
-task = await runner.submit(
-    lambda: agent.start("Analyze this data"),
-    name="analysis-task",
-    timeout=300,
-)
-
-# Wait for result
-result = await runner.wait_for_task(task.id)
+asyncio.run(main())
 ```
 
 ## Configuration
 
-### Safe Defaults
-
-Background tasks use safe defaults to prevent runaway execution:
+### Defaults
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `timeout_sec` | 300 | Maximum execution time (5 minutes) |
-| `max_concurrent` | 5 | Maximum concurrent tasks |
-| `cleanup_delay_sec` | 3600 | Time before completed tasks are cleaned up |
+| `timeout_sec` | no limit | Maximum execution time in seconds. Set it to stop tasks that hang. |
+| Tasks at the same time | 5 | Fixed for the shared runner. `max_concurrent=` has no effect in 4.12.0. |
+| Time that finished tasks are kept | 300 seconds | Fixed for the shared runner |
+
+For other limits, make your own `BackgroundRunner` as shown in [Using with Agents Directly](#using-with-agents-directly).
 
 ### TEMPLATE.yaml Runtime Block
 
-Configure background task defaults in your recipe's `TEMPLATE.yaml`:
+A recipe can hold a `runtime.background` block in its `TEMPLATE.yaml`:
 
 ```yaml
 runtime:
@@ -134,20 +145,27 @@ runtime:
     cleanup_delay_sec: 3600
 ```
 
+In 4.12.0, the block is read but has no effect on background tasks.
+
 ## Error Handling
 
 ```python
+import threading
 from praisonai import recipe
 from praisonai.recipe import RecipeError
 
+done = threading.Event()
+
+def finished(task):
+    if task.error:  # also set when the time is over
+        print(f"Task failed: {task.error}")
+    done.set()
+
 try:
-    task = recipe.run_background("my-recipe", input="test")
-    result = await task.wait(timeout=60)
+    recipe.run_background("my-recipe", input="test", timeout_sec=60, on_complete=finished)
+    done.wait()
 except RecipeError as e:
     print(f"Recipe error: {e}")
-except TimeoutError:
-    print("Task timed out")
-    await task.cancel()
 ```
 
 ## Best Practices

@@ -1,11 +1,15 @@
 ---
 title: "Redis Pub/Sub Outage Handling"
 sidebarTitle: "Redis Pub/Sub Resilience"
-description: "Multi-instance gateway HA transport reconnects, surfaces outages, and counts dropped writes"
+description: "How the Redis pub/sub adapter reconnects after an outage. Not yet connected to the gateway"
 icon: "heart-pulse"
 ---
 
-The Redis pub/sub adapter powering multi-instance gateway fan-out reconnects on a dropped connection, re-subscribes every channel, and reports the outage through `gateway status` / `doctor` — so a cross-instance blackout is never silent.
+<Warning>
+**Not yet available in the gateway.** `RedisPubSubAdapter` exists in the `praisonai-bot` package and reconnects as described here, but the gateway does not create it. `gateway status` shows no `push` block, `gateway.yaml` refuses `gateway.push.enabled`, and a `push:` block at the top level of the file, as in the example below, loads and changes nothing. Redis works today for the [turn lock](/features/gateway-turn-lock), the [webhook duplicate check](/features/gateway-redis-idempotency) and the [sign-in limits](/features/gateway-redis-auth-rate-limiting). Set the Redis address for them in Python with `GatewayConfig(push=PushConfig(redis=RedisConfig(url=...)))`: `gateway.yaml` refuses `gateway.push`.
+</Warning>
+
+The Redis pub/sub adapter for fan-out between gateway instances reconnects on a dropped connection, re-subscribes every channel, and records the outage for `health()` and `gateway status`.
 
 ```mermaid
 graph LR
@@ -29,9 +33,9 @@ graph LR
     class Fan,Clear success
 ```
 
-When Redis drops, the adapter marks itself degraded, reconnects with bounded backoff, re-subscribes every channel, and clears the degraded record on recovery — while counting any writes that hit the disconnected transport.
+When Redis drops, the adapter marks itself degraded, reconnects with bounded backoff, re-subscribes every channel, and clears the degraded record on recovery.
 
-## Quick Start
+## Quick Start (planned)
 
 <Steps>
 <Step title="Run an agent behind an HA gateway">
@@ -65,12 +69,12 @@ push:
 
 </Step>
 
-<Step title="Watch outage signals via gateway status">
+<Step title="Watch outage signals via /health">
 
-The three `redis_*` fields tell you the transport's health at a glance:
+The three `redis_*` fields tell you the transport's health at a glance. `praisonai gateway status --json` does not show them: it lists the outage under `degraded`.
 
 ```bash
-praisonai gateway status --json
+curl -H "Authorization: Bearer $GATEWAY_AUTH_TOKEN" http://127.0.0.1:8765/health
 # push.redis_connected:      bool  (false while degraded)
 # push.redis_degraded:       bool  (true during the outage window)
 # push.redis_dropped_writes: int   (cumulative)
@@ -105,21 +109,21 @@ sequenceDiagram
 
 - **Bounded exponential backoff** — retries start at `1s`, double each failure, and cap at `30s`. The loop only exits if the adapter is disconnected.
 - **Automatic re-subscription** — every channel tracked before the outage is re-subscribed on the fresh pub/sub handle.
-- **Degraded surfacing** — the adapter records itself as owner `("route", "redis-pubsub")` with `state="stale"`, a redacted reason (exception string only — never the URL or password), and an actionable `retry_hint`.
-- **Dropped-write counting** — `publish`, `set_presence`, `remove_presence`, `store_message`, and `delete_message` calls made while disconnected increment `dropped_writes` instead of vanishing.
+- **Degraded surfacing** — the adapter records itself as owner `("route", "redis-pubsub")` with `state="stale"`, the text of the error as the reason (it names the host and port, never the password), and an actionable `retry_hint`.
+- **Dropped-write counting** — `publish`, `set_presence`, `remove_presence`, `store_message`, and `delete_message` calls increment `dropped_writes` while the adapter holds no client, which is about the first second of an outage. During the reconnect attempts after that the same calls raise `redis.exceptions.ConnectionError` and are not counted, so catch this error when you use the adapter on its own.
 - **Clears on recovery** — the degraded record is removed once Redis is reachable again.
 
 ---
 
 ## Health Signals
 
-`health()` (and `gateway status`) expose three fields on the `push` status block.
+`health()` has three fields in the `push` status block.
 
 | Field | Type | Meaning |
 |-------|------|---------|
 | `push.redis_connected` | `bool` | `true` only when the client is live **and** not degraded |
 | `push.redis_degraded` | `bool` | `true` while the reconnect is in flight |
-| `push.redis_dropped_writes` | `int` | Cumulative publish/presence/store/delete calls that hit a disconnected adapter |
+| `push.redis_dropped_writes` | `int` | Publish, presence, store and delete calls that were skipped because the adapter held no client. Calls that raised an error are not in this number |
 
 During an outage, the degraded transport is listed under `degraded_owners`:
 
@@ -136,7 +140,7 @@ During an outage, the degraded transport is listed under `degraded_owners`:
       "owner_kind": "route",
       "owner_id": "redis-pubsub",
       "state": "stale",
-      "reason": "redis pub/sub disconnected: Connection refused",
+      "reason": "redis pub/sub disconnected: Error 111 connecting to redis.internal:6379. Connection refused.",
       "retry_hint": "check Redis connectivity; see `praisonai gateway doctor`"
     }
   ]
@@ -151,15 +155,14 @@ Writes counted in `redis_dropped_writes` are **not** replayed on reconnect. If y
 
 ---
 
-## Doctor Integration
+## In `gateway status`
 
-The degraded record shows up in `praisonai gateway doctor` (see [Extensible Gateway Doctor](/features/gateway-doctor-plugins)) with the actionable `retry_hint`. No new plugin is needed — the adapter registers itself with the shared `DegradedCapabilityRegistry`.
+`praisonai gateway status` prints every degraded owner of the running gateway with its `retry_hint`. `praisonai gateway doctor` does not: it checks the channels of the config file and does not ask the running gateway.
 
 ```bash
-praisonai gateway doctor
-# route:redis-pubsub  stale
-#   redis pub/sub disconnected: Connection refused
-#   → check Redis connectivity; see `praisonai gateway doctor`
+praisonai gateway status
+#   Degraded:
+#     ✗ route:redis-pubsub — redis pub/sub disconnected: ...  fix: check Redis connectivity; see `praisonai gateway doctor`
 ```
 
 ---
@@ -171,10 +174,10 @@ praisonai gateway doctor
 The `degraded_owners` entry for `route:redis-pubsub` is the single hook for a cross-instance-transport pager. It appears for the outage duration and clears automatically on reconnect.
 </Accordion>
 <Accordion title="Watch redis_dropped_writes after an outage">
-A non-zero `push.redis_dropped_writes` tells you how many events fanned out one-sided. Alert on it if replay matters — those writes are gone from the transport's perspective.
+A non-zero `push.redis_dropped_writes` tells you that events reached only one side. It is a lower limit, because calls that raised an error are not counted. Those writes are not sent again.
 </Accordion>
-<Accordion title="Trust the redacted reason">
-The `reason` only ever carries the exception message. The Redis URL and password are never surfaced, so the field is safe to log or page on.
+<Accordion title="Know what the reason contains">
+The `reason` carries the error message. It names the Redis host and port, but not the password.
 </Accordion>
 <Accordion title="Let the adapter reconnect itself">
 Backoff and re-subscription are automatic. Do not restart the gateway to recover Redis — the listener re-establishes every channel on its own.
@@ -187,13 +190,13 @@ Backoff and re-subscription are automatic. Do not restart the gateway to recover
 
 <CardGroup cols={2}>
 <Card title="Extensible Gateway Doctor" icon="plug" href="/features/gateway-doctor-plugins">
-  Where the degraded record surfaces with its retry hint
+  Add your own checks to `praisonai gateway doctor`
 </Card>
 <Card title="Push Notifications" icon="bell" href="/features/push-notifications">
   Channel pub/sub and HA fan-out over Redis
 </Card>
 <Card title="Durable Polling" icon="database" href="/features/gateway-durable-polling">
-  At-least-once delivery for the long-poll fallback transport
+  Planned at-least-once delivery for long-poll clients
 </Card>
 <Card title="Gateway Liveness" icon="heart" href="/features/gateway-liveness">
   Health and liveness signals for the gateway
