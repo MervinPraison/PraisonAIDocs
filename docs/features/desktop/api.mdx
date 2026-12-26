@@ -106,6 +106,7 @@ Every response is JSON except `/chat` (SSE) and `/train/progress` (SSE).
 | `POST /projects` | Set or clear standing instructions for a project (`{ "project": "<name>", "instructions": "<text>" }`; name ≤ 80 chars, instructions ≤ 20,000 chars, blank clears the entry) |
 | `POST /project/{cid}` | Assign a conversation to a project |
 | `DELETE /chats/{cid}` | Delete a conversation |
+| `DELETE /memory` | Erase the remembered facts. Returns `{"ok": true}`, or `500` with `{"ok": false, "error": "..."}` when they could not be cleared. See [Memory](/features/desktop/memory) |
 | `POST /train/preflight` | Check dataset paths, the trainer environment, and output-volume disk space without starting a run; returns `{ok, problems, warnings}` |
 | `POST /train/start` | Start a fine-tune; `400` on invalid method or column set |
 | `POST /train/stop/{run_id}` | Kill the named run; stale-tab safe |
@@ -116,8 +117,7 @@ Every response is JSON except `/chat` (SSE) and `/train/progress` (SSE).
 | `GET /train/export?run=…` | Current export state for the run; `404` unknown run |
 
 ```bash
-curl -X POST http://127.0.0.1:PORT/train/preflight \
-  -H "Content-Type: application/json" \
+praisonai-desktop api POST /train/preflight \
   -d '{"config": {"model_name": "unsloth/Qwen3-8B", "dataset": [{"name": "/data/train.jsonl"}]}}'
 # → {"ok": true, "problems": ["dataset file not found: /data/train.jsonl"], "warnings": []}
 ```
@@ -261,14 +261,14 @@ graph LR
     class No no
 ```
 
-A loopback address keeps other machines out, but any page open in the user's browser can reach `127.0.0.1` with a two-line `fetch`. Matching is on the **parsed hostname**, so lookalike hosts never slip through.
+A loopback address keeps other machines out, but any page open in the user's browser can reach `127.0.0.1` with a two-line `fetch`. Matching is **exact**, so lookalike hosts never slip through.
 
 | Origin | Verdict |
 |--------|---------|
 | `tauri://localhost` (macOS, Linux webview) | Allowed |
 | `http://tauri.localhost` (Windows, Android webview) | Allowed |
-| `http://localhost:<port>` / `http://127.0.0.1:<port>` (dev server) | Allowed |
-| *No `Origin` header* (CLI, `curl`, tests, local processes) | Allowed |
+| `http://localhost:<port>` / `http://127.0.0.1:<port>` (dev server) | Allowed only with `PRAISONAI_DEV_CORS=1`, otherwise **403** |
+| *No `Origin` header* (CLI, `curl`, tests, local processes) | Allowed; the engine token is still checked |
 | Any other `Origin` (a real web page) | **403** |
 | `Origin: null` (sandboxed iframe, `file://`) | **403** |
 | Lookalike hosts (`http://tauri.localhost.evil.com`, `http://localhost.evil.com`) | **403** |
@@ -279,7 +279,7 @@ Allowed responses **echo the caller's own `Origin`** (with `Vary: Origin`) inste
 A refusal carries **no CORS headers**, so the calling page cannot read the reply either. `OPTIONS` is gated the same way — a refused preflight returns `403`, which is what stops the follow-up request in a real browser.
 
 <Warning>
-This closes the **browser** vector only. A local process on the same machine — a script, `curl`, or any program with no `Origin` header — can still call these routes. Locking that down needs a per-launch token the Rust shell carries into the webview; that follow-up is out of scope for this change.
+The origin gate closes the **browser** vector only. Every route except `GET /health` also needs the engine token, which the app writes to `engine.token` in the data directory. Send it as `Authorization: Bearer <token>`, or the engine returns `401`; `praisonai-desktop api` [adds the token for you](/features/desktop/cli). Programs running under your own login can read that file, so the token does not protect against them. An engine started by hand without `PRAISONAI_ENGINE_TOKEN` does not check for a token.
 </Warning>
 
 ---
@@ -292,11 +292,12 @@ The engine returns a status that matches the cause, so a client shows the right 
 |------|---------|
 | `200` | Success |
 | `400` | Bad request — missing fields, malformed `/train/progress?cursor=`, a rejected run id, a `/train/preflight` body whose `config` is not an object, or a `/train/export` request for a bad quant or an unfinished, remote, or out-of-folder run |
+| `401` | Engine token missing or wrong |
 | `403` | Browser origin refused (the engine does not recognise it) |
 | `404` | No such run, chat, pending approval, or route |
 | `409` | A training run or GGUF export is already live — one GPU runs one job; or `no workspace folder is open` on the `/workspace*` routes |
 | `413` | A workspace preview of a binary file or a file above 200,000 bytes |
-| `500` | The runs directory could not be created |
+| `500` | The runs directory could not be created, or the remembered facts could not be cleared |
 
 <Note>
 `/train/progress` with a malformed `cursor` now returns `400 Bad Request`. It used to drop the connection with no response at all.
@@ -381,7 +382,7 @@ The path can be overridden by an environment variable. Ask `/health` for `data_d
 </Accordion>
 
 <Accordion title="Send an Origin the engine trusts">
-Third-party clients should call from a webview served on `localhost` (dev server) or the Tauri webview origin; a browser tab on any other origin gets `403`. A local process (CLI, script, `curl`) with no `Origin` header is allowed.
+Browser clients should call from the Tauri webview origin, or from a `localhost` dev server with `PRAISONAI_DEV_CORS=1`; any other origin gets `403`. A local process (CLI, script, `curl`) should send no `Origin` header. Both need the engine token.
 </Accordion>
 </AccordionGroup>
 
