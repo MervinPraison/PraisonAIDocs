@@ -418,7 +418,7 @@ The paired [`MODEL_FALLBACK` stream event](/features/streaming#streamevent-proto
 |-------|---------|------------|----------|
 | `SESSION_START` | When session starts | `SessionStartInput` | Session initialization |
 | `SESSION_END` | When session ends | `SessionEndInput` | Session cleanup |
-| `SESSION_PERSIST_FAILED` | A durable session write failed (disk-full / SQLite corruption / permission / `OSError`) **or** a stored session file was found corrupt at load time (malformed JSON / invalid UTF-8) | `SessionPersistFailedInput` | **Observe-only** — alert/metric on silent data-loss; a failed write is salvaged to a spill file and re-ingested on next load, a corrupt read is quarantined to `<file>.json.corrupt-<epoch_ms>` |
+| `SESSION_PERSIST_FAILED` | A durable session write failed (disk-full / SQLite corruption / permission / `OSError`) **or** a stored session file was found corrupt at load time (malformed JSON / invalid UTF-8) | `SessionPersistFailedInput` | **Observe-only** — alert/metric on silent data-loss; a failed `add_message` is salvaged to a spill file and put back the next time the session is used, a corrupt read is quarantined to `<file>.json.corrupt-<epoch_ms>` |
 
 <Tip>
 Plugin authors: subclass `Plugin` and override `session_start` / `session_end` — see [Plugins → How the Bridge Works](/features/plugins#how-the-bridge-works).
@@ -445,7 +445,7 @@ def session_end(event_data):
 
 #### `SESSION_PERSIST_FAILED` — a durable write failed
 
-Fires when the session store cannot persist a turn (`add_message` / `set_chat_history` hits disk-full, SQLite/FTS corruption, or a permission / `OSError`). Before this hook, a failed durable write silently collapsed to `False` and the already-produced turn lived only in memory — lost on the next shutdown. Now the store salvages the turn to a spill file and fires this event so the failure is observable.
+Fires when a session store cannot persist a turn because `add_message` was refused, for example by a full disk or a locked database. Every built-in store fires it (up to PraisonAI 4.12.0, not `SqliteTranscriptStore` or `HierarchicalSessionStore`). Other refused changes, such as `set_chat_history`, only return `False`.
 
 <Note>
 **Observe-only.** This is an observability signal, not a policy gate — it never re-runs the write and never raises on the caller's hot path. Return `HookResult.allow()` (or nothing). It mirrors the outbound-side `MESSAGE_UNDELIVERED` posture. Skipped entirely when no such hook is registered (zero overhead). See [Write-failure salvage](/features/session-persistence#write-failure-salvage) for the spill + re-ingest flow.
@@ -461,7 +461,7 @@ On a **corrupt read** the `error` field starts with `corrupt session file:`, and
 |-------|------|---------|-------------|
 | `role` | `str` | `""` | Role of the message that failed to persist (`user` / `assistant`) |
 | `content` | `str` | `""` | Message content (truncated to 500 chars in `to_dict`) |
-| `error` | `str` | `""` | Stringified error from the failing write (e.g. `"atomic write failed"` or the OSError text) |
+| `error` | `str` | `""` | Stringified error from the failing write (e.g. `"atomic write failed"`, `"failed to add message to session"` or the OSError text) |
 | `spilled` | `bool` | `False` | Whether the last-resort fallback write itself succeeded |
 | `spill_path` | `Optional[str]` | `None` | The file the turn was salvaged to (when `spilled=True`) |
 | `session_id`, `cwd`, `event_name`, `timestamp`, `agent_name` | — | — | Standard `HookInput` fields |
@@ -486,15 +486,15 @@ agent.start("Hello")
 
 ##### Spill & recovery flow
 
-A failed durable write salvages the turn to a spill file, fires this hook, then re-ingests the spill on the next session load.
+A failed durable write salvages the turn to a spill file, fires this hook, then puts the turn back the next time the session is read or changed.
 
 ```mermaid
 graph TB
-    W[💬 add_message / set_chat_history] --> D{💾 Durable write}
+    W[💬 add_message] --> D{💾 Durable write}
     D -->|✅ ok| Done[✅ Done]
     D -->|❌ disk-full / corruption / OSError| S[📄 Spill to session_spill/*.json]
     S --> H[🪝 Fire SESSION_PERSIST_FAILED]
-    H --> R[♻️ Re-ingest on next load]
+    H --> R[♻️ Put back on next read or change]
     R --> E[📏 Enforce window → persist → delete spill]
 
     classDef write fill:#8B0000,stroke:#7C90A0,color:#fff
@@ -510,12 +510,12 @@ graph TB
     class Done,E ok
 ```
 
-Spill files land under `~/.praisonai/state/session_spill/` (written `0600`, atomic temp-file + `os.replace`).
+Spill files land under `~/.praisonai/state/session_spill/` by default (written `0600`, atomic temp-file + `os.replace`).
 
 <AccordionGroup>
 
 <Accordion title="Observe-only — never retry">
-The hook is a notification. Do not retry the write from it — the store has already spilled the turn and re-ingests it on the next load.
+The hook is a notification. Do not retry the write from it — the store has already spilled the turn and puts it back the next time the session is used. Alert on `spilled=False`: that turn could not be saved.
 </Accordion>
 
 <Accordion title="Collision-safe filenames">
@@ -523,7 +523,7 @@ Spill filenames carry a random token, so consecutive same-millisecond/PID failur
 </Accordion>
 
 <Accordion title="Recovery respects retention">
-`_reingest_spill` runs `_enforce_window` before persisting, so recovered turns obey the retention policy like any ordinary write.
+Recovered turns obey the retention policy like any ordinary write.
 </Accordion>
 
 <Accordion title="Malformed spills are skipped">
@@ -1396,7 +1396,7 @@ add_hook("kanban_task_moved", on_auto_promotion)
 | `ON_SHUTDOWN` | Plugin | A plugin was unregistered — fires from `PluginManager.unregister()` after `plugin.on_shutdown`. Payload: `PluginLifecycleInput` |
 | `SESSION_START` | Session | Session starts |
 | `SESSION_END` | Session | Session ends |
-| `SESSION_PERSIST_FAILED` | Session | A durable session write failed **or** a stored session file was found corrupt at load time — observe-only; a failed write is spilled and re-ingested (see [Write-failure salvage](/features/session-persistence#write-failure-salvage)), a corrupt read is quarantined (see [Corruption-quarantine on load](/features/session-persistence#corruption-quarantine-on-load)) |
+| `SESSION_PERSIST_FAILED` | Session | A durable session write failed **or** a stored session file was found corrupt at load time — observe-only; a failed `add_message` is spilled and put back later (see [Write-failure salvage](/features/session-persistence#write-failure-salvage)), a corrupt read is quarantined (see [Corruption-quarantine on load](/features/session-persistence#corruption-quarantine-on-load)) |
 | `ON_ERROR` | Error | Error occurs |
 | `ON_RETRY` | Error | Before retry |
 | `SUBAGENT_STOP` | Subagent | A subagent spawned via `spawn_subagent` reached a terminal state. Fires once from the single completion chokepoint — covers sync, background, resolver-routed, factory spawns, simulation, and failures. Payload: `SubagentStopInput` |

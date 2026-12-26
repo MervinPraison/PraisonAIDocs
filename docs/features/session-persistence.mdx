@@ -392,52 +392,59 @@ Multiple processes (a gateway worker and a bot worker, several uvicorn workers, 
 
 ## Write-failure salvage
 
-When a durable session write fails, the turn is salvaged to a spill file and re-folded on the next load — nothing is silently lost.
+When a session store cannot write a turn, it saves the turn to a salvage folder and puts it back the next time the session is used.
+
+<Note>
+This describes releases after PraisonAI 4.12.0 (PR [#8581](https://github.com/MervinPraison/PraisonAI/pull/8581)). Up to 4.12.0, `SqliteTranscriptStore` and `HierarchicalSessionStore` dropped a refused turn without firing the hook. The other stores saved it, but it could come back after a clear or delete, and the folder had no limits.
+</Note>
 
 ```mermaid
 sequenceDiagram
     participant Agent
     participant Store as SessionStore
-    participant Disk as Session file
+    participant Disk as Session file or database
     participant Spill as ~/.praisonai/state/session_spill/
     participant Hook as SESSION_PERSIST_FAILED
 
     Agent->>Store: add_message(...)
-    Store->>Disk: atomic write
+    Store->>Disk: write turn
     alt Write OK
         Disk-->>Store: True
         Store-->>Agent: True
-    else Write fails (disk-full / OSError / corruption)
+    else Write refused (disk full / locked database)
         Disk-->>Store: False
         Store->>Spill: atomic spill (0600, unique filename)
         Store->>Hook: fire (role, content, error, spilled, spill_path)
         Store-->>Agent: False
     end
 
-    Note over Store,Spill: On next load: re-ingest spills,<br/>dedup on (role, content, timestamp),<br/>run retention window, then delete files.
+    Note over Store,Spill: Next read or change of the session:<br/>put saved turns back in order,<br/>store them, then delete the files.
 ```
 
-On a durable-write failure the store spills **just that turn** to an atomic fallback file under `~/.praisonai/state/session_spill/`, then fires the observe-only [`SESSION_PERSIST_FAILED`](/features/hook-events#session-persist-failed-a-durable-write-failed) hook so operators can alert on the failure. On the next session **load** the store scans the spill directory for this session's files and re-ingests any un-persisted turns.
+The store also fires the observe-only [`SESSION_PERSIST_FAILED`](/features/hook-events#session-persist-failed-a-durable-write-failed) hook so operators can alert on the failure.
 
 | Aspect | Value |
 |--------|-------|
-| Spill directory | `~/.praisonai/state/session_spill/` |
-| Filename shape | `<safe_session_id>.<ms>.<pid>.<random4hex>.json` — `<safe_session_id>` is the [collision-safe stem](/features/session-store#on-disk-filenames-collision-safe) (contains `~<digest>` for ids with other characters) |
-| File permissions | `0o600` (owner read/write only) |
-| Payload | `{session_id, spilled_at, messages: [SessionMessage.to_dict(), …]}` |
-| Recovery | On next `load`, re-ingested, deduped on `(role, content, timestamp)`, retention re-enforced |
-| Cleanup | Spill file deleted only after a successful re-insert |
-| Malformed spill | Skipped; does not block recovery of other spills |
-| Happy path | Nothing is written to the spill directory |
+| Stores | `DefaultSessionStore`, `SqliteTranscriptStore` (gateway default), `SqliteSessionStore` and `HierarchicalSessionStore`. `EncryptedSessionStore` uses the salvage of the store it wraps. |
+| What is saved | A turn that `add_message` could not write. Other refused changes, such as `set_chat_history`, a streamed partial reply or `clear_session`, return `False` and are not saved. |
+| Folder | `~/.praisonai/state/session_spill/`, or `~/.local/state/praisonai/state/session_spill/` on some [fresh installs](/features/xdg-base-directories) |
+| Filename | `<safe_session_id>.<ms>.<pid>.<sequence>.<random8hex>.json` — `<safe_session_id>` is the [collision-safe stem](/features/session-store#on-disk-filenames-collision-safe) (contains `~<digest>` for ids with other characters) |
+| File permissions | `0o600` (owner read/write only). The messages inside are plain text unless you use [`EncryptedSessionStore`](/features/encrypted-session-store). |
+| Payload | `{session_id, store, spilled_at, messages: [SessionMessage.to_dict(), …]}` |
+| Folder limits | 5,000 files, 64 MB and 30 days, shared by all stores. They are checked only when another turn is saved here; the oldest files are deleted first, with an error in the log. |
+| Recovery | The next read or change of the session: put back in order, deduped on `(role, content, timestamp)`, retention re-enforced |
+| Cleanup | Recovery deletes a file only after its turns are safely stored |
+| Malformed file | Skipped; does not block recovery of other files |
+| Happy path | Nothing is written to the folder |
 
-Key guarantees, all from `store.py`:
+Key guarantees:
 
-- **Atomic, private writes** — temp file + `os.replace` + best-effort dir `fsync`, and the final file is chmod'd to `0o600`.
-- **No lost turns on rapid failure** — the random 4-hex suffix means consecutive same-ms/PID failures never overwrite each other.
-- **No duplicates on recovery** — re-ingest is de-duplicated on `(role, content, timestamp)`, so an already-persisted turn is never doubled.
-- **Retention still applies** — recovered turns run through `_enforce_window` before write-back, so recovery respects `max_messages` / `active_window` / `retention` like any ordinary write.
-- **One bad file can't block the rest** — malformed spills (non-object root / non-list `messages` / non-object message) are skipped, not fatal.
-- **Retry-safe** — spill files are deleted only after a successful re-insert; if the re-ingest write itself fails, spills stay in place for the next load to retry.
+- **Reads show saved turns** — `get_chat_history` includes them even while the store still refuses writes.
+- **The session still exists** — `session_exists` returns `True` when the first write of a session failed and its turns are only in the salvage folder.
+- **Changes include saved turns** — `set_chat_history`, `revert_to_message` and `clear_session` apply to them too, so removed turns do not come back.
+- **Clear and delete clean up** — a successful `clear_session` or `delete_session` removes the session's saved turns, but not files it cannot read or copies in a [mirror](/features/session-mirror). A refused `clear_session` keeps them.
+- **Each store keeps its own turns** — two stores with the same session id do not take each other's files.
+- **Retry-safe** — if putting the turns back fails, the files stay for the next attempt.
 
 No new `Agent` params, no new dependencies, and no behaviour change on the happy path — subscribe to the hook to observe the failure:
 
@@ -464,6 +471,34 @@ agent = Agent(
 )
 agent.start("Summarise the auth module")
 ```
+
+### Limits
+
+<AccordionGroup>
+<Accordion title="A full disk can also block the salvage folder">
+By default the sessions and the salvage folder are on the same disk. If that disk is full, the turn cannot be saved either: `add_message` returns `False`, the log has both errors, and the hook reports `spilled=False`. To cover this case, keep the sessions on another disk with `session_dir` or the gateway's `persist_path`. The salvage folder does not move with them.
+</Accordion>
+
+<Accordion title="Recovery waits until the session is used">
+Saved turns come back when the session is read or changed, not at startup. Until then, `list_sessions()` and `search()` can miss them.
+</Accordion>
+
+<Accordion title="An error that is raised is not saved">
+`add_message` raises an error and saves nothing when a JSON store cannot get its file lock, or when `SqliteTranscriptStore` cannot open its database. Your code can then retry. A database that is locked after it was opened returns `False`, and the turn is saved.
+</Accordion>
+
+<Accordion title="A turn over 64 MB is kept only for a short time">
+It is saved, but deleted when the next refused turn is saved, from any session.
+</Accordion>
+
+<Accordion title="An interrupted clear or delete can bring a turn back">
+This can happen if the process stops between the clear and the cleanup, or if the salvage file cannot be removed.
+</Accordion>
+
+<Accordion title="Files from older releases do not name their store">
+Any store with the same session id can recover or clear them, within the folder limits. `session_exists` does not count them.
+</Accordion>
+</AccordionGroup>
 
 ## Corruption-quarantine on load
 
@@ -546,7 +581,7 @@ agent.start("Hi")
 Inspect the `.json.corrupt-<ts>` file with any JSON tool, hex editor, or `jq`, hand-repair the malformed segment (or extract salvageable turns), then either drop the repaired content back into place at `<file>.json` or import it via the existing session-import path.
 
 <Tip>
-Corruption-quarantine and [Write-failure salvage](#write-failure-salvage) are two branches of the same "no silent data loss" contract: a bad *write* spills the turn and re-ingests it later; a bad *read* quarantines the file and preserves it for recovery. Both fire `SESSION_PERSIST_FAILED` so operators can alert on either.
+Corruption-quarantine and [Write-failure salvage](#write-failure-salvage) cover the two kinds of failure: a refused `add_message` spills the turn and puts it back later, within the [limits](#limits); a bad *read* quarantines the file and preserves it for recovery. Both fire `SESSION_PERSIST_FAILED` so operators can alert on either.
 </Tip>
 
 ## Direct Session Store Access
@@ -1040,7 +1075,7 @@ When you use `SqliteSessionStore` instead of the default JSON store, `get_by_gat
 | `clear_session(session_id)` | Clear active messages (reload-under-lock). Retains the JSON transcript metadata, `archived_messages`, `gateway_session_id`, `agent_id`, and (on `SqliteSessionStore`) all three index tables. Use `delete_session` to deindex and remove the session. |
 | `delete_session(session_id)` | Delete the session completely. Waits for a process that is writing it; returns `False` after `lock_timeout`. |
 | `list_sessions(limit)` | List all sessions |
-| `session_exists(session_id)` | Check if session exists |
+| `session_exists(session_id)` | Check if session exists, also when its only turns are in the [salvage folder](#write-failure-salvage) |
 | `invalidate_cache(session_id)` | Drop the in-memory cache entry (no-op for reads; reads always reload) |
 
 ---
