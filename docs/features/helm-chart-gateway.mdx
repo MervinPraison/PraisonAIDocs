@@ -14,6 +14,7 @@ graph LR
         Chart --> Deploy[🚀 Deployment]
         Deploy --> Svc[🌐 Service :8765]
         Svc --> Ingress[🔗 Ingress<br/>WebSocket]
+        Deploy -.->|optional| State[💾 State volume]
     end
 
     classDef chart fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -22,7 +23,7 @@ graph LR
     classDef svc fill:#10B981,stroke:#7C90A0,color:#fff
 
     class Chart chart
-    class Secret secret
+    class Secret,State secret
     class Deploy,Ingress deploy
     class Svc svc
 ```
@@ -88,6 +89,26 @@ kubectl port-forward svc/praisonai-praisonai-gateway 8765:8765
 curl http://127.0.0.1:8765/health
 ```
 </Step>
+
+<Step title="Keep conversations across restarts (optional)">
+Add this to `values.yaml`, so that your agent still knows its chats after the pod is replaced:
+
+```yaml
+persistence:
+  enabled: true
+```
+
+Then upgrade the release. Repeat every `--set` you used at install. If you installed with Helm 4, add `--server-side=false` to this one command.
+
+```bash
+helm upgrade praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
+  -f values.yaml \
+  --set auth.existingSecret=praisonai-gateway-auth \
+  --set image.tag=latest
+```
+
+See [Keep conversations when a pod is replaced](#keep-conversations-when-a-pod-is-replaced).
+</Step>
 </Steps>
 
 <Warning>
@@ -108,10 +129,11 @@ sequenceDiagram
     participant Secret
 
     Helm->>K8s: Render ServiceAccount + Secret + Deployment + Service
-    Note over Helm,K8s: (+ optional Ingress + HPA)
+    Note over Helm,K8s: (+ optional Ingress + HPA + state volume)
     K8s->>Pod: Start container<br/>praisonai gateway start --host 0.0.0.0
     Pod->>Secret: Read GATEWAY_AUTH_TOKEN (secretKeyRef)
     Secret-->>Pod: Token value
+    Note over Pod: With persistence: read and write<br/>/root/.praisonai on the volume
     Pod->>Pod: Listen on :8765
     K8s->>Pod: GET /health (liveness/readiness)
     Pod-->>K8s: 200 OK
@@ -122,7 +144,8 @@ sequenceDiagram
 | `ServiceAccount` | when `serviceAccount.create=true` | Pod identity |
 | `Secret` | when `auth.token` is set (no `existingSecret`) | Holds `GATEWAY_AUTH_TOKEN` |
 | `ConfigMap` | when `config` is set | Holds `gateway.yaml`. The pods restart when it changes |
-| `Deployment` | always | Runs the gateway container on port 8765 |
+| `Deployment` | always | Runs the gateway container on port 8765. With `persistence.enabled=true` its strategy is `Recreate`: an upgrade stops the old pod before it starts the new one, so the gateway is offline in between |
+| `PersistentVolumeClaim` | when `persistence.enabled=true` and `persistence.existingClaim` is empty | Holds the gateway's state. Named `<fullname>-state` |
 | `Service` | always | Exposes the pod on port 8765 |
 | `Ingress` | when `ingress.enabled=true` | WebSocket-aware external access |
 | `HPA` | when `autoscaling.enabled=true` | CPU-based scaling |
@@ -142,6 +165,13 @@ Every key below is from `src/praisonai-bot/infra/helm/praisonai-gateway/values.y
 | `imagePullSecrets` | `list` | `[]` | Image pull secrets for private registries. |
 | `config` | `map` | `{}` | Contents of `gateway.yaml`. Required, unless your image contains a config. |
 | `command` | `list` | `["praisonai","gateway","start","--host","0.0.0.0"]` | Container entrypoint. |
+| `persistence.enabled` | `bool` | `false` | Keep the gateway's state (sessions, message journal, outbound queue, pairings) on a volume. Needs a single gateway pod. |
+| `persistence.existingClaim` | `string` | `""` | Use a claim you created yourself. Empty: the chart creates `<fullname>-state`. |
+| `persistence.storageClass` | `string` | `""` | StorageClass of the created claim. Empty: the cluster's default. If the cluster has none, set this, or the pod stays `Pending`. |
+| `persistence.accessModes` | `list` | `[ReadWriteOnce]` | Access modes of the created claim. Cannot be changed later. |
+| `persistence.size` | `string` | `1Gi` | Size of the created claim. |
+| `persistence.mountPath` | `string` | `/root/.praisonai` | `~/.praisonai` of the user in the container. The official image runs as root; for another user change this and set `podSecurityContext.fsGroup`. |
+| `terminationGracePeriodSeconds` | `int` | `null` | Seconds Kubernetes waits before it kills a stopping pod. `null`: 30, or `config.gateway.drain_timeout` plus 15 if that is more. Set it yourself when `drain_timeout` is a `${NAME}` or `command` has `--drain-timeout`: the chart cannot read either. |
 | `auth.enabled` | `bool` | `true` | Inject `GATEWAY_AUTH_TOKEN` into the pod. |
 | `auth.existingSecret` | `string` | `""` | Reference a pre-created Kubernetes Secret (preferred / GitOps-friendly). |
 | `auth.secretKey` | `string` | `GATEWAY_AUTH_TOKEN` | Data key inside the Secret whose value becomes the env var. **The env var itself is always named `GATEWAY_AUTH_TOKEN`** — this key only selects which entry in the Secret to read. |
@@ -219,6 +249,94 @@ env:
 
 ---
 
+## Keep conversations when a pod is replaced
+
+The gateway keeps its state in `~/.praisonai`, which is lost when the container restarts or the pod is replaced, unless you put it on a volume.
+
+```yaml
+persistence:
+  enabled: true
+```
+
+A user keeps chatting with your agent while you upgrade the gateway:
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Telegram
+    participant A as Gateway pod A
+    participant Volume
+    participant B as Gateway pod B
+
+    User->>Telegram: "My order number is 1234"
+    Telegram->>A: Message
+    A->>Volume: Save the conversation
+    A-->>User: "Thanks, noted"
+    Note over A: helm upgrade stops pod A
+    User->>Telegram: "Where is my order?"
+    Note over Telegram: Keeps the message
+    Note over B: Pod B starts
+    Telegram->>B: Message
+    B->>Volume: Load the conversation
+    B-->>User: Answers about order 1234
+```
+
+| State | After the pod is replaced |
+|-------|---------------------------|
+| Chats on Telegram, Slack and other channels | The agent continues with the earlier messages |
+| Paired users | Stay paired |
+| Message journal | A message that was already handled is not answered twice |
+| Replies a channel could not deliver | Sent again on channels that store them, such as WhatsApp and email. Telegram does not keep a reply that failed after all its retries. Slack and Discord do not keep normal chat replies |
+| WebSocket sessions | The client gets its session and transcript back, but **the agent does not see the earlier messages**. After a crash, the latest messages can be missing from the transcript |
+| A reply still being written when the pod stops | Can be lost. If no answer comes, send the message again |
+
+To give running replies more time to finish, raise `config.gateway.drain_timeout`. See [Graceful Drain](/features/gateway-graceful-drain).
+
+<Warning>
+Persistence needs a single gateway pod. With `replicaCount` above 1 or `autoscaling.enabled=true`, the render fails:
+
+> `persistence.enabled needs a single gateway pod: one state folder belongs to one gateway process. Set replicaCount to 1 and autoscaling.enabled=false, or disable persistence.`
+</Warning>
+
+### Choose the access mode
+
+Pick the access mode before you first enable persistence, because a claim's access modes cannot change.
+
+```mermaid
+graph TB
+    Q{Does your storage support<br/>ReadWriteOncePod?}
+    Q -->|Yes| Pod[🔒 ReadWriteOncePod<br/>one pod at a time]
+    Q -->|No or not sure| Once[💾 ReadWriteOnce, the default<br/>one node at a time]
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef best fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef caution fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class Pod best
+    class Once caution
+```
+
+`Recreate` only orders upgrades. After `kubectl delete pod` or an eviction, the new pod can start while the old one still stops. `ReadWriteOnce` keeps out other nodes, not a second pod on the same node. Two gateways on one state folder can send replies twice and mark running work as lost. With `ReadWriteOncePod` the new pod waits:
+
+```yaml
+persistence:
+  enabled: true
+  accessModes: [ReadWriteOncePod]
+```
+
+### Turn it on for an existing release
+
+<Warning>
+**Release installed with Helm 4:** if you also upgrade with Helm 4, add `--server-side=false` to the one `helm upgrade` that turns persistence on. Without it Kubernetes refuses the change of strategy: `spec.strategy.rollingUpdate: Forbidden`.
+</Warning>
+
+<Warning>
+**Release of an older chart:** do not use `--reuse-values`, because it does not load the new defaults. Use `--reset-then-reuse-values` (Helm 3.14 or later), or `-f values.yaml` together with every `--set` you used at install.
+</Warning>
+
+---
+
 ## WebSocket Ingress — Sticky Sessions
 
 The gateway is stateful per WebSocket connection, so multi-replica setups need sticky sessions.
@@ -226,6 +344,8 @@ The gateway is stateful per WebSocket connection, so multi-replica setups need s
 <Warning>
 Before scaling `replicaCount > 1` (or enabling `autoscaling`), enable **sticky sessions**. Each pod keeps its own sessions, so a client that reconnects to a different pod loses its state.
 </Warning>
+
+Sticky sessions and [persistence](#keep-conversations-when-a-pod-is-replaced) solve different problems. Sticky sessions keep each client on its own pod when you run **several** pods. Persistence lets a **single** pod continue after a restart.
 
 The default NGINX annotations set long read/send timeouts. Add a cookie affinity annotation for sticky sessions:
 
@@ -271,7 +391,7 @@ helm install praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
 ```
 
 <Warning>
-Multi-replica gateways hold per-connection WebSocket state. Set `config.gateway.turn_lock` to Redis and configure sticky sessions (see [WebSocket Ingress](#websocket-ingress-sticky-sessions)) before enabling autoscaling.
+Multi-replica gateways hold per-connection WebSocket state. Set `config.gateway.turn_lock` to Redis and configure sticky sessions (see [WebSocket Ingress](#websocket-ingress-sticky-sessions)) before enabling autoscaling. Autoscaling does not work with `persistence.enabled=true`.
 </Warning>
 
 ---
@@ -301,6 +421,22 @@ WebSocket state is per-pod. Scale beyond one replica only after you set the Redi
 
 <Accordion title="Set resources requests/limits">
 The chart ships `resources: {}` by default, so the pod has no guaranteed CPU/memory. Set requests and limits — commented-out example values are in `values.yaml`.
+</Accordion>
+
+<Accordion title="Pick the access mode before you first enable persistence">
+A claim's access modes cannot change later. Use `ReadWriteOncePod` where the storage supports it: it keeps a second gateway off the state folder after a pod is deleted or evicted. See [Choose the access mode](#choose-the-access-mode).
+</Accordion>
+
+<Accordion title="Running as another user? Set mountPath and fsGroup">
+The official image runs as root. For another user, set `persistence.mountPath` to the `.praisonai` folder in that user's home, and `podSecurityContext.fsGroup` so that the user can write to the volume.
+</Accordion>
+
+<Accordion title="Protect and back up the state volume">
+It holds conversations, pairings, the secrets that sign them and possibly channel logins. Restrict who can read it, back it up before a big upgrade, and protect the backup the same way. `helm uninstall` leaves the created claim in place. To delete the state, delete the claim `<fullname>-state` yourself, and also the volume if its reclaim policy is `Retain`.
+</Accordion>
+
+<Accordion title="Do not set PRAISONAI_HOME in env">
+It moves part of the state off the volume, so that part is lost with the pod.
 </Accordion>
 </AccordionGroup>
 
