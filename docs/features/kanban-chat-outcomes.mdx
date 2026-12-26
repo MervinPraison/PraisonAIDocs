@@ -1,0 +1,278 @@
+---
+title: "Kanban Chat Outcomes"
+sidebarTitle: "Kanban Chat Outcomes"
+description: "When a chat creates a kanban card, the result comes back to that chat"
+icon: "message-circle"
+---
+
+Ask an agent for work in a chat, and the [gateway](/gateway) tells that same chat when the [kanban](/features/kanban) card is done or blocked.
+
+```yaml
+agents:
+  planner:
+    instructions: When the user asks for work, call kanban_create with status "ready".
+    tools: [kanban_create]
+```
+
+You write "Refactor the login module". Later the chat gets:
+
+```text
+Refactor the login module is done
+
+Moved the checks to auth.py; 14 tests pass
+```
+
+```mermaid
+graph LR
+    subgraph "Chat"
+        U[💬 User] --> A[🤖 Agent]
+    end
+    A --> K[📋 Kanban<br/>card created]
+    K --> W[👷 Worker<br/>does the work]
+    W --> S{Done or<br/>blocked?}
+    S --> G[📬 Gateway<br/>checks the board]
+    G --> U2[💬 Same chat<br/>gets the outcome]
+
+    classDef user fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class U user
+    class A,W agent
+    class K,G process
+    class S decision
+    class U2 result
+```
+
+<Note>
+Needs a `praisonai-bot` release after 0.3.15 ([PR #8592](https://github.com/MervinPraison/PraisonAI/pull/8592)).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Install or upgrade">
+```bash
+pip install -U "praisonai[bot]" praisonai-bot
+```
+</Step>
+
+<Step title="Give your chat agent the kanban tool">
+Put both files in the same folder. Replace `12345` with your own Telegram user ID.
+
+```python
+# tools.py
+from praisonai.tools.kanban_tools import kanban_create
+```
+
+```yaml
+# gateway.yaml
+agents:
+  planner:
+    instructions: When the user asks for work, call kanban_create with status "ready".
+    tools: [kanban_create]
+
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["12345"]
+    routes:
+      default: planner
+```
+</Step>
+
+<Step title="Start the gateway">
+Run this in that folder. The first line lets the gateway run the code in `tools.py`, so only set it in a folder you trust.
+
+```bash
+export PRAISONAI_ALLOW_LOCAL_TOOLS=true
+export OPENAI_API_KEY=your-openai-key
+export TELEGRAM_BOT_TOKEN=your-bot-token
+praisonai gateway start --config gateway.yaml
+```
+</Step>
+
+<Step title="Ask for work and finish the card">
+Send your bot "Refactor the login module". The gateway's terminal asks before the agent creates the card: type `o` to allow it once.
+
+Then finish the card yourself in a second terminal, using the ID that `list` shows:
+
+```bash
+praisonai kanban list
+praisonai kanban complete task_abc123 --comment "14 tests pass"
+```
+
+Within about 20 seconds the chat gets "Refactor the login module is done", then "Completed: 14 tests pass".
+</Step>
+</Steps>
+
+<Tip>
+In daily use a worker finishes the card: an agent that calls `kanban_complete` or `kanban_block`, or the [kanban dispatcher](/features/kanban#what-the-dispatcher-does-automatically). `praisonai gateway start` does not start the dispatcher. It only picks up cards with status `ready`, and `kanban_create` uses `todo` unless told otherwise.
+</Tip>
+
+---
+
+## How It Works
+
+The card remembers its chat, and the gateway checks the board about every 15 seconds.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Board as Kanban board
+    participant Worker
+    participant Gateway
+
+    User->>Agent: Fix login
+    Agent->>Board: kanban_create
+    Note over Board: Remembers the chat
+    Worker->>Board: Card is done, with a summary
+    loop About every 15 seconds
+        Gateway->>Board: Any new outcomes?
+        Board-->>Gateway: Fix login is done
+        alt Creator is on the blocklist
+            Note over Gateway: Logs it, posts nothing
+        else Creator is not on the blocklist
+            Gateway->>User: Fix login is done + summary
+        end
+        Gateway->>Board: Mark as sent
+    end
+```
+
+- **The chat comes from the conversation itself.** An agent cannot name another chat in the card.
+- **The card also saves who asked.** It keeps the user's ID and name, so the gateway can check the `blocklist` later.
+- **Agents do not see chat IDs or the saved user.** `kanban_list`, `kanban_show` and the event log leave them out. The gateway's own logs and outbox do show chat IDs.
+- **Old boards keep working.** Cards made before the upgrade stay as they are and post nothing.
+
+---
+
+## Who Receives the Outcome
+
+The gateway checks the channel's [`blocklist`](/features/bot-channel-access) again just before it posts an outcome.
+
+| The user who created the card | What the chat gets |
+|---|---|
+| Is on the `blocklist` now | Nothing, even in a group chat |
+| Was only taken off `allowed_users` | The outcome |
+
+An `@name` entry (Telegram and Discord) is also compared with the name saved on the card. A user who changed their name since can be missed, so list the user ID to be sure.
+
+This check is only for kanban outcomes. [Scheduled results](/features/scheduler-delivery) are sent whether or not the user is on `blocklist` or `allowed_users`.
+
+---
+
+## What Gets Posted
+
+The message is the card's title, its status, and the reason or summary if there is one.
+
+```text
+<title> is done
+
+<summary>
+```
+
+```text
+<title> is blocked
+
+<error>
+```
+
+| Part | What the chat sees |
+|---|---|
+| Summary or error | From the card's latest run. If it has none, the latest comment since the card ended. A card that never ran uses its latest comment |
+| Length | At most 500 characters, of which the title gets up to 200. Longer text ends with `...` |
+| Secrets | Known key formats and the gateway's own credentials are hidden before the text is shortened. Ordinary passwords and personal data are not, so keep them out of summaries |
+| Later replies | The agent sees the message as something it received, not something it said |
+
+<Note>
+If you set [notification preferences](/features/gateway-notification-policy), outcomes count as `agent_finished`. List that category and set `detail: detailed`, or the chat gets nothing or only "You have new activity". Outcomes during quiet hours are not sent later.
+</Note>
+
+---
+
+## Idempotency & Retries
+
+Each outcome is normally posted once, even though the gateway keeps checking the board.
+
+| Situation | What happens |
+|---|---|
+| The platform is down or the gateway restarts | The message waits in the gateway's outbox and is retried. See [Restart-safe delivery](/features/scheduler-delivery#restart-safe-delivery) |
+| The gateway stops in the middle of a send | The message can arrive twice, because nobody knows if the first one got through |
+| The card moves to done just before its summary is saved | The gateway waits 3 seconds and reads the card again, so you get one message with the summary |
+| A chat platform does not answer | The gateway moves on to the next outcome after 60 seconds |
+| The card is reopened and finished in a new run | A new message is posted |
+| The card ends the same way again without a new run, for example with `praisonai kanban complete` | Nothing is posted |
+| Another chat repeats the create with the same `idempotency_key` | The first chat keeps the card |
+| The gateway has no bot for the card's chat | The card is left alone, and its outcome is posted once that channel is set up |
+
+---
+
+## Caveats
+
+Know these limits before you rely on the messages.
+
+| Caveat | What it means |
+|---|---|
+| Creator is on the `blocklist` now | The outcome is dropped, and unblocking the user does not bring it back. The gateway logs `Kanban task ... is not reported: its creator is blocked` |
+| Blocked after the message was queued | A message already waiting in the outbox is still sent |
+| Shared boards cross chats | An agent in chat B with the other kanban tools can read, complete or block a card from chat A. The outcome, with B's text, goes to chat A. Card ownership is tracked in [PraisonAI#6045](https://github.com/MervinPraison/PraisonAI/issues/6045) |
+| Old error text | If you block a card by hand after a failed run, the message shows that run's error, not your new reason |
+| Interrupted dispatcher | If the dispatcher dies between moving a card and closing its run, the chat is not told |
+| Active board only | The gateway reads one board file. Cards in another file wait until that board is active |
+| Chat IDs with a `:` | IDs such as Matrix rooms from a plugin are misread, so the message does not reach them |
+| Cards made outside a chat | Cards from the CLI, the dashboard, a worker or a plain Python script post nothing |
+
+---
+
+## Configuration
+
+There is nothing to switch on: these variables only choose the board, and the gateway and your workers must use the same one.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PRAISONAI_KANBAN_BOARD` | The active board, or `default` | Picks the board by name |
+| `PRAISONAI_KANBAN_DB` | `~/.praisonai/kanban.db` for the default board | Uses this database file, whatever the board name |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Ask workers for a short summary">
+Tell agents to pass `summary` to `kanban_complete` and a clear `reason` to `kanban_block`. For a dispatcher worker, the chat gets the first 500 characters of its output, so ask for a short final answer.
+</Accordion>
+
+<Accordion title="Give each team its own gateway">
+A board name passed to a kanban tool is only a label in the same file, so it does not keep teams apart. See [Run a second, isolated gateway](/features/gateway-cli#run-a-second-isolated-gateway).
+</Accordion>
+
+<Accordion title="Decide who approves new cards">
+Without a terminal nobody can answer the question, so the card is refused. For a gateway that runs as a service, set `PRAISONAI_AUTO_APPROVE=true`. It approves every tool of every agent, so give agents only the tools they need and keep `allowed_users` short.
+</Accordion>
+
+<Accordion title="Look in the outbox when a message is missing">
+Run `praisonai gateway outbox list` to see messages that are waiting or failed. See [Outbox Operator CLI](/features/outbox-operator-cli).
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Kanban" icon="kanban" href="/features/kanban">
+  Boards, cards and the kanban tools
+</Card>
+<Card title="Gateway" icon="tower-broadcast" href="/gateway">
+  Connect agents to chat channels
+</Card>
+<Card title="Scheduler Delivery" icon="clock" href="/features/scheduler-delivery">
+  How the gateway sends messages on its own
+</Card>
+<Card title="Durable Delivery" icon="shield-check" href="/features/durable-delivery">
+  How messages survive crashes and outages
+</Card>
+</CardGroup>
