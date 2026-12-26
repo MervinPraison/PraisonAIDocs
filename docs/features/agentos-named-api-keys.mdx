@@ -1,0 +1,323 @@
+---
+title: "Named API Keys for AgentOS"
+sidebarTitle: "AgentOS Named API Keys"
+description: "Give each caller its own API key and limit it to specific agents, teams and flows"
+icon: "key"
+---
+
+`AgentOS(api_keys=...)` gives each caller its own key, and can limit that key to the agents, teams and flows you list.
+
+```mermaid
+graph LR
+    Request[📋 Request + key] --> Match{🔑 Which key?}
+    Match -->|Unknown| Denied[🚫 401]
+    Match -->|Known| Limits{🔍 Within its<br/>limits?}
+    Limits -->|No| Refused[🚫 403]
+    Limits -->|Yes| Run[🤖 Agent / Team / Flow]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Request input
+    class Match,Limits check
+    class Run agent
+    class Denied,Refused tool
+```
+
+<Warning>
+`api_keys=` needs a PraisonAI release newer than 4.12.0 ([PR #8465](https://github.com/MervinPraison/PraisonAI/pull/8465)). Version 4.12.0 and older raise a `TypeError`, or silently ignore the keys when you also pass `config=`, which can leave the server open to every local request.
+</Warning>
+
+## Quick Start
+
+<Steps>
+<Step title="Give each caller a key">
+Install the server with `pip install "praisonai[os]"`. Here `ops` can reach everything, and `crm` can only chat with `support`.
+
+```python
+from praisonai import AgentOS
+from praisonaiagents import Agent
+
+support = Agent(name="support", instructions="Answer support tickets.")
+billing = Agent(name="billing", instructions="Answer billing questions.")
+
+AgentOS(
+    agents=[support, billing],
+    api_keys={
+        "k-ops-1a2b3c": {"name": "ops"},
+        "k-crm-9z8y7x": {"name": "crm", "agents": ["support"]},
+    },
+).serve(port=8000)
+```
+
+The keys here are samples. Generate real ones with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+</Step>
+
+<Step title="Call it as crm">
+```bash
+# "support" is on the list → 200
+curl http://127.0.0.1:8000/api/chat \
+  -H "Authorization: Bearer k-crm-9z8y7x" \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Hi", "agent_name": "support"}'
+
+# "billing" is not → 403 {"detail": "Not allowed for this API key"}
+curl http://127.0.0.1:8000/api/chat \
+  -H "Authorization: Bearer k-crm-9z8y7x" \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Hi", "agent_name": "billing"}'
+```
+</Step>
+
+<Step title="Limit teams and flows too">
+`crm` gets one agent and one team. `etl` gets one flow and nothing else. The single `api_key` keeps working beside them.
+
+```python
+from praisonai import AgentOS
+from praisonaiagents import Agent, AgentFlow, AgentTeam, Task
+
+support = Agent(name="support", instructions="Answer support tickets.")
+
+desk = AgentTeam(
+    name="desk",
+    agents=[support],
+    tasks=[Task(description="Answer the ticket", agent=support)],
+)
+nightly = AgentFlow(
+    name="nightly",
+    steps=[Agent(name="reporter", instructions="Write a short report.")],
+)
+
+AgentOS(
+    agents=[support],
+    teams=[desk],
+    flows=[nightly],
+    api_key="k-main-5d6e7f",
+    api_keys={
+        "k-crm-9z8y7x": {"name": "crm", "agents": ["support"], "teams": ["desk"]},
+        "k-etl-4g5h6j": {"name": "etl", "flows": ["nightly"]},
+    },
+).serve(port=8000)
+```
+
+If you pass `config=`, put the single key inside it: `AgentOS(config=AgentOSConfig(api_key="..."), api_keys={...})`. A separate `api_key=` is ignored there.
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+AgentOS finds the caller by its key, then checks that caller's limits before anything runs.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant AgentOS
+    participant Agent
+
+    Client->>AgentOS: POST /api/chat + key
+    AgentOS->>AgentOS: find the caller for this key
+    alt key unknown
+        AgentOS-->>Client: 401 Unauthorized
+    else agent outside the key's limits
+        AgentOS-->>Client: 403 Not allowed for this API key
+    else allowed
+        AgentOS->>Agent: run the chat turn
+        Agent-->>AgentOS: reply
+        AgentOS-->>Client: 200 + reply
+    end
+```
+
+---
+
+## Configuration Options
+
+Each entry maps a key to the caller's name and optional limits.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `name` | `str` | Required | The caller's name. Letters, digits, `_` and `-` only, and unique. |
+| `agents` | `list[str]` | Not set | Names of the agents this key may chat with. |
+| `teams` | `list[str]` | Not set | Names of the teams this key may run. |
+| `flows` | `list[str]` | Not set | Names of the flows this key may run. |
+
+With no limits set, the key reaches everything. Setting one limit closes every kind you leave out:
+
+| Entry | Can reach |
+|-------|-----------|
+| `{"name": "ops"}` | Everything |
+| `{"name": "crm", "agents": ["support"]}` | The `support` agent. No teams, no flows. |
+| `{"name": "etl", "flows": ["nightly"]}` | The `nightly` flow. No agents, no teams. |
+| `{"name": "off", "agents": []}` | No agents, teams or flows |
+
+<Warning>
+Limits cover the agent, team or flow that the caller asks for, not what it calls next. An allowed agent can still hand work to an agent that is not on the list.
+</Warning>
+
+### Which key should I give out?
+
+Give each caller the smallest set of limits that still lets it work.
+
+```mermaid
+graph TB
+    Q{Who is calling?} -->|Your own admin tool| Full[🔑 No limits<br/>every route]
+    Q -->|An app that chats| Agents[🤖 agents=...<br/>only those agents]
+    Q -->|A job that runs a pipeline| Flows[⚙️ teams=... or flows=...<br/>no chat]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class Full,Agents,Flows answer
+```
+
+---
+
+## What Each Key Can Reach
+
+Every route below except `/` and `/health` refuses an unknown or missing key: HTTP routes answer `401`, and the WebSocket closes with code `1008` before it opens (many clients show this as HTTP `403`).
+
+| Route | Key without limits | Limited key |
+|-------|--------------------|-------------|
+| `GET /`, `GET /health` | Public | Public |
+| `GET /api/agents` | All agents | Only its agents |
+| `POST /api/chat`, `POST /api/chat/stream` | Any agent | Its agents, else `403` |
+| `WS /api/chat/stream` | Any agent | Its agents, else an `error` frame and the socket stays open |
+| `POST /api/teams/{name}/run` | Any team | Its teams, else `403` |
+| `POST /api/flows/{name}/run` | Any flow | Its flows, else `403` |
+| `GET /api/runs`, `/api/sessions`, `/api/approvals` | Allowed (see [Read Endpoints](/features/agentos-read-endpoints)) | Always `403` |
+
+- **No `agent_name`:** chat uses the first agent the key may use, or answers `403` if there is none.
+- **Unknown name:** `404` for every valid key, even when that kind is closed to it.
+- **On the WebSocket:** both of these arrive as an `error` frame.
+- **Public agent names:** `GET /` lists every agent's name to anyone, so keep secrets out of names.
+
+---
+
+## Passing the Key
+
+Send a named key exactly like the single key.
+
+<Tabs>
+<Tab title="curl">
+```bash
+curl http://127.0.0.1:8000/api/agents -H "Authorization: Bearer k-crm-9z8y7x"
+
+# or
+curl http://127.0.0.1:8000/api/agents -H "X-API-Key: k-crm-9z8y7x"
+```
+</Tab>
+<Tab title="Python">
+```python
+import requests
+
+reply = requests.post(
+    "http://127.0.0.1:8000/api/chat",
+    headers={"Authorization": "Bearer k-crm-9z8y7x"},
+    json={"message": "Hi", "agent_name": "support"},
+)
+print(reply.json())
+```
+</Tab>
+<Tab title="WebSocket">
+Browsers cannot set headers on a WebSocket, so the key can also go in the URL. This works for the WebSocket only, and server logs then show the key, so send the header from any client that can. Install the client with `pip install websockets`.
+
+```python
+import asyncio, json, websockets
+
+async def ask(ws, message, agent_name):
+    await ws.send(json.dumps({"message": message, "agent_name": agent_name}))
+    while True:
+        frame = json.loads(await ws.recv())
+        print(frame)
+        if frame.get("done") or "error" in frame:
+            return
+
+async def main():
+    url = "ws://127.0.0.1:8000/api/chat/stream?api_key=k-crm-9z8y7x"
+    async with websockets.connect(url) as ws:
+        await ask(ws, "Hi", "support")   # {"delta": ...} frames, then {"done": true}
+        await ask(ws, "Hi", "billing")   # {"error": "Not allowed for this API key"}
+
+asyncio.run(main())
+```
+</Tab>
+</Tabs>
+
+---
+
+## Separate Chat Histories
+
+Two named callers that send the same `session_id` to chat get separate histories, because AgentOS stores each one under the caller's name.
+
+| Key | Client sends | Stored as | Response returns |
+|-----|--------------|-----------|------------------|
+| `ops` | `s1` | `ops:s1` | `s1` |
+| `crm` | `s1` | `crm:s1` | `s1` |
+| Single `api_key` | `s1` | `s1` | `s1` |
+
+With a [session store attached](/features/agentos-read-endpoints), a key without limits reads its history at `GET /api/sessions/ops:s1`, not `/api/sessions/s1`.
+
+<Warning>
+- **A key without limits can read every caller's stored chats** through `/api/sessions`. Give outside callers a limited key.
+- **Teams and flows are not separated.** Every caller runs the same team or flow instance, so one caller's messages can reach another caller's run. Give callers that must stay apart their own team or flow, built from its own `Agent` objects.
+- **Agent memory is not separated** when the agent has a fixed `user_id`.
+- **The single `api_key` is not separated either.** Its holder can send `crm:s1` and continue that history. Keep it for people you trust with everything.
+- **Moving a client to a named key starts new histories**, because `s1` becomes `ops:s1`.
+</Warning>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Name every agent, team and flow">
+Limits match by name, so give every agent, team and flow its own `name`. AgentOS does not warn you about a misspelt name in a limit.
+</Accordion>
+
+<Accordion title="Replace one key without touching the others">
+To cut off or rotate one caller, change its entry and restart the server. The other keys keep working.
+</Accordion>
+
+<Accordion title="Load keys from the environment">
+Keep keys out of your code: `api_keys={os.environ["CRM_KEY"]: {"name": "crm", "agents": ["support"]}}`. Use plain ASCII keys, because clients encode other characters differently.
+</Accordion>
+
+<Accordion title="Put HTTPS in front before you expose the server">
+One named key is enough for `serve(host="0.0.0.0")` to start, but `serve()` uses plain HTTP. Put an HTTPS proxy in front so keys and chats are encrypted.
+</Accordion>
+
+<Accordion title="Fix a ValueError at startup">
+AgentOS checks `api_keys` when you create it. The message gives the position of the bad entry (`api_keys entry 2: ...`) and never shows a key.
+
+| Message | Fix |
+|---------|-----|
+| `api_keys must be a non-empty mapping from key to {'name': ...}` | Pass a dict with at least one key, or leave `api_keys` out. |
+| `the key must be a non-empty string` | Check that the key's environment variable is not empty. |
+| `its key is also the single API key` | Use a different key from `api_key` or `PRAISONAI_AGENTOS_API_KEY`. |
+| `expected a mapping with only 'name', 'agents', 'teams' and 'flows'` | Write a dict such as `{"name": "crm"}`, with no other fields. |
+| `'name' is required and may hold only letters, digits, '_' and '-'` | Add a name without spaces, dots or colons. |
+| `its name is already used by another key` | Give each key its own name. |
+| `'agents', 'teams' and 'flows' must be lists of names` | Write `["support"]`, not `"support"`. |
+</Accordion>
+</AccordionGroup>
+
+<Note>
+Not supported: rate limits per key, the caller's name in the audit log, and loading named keys from a file or `praisonai app`.
+</Note>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Teams, Flows & Streaming" icon="network-wired" href="/features/agentos-teams-flows-and-websocket">
+The routes these keys protect.
+</Card>
+<Card title="Chat Session Isolation" icon="shield-check" href="/features/agentos-chat-session-isolation">
+How each chat request gets its own agent.
+</Card>
+</CardGroup>
