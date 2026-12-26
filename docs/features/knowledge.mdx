@@ -271,7 +271,7 @@ The most common options at a glance:
 | `sources` | `list[str]` | `[]` | Files, directories, raw text, or cloud URIs (`s3://`, `gs://`, `az://`, Azure blob HTTPS). Arbitrary web URLs are not ingested. |
 | `embedder` | `str` | `"openai"` | Provider shorthand. Any value other than `"openai"` overrides the default (e.g. `"gemini"`, `"cohere"`, `"ollama"`, `"huggingface"`, `"voyage"`). `"openai"` means "no override". |
 | `embedder_config` | `Dict[str, Any]` | `None` | Full embedder dict `{"provider": ..., "config": {...}}`. Use it to pin a model or pass provider-specific settings. Merged with `embedder` when both are given. |
-| `chunking_strategy` | `str` | `"recursive"` | `"fixed"` / `"paragraph"` / `"token"` / `"recursive"` / `"semantic"` / `"sentence"` |
+| `chunking_strategy` | `str` | `"recursive"` | `"recursive"` / `"fixed"` / `"token"` / `"sentence"` / `"paragraph"` / `"semantic"` / `"sdpm"` / `"late"` / `"code"` / `"neural"` / `"slumber"` |
 | `retrieval_k` | `int` | `5` | Number of chunks to retrieve per query |
 | `rerank` | `bool` | `False` | Apply reranking to improve result order |
 | `agent_id` | `str` | `None` | Name to store the sources under. Agents with the same value [share them](/features/rag-scoping#share-knowledge-between-agents). By default each agent has its own |
@@ -361,7 +361,7 @@ agent.start("What did we learn about solar output in 2024?")
 graph TB
     Init[🚀 Knowledge config] --> Explicit{🗂️ Provider<br/>explicitly set?}
     Explicit -->|Yes| TryProv[🧠 Try configured provider]
-    Explicit -->|No| TryDefault[💤 Try default mem0]
+    Explicit -->|No| TryDefault[💤 Try default Chroma]
 
     TryProv --> ProvOK{✅ Constructed?}
     TryDefault --> DefOK{✅ Constructed?}
@@ -369,7 +369,7 @@ graph TB
     ProvOK -->|Yes| UseProv[🎯 Use configured provider]
     ProvOK -->|No| WarnFallback[⚠️ WARNING log:<br/>Retrieval quality may be reduced<br/>→ fall back to SQLite]
 
-    DefOK -->|Yes| UseDefault[🎯 Use mem0 default]
+    DefOK -->|Yes| UseDefault[🎯 Use Chroma]
     DefOK -->|No| DebugFallback[🔎 DEBUG log:<br/>expected fallback<br/>→ use SQLite]
 
     classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -432,7 +432,7 @@ graph TB
     end
     subgraph Chunking
         C1[token: fixed size]
-        C2[sentence: natural bounds]
+        C2[sentence: whole sentences]
         C3[semantic: topic bounds]
     end
     S1 --> C1
@@ -450,53 +450,64 @@ The chosen chunker applies to every text source uniformly — no extension bypas
 ## Chunking Strategies
 
 <Note>
-`semantic`, `sdpm`, and `late` chunkers require the `[knowledge]` extra (it pulls in `chonkie` and its embedding backend). Without the extra, the first lookup raises `ImportError: chonkie package not found. Please install it using: pip install 'praisonaiagents[knowledge]'` (PraisonAI PR [#5105](https://github.com/MervinPraison/PraisonAI/pull/5105)). `sentence`, `paragraph`, `fixed`, and `token` chunkers do not need the embedding backend.
+Every chunker needs the package `chonkie`, which comes with `pip install "praisonaiagents[knowledge]"`. Without it, the first use raises `ImportError: chonkie package not found. Please install it using: pip install 'praisonaiagents[knowledge]'`. The chunkers `semantic`, `sdpm` and `late` also load an embedding model. The default chunker is `recursive`.
 </Note>
+
+The settings of `chunker` are `type`, `chunk_size` (in tokens, default 512) and `chunk_overlap` (in tokens, default 50). Other names are ignored without a message.
 
 <CodeGroup>
 ```python Token-based Chunking
+from praisonaiagents import Knowledge
+
 kb = Knowledge({
     "chunker": {
-        "name": "token",
+        "type": "token",
         "chunk_size": 500,
         "chunk_overlap": 50
     }
 })
 ```
-Best for: Consistent chunk sizes, token-limited models
 
 ```python Sentence-based Chunking
+from praisonaiagents import Knowledge
+
 kb = Knowledge({
     "chunker": {
-        "name": "sentence",
-        "chunk_size": 10,  # sentences per chunk
-        "min_chunk_size": 3
+        "type": "sentence",
+        "chunk_size": 200  # at most about 200 tokens, cut between sentences
     }
 })
 ```
-Best for: Natural text boundaries, Q&A systems
 
 ```python Semantic Chunking
+from praisonaiagents import Knowledge
+
 kb = Knowledge({
     "chunker": {
-        "name": "semantic",
-        "threshold": 0.7,
-        "min_chunk_size": 100
+        "type": "semantic",
+        "chunk_size": 512
     }
 })
 ```
-Best for: Topic-based segmentation, research papers
 
 ```python SDPM Chunking
+from praisonaiagents import Knowledge
+
 kb = Knowledge({
     "chunker": {
-        "name": "sdpm",
-        "max_chunk_size": 1000
+        "type": "sdpm",
+        "chunk_size": 1000
     }
 })
 ```
-Best for: Document structure preservation
 </CodeGroup>
+
+| Chunker | Best for |
+|---|---|
+| `token` | Equal chunk sizes, models with a small context |
+| `sentence` | Natural text boundaries, questions and answers |
+| `semantic` | Segments by topic, research papers |
+| `sdpm` | Long documents in which a topic comes back later |
 
 ## Document Processing
 
@@ -508,7 +519,7 @@ Best for: Document structure preservation
     - Word (.doc, .docx)
     - Text (.txt)
     - Markdown (.md)
-    - RTF (.rtf)
+
   </Card>
   <Card icon="table">
     - Excel (.xls, .xlsx)
@@ -536,7 +547,7 @@ Empty files and non-UTF-8 (binary) files raise `ValueError` instead of being sil
 
 ### Indexing a Codebase
 
-Point `knowledge=[...]` at source files, configs, and suffix-less files — each UTF-8 text file is read and chunked.
+Point `knowledge=[...]` at source files, configs, and suffix-less files. Each UTF-8 text file that you name is read and chunked. A folder in the list adds only the file types of the first three cards above, so name source files one by one or collect them with `glob`.`` (line 538). `Knowledge.add("src", ...)` on a folder with `a.py` and `b.md` stores only `b.md
 
 ```python
 from praisonaiagents import Agent
@@ -544,7 +555,7 @@ from praisonaiagents import Agent
 agent = Agent(
     name="Code Reviewer",
     instructions="Answer questions about the codebase.",
-    knowledge=["src/auth.py", "src/config.yaml", "Dockerfile"],
+    knowledge=["src/auth.py", "src/config.yaml", "Dockerfile"],  # or glob.glob("src/**/*.py", recursive=True)
 )
 
 agent.start("How does authentication work?")
@@ -656,7 +667,7 @@ from praisonaiagents import Knowledge
 
 kb = Knowledge()
 try:
-    kb.add("research_paper.pdf")
+    kb.add("research_paper.pdf", user_id="user123")
 except RuntimeError as e:
     # message includes the embedding model and the underlying error, e.g.
     # "Failed to generate embedding (model=text-embedding-3-small): 403 model_not_found"
@@ -666,7 +677,7 @@ except RuntimeError as e:
 The lower-level `ChromaKnowledgeAdapter.add()` returns an `AddResult` instead of raising:
 
 ```python
-result = adapter.add("Paris is the capital of France.")
+result = adapter.add("Paris is the capital of France.", user_id="user123")
 if not result.success:
     print(result.message)   # "Failed to generate embedding (model=…): …"
 ```
@@ -678,49 +689,43 @@ Search degrades gracefully — a failed embedding is logged at `WARNING` and the
 ### Basic Search
 
 ```python
-# Simple search
-results = kb.search("artificial intelligence", limit=5)
+results = kb.search("artificial intelligence", user_id="user123", limit=5)
 
-# User-scoped search
-results = kb.search(
-    query="machine learning",
-    user_id="user123",
-    limit=10
-)
+for item in results.results:
+    print(item.score, item.text[:100])
+    print("  Source:", item.metadata.get("filename"))
 ```
+
+Every search and every `add` needs a scope: `user_id`, `agent_id` or `run_id`. Without one, `search` raises `ScopeRequiredError`. `search` returns a `SearchResult`. The hits are in its attribute `results`, and each hit has `id`, `text`, `score` and `metadata`.
 
 ### Advanced Search Options
 
+`rerank`, `top_k`, `keyword_search` and `filter_memories` are options of mem0. They work only with `"vector_store": {"provider": "mem0", ...}`. The other stores ignore them, and `limit` sets the number of hits there.
+
 <CodeGroup>
-```python With Reranking
-# Enable Mem0 reranking for better relevance
+```python With Reranking (mem0)
 results = kb.search(
     query="neural networks",
     user_id="user123",
     rerank=True,
-    top_k=20  # Retrieve more before reranking
+    top_k=20  # retrieve more before reranking
 )
 ```
 
-```python Hybrid Search
-# Combine keyword and semantic search
+```python Hybrid Search (mem0)
 results = kb.search(
     query="transformer architecture",
     user_id="user123",
-    keyword_search=True,  # Better recall
-    filter_memories=True  # Better precision
+    keyword_search=True,  # better recall
+    filter_memories=True  # better precision
 )
 ```
 
 ```python Metadata Filtering
-# Filter by metadata
 results = kb.search(
     query="implementation details",
     user_id="user123",
-    filters={
-        "category": "technical",
-        "year": {"$gte": 2023}
-    }
+    filters={"category": "technical"}
 )
 ```
 </CodeGroup>
@@ -748,12 +753,16 @@ response = agent.start("What does the research say about transformers?")
 
 ## Graph Store Features
 
-Graph stores add relationship extraction and connection queries on top of semantic search.
+`graph_store` is passed on to mem0. It has an effect only when mem0 is the vector store and your version of mem0 supports graph stores. Chroma and SQLite ignore it.
 
 ### Configuration
 
 ```python
 knowledge_config = {
+    "vector_store": {
+        "provider": "mem0",
+        "config": {"collection_name": "knowledge_base"}
+    },
     "graph_store": {
         "provider": "neo4j",  # or "memgraph"
         "config": {
@@ -761,26 +770,11 @@ knowledge_config = {
             "username": "neo4j",
             "password": "password"
         }
-    },
-    "extract_relationships": True
+    }
 }
 ```
 
-### Relationship Queries
-
-```python
-# Find related concepts
-results = kb.search_graph(
-    "What concepts are related to transformers?",
-    user_id="user123"
-)
-
-# Explore connections
-results = kb.search_graph(
-    "How is attention mechanism connected to BERT?",
-    user_id="user123"
-)
-```
+There is no separate call for graph queries. Use `kb.search(...)` as above.
 
 ## Best Practices
 
@@ -795,7 +789,7 @@ results = kb.search_graph(
     Add `metadata` when indexing documents to enable `filters=` in searches. Filter by `category`, `year`, or `author` to narrow results without changing query text.
   </Accordion>
   <Accordion title="Enable reranking for higher precision">
-    Set `rerank=True` in `kb.search()` when you need top-quality results. Reranking retrieves more candidates then scores them for relevance — best for Q&A and research assistants.
+    Set `rerank=True` in `KnowledgeConfig` when you need top-quality results. Reranking retrieves more candidates, then scores them for relevance. In `kb.search()`, only the mem0 store reads `rerank`.
   </Accordion>
 </AccordionGroup>
 
@@ -816,8 +810,8 @@ knowledge_config = {
         }
     },
     "chunker": {
-        "name": "semantic",
-        "threshold": 0.7
+        "type": "semantic",
+        "chunk_size": 512
     },
     "embedder": {
         "provider": "openai",
@@ -849,10 +843,10 @@ response = research_agent.start(
 
 # Direct knowledge queries
 kb = research_agent.knowledge
-papers = kb.search("alignment techniques", limit=5)
-for paper in papers:
-    print(f"- {paper['text'][:100]}...")
-    print(f"  Source: {paper.get('metadata', {}).get('source')}")
+papers = kb.search("alignment techniques", agent_id=research_agent.agent_id, limit=5)
+for paper in papers.results:
+    print(f"- {paper.text[:100]}...")
+    print(f"  Source: {paper.metadata.get('filename')}")
 ```
 </CodeGroup>
 
@@ -874,7 +868,7 @@ for paper in papers:
 | `ValueError: Empty text file` or `ValueError: Cannot read <path> as UTF-8 text` when indexing a directory | The file is empty, or is binary (image bytes with a `.txt` extension, encoded blob, etc.). | Remove or skip the file. Binary media (`.png`, `.mp3`, etc.) go through the media branch, not the text branch. |
 | After indexing a `.md`/`.txt`/`.csv`/`.json`/`.xml`/`.html` file, `search()` returns fewer, coarser, or lowercased results than the same content in a `.pdf` or `.rst` file. | Pre-#4831 release: the text branch stored the whole file as one memory and lowercased it, so `chunk_size` / `chunk_overlap` were ignored on these extensions. | Upgrade to a release built from PraisonAI PR [#4831](https://github.com/MervinPraison/PraisonAI/pull/4831). Re-index the affected files so they are stored as chunks with case preserved. |
 | `chunk_size` set in the `chunker` config seems to have no effect on `.md`/`.txt` indexing. | Same root cause as above — the text branch bypassed the chunker on pre-#4831 releases. | Upgrade to a build that includes PR [#4831](https://github.com/MervinPraison/PraisonAI/pull/4831); the same config now applies uniformly to every text branch. |
-| `ImportError: chonkie package not found. Please install it using: pip install 'praisonaiagents[knowledge]'` when calling `agent.start(...)` with `chunking_strategy="semantic"` (the default), `"sdpm"`, or `"late"`, or with any string `embedding_model` | The `chonkie` package is not installed. The default chunker is `semantic`, so this fires on the first knowledge lookup even if you never set `chunking_strategy` explicitly. Since PraisonAI PR [#5105](https://github.com/MervinPraison/PraisonAI/pull/5105) the error surfaces with an actionable hint instead of a raw `ModuleNotFoundError`. | `pip install 'praisonaiagents[knowledge]'` (quotes required in zsh). Or switch to a chunker that does not need chonkie embeddings by passing `KnowledgeConfig(chunking_strategy="sentence")` or `"paragraph"`. |
+| `ImportError: chonkie package not found. Please install it using: pip install 'praisonaiagents[knowledge]'` when calling `agent.start(...)` or `Knowledge.add(...)` | The package `chonkie` is not installed. Every chunker needs it, also the default `recursive`. | `pip install 'praisonaiagents[knowledge]'` (quotes required in zsh). |
 | `ImportError` mentioning `chonkie.embeddings` but **without** the `pip install` hint | `chonkie` **is** installed but its `embeddings` submodule failed to import (typically a broken or incompatible transitive dependency such as `sentence-transformers`, `torch`, or `transformers`). Since PraisonAI PR [#5105](https://github.com/MervinPraison/PraisonAI/pull/5105) the original error is preserved so the real cause is not masked behind misleading install advice. | Read the underlying error and reinstall or upgrade the named package. `pip install --upgrade sentence-transformers` fixes the most common case. |
 
 ## Async safety

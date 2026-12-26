@@ -5,7 +5,11 @@ description: "Control what happens when a workflow step fails: stop the run, con
 icon: "triangle-exclamation"
 ---
 
-Every workflow step decides what happens when it fails. By default a failure stops the whole run — but you can also continue past it or retry.
+Every workflow step decides what happens when it fails. By default a step that raises is tried again up to 3 times, and then the failure stops the whole run. You can change both.
+
+<Warning>
+A failing step runs up to **4 times** with the default settings, also when it is a plain function. If a step sends, pays or writes something, set `max_retries=0`. See [Run a step only once](#run-a-step-only-once).
+</Warning>
 
 ```mermaid
 graph LR
@@ -96,24 +100,70 @@ flowchart TD
 
 ## Retry Configuration
 
-Set `max_retries` on flaky steps. Retries use exponential backoff of `2 ** (attempt - 1)` seconds between attempts.
+`max_retries` is the number of extra attempts after the first one. The default is `3`, so a step that keeps raising runs 4 times, with waits of 1, 2 and 4 seconds in between.
+
+| Step | Runs if it keeps failing |
+|------|--------------------------|
+| A plain function or an agent in `steps=[...]`, no setting | 4 |
+| `Task(..., max_retries=5)` | 6 |
+| `Task(..., max_retries=0)` | 1 |
+| Raises an exception with `is_retryable = False` | 1 |
+| Its guardrail rejects every answer, no setting | 4, without waits |
+| An agent step that returns no output (`None`) | 1 |
+
+The numbers are the same inside `loop`, `parallel` and the other patterns. There they count for each item or branch.
+
+A step whose agent ran out of its own [time limit](/features/execution-time-caps#in-a-team-workflow-or-handoff), or whose turn was cancelled, is not run again, whatever `max_retries` says. Its tools may already have run.
 
 ```python
 from praisonaiagents import Task, AgentFlow
 
-class TransientError(Exception):
-    is_retryable = True   # honoured by the retry machinery
+def fetch_data(ctx):
+    raise ConnectionError("network is down")   # tried 3 times: once plus 2 retries
 
 flow = AgentFlow(steps=[
-    Task(name="fetch", handler=fetch_data, max_retries=3, on_error="retry"),
+    Task(name="fetch", handler=fetch_data, max_retries=2),
 ])
 flow.start("go")
 ```
 
-- **`max_retries`** — how many extra attempts before the step is considered failed (default `3`).
-- **`is_retryable`** — set `False` on your exception class to short-circuit retries for known non-retryable failures.
-- **Out of time or cancelled** — a step whose agent ran out of its own [time limit](/features/execution-time-caps#in-a-team-workflow-or-handoff), or whose turn was cancelled, is not retried, whatever `max_retries` says. Its tools may already have run.
-- Backoff between attempts is `2 ** (attempt - 1)` seconds.
+### Run a step only once
+
+A retry starts the whole function again, from its first line. Whatever it did before the error happens again.
+
+Set `max_retries=0` on a step that sends an email, makes a payment or writes data:
+
+```python
+from praisonaiagents import Task, AgentFlow
+
+def send_email(ctx):
+    print("email sent")
+    raise RuntimeError("connection closed after sending")
+
+flow = AgentFlow(steps=[
+    Task(name="send", handler=send_email, max_retries=0),   # one email, not four
+])
+flow.start("go")
+```
+
+Or decide it for each error. An exception with `is_retryable = False` ends the retries at once, also in a plain function:
+
+```python
+from praisonaiagents import AgentFlow
+
+class DoNotRepeat(Exception):
+    is_retryable = False
+
+def send_email(ctx):
+    print("email sent")
+    raise DoNotRepeat("connection closed after sending")
+
+AgentFlow(steps=[send_email]).start("go")
+```
+
+<Tip>
+`on_error` does not change how often a step runs. It decides what happens after the last attempt.
+</Tip>
 
 ## YAML Workflows
 
@@ -422,6 +472,10 @@ Since PraisonAI 4.12.0 ([#8354](https://github.com/MervinPraison/PraisonAI/pull/
 
   <Accordion title="Retry flaky steps, don't loop them">
     Set `max_retries` on steps that hit the network or LLM rate limits rather than wrapping them in `repeat`.
+  </Accordion>
+
+  <Accordion title="Turn retries off where a repeat does harm">
+    Set `max_retries=0` on steps that send, pay or write. Put such an action in its own step, so that a failure elsewhere does not repeat it.
   </Accordion>
 
   <Accordion title="Check status before reusing output">
