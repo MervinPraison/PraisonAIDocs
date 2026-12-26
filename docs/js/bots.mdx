@@ -362,12 +362,191 @@ await bots.start(); // bots.stop() ends them all
 | `sessionTtl` | `number` | `0` (never) | Start a new conversation after this many quiet seconds |
 | `maxSessions` | `number` | `1000` | Conversations kept in memory |
 | `busyMode` | `'queue' \| 'interrupt'` | `'queue'` | A new message waits, or cancels the answer being written |
+| `autoApproveTools` | `boolean` | `true` | `false`: take only an agent that asks before it runs a tool, or has none. See [Tool Approval in Bots](#tool-approval-in-bots) |
 | `allowSilence` | `boolean` | `false` | The agent may answer `NO_REPLY` to send nothing |
 | `typingIndicator` | `boolean` | `true` | Show "typing" where the platform can |
 | `timeout` | `number` | `30` | Seconds for one call to the platform |
 | `retryAttempts` | `number` | `3` | Tries to send an answer |
 | `webhookUrl` | `string` | - | Telegram: use a webhook, at this address |
 | `webhookHost`, `webhookPort`, `webhookPath` | | `127.0.0.1`, `8080`, `/webhook` | Where the bot listens |
+
+These settings of the Python bots have no effect in JavaScript yet. The bot names the ones you set in a warning when it starts: `pollingInterval`, `defaultTools`, `debounceMs`, `ackEmoji`, `doneEmoji`, `ackScope`, `busyAck`, `threadThreshold`, `workspaceDir`, `workspaceAccess`, `workspaceScope`, `streaming`, `streamEditIntervalMs`.
+
+---
+
+## Tool Approval in Bots
+
+With `autoApproveTools: false`, a bot takes only an agent that asks before it runs a tool, or that has no tools.
+
+```typescript
+import { Agent, Bot } from 'praisonai';
+
+const bot = new Bot('telegram', {
+  autoApproveTools: false,
+  ownerUserId: '123456789',
+  agent: new Agent({
+    instructions: 'You help with files.',
+    toolsets: ['files'],
+    approval: true // the agent asks before each tool
+  })
+});
+
+await bot.run();
+```
+
+A bot cannot ask in the chat, so the agent has to ask by itself. By default (`true`), the bot takes every agent, and tools run without a question unless the agent or the tool asks.
+
+```mermaid
+graph TB
+    Start[autoApproveTools: false] --> Tools{Has the agent tools?}
+    Tools -->|No| Runs[The bot takes the agent]
+    Tools -->|Yes| Asks{Does it ask before each one?}
+    Asks -->|Yes| Runs
+    Asks -->|No| Error[The bot throws an error]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef refused fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Start config
+    class Tools,Asks check
+    class Runs result
+    class Error refused
+```
+
+<Note>
+This needs a version after 1.14.0. Up to 1.14.0, the bot ignores `autoApproveTools: false` without a warning and takes every agent.
+</Note>
+
+### Who Answers
+
+The question goes to your approval backend, your `ApprovalManager` or your terminal. The bot does not put it in the chat.
+
+```mermaid
+sequenceDiagram
+    participant Person
+    participant Bot
+    participant Agent
+    participant Approval as Approval backend
+
+    Person->>Bot: Delete old.log
+    Bot->>Agent: chat
+    Agent->>Approval: May I run delete_file?
+    Approval-->>Agent: yes or no
+    Agent-->>Bot: answer
+    Bot-->>Person: answer
+```
+
+<Warning>
+On a server without a terminal, `approval: true` refuses every tool call until you set a backend with `setApprovalBackend()`. See [Approval Backends](/js/approval#approval-backends).
+</Warning>
+
+- The bot checks that the agent asks, not who answers. With `AutoApproveBackend`, or an approve rule that fits, a tool runs without a person deciding.
+- A backend can answer for one call or for [longer](/js/approval#how-long-a-yes-counts). For a tool with its own `approval`, a `session` or `always` yes counts in every chat of the agent.
+- In Python, `approval=True` means the opposite: every tool is approved.
+
+### Make the Agent Ask
+
+Any one of these is enough. To let tools run without a question instead, remove `autoApproveTools`.
+
+<Tabs>
+
+<Tab title="Approval">
+The agent asks before every tool, as in the example above. In place of `true`, an [`ApprovalManager`](/js/approval#approvalmanager) lets your own code answer:
+
+```typescript
+import { Agent, ApprovalManager } from 'praisonai';
+
+const approver = new ApprovalManager();
+approver.onApprovalRequest(async (request) => request.toolName === 'read_file');
+
+const agent = new Agent({
+  instructions: 'You help with files.',
+  toolsets: ['files'],
+  approval: approver
+});
+```
+</Tab>
+
+<Tab title="Autonomy">
+`'suggest'` asks before every tool, like `approval: true`.
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({
+  instructions: 'You help with files.',
+  toolsets: ['files'],
+  autonomy: 'suggest'
+});
+```
+</Tab>
+
+<Tab title="Each tool">
+Every tool of the agent has its own `approval`. One tool without it is enough for a refusal.
+
+```typescript
+import { Agent, tool } from 'praisonai';
+
+const sendInvoice = tool({
+  name: 'send_invoice',
+  description: 'Send an invoice to a customer',
+  parameters: { type: 'object', properties: { customer: { type: 'string' } }, required: ['customer'] },
+  approval: true,
+  execute: async ({ customer }: { customer: string }) => `sent to ${customer}`
+});
+
+const agent = new Agent({ instructions: 'You do the books.', tools: [sendInvoice] });
+```
+</Tab>
+
+<Tab title="No tools">
+Without tools there is nothing to ask about.
+
+```typescript
+import { Agent } from 'praisonai';
+
+const agent = new Agent({ instructions: 'You are a helpful assistant.' });
+```
+</Tab>
+
+</Tabs>
+
+### What the Bot Checks
+
+The bot looks at `tools`, `toolFunctions`, `toolsets`, `web`, `skills` and MCP connections.
+
+It also looks at the agents behind [handoffs](/js/handoffs), `asTool()`, `createSubagentTool()`, `createDelegator()`, routers and teams, with the tasks and the planner of a team. Each of them has to ask by itself, or have no tools.
+
+These are refused, also with `approval: true`:
+
+| The agent | Use instead |
+|-----------|-------------|
+| Has a tool that the model provider runs, such as its web search | A tool that runs in your program |
+| Has `autonomy: 'full_auto'` and any tool of its own | `'suggest'` |
+| Has `autonomy: 'auto_edit'` and `toolsets`, `web`, `skills` or a tool named like `read_file`, `write_file` or `search` | `'suggest'` |
+| Runs elsewhere, with `backend`, `runOn` or another `runtime` | An agent without these |
+| Is your own object with a `chat()` method | An `Agent`, `AgentTeam` or `Router` |
+| Is made by a task from `agentConfig` | `agent` in the task |
+
+A plain tool object with `needsApproval: true` asks by itself. A function there does not count, because it may let a call through. Then give the agent `approval` as well.
+
+<Warning>
+The bot cannot look inside your own functions. When one calls another agent, the tools of that agent are not checked. Use a handoff or `asTool()`.
+</Warning>
+
+### When It Refuses
+
+`new Bot()` and `setAgent()` throw this error. It names the agent and the tool:
+
+```
+autoApproveTools: false needs an agent that asks before it runs a tool, because a bot cannot ask in the chat. Here agent 'Helper' runs the tool 'clock' without asking. Use an Agent with `approval` (true, answered by the backend of setApprovalBackend() or on the terminal, or an ApprovalManager), take the tools away, or remove autoApproveTools.
+```
+
+The bot checks again before each answer, because an agent can get tools later. The chat then gets "Sorry, something went wrong. Please try again.", and the error is in the log.
+
+`BotOS` has no such option, and the bots it makes from `platforms` are not checked. Use `bots`, and set it on each one.
 
 ---
 
@@ -379,7 +558,7 @@ await bots.start(); // bots.stop() ends them all
   </Accordion>
 
   <Accordion title="Give the agent only harmless tools">
-    Everybody who may write can make the agent use its tools. Do not give a bot for many people access to files or a shell.
+    Everybody who may write can make the agent use its tools. Do not give a bot for many people access to files or a shell. For other tools that change something, use [`autoApproveTools: false`](#tool-approval-in-bots).
   </Accordion>
 
   <Accordion title="Expect text only">
