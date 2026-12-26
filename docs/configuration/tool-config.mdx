@@ -1,12 +1,12 @@
 ---
 title: Tool Configuration
-description: Complete reference for tool timeout settings and performance tuning
+description: Timeouts, retries, parallel calls and long results of tools
 icon: wrench
 ---
 
 # Tool Configuration
 
-This page provides comprehensive documentation for configuring tools in PraisonAI, including timeout settings, performance optimization, error handling, and resource management.
+`ToolConfig` sets how long a tool call may take, how often it is tried again, and how much of its result the model gets.
 
 
 <Note>
@@ -69,10 +69,10 @@ agent = Agent(
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `timeout` | `int` | `None` | Tool execution timeout in seconds |
-| `parallel` | `bool` | `False` | **Deprecated alias** for `ExecutionConfig.parallel_tool_calls`. Prefer `execution=ExecutionConfig(parallel_tool_calls=True)`. Conflicting values across both spellings raise `TypeError`. |
+| `timeout` | `int` | `None` | Seconds for one tool call. `None` means no limit. |
+| `parallel` | `bool` | `None` | **Deprecated alias** for `ExecutionConfig.parallel_tool_calls`. Prefer `execution=ExecutionConfig(parallel_tool_calls=True)`. Conflicting values across both spellings raise `TypeError`. |
 | `retry_policy` | `RetryPolicy \| dict` | `None` | Authoritative tool-retry budget, as an object or as a dict such as `{"max_attempts": 5, "retry_on": ["timeout"]}`. When set, overrides the `ExecutionConfig` retry spelling (`max_retry_limit` / `retry_*`). See [Tool Retry Policy](/features/tool-retry-policy). |
-| `output_limit` | `int` | `16000` | Maximum bytes of tool output before spilling to the artifact store |
+| `output_limit` | `int` | `16000` | Most characters of a result that the model gets. The rest is cut, or stored when `enable_artifacts` is on. |
 | `output_max_lines` | `int` | `None` | Max lines kept from a tool's output (`None` = no line cap). Sync tool loop only |
 | `output_direction` | `str` | `"both"` | Which end(s) survive the line cap and the `output_limit` char cap: `"head"`, `"tail"`, or `"both"` (with a marker between) |
 | `enable_artifacts` | `bool` | `False` | Master switch — enables artifact spillover for large tool outputs |
@@ -138,17 +138,7 @@ Dict `{"parallel": true}` (and `{"parallel": false}`) is read as an **explicit**
 
 ### Removed legacy kwargs
 
-The standalone `tool_timeout`, `parallel_tool_calls`, and `tool_retry_policy` keyword arguments on `Agent(...)` have been removed. Passing them raises `TypeError`. The error now includes an inline migration hint pointing at the `ToolConfig` field:
-
-```text
-TypeError: Agent.__init__() got an unexpected keyword argument 'tool_timeout'
-  tool_timeout: tool timeout moved into tool_config=; use
-    tool_config=ToolConfig(timeout=...).
-```
-
-Pass these settings through `tool_config=ToolConfig(...)` instead.
-
-The `TypeError` now carries a "Did you mean?" hint naming the `tool_config=ToolConfig(...)` replacement, so callers upgrading from an older release see the fix inline rather than having to search the 41-parameter signature.
+The standalone `tool_timeout`, `parallel_tool_calls`, and `tool_retry_policy` keyword arguments on `Agent(...)` have been removed. Pass these settings through `tool_config=ToolConfig(...)` instead.
 
 | Removed kwarg | New location |
 |---|---|
@@ -156,7 +146,7 @@ The `TypeError` now carries a "Did you mean?" hint naming the `tool_config=ToolC
 | `parallel_tool_calls=True` | `execution=ExecutionConfig(parallel_tool_calls=True)` (canonical) or `tool_config=ToolConfig(parallel=True)` (deprecated alias) |
 | `tool_retry_policy=RetryPolicy(...)` | `tool_config=ToolConfig(retry_policy=RetryPolicy(...))` |
 
-Passing `tool_retry_policy` and/or `tool_timeout` now names the replacement inline in the `TypeError`, so the exact error string is searchable:
+Passing one of them raises a `TypeError` that names the replacement:
 
 ```text
 Agent.__init__() got unexpected keyword argument(s): tool_retry_policy, tool_timeout
@@ -175,21 +165,21 @@ from praisonaiagents import Agent, ToolConfig
 
 agent = Agent(
     name="Assistant", 
-    tools=["web_search"],
+    tools=["search_web"],
     tool_config=ToolConfig(timeout=30)  # seconds
 )
 
-# If web_search takes >30s, it returns:
+# If search_web takes longer than 30 seconds, the model gets:
 # {"error": "Tool timed out after 30s", "timeout": True}
 ```
 
 **Timeout behavior details:**
-- Each agent has its own 2-thread tool executor (reused across calls)
+- Each agent has its own pool of 5 threads for tools with a timeout (reused across calls)
 - Timed-out tools return `{"error": "Tool timed out after Ns", "timeout": True}` rather than raising
 - Thread names are prefixed `tool-<agent_name>` — useful for debugging
 
 <Note>
-**Reliability after a timeout.** A tool that hangs past `tool_timeout` no longer holds its worker slot — the pool is recycled and the next call starts on a fresh worker. The pool has **2** workers by default; before this fix, two consecutive hangs would deadlock the pool because `future.cancel()` cannot stop a thread that has already started. On timeout the executor is now `shutdown(wait=False)` and dropped, so the next tool call spins up a fresh executor. Recycling is bounded (at most 4 orphaned executors) so repeated timeouts cannot leak an unbounded number of stuck threads. See [PR #3960](https://github.com/MervinPraison/PraisonAI/pull/3960).
+**Reliability after a timeout.** A tool that hangs past `tool_timeout` no longer holds its worker slot — the pool is recycled and the next call starts on a fresh worker. Before this fix, hanging tools could block the whole pool, because `future.cancel()` cannot stop a thread that has already started. On timeout the executor is now `shutdown(wait=False)` and dropped, so the next tool call spins up a fresh executor. Recycling is bounded (at most 4 orphaned executors) so repeated timeouts cannot leak an unbounded number of stuck threads. See [PR #3960](https://github.com/MervinPraison/PraisonAI/pull/3960).
 </Note>
 
 #### Why the change?
@@ -206,40 +196,20 @@ For complete concurrency control documentation including per-agent limits and sy
 There are **two** `ToolTimeoutError` classes in PraisonAI — they live in different modules, use different units, and are raised at different layers:
 
 - **`praisonai.agents_generator.ToolTimeoutError`** — raised by the **wrapper** (YAML/CLI `tool_timeout: N` in seconds). Carries `tool_name`, `timeout_seconds`, `background_work_may_continue`. Covered in this section.
-- **`praisonaiagents.tools.ToolTimeoutError`** — raised by the SDK **tool-call executor** (`llm={"tool_timeout_ms": N}` in milliseconds). Never actually thrown to user code — surfaced as a `ToolResult.error` with `error_kind="timeout"` and a structured envelope for the LLM. See [Tool Call Executor Timeout](/features/tool-call-executor-timeout).
+- **`praisonaiagents.tools.ToolTimeoutError`** — raised by the SDK **tool-call executor** (`model={"tool_timeout_ms": N}` in milliseconds). Never actually thrown to user code — surfaced as a `ToolResult.error` with `error_kind="timeout"` and a structured envelope for the LLM. See [Tool Call Executor Timeout](/features/tool-call-executor-timeout).
 
 Import the right one for the layer you're catching at.
 </Warning>
 
-When you set `tool_timeout` in YAML (`framework: praisonai`) **or** pass `--tool-timeout` on the CLI, the wrapper now wraps every tool callable with a timeout-enforcing shim **before** handing the agent to the SDK.
-
-This means the `tool_timeout` knob is enforced even if the downstream SDK ignores it, even if the tool is a blocking C extension, and even if the tool is a subprocess that does not honour `CancelledError`.
+When you set `tool_timeout` in YAML (`framework: praisonai`) **or** pass `--tool-timeout` on the CLI, the wrapper applies the limit to every tool. With `framework: praisonai` it passes the limit on to the agent. For the other frameworks it wraps the tool itself.
 
 The wrapper handles **sync and async tools** differently:
 - **Sync tools** run in an instance-owned `ThreadPoolExecutor` (see `_get_tool_timeout_executor` in `agents_generator.py`); on timeout the future is best-effort cancelled. A call that already started cannot be interrupted, so the worker may keep running.
 - **Async tools** are wrapped with `asyncio.wait_for(...)`, which cancels the underlying task cleanly.
 
-**Exception raised on wrapper-level timeout:** on timeout the wrapper **raises `ToolTimeoutError`** (a `TimeoutError` subclass), not a JSON dict. This preserves each tool's declared return-type contract — a typed return value is never silently downgraded to a string. Framework adapters catch it and translate it per framework.
+**Exception raised on wrapper-level timeout:** when a tool that the wrapper wraps takes too long, the wrapper **raises `ToolTimeoutError`** (a `TimeoutError` subclass), not a JSON dict. This preserves each tool's declared return-type contract — a typed return value is never silently downgraded to a string. Framework adapters catch it and translate it per framework.
 
-```python
-from praisonaiagents import Agent
-from praisonai.agents_generator import ToolTimeoutError
-
-def slow_lookup(query: str) -> str:
-    ...  # a tool that may hang
-
-agent = Agent(
-    name="Researcher",
-    instructions="Look things up.",
-    tools=[slow_lookup],
-    tool_config={"timeout": 5},  # ToolConfig(timeout=5) also works
-)
-
-try:
-    agent.start("Look up X")
-except ToolTimeoutError as e:
-    print(e.tool_name, e.timeout_seconds, e.background_work_may_continue)
-```
+An agent that you create in Python with `tool_config=ToolConfig(timeout=...)` never raises it. The model gets the error text of [Agent-Level Tool Timeout](#agent-level-tool-timeout) instead.
 
 `ToolTimeoutError` carries three attributes:
 
@@ -257,23 +227,21 @@ On any adapter whose `SUPPORTS_CORE_TOOL_TIMEOUT` flag is `True` (the built-in `
 framework: praisonai
 topic: Fetch and summarise a slow upstream API
 
-config:
-  tool_timeout: 15  # Wrapper-level + SDK-level enforcement
-
 roles:
   fetcher:
     role: API Fetcher
     goal: Pull data without wedging the crew on a slow upstream
     backstory: Reliability-focused engineer.
+    tool_timeout: 15  # seconds for each tool call
     tools:
-      - fetch_url
+      - web_crawl
     tasks:
       fetch:
         description: Fetch {topic}
         expected_output: Summarised payload, or a translated timeout message if the upstream is slow.
 ```
 
-When `fetch_url` blocks for more than 15 s, the wrapper raises `ToolTimeoutError` instead of hanging indefinitely; the framework adapter catches it and translates it into a value its framework understands, so the crew keeps moving.
+When `web_crawl` takes longer than 15 seconds, the agent gets the error text instead of a result, and goes on.
 
 **Precedence note:** Three timeout layers can apply, in different units:
 
@@ -281,13 +249,11 @@ When `fetch_url` blocks for more than 15 s, the wrapper raises `ToolTimeoutError
 |---|---|---|
 | Wrapper boundary | YAML `tool_timeout: N` / CLI `--tool-timeout N` | seconds |
 | SDK Agent executor | `Agent(tool_config=ToolConfig(timeout=N))` | seconds |
-| SDK tool-call executor | `Agent(llm={"tool_timeout_ms": N})` | **milliseconds** |
+| SDK tool-call executor | `Agent(model={"tool_timeout_ms": N})` | **milliseconds** |
 
 On `framework: praisonai`, native plain callables route through the **SDK Agent executor** row only — the **Wrapper boundary** row applies to framework tool objects or non-native frameworks (see [PR #5652](https://github.com/MervinPraison/PraisonAI/pull/5652)).
 
 When more than one applies, the **shortest effective timeout wins** in practice — whichever fires first short-circuits the tool call. The three layers are independent, so mind the units: `tool_timeout_ms: 5000` equals a 5-second wrapper `tool_timeout: 5`. See [Tool Call Executor Timeout](/features/tool-call-executor-timeout) for the millisecond layer.
-
-As of PR #3176, the wrapper's shared-tool-dict resolver picks the **smallest** declared `tool_timeout` across roles/agents (previously the largest). Combined with the executor's own short-circuit, the effective timeout is genuinely the tightest across all three layers.
 
 #### Which value the wrapper uses
 
@@ -295,8 +261,8 @@ The wrapper resolves a single effective timeout per invocation:
 
 | Source | Precedence |
 |---|---|
-| `--tool-timeout N` on the CLI | Wins outright |
-| `tool_timeout: N` inside any `roles:` or `agents:` entry in YAML | `min(N)` (tightest) across all entries, used when the CLI does not specify one; every overridden agent is warned in the logs |
+| `--tool-timeout N` on the CLI | Wins outright. The `praisonai` command uses 60 seconds when you leave it out. |
+| `tool_timeout: N` inside any `roles:` or `agents:` entry in YAML | `min(N)` (tightest) across all entries, used when you run `AgentsGenerator` from Python without a CLI value; every overridden agent is warned in the logs |
 | Nothing declared | No wrapper-layer wrapping (SDK-level timeout still applies if `tool_config` is set in Python) |
 
 Boolean YAML values (`tool_timeout: yes`, `tool_timeout: true`) are **explicitly ignored** — they used to be silently coerced to a 1-second cap because `bool` subclasses `int`. Use integers or floats (e.g. `tool_timeout: 30`).
@@ -306,381 +272,6 @@ Boolean YAML values (`tool_timeout: yes`, `tool_timeout: true`) are **explicitly
 
 Scope this per run via `tool_timeout_workers` on `AgentsGenerator` (or `cli_config["tool_timeout_workers"]`) instead of the env var — same "invalid → fall back with a warning" behaviour. Precedence: `tool_timeout_workers` arg > `cli_config["tool_timeout_workers"]` > `PRAISONAI_TOOL_TIMEOUT_WORKERS` env > `32` default.
 </Note>
-
-### Advanced Timeout Configuration
-
-```python
-timeout_config = {
-    # Per-tool timeout settings
-    "tool_timeouts": {
-        "web_search": {
-            "timeout": 30,
-            "connect_timeout": 5,
-            "read_timeout": 25,
-            "retry_on_timeout": True,
-            "max_retries": 2
-        },
-        "database_query": {
-            "timeout": 120,
-            "statement_timeout": 60,  # SQL statement timeout
-            "lock_timeout": 10,       # Lock acquisition timeout
-            "idle_timeout": 300       # Connection idle timeout
-        },
-        "api_call": {
-            "timeout": 45,
-            "dynamic_timeout": {
-                "base": 30,
-                "per_item": 0.5,  # Additional time per item
-                "max": 120
-            }
-        }
-    },
-    
-    # Global timeout settings
-    "global_config": {
-        "default_timeout": 60,
-        "max_total_time": 300,  # Maximum time for all tool executions
-        "parallel_timeout": 120,  # Timeout for parallel executions
-        "timeout_buffer": 5      # Buffer time for cleanup
-    }
-}
-```
-
-### Dynamic Timeout Calculation
-
-```python
-def calculate_dynamic_timeout(tool_name, input_data):
-    """Calculate timeout based on input complexity"""
-    base_timeouts = {
-        "data_processor": 30,
-        "ml_model": 60,
-        "web_scraper": 45
-    }
-    
-    base = base_timeouts.get(tool_name, 60)
-    
-    # Adjust based on input size
-    if hasattr(input_data, '__len__'):
-        size_factor = len(input_data) / 100
-        return min(base + (size_factor * 10), 300)
-    
-    return base
-
-# Configure dynamic timeouts
-dynamic_timeout_config = {
-    "timeout_calculator": calculate_dynamic_timeout,
-    "enable_dynamic": True,
-    "cache_calculations": True
-}
-```
-
-## Performance Tuning
-
-### Resource Management
-
-```python
-performance_config = {
-    # CPU and memory limits
-    "resource_limits": {
-        "max_cpu_percent": 80,
-        "max_memory_mb": 2048,
-        "max_threads": 10,
-        "max_processes": 4
-    },
-    
-    # Execution optimization
-    "execution": {
-        "parallel_tools": True,
-        "max_parallel": 5,
-        "queue_size": 100,
-        "priority_queue": True,
-        "batch_processing": True,
-        "batch_size": 10
-    },
-    
-    # Caching configuration
-    "cache": {
-        "enabled": True,
-        "cache_size": 1000,
-        "ttl": 3600,
-        "cache_strategy": "lru",
-        "serialize_method": "pickle"
-    }
-}
-```
-
-### Tool Execution Strategies
-
-```python
-# Sequential execution (default)
-sequential_config = {
-    "execution_strategy": "sequential",
-    "fail_fast": True,
-    "continue_on_error": False
-}
-
-# Parallel execution
-parallel_config = {
-    "execution_strategy": "parallel",
-    "max_workers": 5,
-    "thread_pool": True,  # Use threads instead of processes
-    "chunk_size": 10,
-    "ordered_results": True
-}
-
-# Async execution
-async_config = {
-    "execution_strategy": "async",
-    "event_loop": "asyncio",
-    "max_concurrent": 10,
-    "semaphore_limit": 5,
-    "gather_errors": True
-}
-
-# Pipeline execution
-pipeline_config = {
-    "execution_strategy": "pipeline",
-    "stages": [
-        {"name": "fetch", "parallel": True},
-        {"name": "process", "parallel": False},
-        {"name": "store", "parallel": True}
-    ],
-    "buffer_size": 100,
-    "backpressure": True
-}
-```
-
-### Performance Monitoring
-
-```python
-monitoring_config = {
-    "metrics": {
-        "track_execution_time": True,
-        "track_memory_usage": True,
-        "track_cpu_usage": True,
-        "track_io_operations": True
-    },
-    
-    "profiling": {
-        "enabled": False,  # Enable for debugging
-        "profile_type": "cProfile",
-        "output_format": "stats",
-        "top_functions": 20
-    },
-    
-    "alerts": {
-        "slow_execution": {
-            "threshold": 30,  # seconds
-            "action": "log_warning"
-        },
-        "high_memory": {
-            "threshold": 1024,  # MB
-            "action": "garbage_collect"
-        },
-        "repeated_timeouts": {
-            "threshold": 3,
-            "window": 300,  # 5 minutes
-            "action": "circuit_break"
-        }
-    }
-}
-```
-
-## Tool-Specific Configurations
-
-### Web Scraping Tools
-
-```python
-web_scraping_config = {
-    "timeout": 45,
-    "page_load_timeout": 30,
-    "script_timeout": 20,
-    "implicit_wait": 10,
-    
-    "retry_config": {
-        "max_retries": 3,
-        "retry_on": ["timeout", "connection_error"],
-        "backoff_factor": 2
-    },
-    
-    "performance": {
-        "headless": True,
-        "disable_images": True,
-        "disable_javascript": False,
-        "use_cache": True,
-        "connection_pool_size": 10
-    },
-    
-    "rate_limiting": {
-        "requests_per_second": 2,
-        "burst_size": 5,
-        "respect_robots_txt": True
-    }
-}
-```
-
-### Database Tools
-
-```python
-database_config = {
-    "timeout": 60,
-    "connection_timeout": 10,
-    "statement_timeout": 50,
-    
-    "pool_config": {
-        "min_connections": 2,
-        "max_connections": 20,
-        "connection_lifetime": 3600,
-        "idle_timeout": 600,
-        "retry_on_connection_failure": True
-    },
-    
-    "query_optimization": {
-        "use_prepared_statements": True,
-        "batch_size": 1000,
-        "fetch_size": 100,
-        "use_compression": True
-    },
-    
-    "transaction_config": {
-        "isolation_level": "READ_COMMITTED",
-        "auto_commit": False,
-        "lock_timeout": 5
-    }
-}
-```
-
-### API Tools
-
-```python
-api_tool_config = {
-    "timeout": 30,
-    "connect_timeout": 5,
-    "read_timeout": 25,
-    
-    "retry_config": {
-        "max_retries": 3,
-        "retry_on_status": [429, 500, 502, 503],
-        "exponential_backoff": True,
-        "respect_retry_after": True
-    },
-    
-    "rate_limiting": {
-        "calls_per_minute": 60,
-        "calls_per_hour": 1000,
-        "burst_allowance": 10,
-        "queue_excess": True
-    },
-    
-    # Note: Tool circuit breakers are automatic - see /features/tool-circuit-breaker
-    "circuit_breaker": {
-        "failure_threshold": 5,
-        "recovery_timeout": 60.0,
-        "success_threshold": 2,
-        "timeout": 30.0,
-        "graceful_degradation": True
-    }
-}
-```
-
-### File Processing Tools
-
-```python
-file_processing_config = {
-    "timeout": 120,
-    "chunk_size": 8192,  # bytes
-    
-    "file_limits": {
-        "max_file_size": 104857600,  # 100MB
-        "allowed_extensions": [".txt", ".csv", ".json", ".xml"],
-        "scan_for_malware": True
-    },
-    
-    "processing": {
-        "use_memory_mapping": True,
-        "parallel_processing": True,
-        "compression": "auto",  # auto-detect
-        "encoding": "utf-8",
-        "error_handling": "replace"
-    },
-    
-    "optimization": {
-        "buffer_size": 65536,
-        "read_ahead": True,
-        "use_native_operations": True
-    }
-}
-```
-
-## Error Handling Configuration
-
-```python
-error_handling_config = {
-    "global_error_handler": "graceful",  # or "strict", "logging"
-    
-    "error_strategies": {
-        "TimeoutError": {
-            "retry": True,
-            "max_retries": 2,
-            "increase_timeout": 1.5,
-            "fallback_tool": "simple_fetcher"
-        },
-        "RateLimitError": {
-            "retry": True,
-            "use_exponential_backoff": True,
-            "switch_endpoint": True
-        },
-        "ValidationError": {
-            "retry": False,
-            "log_level": "ERROR",
-            "user_message": "Invalid input provided"
-        }
-    },
-    
-    "recovery_strategies": {
-        "checkpoint_enabled": True,
-        "save_partial_results": True,
-        "resume_on_restart": True
-    }
-}
-```
-
-## Resource Pooling
-
-```python
-pooling_config = {
-    "connection_pools": {
-        "http": {
-            "pool_size": 20,
-            "max_overflow": 10,
-            "timeout": 30,
-            "recycle": 3600,
-            "pre_ping": True
-        },
-        "database": {
-            "pool_size": 10,
-            "max_overflow": 5,
-            "timeout": 30,
-            "recycle": 1800
-        }
-    },
-    
-    "thread_pools": {
-        "default": {
-            "min_threads": 2,
-            "max_threads": 10,
-            "queue_size": 100,
-            "thread_name_prefix": "tool-"
-        }
-    },
-    
-    "resource_sharing": {
-        "share_connections": True,
-        "share_sessions": True,
-        "cleanup_interval": 300
-    }
-}
-```
 
 ## Complete Tool Configuration Example
 
@@ -698,7 +289,7 @@ agent = Agent(
     tool_config=ToolConfig(
         timeout=30,                                # seconds for each call
         retry_policy=RetryPolicy(max_attempts=3),  # tries for a failed call
-        output_limit=16000,                        # longest result the model gets
+        output_limit=16000,                        # most characters the model gets
     ),
     execution=ExecutionConfig(
         parallel_tool_calls=True,                  # run several calls at once
@@ -710,29 +301,8 @@ agent = Agent(
 ## Environment Variables
 
 ```bash
-# Tool timeout settings
-export PRAISONAI_TOOL_TIMEOUT="60"
-export PRAISONAI_TOOL_TIMEOUT_WORKERS="32"  # cap sync tool timeout thread pool (default 32)
-export PRAISONAI_TOOL_CONNECT_TIMEOUT="5"
-export PRAISONAI_TOOL_READ_TIMEOUT="55"
-
-# Performance settings
-export PRAISONAI_TOOL_PARALLEL="true"
-export PRAISONAI_TOOL_MAX_WORKERS="5"
-export PRAISONAI_TOOL_CACHE_ENABLED="true"
-export PRAISONAI_TOOL_CACHE_SIZE="1000"
-
-# Resource limits
-export PRAISONAI_TOOL_MAX_MEMORY="2048"  # MB
-export PRAISONAI_TOOL_MAX_CPU="80"       # Percent
-
-# Error handling
-export PRAISONAI_TOOL_MAX_RETRIES="3"
-export PRAISONAI_TOOL_RETRY_DELAY="2"
-
-# Monitoring
-export PRAISONAI_TOOL_METRICS="true"
-export PRAISONAI_TOOL_PROFILE="false"
+# Most threads for CrewAI and AutoGen tools with a YAML or CLI timeout (default 32)
+export PRAISONAI_TOOL_TIMEOUT_WORKERS="32"
 
 # Tool Security & Filtering
 export ALLOWED_TOOLS="search,send_message"      # Whitelist specific tools (prevents collisions)
@@ -745,34 +315,24 @@ For comprehensive tool whitelisting and collision prevention, see the [Allowed T
 
 ## Best Practices
 
-### Timeout Guidelines
+<AccordionGroup>
+<Accordion title="Pick the timeout for the slowest tool">
+The timeout is the same for all tools of the agent. A few seconds are enough for a calculation. A web page may need 30 seconds or more.
+</Accordion>
 
-1. **Set appropriate timeouts based on tool type**
-   - Fast operations: 5-15 seconds
-   - API calls: 15-30 seconds
-   - Web scraping: 30-60 seconds
-   - Data processing: 60-300 seconds
+<Accordion title="Set a timeout inside the tool too">
+Pass a timeout to your HTTP or database client, as `scrape_webpage` does above. A timeout of the agent cannot stop a thread that is already running.
+</Accordion>
 
-2. **Use dynamic timeouts for variable workloads**
-   ```python
-   timeout = base_timeout + (item_count * per_item_timeout)
-   ```
-
-3. **Always set connection timeouts lower than read timeouts**
-   ```python
-   connect_timeout = 5  # Quick failure if can't connect
-   read_timeout = 25    # More time for actual operation
-   ```
-
-### Performance Optimization
-
-1. **Enable caching for idempotent operations**
-2. **Use connection pooling for repeated operations**
-3. **Circuit breakers for tools are automatic** - see [Tool Circuit Breaker](/features/tool-circuit-breaker)
-4. **Monitor and alert on performance degradation**
+<Accordion title="Broken tools are paused on their own">
+See [Tool Circuit Breaker](/features/tool-circuit-breaker).
+</Accordion>
+</AccordionGroup>
 
 ## See Also
 
-- [Tool Development](/tools/custom) - Creating custom tools
-- [Agent Configuration](/configuration/agent-config) - Agent-level tool settings
-- [Best Practices](/configuration/best-practices) - Configuration guidelines
+- [Custom Tools](/tools/custom) - Write your own tools
+- [Tool Timeouts](/features/tool-timeout) - What happens when a tool takes too long
+- [Tool Retry Policy](/features/tool-retry-policy) - Which failures are tried again
+- [Agent Configuration](/configuration/agent-config) - The other settings of an agent
+
