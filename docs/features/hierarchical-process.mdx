@@ -14,7 +14,8 @@ graph LR
         M -->|task_id, agent_name, action| D{🔀 Delegate}
         D -->|action=execute| A[🤖 Worker Agent<br/>runs task]
         A --> M
-        D -->|action=stop| R[✅ Result]
+        A -->|all tasks completed| R[✅ Result]
+        D -->|action=stop| X[🛑 Ends early]
     end
 
     classDef user fill:#8B0000,stroke:#7C90A0,color:#fff
@@ -28,6 +29,7 @@ graph LR
     class D gate
     class A agent
     class R done
+    class X gate
 ```
 
 <Note>
@@ -120,7 +122,7 @@ graph TB
 
 ## How It Works
 
-The manager loops: it picks a task and agent, the worker runs it, and the loop repeats until the manager returns `action="stop"`.
+The manager loops: it picks a task and agent, the worker runs it, and the loop repeats until every task is completed. The manager can end the run earlier with `action="stop"`.
 
 ```mermaid
 sequenceDiagram
@@ -130,18 +132,16 @@ sequenceDiagram
     participant A as 🤖 Worker Agent
 
     U->>T: team.start("Research and write about AI")
-    loop until action="stop"
+    loop until every task is completed
         T->>M: pick next task
         M-->>T: {task_id: 0, agent_name: "researcher", action: "execute"}
         T->>A: run task 0 as researcher
         A-->>T: task 0 output
     end
-    T->>M: pick next task
-    M-->>T: {task_id: 0, agent_name: "-", action: "stop"}
-    T-->>U: final aggregated result
+    T-->>U: result of the last task
 ```
 
-Each turn the manager reads the goal and remaining tasks, returns a single `{task_id, agent_name, action}` object, and the framework runs the named agent on that task. When no work remains, the manager returns `action="stop"` and the team aggregates the results.
+Each turn the manager reads the goal and remaining tasks, returns a single `{task_id, agent_name, action}` object, and the framework runs the named agent on that task. After the last task the run ends without another manager call. `action="stop"` while tasks are open ends the run early: the open tasks stay `"not started"`.
 
 ---
 
@@ -168,13 +168,14 @@ team = PraisonAIAgents(
 # Default: the final delegated task's raw output (the article), NOT the Manager's string.
 article = team.start()
 
-# All task outputs keyed by task id, including the manager_task delegation trace.
+# This runs the team a second time. all_outputs["task_results"] holds every
+# TaskOutput by task id, including the one of manager_task.
 all_outputs = team.start(return_dict=True)
 ```
 
 The framework snapshots the real task ids before injecting the Manager, so:
 
-- The default single-value return is the last user task's raw output.
+- The default single-value return is the last user task's raw output. When that task has no result, because the run ended early, you get the full dictionary with `task_status`, `task_results` and `task_errors` instead.
 - A stale `manager_task` from a prior run of the same team is skipped — calling `.start()` twice no longer returns the previous run's Manager output on the second call.
 - Pass `return_dict=True` to inspect every task's `TaskOutput`, keyed by task id.
 - The Manager's own generated content lives only in the delegation trace — run with `output="verbose"` to see it.
@@ -186,12 +187,13 @@ Every run closes its `manager_task` with a final status and a short text result:
 ```python
 results = team.start(return_dict=True)
 
-print(results["task_results"][2].raw)  # manager_task (id 2) -> "Manager finished: 2 of 2 tasks completed."
+manager = list(results["task_results"].values())[-1]  # the manager_task of this run is the last one
+print(manager.raw)  # "Manager finished: 2 of 2 tasks completed."
 ```
 
 | How the run ends | `manager_task.status` | `manager_task.result.raw` |
 |---|---|---|
-| Every delegable task completed | `"completed"` | `"Manager finished: N of M tasks completed."` |
+| Every delegable task completed, or failed and was given up (then N is smaller than M) | `"completed"` | `"Manager finished: N of M tasks completed."` |
 | Early exit (manager `stop`, `max_iter`, invalid selections, parse failure) | `"failed"` | `"Manager finished: N of M tasks completed."` |
 | Manager left over from an earlier run of the same team | `"completed"` | `"Manager of an earlier run of this team."` |
 
@@ -209,7 +211,7 @@ Prior to PraisonAI PR [#3678](https://github.com/MervinPraison/praisonai/pull/36
 
 ## Re-running the same team
 
-Calling `team.start()` a second time — or starting a team where some tasks are already `status == "completed"` — now completes correctly instead of looping until `MAX_INVALID_SELECTIONS` or silently returning early.
+Calling `team.start()` a second time is a fresh run: every task is set back to `"not started"` and runs again, with new model calls. A team whose tasks are already `status == "completed"` before its first run, for example after a restored session, runs only the open tasks.
 
 Two fixes make this safe:
 
@@ -220,11 +222,11 @@ Two fixes make this safe:
 graph TB
     subgraph "Run 1"
         R1[👤 team.start] --> R1T[🤖 both tasks execute]
-        R1T --> R1S[📋 self.tasks: 1 completed task<br/>+ 1 synthetic manager]
+        R1T --> R1S[📋 self.tasks: 2 completed tasks<br/>+ 1 synthetic manager]
     end
     subgraph "Run 2"
-        R2[👤 team.start] --> R2X[🔀 exclude stale manager<br/>seed completed_count]
-        R2X --> R2D[✅ only remaining real work runs]
+        R2[👤 team.start] --> R2X[🔀 exclude stale manager<br/>reset both tasks]
+        R2X --> R2D[✅ both tasks execute again]
     end
     R1S --> R2
 
@@ -255,7 +257,7 @@ team = PraisonAIAgents(
     manager_llm="gpt-6-luna",
 )
 team.start()   # first run — both tasks execute
-team.start()   # second run — completes immediately, no phantom loop
+team.start()   # second run — both tasks execute again
 ```
 
 <Note>
@@ -271,7 +273,7 @@ The hierarchical manager delegates tasks in a loop. Two ceilings bound it so a r
 | Bound | Default | Configurable | What it does |
 |---|---|---|---|
 | `max_iter` | `10` | `execution=MultiAgentExecutionConfig(max_iter=...)` on `PraisonAIAgents` / `AgentTeam` | Total manager iterations before the loop exits with `Max iteration limit reached, ending hierarchical process.` |
-| `MAX_TASK_RESELECTIONS` | `3` | Not currently configurable per-run | Per-task cap on how many times the manager may re-delegate a task that ends in `status == "failed"`. Once exceeded, the task is added to `excluded_task_ids` and counted toward `completed_count`. |
+| Failed task | not run again | `max_retries` on the `Task` sets the attempts inside its one delegation | A task that was delegated and ended in `status == "failed"` is not run a second time. When the manager picks it again, it is added to `excluded_task_ids` and counted toward `completed_count`. |
 | `MAX_INVALID_SELECTIONS` | `3` | Not configurable | Per-round cap on the manager selecting non-existent task ids before the loop exits. |
 
 ```mermaid
@@ -280,10 +282,8 @@ graph TB
     Iter -->|no| ExitFail[❌ Manager status = failed]
     Iter -->|yes| Pick[🧭 Manager picks task]
     Pick --> Failed{⚠️ task status = failed?}
-    Failed -->|yes| Reselect{♻️ reselections > 3?}
-    Reselect -->|yes| Exclude[🚫 exclude, count as done]
-    Reselect -->|no| Run[▶️ execute task]
-    Failed -->|no| Run
+    Failed -->|yes, already delegated| Exclude[🚫 exclude, count as done]
+    Failed -->|no| Run[▶️ execute task]
     Run --> Done{✅ all tasks done?}
     Exclude --> Done
     Done -->|no| Iter
@@ -296,18 +296,18 @@ graph TB
     classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
 
     class Start start
-    class Iter,Failed,Reselect,Done control
+    class Iter,Failed,Done control
     class Pick,Run,Exclude action
     class ExitOk ok
     class ExitFail bad
 ```
 
 <Warning>
-If your hierarchical run previously appeared to hang, upgrade — the manager loop is now bounded. Persistent hangs after upgrade indicate a real problem (e.g. every task's own retries never terminate); check the log for `Task {id} failed {n} times; excluding from further delegation.`
+If your hierarchical run previously appeared to hang, upgrade — the manager loop is now bounded. Persistent hangs after upgrade indicate a real problem, for example a tool that never returns.
 </Warning>
 
 <Note>
-The manager task now reports `status == "failed"` when the loop exits without completing every delegable task. Previously it always reported `"completed"`, masking early exits. If you inspect `agent_team.tasks[<manager_id>].status` in tests or dashboards, expect `"failed"` on incomplete runs now.
+The manager task now reports `status == "failed"` when the loop exits while tasks are still open. Previously it always reported `"completed"`, masking early exits. If you inspect `agent_team.tasks[<manager_id>].status` in tests or dashboards, expect `"failed"` on incomplete runs now.
 </Note>
 
 ```python
@@ -330,7 +330,7 @@ team.start()
 ```
 
 <Note>
-Since PraisonAI PR [#4819](https://github.com/MervinPraison/PraisonAI/pull/4819), `hierarchical()` / `ahierarchical()` honour `max_iter` (default `10`) like `workflow()` already did, and cap per-task re-delegation at `MAX_TASK_RESELECTIONS = 3`. Before #4819 a task ending in `status == "failed"` could be re-delegated forever. No API change — existing `process="hierarchical"` code benefits automatically.
+Since PraisonAI PR [#4819](https://github.com/MervinPraison/PraisonAI/pull/4819), `hierarchical()` / `ahierarchical()` honour `max_iter` (default `10`) like `workflow()` already did, and a failed task is no longer delegated without end. Before #4819 a task ending in `status == "failed"` could be re-delegated forever. No API change — existing `process="hierarchical"` code benefits automatically.
 </Note>
 
 ---
@@ -407,7 +407,7 @@ sequenceDiagram
 |---|---|---|---|---|
 | `BudgetExceededError` | No | No | `"failed"` | Yes (same instance) |
 | `InterruptedError` | No | No | `"failed"` | Yes (same instance) |
-| Malformed response (parse error) | Yes, up to `MAX_MANAGER_RETRIES` | Yes | `"failed"` | Logged; run aborts after the last attempt |
+| Malformed response (parse error) | `astart()`: yes, three attempts. `start()`: no | Yes | `"failed"` | Logged; run aborts after the last attempt |
 | Invalid `task_id` / self-select | Yes, up to `MAX_INVALID_SELECTIONS = 3` | — | `"failed"` | Logged; run aborts |
 
 If the error is raised in the JSON fallback stage instead, it still propagates immediately — both stages run once and nothing is retried. Delegable tasks the manager never reached stay `"not started"`.
@@ -464,7 +464,7 @@ Before PraisonAI 2026-08-04, hierarchical runs on OpenAI models silently fell ba
 
 ## Manager LLM Choice
 
-`manager_llm` is optional and defaults to the team's LLM. A cheaper model is a good default for the manager, because it only picks the next task and agent — it does not do the work.
+`manager_llm` is optional. Without it the manager uses the model in `OPENAI_MODEL_NAME`, or the default model of the package, not the model of your agents. A cheaper model is a good default for the manager, because it only picks the next task and agent — it does not do the work.
 
 ```python
 from praisonaiagents import Agent, Task, PraisonAIAgents
@@ -577,8 +577,8 @@ The framework already asks for the strict `ManagerInstructions` schema and OpenA
 When debugging why the manager stops early, run with `output="verbose"` and read the `{task_id, agent_name, action}` payloads emitted on each turn.
 </Accordion>
 
-<Accordion title="Re-running a team is idempotent">
-A second `team.start()` on an already-completed team returns immediately. Marking individual tasks `"not started"` and re-running will re-execute only those. Do not manually delete the synthetic `manager_task` from `self.tasks` — the SDK now tracks and excludes it automatically.
+<Accordion title="Re-running a team runs every task again">
+A second `team.start()` resets all tasks and calls the models again. Keep the result of the first run when you need it later. Do not manually delete the synthetic `manager_task` from `self.tasks` — the SDK now tracks and excludes it automatically.
 </Accordion>
 <Accordion title="Catch BudgetExceededError around team.start()">
 Hierarchical runs propagate budget trips directly to the caller. Catch `BudgetExceededError` around `team.start()` / `team.astart()` to record spend and decide whether to rerun with a higher cap — retrying with the same limit would trip again without doing more work.

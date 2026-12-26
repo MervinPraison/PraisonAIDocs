@@ -1,11 +1,11 @@
 ---
 title: "Agent Run Outcomes"
 sidebarTitle: "Run Outcomes"
-description: "Typed, exhaustively-matchable results for agent runs, validation, and handoffs"
+description: "Typed, exhaustively-matchable results for handoffs and validation"
 icon: "circle-check"
 ---
 
-Run outcomes give every agent execution a typed status so your code can handle success, failure, timeout, cancellation, and invalid output exhaustively — no string matching.
+`AgentRunOutcome` gives a handoff or a validation a typed status, so your code can handle success, failure, timeout, cancellation, and invalid output exhaustively, without string matching. `agent.start()` returns text. For a typed result of a whole run, use `agent.run(..., return_outcome=True)`, see [Run Outcome](./run-outcome).
 
 <Note>
 `AgentRunOutcome` (this page) and `RunOutcome` (see [Run Outcome](./run-outcome)) are **two different types** with two different jobs:
@@ -25,9 +25,12 @@ Run outcomes give every agent execution a typed status so your code can handle s
 ```python
 from praisonaiagents import Agent, AgentRunOutcome
 
-agent = Agent(name="Research Agent", instructions="Research and report clearly")
-outcome = agent.start("Summarise agent run outcomes")
+support = Agent(name="Support Agent", instructions="Route questions")
+researcher = Agent(name="Research Agent", instructions="Research and report clearly")
+
+outcome = support.handoff_to(researcher, "Summarise agent run outcomes").outcome
 assert isinstance(outcome, AgentRunOutcome)
+print(outcome.status)  # "success"
 ```
 </Tab>
 <Tab title="TypeScript">
@@ -44,7 +47,7 @@ console.log(failed.status);       // 'failure'
 </Tab>
 </Tabs>
 
-The user handles every finish state in code; the agent returns a typed `AgentRunOutcome` instead of an ambiguous string.
+Your code handles every finish state; the handoff returns a typed `AgentRunOutcome` instead of an ambiguous string.
 
 ```mermaid
 graph LR
@@ -68,18 +71,19 @@ graph LR
 
 <Steps>
 <Step title="Simple Usage">
-Every agent execution returns an `AgentRunOutcome` that you can check for success.
+`handoff_to()` returns a result with an `AgentRunOutcome` in `outcome`.
 
 ```python
-from praisonaiagents import Agent, AgentRunOutcome
+from praisonaiagents import Agent
 
-agent = Agent(
+support = Agent(name="Support Agent", instructions="Route questions")
+researcher = Agent(
     name="Research Agent",
     instructions="Research the given topic thoroughly"
 )
 
-# Agent executes and produces an outcome
-result = agent.start("Research renewable energy")
+# The other agent executes and produces an outcome
+result = support.handoff_to(researcher, "Research renewable energy")
 
 # Check the outcome
 if result.outcome.is_success():
@@ -93,50 +97,63 @@ else:
 Match all five status types exhaustively to handle every possible outcome.
 
 ```python
-from praisonaiagents import Agent, AgentRunOutcome
+from praisonaiagents import AgentRunOutcome
 
-agent = Agent(name="Validator")
-result = agent.start("Validate this data")
+def next_step(outcome: AgentRunOutcome) -> str:
+    if outcome.status == "success":
+        return f"use the output: {outcome.output}"
+    elif outcome.status == "timeout":
+        return "try again with more time"
+    elif outcome.status == "invalid_output":
+        return "correct the output and try again"
+    elif outcome.status == "cancelled":
+        return "stop"
+    elif outcome.status == "failure":
+        return f"report the error: {outcome.error}"
 
-# Handle all possible outcomes
-if result.outcome.status == "success":
-    process_success(result.outcome.output)
-elif result.outcome.status == "timeout":
-    retry_with_longer_timeout(result)
-elif result.outcome.status == "invalid_output":
-    fix_validation_and_retry(result)
-elif result.outcome.status == "cancelled":
-    handle_cancellation(result)
-elif result.outcome.status == "failure":
-    log_permanent_error(result.outcome.error)
+print(next_step(AgentRunOutcome.timeout()))
 ```
 </Step>
 
 <Step title="Validation Routing">
-Access typed outcomes from task validation instead of parsing strings.
+Access typed outcomes from task validation instead of parsing strings. A decision task gives its outcome to the task that its `condition` picks.
 
 ```python
 from praisonaiagents import Agent, Task, PraisonAIAgents
 
-# Setup workflow with validation
-workflow = PraisonAIAgents(
-    agents=[validator_agent, executor_agent],
-    tasks=[
-        Task(description="Validate input", task_type="decision"),
-        Task(description="Execute if valid")
-    ]
+writer = Agent(name="Writer", instructions="Write a short paragraph.")
+judge = Agent(name="Judge", instructions="Decide whether the text is valid or invalid.")
+
+write = Task(
+    name="write",
+    description="Write a paragraph about solar power.",
+    agent=writer,
+    is_start=True,
+    next_tasks=["check"],
 )
+check = Task(
+    name="check",
+    description="Check the paragraph.",
+    agent=judge,
+    task_type="decision",
+    condition={"valid": ["publish"], "invalid": ["write"]},
+)
+publish = Task(name="publish", description="Add a title to the paragraph.", agent=writer)
 
-workflow.start()
+PraisonAIAgents(
+    agents=[writer, judge],
+    tasks=[write, check, publish],
+    process="workflow",
+).start()
 
-# Check the feedback of the validation; it is None when nothing was rejected
-feedback = workflow.tasks[0].validation_feedback
-if feedback:
-    print(f"Validation failed: {feedback['validation_response']}")
-    retry_with_fixes()
-else:
-    proceed_to_execution()
+# Set only on tasks that a decision has picked
+for task in (write, publish):
+    outcome = getattr(task, "validation_outcome", None)
+    if outcome:
+        print(task.name, outcome.status, outcome.error)
 ```
+
+After a rejected first draft this prints `write invalid_output Validation failed: invalid` and `publish success None`.
 </Step>
 </Steps>
 
@@ -154,11 +171,11 @@ sequenceDiagram
     User->>Agent: Request execution
     Agent->>Validator: Validate output
     Validator-->>Agent: AgentRunOutcome
-    Agent->>Task: Store validation_outcome
+    Agent->>Task: Store validation_outcome on the next task
     Task-->>User: Typed result
 ```
 
-Every agent execution produces an `AgentRunOutcome` with a typed status that enables exhaustive pattern matching:
+An `AgentRunOutcome` has a typed status that enables exhaustive pattern matching:
 
 | Status | Meaning | Retryable | When It Occurs |
 |--------|---------|-----------|----------------|
@@ -227,20 +244,23 @@ outcome = AgentRunOutcome.invalid_output(
 Use `is_retryable()` to determine if an operation can be retried safely.
 
 ```python
-from praisonaiagents import Agent
+from praisonaiagents import Agent, AgentRunOutcome, HandoffTimeoutError
 
-agent = Agent(name="Processor")
+support = Agent(name="Support Agent")
+processor = Agent(name="Processor")
 
 for attempt in range(3):
-    result = agent.start("Process data")
-    
-    if result.outcome.is_success():
+    try:
+        outcome = support.handoff_to(processor, "Process data").outcome
+    except HandoffTimeoutError as error:
+        outcome = AgentRunOutcome.timeout(error=str(error))
+
+    if outcome.is_success():
         break
-    elif result.outcome.is_retryable():
-        print(f"Attempt {attempt + 1} failed: {result.outcome.error}")
-        continue
+    elif outcome.is_retryable():
+        print(f"Attempt {attempt + 1} failed: {outcome.error}")
     else:
-        print(f"Permanent failure: {result.outcome.error}")
+        print(f"Permanent failure: {outcome.error}")
         break
 ```
 
@@ -248,26 +268,33 @@ for attempt in range(3):
 
 ## Reading the Outcome From a Task
 
-When a guardrail, a reviewer or a decision task rejects an output, the task keeps the reason in `validation_feedback`.
+A task has two places for a rejected output:
+
+| Attribute | Set by | When you can read it |
+|---|---|---|
+| `validation_outcome` | A decision task, on the task that its `condition` picks | After the run, see [Validation Routing](#quick-start). Tasks that no decision picked do not have the attribute. |
+| `validation_feedback` | A guardrail, a reviewer, or a decision that rejects the output | The next try of the task uses it in its prompt and clears it. After the run it is only left when the last try was rejected too. |
 
 ```python
-from praisonaiagents import Task, PraisonAIAgents
+from praisonaiagents import Agent, Task, PraisonAIAgents
 
-# Task with decision routing
-validation_task = Task(
-    description="Validate the user input",
-    task_type="decision"
+def long_enough(output):
+    if len(output.raw) >= 200:
+        return True, output
+    return False, "The text needs at least 200 characters"
+
+writer = Agent(name="Writer", instructions="Write clear texts")
+task = Task(
+    description="Write about solar power",
+    agent=writer,
+    guardrails=long_enough,
+    max_retries=2,
 )
 
-workflow = PraisonAIAgents(
-    agents=[validator_agent],
-    tasks=[validation_task]
-)
+PraisonAIAgents(agents=[writer], tasks=[task]).start()
 
-workflow.start()
-
-# None when nothing was rejected
-feedback = validation_task.validation_feedback
+# None when a try was accepted
+feedback = task.validation_feedback
 if feedback:
     print(f"Validation failed: {feedback['validation_response']}")
     print(f"Rejected output: {feedback['rejected_output']}")
@@ -277,10 +304,10 @@ if feedback:
 
 ## HandoffResult Integration
 
-Handoff results now include typed outcomes automatically derived from legacy fields.
+Handoff results include a typed outcome. When the handoff runs into its own `timeout_seconds`, `handoff_to()` raises `HandoffTimeoutError` instead.
 
 ```python
-from praisonaiagents import Agent, handoff
+from praisonaiagents import Agent, HandoffConfig, HandoffTimeoutError
 
 billing_agent = Agent(name="Billing Agent")
 support_agent = Agent(
@@ -289,14 +316,20 @@ support_agent = Agent(
 )
 
 # Handoff to billing agent
-result = support_agent.handoff_to(billing_agent, "Handle billing issue")
-
-# Check typed outcome
-if result.outcome.status == "timeout":
-    print(f"Handoff timed out: {result.outcome.error}")
-    retry_handoff()
-elif result.outcome.is_success():
-    print(f"Handoff successful: {result.outcome.output}")
+try:
+    result = support_agent.handoff_to(
+        billing_agent,
+        "Handle billing issue",
+        config=HandoffConfig(timeout_seconds=30),
+    )
+except HandoffTimeoutError as error:
+    print(f"Handoff timed out: {error}")
+else:
+    # Check typed outcome
+    if result.outcome.is_success():
+        print(f"Handoff successful: {result.outcome.output}")
+    else:
+        print(f"Handoff failed: {result.outcome.error}")
 ```
 
 ---
@@ -452,16 +485,16 @@ else:
 
 ## CLI Mapping (`praisonai run`)
 
-The `praisonai run` CLI wraps the SDK outcome into a **success / truncated / failure** exit signal for pipelines: any falsy or empty result (`None`, `""`, all-whitespace) exits **`1`** with a machine-readable `run_failed` payload, *unless* the core recorded a provider block/refusal/truncation — in which case the specific reason wins and exits **`2`** with the reason as `status`. A non-empty result that hit the step limit exits **`2`** with a `truncated` payload; a turn cut by a time limit or a cancel exits **`1`**; any other non-empty result exits **`0`** with the existing text/JSON output.
+The `praisonai run` CLI wraps the SDK outcome into a **success / truncated / failure** exit signal for pipelines: any falsy or empty result (`None`, `""`, all-whitespace) exits **`1`** with the status `failed`, *unless* the core recorded a provider block/refusal/truncation — in which case the specific reason wins and exits **`2`** with the reason as `status`. A non-empty result that hit the step limit exits **`2`** with a `truncated` payload; a turn cut by a time limit or a cancel exits **`1`**; any other non-empty result exits **`0`** with the existing text/JSON output.
 
 | SDK outcome | CLI exit code | `--output json` `status` |
 |---|---|---|
-| `success` (non-empty output, `agent.last_stop_reason != "max_steps"`) | `0` | absent (success payload) |
+| `success` (non-empty output, `agent.last_stop_reason != "max_steps"`) | `0` | `"ok"` |
 | `success` (non-empty output, `agent.last_stop_reason == "max_steps"`) — a step-limit-truncated finalisation summary | `2` | `"truncated"` (result preserved as the summary text) |
 | `content_filtered` (`agent.last_stop_reason == "content_filtered"`) | `2` | `"content_filtered"` (result preserves any partial text) |
 | `refused` (`agent.last_stop_reason == "refused"`) | `2` | `"refused"` (result preserves any partial text) |
 | `length_truncated` (`agent.last_stop_reason == "length_truncated"`) | `2` | `"length_truncated"` (result preserves any partial text). Surfaced only after the auto-continuation cap is exhausted — see [Output Continuation](/features/output-continuation). |
-| `failure` / `timeout` / `cancelled` / `invalid_output` (falsy or empty result surfaced to `Agent.start` / `run`) | `1` | `"failed"` (with `code: "run_failed"`) |
+| `failure` / `timeout` / `cancelled` / `invalid_output` (falsy or empty result surfaced to `Agent.start` / `run`) | `1` | `"failed"` |
 
 `agent.last_stop_reason` is one of `"completed"`, `"max_steps"`, `"content_filtered"`, `"refused"`, `"length_truncated"`, `"timeout"`, `"cancelled"`, or `"error"`. `"timeout"` means the turn was cut by `ExecutionConfig.max_execution_time` or a `run_autonomous(timeout_seconds=...)` deadline (see [Execution Time Caps](/features/execution-time-caps)); the CLI has no distinct exit code for it. A YAML run whose task was cut and a direct prompt whose turn was cut both exit `1`.
 

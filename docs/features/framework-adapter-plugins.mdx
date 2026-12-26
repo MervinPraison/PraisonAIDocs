@@ -138,6 +138,10 @@ praisonai --framework my_framework agents.yaml
 
 After `pip install`, the adapter appears in `praisonai --framework` choices and `praisonai doctor` automatically — no manual `registry.register()` call needed.
 
+<Warning>
+Pass `--framework` on the command line. In PraisonAI 4.12.0, `praisonai agents.yaml` and `praisonai run agents.yaml` without this option run with the native `praisonai` framework, whatever `framework:` in the file says. `AgentsGenerator` in Python reads the field.
+</Warning>
+
 </Step>
 </Steps>
 
@@ -150,17 +154,17 @@ Registering through the `praisonai.framework_adapters` entry-point group gives y
 | Surface | Effect |
 |---------|--------|
 | `praisonai --framework <name>` | Your adapter name appears in the argparse `choices=` list |
-| `praisonai doctor config` | `agents.yaml framework: <name>` passes validation |
+| `praisonai doctor` | `framework: <name>` in `agents.yaml` passes the check "agents.yaml Schema" |
 | Install-hint messages | Your adapter's `install_hint` attribute is shown when the framework module is missing |
 
 ```bash
 # Example: after pip install praisonai-langgraph
 $ praisonai --framework langgraph agents.yaml   # accepted
 $ praisonai doctor
-✓ agents.yaml framework='langgraph' is a registered adapter
+✓ agents.yaml Schema: Schema structure is valid
 ```
 
-See [Framework Availability — Dynamic Discovery](/features/framework-availability#dynamic-framework-discovery) for more details on how the registry feeds these surfaces.
+See [Framework Availability — Dynamic Discovery](/features/framework-availability#adapter-availability-vs-framework-availability) for more details on how the registry feeds these surfaces.
 
 ---
 
@@ -198,10 +202,10 @@ The framework adapter registry provides a central point for managing framework i
 
 ## Unsupported-field warnings (PraisonAI #3771)
 
-When a YAML config declares a field a specific framework adapter doesn't wire — for example `approval:` on the CrewAI or AutoGen adapter — the adapter now emits a `logging.warning` naming the dropped field(s). Previously the field was silently ignored, so users who wrote `approval:` and wondered why nothing happened had no signal in the logs.
+When a YAML config declares a field a specific framework adapter doesn't wire — for example `planning:` on the CrewAI or AutoGen adapter — the adapter emits a `logging.warning` naming the dropped field(s). The safety fields `approval`, `guardrails` and `permissions` are stricter: if one of them is active and the adapter cannot enforce it, the run stops with a `ValueError`.
 
 - **PraisonAI-native (`framework: praisonai`)** — no warning; the native runner supports every declared field.
-- **CrewAI / AutoGen** — warning logged for each unsupported field per agent/task.
+- **CrewAI / AutoGen** — one warning per agent that names the unsupported fields; an active `approval`, `guardrails` or `permissions` raises `ValueError`.
 
 ### The `SUPPORTED_YAML_FIELDS` contract (PraisonAI #4651)
 
@@ -222,7 +226,7 @@ class MyFrameworkAdapter(BaseFrameworkAdapter):
 `warn_unsupported_fields(adapter, extras)` reads `adapter.SUPPORTED_YAML_FIELDS` directly. Any per-agent YAML key not in this set — after the structural keys `tools`, `tasks`, `role`, `goal`, `backstory` are removed — is logged once per agent:
 
 ```
-framework='crewai' ignores YAML field(s) ['approval'] for agent 'Researcher'; these are only honoured by framework=praisonai.
+framework='crewai' ignores YAML field(s) ['planning'] for agent 'Researcher'; these are only honoured by framework=praisonai.
 ```
 
 <Warning>
@@ -241,7 +245,7 @@ SUPPORTED_YAML_FIELDS = frozenset({
 
 # autogen_adapter.py — shared by AutoGenAdapter, AutoGenV4Adapter,
 # AG2Adapter, and AutoGenFamilyAdapter
-SUPPORTED_YAML_FIELDS = frozenset({"llm", "function_calling_llm"})
+SUPPORTED_YAML_FIELDS = frozenset({"llm"})
 ```
 
 ### AutoGen callback parity
@@ -303,8 +307,9 @@ class MyFrameworkAdapter:
 When `myframework` is selected but not installed, the CLI now raises:
 
 ```
-ImportError: 'myframework' was requested but is not installed.
-Install with: pip install "myframework-praisonai[gpu]"
+ImportError: Framework 'myframework' was requested but is not installed.
+Install it with:
+    pip install "myframework-praisonai[gpu]"
 ```
 
 If you omit `install_hint`, the wrapper falls back to `pip install 'praisonai-frameworks[myframework]'`.
@@ -313,19 +318,27 @@ If you omit `install_hint`, the wrapper falls back to `pip install 'praisonai-fr
 
 `FrameworkAdapterRegistry.is_available()` now catches `ImportError` raised when an adapter's constructor touches a missing optional dependency, alongside the existing `ValueError`/`TypeError`. A plugin with unmet deps reports as unavailable rather than crashing the CLI list, the doctor check, or `pick_default()`.
 
-The registry now distinguishes **structural** failures (`ImportError`, `ValueError`, `TypeError` — the optional dep is genuinely not installed, cached for the process) from **transient** failures (any other exception — e.g. a racing entry-point scan, a boot-time healthcheck timeout, cached only for `_NEG_CACHE_TTL = 60 s`). A one-off flaky probe therefore no longer pins a framework to *unavailable* for the rest of the process.
+The registry distinguishes **structural** failures (`ValueError`, `TypeError`: the adapter itself is wrong, cached for the process) from **transient** ones (everything else, cached for 30 seconds). A framework that you install with `pip` while the process runs is found without a restart.
 
-| Exception from `adapter.is_available()` | Cached as `False` for | Rationale |
+| Result of the check | Cached for | Rationale |
 |---|---|---|
-| `ImportError` | Whole process | Missing optional dep — will not change until reinstall + restart |
+| `True` | Whole process | An installed framework does not vanish |
+| `False` or `ImportError` | 30 s | Missing optional dep, may be installed later |
 | `ValueError` / `TypeError` | Whole process | Structural adapter defect — same session cannot recover |
-| Anything else | 60 s | Transient — reprobe automatically |
+| Any other exception | 30 s | Transient, logged as a warning and probed again |
 
-Adapter authors: keep `is_available()` cheap and side-effect-free. If you must raise on infrastructure hiccups (network probes, entry-point scans mid-write), raising the default `Exception` subclass is correct — the registry will retry after the TTL. **Do not** raise `ImportError` for transient causes, or the framework will be hidden for the whole process.
+Adapter authors: keep `is_available()` cheap and side-effect-free. **Do not** raise `ValueError` or `TypeError` for transient causes, or the framework will be hidden for the whole process. `registry.invalidate_availability("<name>")` drops a cached result.
 
 ### Adapter Resolution Errors
 
-When the requested framework can't be resolved — the entry-point package isn't installed, the adapter dependency is missing, the framework name is typo'd, or the generator is running in minimal/mock mode without an `_adapter_registry` — PraisonAI logs a `Could not resolve framework adapter for <framework>: <error>` warning and falls back to native execution. Previously this was swallowed silently. If you see this warning: install the plugin, correct the framework name, or drop the `--framework` flag to run natively.
+When the requested framework can't be resolved, PraisonAI stops before the run. It does not fall back to native execution.
+
+| Cause | `praisonai --framework <name>` | `AgentsGenerator` in Python |
+|---|---|---|
+| Name unknown, or the entry-point package isn't installed | `Framework '<name>' was requested but is not installed.` | `ValueError` that lists the available names |
+| Adapter found, its dependency is missing | the same message with the install hint | `ImportError` with the install hint |
+
+Install the plugin, correct the framework name, or drop the `--framework` flag to run natively.
 
 ---
 
@@ -343,7 +356,7 @@ from praisonai.framework_adapters import (
 
 ## Configuration
 
-<Card title="Framework Adapter Registry API" icon="code" href="/sdk/reference/praisonai/modules/adapters">
+<Card title="Framework Adapter Registry API" icon="code" href="/sdk/reference/praisonai/modules/framework_adapters">
   Complete API reference for FrameworkAdapterRegistry
 </Card>
 
@@ -486,7 +499,7 @@ graph LR
 ```
 
 <Note>
-Only `PraisonAIAdapter` sets `SUPPORTS_ASYNC = True` today — its `arun()` awaits the native async run path directly. The built-in `CrewAIAdapter` and `AutoGenAdapter` keep `SUPPORTS_ASYNC = False` and use the bounded thread-pool offload.
+`PraisonAIAdapter` and `CrewAIAdapter` set `SUPPORTS_ASYNC = True`. The CrewAI adapter awaits `crew.kickoff_async()` and uses the thread pool only when the installed CrewAI does not have it. The built-in `AutoGenAdapter` keeps `SUPPORTS_ASYNC = False` and uses the bounded thread-pool offload.
 </Note>
 
 ---
@@ -1040,7 +1053,8 @@ class BadAdapter(BaseFrameworkAdapter):
 
 # ✅ Good - lazy imports
 class GoodAdapter(BaseFrameworkAdapter):
-    def run(self, config, llm_config, topic):
+    def run(self, config, llm_config, topic, *, tools_dict=None,
+            agent_callback=None, task_callback=None, cli_config=None):
         # Import only when needed
         import heavy_framework
         from expensive.module import Component
@@ -1062,7 +1076,8 @@ class LoggingAdapter(BaseFrameworkAdapter):
         super().__init__()
         self.logger = logging.getLogger(__name__)
     
-    def run(self, config, llm_config, topic):
+    def run(self, config, llm_config, topic, *, tools_dict=None,
+            agent_callback=None, task_callback=None, cli_config=None):
         self.logger.info(f"Starting {self.name} execution for topic: {topic}")
         try:
             result = self._execute_framework(config, llm_config, topic)
@@ -1127,7 +1142,7 @@ def is_available(self) -> bool:
     return importlib.util.find_spec("myframework") is not None
 ```
 
-Raise `ImportError` **only** for a genuinely missing optional dep — the registry caches that for the whole process. Any other exception is treated as transient and reprobed after 60 s.
+Return `False` when the optional dependency is missing. The registry checks again after 30 s, so a later `pip install` is found.
 
 </Accordion>
 
@@ -1190,11 +1205,11 @@ from praisonai.framework_adapters.registry import list_framework_choices, get_in
 
 # See which frameworks appear in --framework choices
 choices = list_framework_choices()
-print(choices)  # ['crewai', 'praisonai', 'autogen', 'my_framework']
+print(choices)  # e.g. ['crewai', 'my_framework', 'praisonai']: sorted, installed ones only
 
 # Get install instructions for a missing framework
 hint = get_install_hint("crewai")
-print(hint)  # pip install 'praisonai-frameworks[crewai]'
+print(hint)  # pip install "praisonai-frameworks[crewai]"
 ```
 
 ---
@@ -1206,8 +1221,8 @@ print(hint)  # pip install 'praisonai-frameworks[crewai]'
 ```mermaid
 graph TB
     A[pick_default called] --> B{Walk DEFAULT_PRIORITY}
-    B -->|crewai available| C[✅ Return crewai]
-    B -->|praisonai available| D[✅ Return praisonai]
+    B -->|praisonai available| C[✅ Return praisonai]
+    B -->|crewai available| D[✅ Return crewai]
     B -->|autogen available| E[✅ Return autogen]
     B -->|none available| G{Any other registered adapter?}
     G -->|yes| H[✅ Return first available plugin]
@@ -1227,24 +1242,24 @@ graph TB
 `DEFAULT_PRIORITY` is a class attribute on `FrameworkAdapterRegistry`:
 
 ```python
-DEFAULT_PRIORITY: tuple[str, ...] = ("crewai", "praisonai", "autogen")
+DEFAULT_PRIORITY: tuple[str, ...] = ("praisonai", "crewai", "autogen")
 ```
 
 `pick_default()` walks this tuple and returns the first available adapter. If none of the three built-ins are installed, it falls back to any other registered adapter — including entry-point plugins. If no adapter is available at all, it raises `RuntimeError`.
 
 <Note>
-`ag2` is intentionally omitted from `DEFAULT_PRIORITY` because the AG2 adapter is an unimplemented stub. Users can still select it explicitly via `--framework ag2` or `framework: ag2` in YAML, but it will not be chosen automatically — and calling it will raise `NotImplementedError` until an implementation lands. The invariant is enforced by the `test_ag2_not_in_default_builtins` regression test.
+`ag2` is intentionally omitted from `DEFAULT_PRIORITY` because the AG2 adapter is an unimplemented stub. Selecting it with `--framework ag2` stops with `Framework 'ag2' requires an implemented adapter`, unless a plugin registers a working adapter under this name. The invariant is enforced by the `test_ag2_not_in_default_builtins` regression test.
 </Note>
 
 ```python
 from praisonai.framework_adapters.registry import get_default_registry
 
 registry = get_default_registry()
-default = registry.pick_default()   # returns "crewai", "praisonai", etc.
+default = registry.pick_default()   # returns "praisonai" on a standard install
 print(f"Using framework: {default}")
 ```
 
-`_entrypoint.run()` and `arun()` now delegate to `pick_default()`. This means an entry-point adapter can become the default framework once the four built-ins are uninstalled:
+`_entrypoint.run()` and `arun()` now delegate to `pick_default()`. This means an entry-point adapter can become the default framework once none of the names in `DEFAULT_PRIORITY` is available:
 
 ```python
 from praisonai.framework_adapters.registry import get_default_registry
@@ -1257,7 +1272,7 @@ default = registry.pick_default()  # returns your plugin adapter name
 <Note>
 The `praisonaiagents → praisonai` rename is reflected in `DEFAULT_PRIORITY` — the tuple uses `"praisonai"`, not `"praisonaiagents"`. Any YAML or code that relied on the old probe tuple `("crewai", "praisonaiagents", "autogen", "ag2")` now uses `pick_default()` instead.
 
-The static fallback list used by the CLI only when the adapter layer itself cannot be imported is `["ag2", "autogen", "crewai", "praisonai"]` (alphabetical) — `ag2` still appears in this install-hint list for discoverability, but is **not** in the runtime `DEFAULT_PRIORITY` tuple. This prevents `pick_default()` from routing to `ag2` and hitting a `NotImplementedError`.
+The static fallback list used by the CLI only when the adapter layer itself cannot be imported is `["autogen", "crewai", "praisonai"]` (alphabetical). `ag2` is in neither list.
 </Note>
 
 ### `resolve_or_default()` — for optional framework inputs
@@ -1435,7 +1450,7 @@ def run(self, config, llm_config, topic, **kwargs):  # ✅ now accepted
 
 <Accordion title="My adapter disappeared from the available frameworks list">
 
-If `praisonai --list-frameworks` (or `registry.list_names()`) no longer shows your adapter, run `registry.is_available("<your-adapter-name>")`. Since PR #2083, `is_available()` catches `TypeError` from the new protocol validator and returns `False` rather than raising — so a malformed plugin is silently filtered out of the available list. Since PR #2415, `is_available()` also catches `ImportError` raised during adapter construction (e.g., when the adapter's `__init__` touches an optional dependency). Check the application logs for the error message above and fix the `run()` signature or ensure your dependencies are properly guarded.
+If `list_framework_choices()` no longer shows your adapter, run `registry.is_available("<your-adapter-name>")`. Since PR #2083, `is_available()` catches `TypeError` from the new protocol validator and returns `False` rather than raising — so a malformed plugin is silently filtered out of the available list. Since PR #2415, `is_available()` also catches `ImportError` raised during adapter construction (e.g., when the adapter's `__init__` touches an optional dependency). These two errors are not logged: call `registry.create("<your-adapter-name>")` to see the message, then fix the `run()` signature or ensure your dependencies are properly guarded.
 
 A `**kwargs` adapter is no longer a cause of this — if your adapter still disappears, the culprit is a named-parameter signature that omits one of the four protocol kwargs, or an `ImportError` in `__init__`.
 

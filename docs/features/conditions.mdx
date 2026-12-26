@@ -8,7 +8,11 @@ icon: "code-branch"
 Conditional execution gates tasks and workflow steps on runtime values using one `when` syntax that works in both `AgentFlow` pipelines and `Task` teams.
 
 <Note>
-**Runtime support:** `Task(when=..., then_task=..., else_task=...)` and `Task(routing=...)` are wired into the markdown workflow engine (`WorkflowManager`, `.praisonai/workflows/*.md`). Run them with `praisonai workflow run <file>.md` or `WorkflowManager.execute(...)` — the runtime that honours these fields. See [Markdown Workflow Branches](/features/markdown-workflow-branches) for a runnable branch example.
+**Runtime support:**
+
+- `Task(when=..., then_task=..., else_task=...)` works in `PraisonAIAgents(process="workflow")` and in `WorkflowManager`. The default process runs all tasks in order and ignores these fields.
+- `Task(routing={...})` with `task_type="decision"` works in `PraisonAIAgents(process="workflow")`.
+- `Task(routing=TaskRoutingConfig(...))` and `branch` blocks work in the markdown workflow engine (`WorkflowManager`, `.praisonai/workflows/*.md`). Run a file with `praisonai workflow run <file>.md`. See [Markdown Workflow Branches](/features/markdown-workflow-branches).
 </Note>
 
 ```python
@@ -249,20 +253,29 @@ Task(
 
 #### Precedence Ladder
 
-The `routing` parameter resolves in this order (only the last two forms are supported today):
+`routing` takes two forms, and each one is read by a different engine:
 
 ```python
-# Dict (map decision value → next steps)
-Task(routing={"approved": ["publish"], "rejected": ["edit"]})
+# Dict (map decision value → next steps): PraisonAIAgents(process="workflow")
+Task(
+    name="decide",
+    description="Decide the next action",
+    task_type="decision",
+    routing={"approved": ["publish"], "rejected": ["edit"]},
+)
 
-# Config class (full control over branches + next_steps)
-Task(routing=TaskRoutingConfig(
-    branches={"approved": ["publish"]},
-    next_steps=["cleanup"],
-))
+# Config class (branches + next_steps): WorkflowManager
+Task(
+    name="decide",
+    description="Decide the next action",
+    routing=TaskRoutingConfig(
+        branches={"approved": ["publish"]},
+        next_steps=["cleanup"],
+    ),
+)
 ```
 
-**Precedence:** `Bool > String > Dict > Config` — the markdown engine honours the `Dict` and `Config` forms.
+An engine ignores the form that it does not read, and the tasks then run in order.
 
 <Note>
 The `condition` parameter still works for backward compatibility, but `routing` is preferred for clarity.
@@ -296,7 +309,7 @@ Reply.
 praisonai workflow run .praisonai/workflows/classify_and_route.md
 ```
 
-When `step1`'s output contains `success`, execution jumps to `handle_success`, skipping `handle_failure`.
+When `step1`'s output contains `success`, execution jumps to `handle_success`, skipping `handle_failure`. When it contains `failure`, `handle_failure` runs and then `handle_success` too, because the steps after the chosen one still run in file order.
 
 ### `should_run` Callable
 
@@ -304,7 +317,8 @@ For complex logic, use a callable:
 
 ```python
 def check_prerequisites(context):
-    return context.get("data_ready", False) and context.get("approved", False)
+    v = context.variables
+    return v.get("data_ready", False) and v.get("approved", False)
 
 task = Task(
     name="process",
@@ -312,6 +326,10 @@ task = Task(
     should_run=check_prerequisites
 )
 ```
+
+<Warning>
+If the function raises an error, the error is logged and the task **runs**. Values from `output_variable` are text, so convert them before you compare them with a number.
+</Warning>
 
 <Note>
 As of PraisonAI [PR #4907](https://github.com/MervinPraison/PraisonAI/pull/4907), `should_run` is honoured uniformly by both `PraisonAIAgents` / `AgentTeam` and the standalone `Workflow` engine — a falsy return skips the task and records an empty result so downstream tasks can tell a skip from a real empty run. Earlier releases silently ignored `should_run` under `PraisonAIAgents`.
@@ -322,13 +340,13 @@ As of PraisonAI [PR #4907](https://github.com/MervinPraison/PraisonAI/pull/4907)
 ### `when()` Function
 
 ```python
-from praisonaiagents import when
+from praisonaiagents import AgentFlow, when
 
 flow = AgentFlow(
     steps=[
         "step1",
         when(
-            condition="{{result}} == success",
+            condition="{{previous_output}} contains success",
             then_steps=["success_handler"],
             else_steps=["error_handler"]
         ),
@@ -362,20 +380,25 @@ flow = AgentFlow(
 `when`/`then_task`/`else_task` also routes multi-agent workflows built with `PraisonAIAgents`.
 
 ```python
+from pydantic import BaseModel
 from praisonaiagents import Agent, Task, PraisonAIAgents
 
-reviewer  = Agent(name="reviewer",  instructions="Score the draft 0-100 as JSON: {\"score\": <int>}")
+class Score(BaseModel):
+    score: int
+
+reviewer  = Agent(name="reviewer",  instructions="Review drafts and score them from 0 to 100")
 publisher = Agent(name="publisher", instructions="Publish the approved draft")
 writer    = Agent(name="writer",    instructions="Revise the draft")
 
-review  = Task(name="review",  description="Score the draft", agent=reviewer)
+review  = Task(name="review",  description="Review the draft", agent=reviewer, next_tasks=["gate"])
 publish = Task(name="publish", description="Publish it",       agent=publisher)
 revise  = Task(name="revise",  description="Revise the draft", agent=writer)
 
 gate = Task(
     name="gate",
-    description="Route based on score",
+    description="Score the draft from the review",
     agent=reviewer,
+    output_json=Score,          # makes {{score}} available
     when="{{score}} > 80",
     then_task="publish",
     else_task="revise",
@@ -384,8 +407,15 @@ gate = Task(
 PraisonAIAgents(
     agents=[reviewer, publisher, writer],
     tasks=[review, gate, publish, revise],
+    process="workflow",
 ).start()
 ```
+
+Three settings make the branch work:
+
+- `process="workflow"`: the default process runs all tasks one after the other and ignores `then_task` and `else_task`.
+- `output_json` (or `output_pydantic`) on the task with `when`: without it `{{score}}` is empty and the condition is `False`. Only `{{previous_output}}` works without it.
+- `next_tasks` on at least one task: when no task sets it, the team links all tasks in list order, and in praisonaiagents 1.12.0 the branch that was not chosen can run after the chosen one.
 
 ### `should_run` under PraisonAIAgents
 
@@ -394,7 +424,7 @@ A `should_run` gate composes directly with `PraisonAIAgents(...).start()` — a 
 ```python
 from praisonaiagents import Agent, Task, PraisonAIAgents
 
-reviewer  = Agent(name="reviewer",  instructions="Score the draft 0-100 as JSON: {\"score\": <int>}")
+reviewer  = Agent(name="reviewer",  instructions="Score the draft from 0 to 100. Reply with the number only.")
 publisher = Agent(name="publisher", instructions="Publish the approved draft")
 
 review = Task(name="review", description="Score the draft", agent=reviewer, output_variable="score")
@@ -404,7 +434,7 @@ publish = Task(
     description="Publish it",
     agent=publisher,
     context=[review],
-    should_run=lambda ctx: ctx.variables.get("score", 0) > 80,
+    should_run=lambda ctx: int(ctx.variables.get("score", 0)) > 80,
 )
 
 PraisonAIAgents(
@@ -417,7 +447,7 @@ An `async def` gate is awaited natively on the async path and resolved to comple
 
 ```python
 async def check(ctx):
-    return ctx.variables.get("score", 0) > 80
+    return int(ctx.variables.get("score", 0)) > 80
 
 publish = Task(name="publish", description="Publish it", agent=publisher, should_run=check)
 ```
@@ -455,7 +485,7 @@ sequenceDiagram
 </Note>
 
 <Note>
-**Clean termination** — if the taken branch resolves to `None` (e.g. only `then_task` is set and the condition is false, with no `next_tasks` fallback), the workflow ends cleanly on that path. It does **not** pick an unrelated not-started task.
+**Clean termination** — if the taken branch resolves to `None` (e.g. only `then_task` is set and the condition is false, with no `next_tasks` fallback), the workflow ends cleanly on that path. It does **not** pick an unrelated not-started task. This needs explicit `next_tasks` on at least one other task: without any, the links in list order count as `next_tasks`.
 </Note>
 
 ## Flow Diagram
@@ -511,7 +541,7 @@ when="{{score}} > 80 and {{status}} == approved"
 # ✅ Multi-part logic in a callable
 def should_publish(context) -> bool:
     v = context.variables
-    return v.get("score", 0) > 80 and v.get("status") == "approved"
+    return int(v.get("score", 0)) > 80 and v.get("status") == "approved"
 ```
 </Accordion>
 
@@ -521,6 +551,8 @@ Specify both branches when you want an explicit fork:
 ```python
 # ✅ Both branches defined - explicit fork
 Task(
+    name="gate",
+    description="Review the request",
     when="{{approved}}",
     then_task="proceed",
     else_task="wait"
@@ -530,6 +562,8 @@ Task(
 # When the condition is false, the branch resolves to None and the
 # workflow ends cleanly on this path instead of picking an unrelated task.
 Task(
+    name="gate",
+    description="Review the request",
     when="{{approved}}",
     then_task="proceed"
 )
@@ -537,7 +571,7 @@ Task(
 </Accordion>
 
 <Accordion title="Use routing for LLM decisions">
-When the LLM needs to make a decision, use `routing` with `task_type="decision"`:
+When the LLM needs to make a decision, use `routing` with `task_type="decision"` in a team with `process="workflow"`:
 
 ```python
 Task(
@@ -577,7 +611,7 @@ Task(
 </AccordionGroup>
 
 <Warning>
-**Silent-exit pitfall** — an unmatched decision and a deliberate exit take the same branch, with no exception and no warning. If your workflow finishes on the first pass when you expected a retry loop, the judge's verdict probably didn't match any key in `routing`/`condition`. Check the `Workflow exit condition met on decision:` log line to see the exact normalised key the router tried, then add it (lowercase, whitespace-free) to your routing map. See [Task Validation & Feedback](/features/task-validation-feedback) for the full deep dive.
+**Silent-exit pitfall** — a key with uppercase letters or spaces never matches, and the workflow then ends as if it had chosen an exit, with no exception and no warning. An answer that is not one of the keys is different: it is asked again, and after the last retry the decision task has the status `failed`. If your workflow finishes on the first pass when you expected a retry loop, check the `Workflow exit condition met on decision:` log line to see the exact normalised key the router tried, then add it (lowercase, whitespace-free) to your routing map. See [Task Validation & Feedback](/features/task-validation-feedback) for the full deep dive.
 </Warning>
 
 ## Migration Guide
@@ -586,23 +620,34 @@ Task(
 
 ```python
 # Old syntax (still works)
-Task(condition={"yes": ["next"], "no": ["stop"]})
+Task(name="decide", description="Decide", task_type="decision",
+     condition={"yes": ["next"], "no": ["stop"]})
 
 # New syntax (recommended)
-Task(routing={"yes": ["next"], "no": ["stop"]})
+Task(name="decide", description="Decide", task_type="decision",
+     routing={"yes": ["next"], "no": ["stop"]})
 ```
 
-### Adding `when` to existing Tasks
+### `should_run` or `when`
+
+`when` does not replace `should_run`. `should_run` is checked **before** the task and can skip it. `when` is checked **after** the task and chooses the next one.
 
 ```python
-# Before - Using should_run callable
+# Skip this task unless the score is high
 Task(
-    should_run=lambda ctx: ctx.get("score", 0) > 80
+    name="publish",
+    description="Publish it",
+    should_run=lambda ctx: int(ctx.variables.get("score", 0)) > 80,
 )
 
-# After - Using when expression (simpler)
+# Run this task, then choose the next one from its result
 Task(
-    when="{{score}} > 80"
+    name="gate",
+    description="Score the draft",
+    output_json=Score,          # a Pydantic model with the field score: int
+    when="{{score}} > 80",
+    then_task="publish",
+    else_task="revise",
 )
 ```
 

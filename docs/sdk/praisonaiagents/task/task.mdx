@@ -70,28 +70,25 @@ review_task = Task(
 Tasks that process batches of data:
 
 ```python
-# Process CSV file
-batch_task = Task(
-    description="Process customer: {name} with email: {email}",
-    expected_output="Personalized message sent",
-    agent=processor,
-    task_type="loop",
-    input_file="customers.csv"  # CSV file path
-)
+from praisonaiagents import Agent, AgentTeam, Task
 
-# Process text file (one item per line)
+analyzer = Agent(name="Analyzer", instructions="Answer in one line.")
+
+# One subtask for each line of the file
 list_task = Task(
-    description="Analyze item: {item}",
+    name="analyze_items",  # a loop task needs a name
+    description="Analyze this item:",  # the line is added below this text
     expected_output="Analysis complete",
     agent=analyzer,
     task_type="loop",
-    input_file="items.txt"
+    input_file="items.txt"  # a text or CSV file
 )
 
-# Process file-based data
-# Note: For in-memory lists, create a temporary file or use workflow logic
-# The Task class expects input_file for loop tasks
+team = AgentTeam(agents=[analyzer], tasks=[list_task], process="workflow")
+team.start()
 ```
+
+Loop tasks need `process="workflow"`. Every row of a CSV file counts, also a row with column names, so leave that row out. A row with several columns is added as `Question: <first column>` and `Answer: <the other columns>`. Placeholders such as `{name}` are not filled in. See [Loop Tasks](/features/loop-tasks).
 
 ## Output Formats
 
@@ -111,10 +108,11 @@ print(result)  # String output
 
 ### JSON Output
 
-Structured JSON with schema validation:
+Structured JSON with schema validation. The task has to run in a team; `agent.start(task.description)` sends only the text and does not know the schema:
 
 ```python
 from pydantic import BaseModel
+from praisonaiagents import AgentTeam
 
 # Define schema
 class AnalysisResult(BaseModel):
@@ -129,8 +127,8 @@ json_task = Task(
     output_json=AnalysisResult  # Enforces JSON schema
 )
 
-result = analyst.start(json_task.description)
-print(result)  # JSON output is validated
+AgentTeam(agents=[analyst], tasks=[json_task]).start()
+print(json_task.result.json_dict)  # a dictionary
 ```
 
 ### Pydantic Output
@@ -151,8 +149,8 @@ pydantic_task = Task(
     output_pydantic=Report  # Returns Pydantic model instance
 )
 
-result = reporter.start(pydantic_task.description)
-print(result)  # Type-safe output
+AgentTeam(agents=[reporter], tasks=[pydantic_task]).start()
+print(pydantic_task.result.pydantic)  # a Report
 ```
 
 ### File Output
@@ -197,9 +195,11 @@ validated_task = Task(
     description="Write detailed analysis",
     expected_output="Comprehensive analysis document",
     agent=analyst,
-    guardrails=[quality_check]
+    guardrails=quality_check
 )
 ```
+
+Pass one function. A list is only for objects with a `validate_output` method, such as `LLMGuardrail`.
 
 ### LLM-Based Guardrails
 
@@ -262,7 +262,12 @@ def validate_with_feedback(output: TaskOutput) -> GuardrailResult:
         )
     return GuardrailResult(success=True, result=output)
 
-task.guardrails = [validate_with_feedback]
+checked_task = Task(
+    description="Generate a configuration",
+    agent=developer,
+    guardrails=validate_with_feedback,  # give it here, not after the task was made
+    max_retries=3
+)
 ```
 
 ## Memory Integration
@@ -270,21 +275,18 @@ task.guardrails = [validate_with_feedback]
 ### Automatic Memory Storage
 
 ```python
-# Task results automatically stored in memory
+from praisonaiagents import Memory
+
+# The answer of the task is stored in this memory
 memory_task = Task(
     description="Research customer preferences",
     expected_output="Customer insights and preferences",
     agent=researcher,
-    memory=True  # Enable memory storage
-    # Memory backend is configured at the agent or global level
+    memory=Memory(config={"provider": "sqlite"})
 )
-
-# Results are stored with:
-# - Task description as context
-# - Output as memory content
-# - Quality score for retrieval ranking
-# - Timestamp and metadata
 ```
+
+Pass a `Memory` object. In 1.12.0, `memory=True` stores nothing for a task.
 
 ### Quality Metrics
 
@@ -294,16 +296,12 @@ quality_task = Task(
     description="Write high-quality content",
     expected_output="Engaging article",
     agent=writer,
-    quality_check=True  # Enable quality scoring
-    # Quality threshold is handled by the Process or guardrails
+    memory=Memory(config={"provider": "sqlite"}),
+    quality_check=True  # the default
 )
-
-# Quality metrics include:
-# - Completeness score
-# - Relevance to expected output
-# - Coherence and clarity
-# - Task-specific criteria
 ```
+
+With a memory, a model scores the answer for completeness, relevance, clarity and accuracy, and the scores are stored with it. Without a memory, `quality_check` does nothing. It does not reject an answer; use a guardrail for that.
 
 ## Context Management
 
@@ -326,17 +324,17 @@ write = Task(
 analysis = Task(
     description="Analyze data",
     agent=analyst,
-    retain_full_context=True  # Keep all output for future tasks
-    # By default, only the task output is retained, not full context
 )
 
 report = Task(
     description="Generate report",
     agent=reporter,
-    context=[analysis]
-    # Context size is managed automatically
+    context=[research, analysis],
+    retain_full_context=True  # use the output of all earlier tasks, not only the last one
 )
 ```
+
+`retain_full_context` counts only in a team with `process="workflow"`.
 
 ## Callbacks and Metadata
 
@@ -345,49 +343,41 @@ report = Task(
 ```python
 def task_callback(output: TaskOutput):
     """Process task output"""
-    print(f"Task completed: {output.task_id}")
-    print(f"Execution time: {output.metadata['execution_time']}")
-    log_to_database(output)
+    print(f"{output.agent} finished: {output.raw}")
 
 task = Task(
     description="Process data",
     agent=processor,
-    callback=task_callback
+    on_task_complete=task_callback
 )
 ```
 
 ### Async Callbacks
 
 ```python
-async def async_callback(output: TaskOutput):
+async def async_callback(output: TaskOutput, metadata: dict):
     """Async processing of output"""
-    await send_notification(output.task_id)
-    await update_dashboard(output.metadata)
-    
-    # Access metadata
-    print(f"Agent used: {output.metadata['agent_role']}")
-    print(f"Tools used: {output.metadata['tools_used']}")
-    print(f"Retry count: {output.metadata['retry_count']}")
+    print(f"Agent used: {metadata['agent_name']}")
+    print(f"Retry count: {metadata['retry_count']}")
 
 async_task = Task(
     description="Async operation",
     agent=agent,
     async_execution=True,
-    callback=async_callback
+    on_task_complete=async_callback
 )
 ```
 
 ### Callback Metadata
 
-Callbacks receive rich metadata including:
-- `task_id`: Unique task identifier
-- `agent_role`: Agent that executed the task
-- `execution_time`: Time taken to complete
-- `tools_used`: Tools utilized during execution
+A function with two arguments gets the output and a dictionary with these keys:
+- `task_id`, `task_name`, `task_type`, `task_status`
+- `task_description`, `expected_output`, `input_file`
+- `agent_name`: The agent that did the task
 - `retry_count`: Number of retry attempts
-- `validation_results`: Guardrail check results
-- `quality_score`: Task quality metrics
-- `context_used`: Context from previous tasks
+- `loop_state`, `async_execution`
+
+`callback=` is the old name of `on_task_complete=`.
 
 ## Advanced Features
 
@@ -405,19 +395,14 @@ vision_task = Task(
 
 ### Task Configuration
 
+A task has no settings for the model. Set them on the agent:
+
 ```python
-# Advanced configuration
-configured_task = Task(
-    description="Complex operation",
-    agent=specialist,
-    config={
-        "temperature": 0.7,
-        "max_tokens": 2000,
-        "tools_enabled": ["calculator", "file_reader"],
-        "memory_query_limit": 10,
-        "parallel_tool_calls": True
-    }
+specialist = Agent(
+    instructions="You solve difficult tasks.",
+    model={"model": "openai/gpt-6-luna", "temperature": 0.2, "max_tokens": 2000}
 )
+configured_task = Task(description="Complex operation", agent=specialist)
 ```
 
 ### Error Handling
@@ -458,9 +443,8 @@ resilient_task = Task(
    ```python
    # Financial task needs strict validation
    guardrails=[
-       validate_numbers,
-       check_compliance,
-       LLMGuardrail(llm="gpt-4", description="Verify all calculations")
+       LLMGuardrail(llm="gpt-6-luna", description="Verify all calculations"),
+       LLMGuardrail(llm="gpt-6-luna", description="No confidential data")
    ]
    ```
 
@@ -473,7 +457,8 @@ resilient_task = Task(
 ## Complete Example
 
 ```python
-from praisonaiagents import Agent, Task, LLMGuardrail
+from praisonaiagents import Agent, AgentTeam, LLMGuardrail, Task, TaskOutput
+from praisonaiagents.guardrails import GuardrailResult
 from pydantic import BaseModel
 
 # Define output schema
@@ -488,9 +473,9 @@ analyst = Agent(role="Data Analyst", goal="Analyze customer data")
 writer = Agent(role="Report Writer", goal="Create clear reports")
 
 # Create guardrails
-accuracy_check = LLMGuardrail(
-    llm="gpt-4",
-    description="Verify the analysis is accurate and complete"
+clarity_check = LLMGuardrail(
+    llm="gpt-6-luna",
+    description="The report is short and clear"
 )
 
 def score_validation(output: TaskOutput) -> GuardrailResult:
@@ -504,17 +489,13 @@ def score_validation(output: TaskOutput) -> GuardrailResult:
 
 # Create tasks
 analysis_task = Task(
-    description="Analyze customer feedback for customer {customer_id}",
+    description="Analyze this feedback of customer 42: 'Fast delivery, but the box was damaged.'",
     expected_output="Complete analysis with satisfaction score and recommendations",
     agent=analyst,
-    task_type="loop",
-    input_file="customers.csv",
     output_json=CustomerAnalysis,
-    guardrails=[accuracy_check, score_validation],
+    guardrails=score_validation,
     max_retries=3,
-    memory=True,
-    quality_check=True,
-    callback=lambda o: print(f"Analyzed: {o.json_output['customer_id']}")
+    on_task_complete=lambda output: print(f"Analyzed: {output.json_dict['customer_id']}")
 )
 
 report_task = Task(
@@ -522,19 +503,14 @@ report_task = Task(
     expected_output="Executive report highlighting key findings and action items",
     agent=writer,
     context=[analysis_task],
+    guardrails=clarity_check,
     output_file="reports/customer_summary.md",
     create_directory=True
 )
 
-# Execute workflow using Agents
-from praisonaiagents import AgentTeam
-
-agents_runner = AgentTeam(
-    agents=[analyst, writer],
-    tasks={"analyze": analysis_task, "report": report_task}
-)
-
-agents_runner.start()
+team = AgentTeam(agents=[analyst, writer], tasks=[analysis_task, report_task])
+team.start()
+print(report_task.result.raw)
 ```
 
 ## See Also

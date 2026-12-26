@@ -23,8 +23,8 @@ from praisonaiagents.knowledge.retrieval import (
 
 # Use built-in RRF fusion
 results_list = [
-    [{"id": "1", "score": 0.9}, {"id": "2", "score": 0.8}],
-    [{"id": "2", "score": 0.95}, {"id": "3", "score": 0.7}]
+    [RetrievalResult(text="One", score=0.9, doc_id="1"), RetrievalResult(text="Two", score=0.8, doc_id="2")],
+    [RetrievalResult(text="Two", score=0.95, doc_id="2"), RetrievalResult(text="Three", score=0.7, doc_id="3")]
 ]
 fused = reciprocal_rank_fusion(results_list, k=60)
 ```
@@ -34,13 +34,12 @@ fused = reciprocal_rank_fusion(results_list, k=60)
 ### RetrievalStrategy Enum
 
 ```python
-from praisonaiagents.knowledge.retrieval import RetrievalStrategy
-
-class RetrievalStrategy(Enum):
+class RetrievalStrategy(str, Enum):
     BASIC = "basic"           # Simple vector similarity
     FUSION = "fusion"         # Multi-query with RRF
     RECURSIVE = "recursive"   # Depth-limited recursive
-    AUTO_MERGE = "auto_merge" # Parent-child merging
+    AUTO_MERGE = "auto_merge" # Merges adjacent chunks
+    HYBRID = "hybrid"         # Vectors and keywords
 ```
 
 ### Strategy Descriptions
@@ -49,8 +48,11 @@ class RetrievalStrategy(Enum):
 |----------|-------------|----------|
 | `basic` | Simple vector similarity search | General queries |
 | `fusion` | Multiple queries + Reciprocal Rank Fusion | Complex queries |
-| `recursive` | Follows references between chunks | Hierarchical docs |
-| `auto_merge` | Merges child chunks into parents | Long documents |
+| `recursive` | Searches again with follow-up queries made from the first results | Questions that need several steps |
+| `auto_merge` | Merges adjacent chunks of one document | Long documents |
+| `hybrid` | Vector search and keyword search (BM25), combined with RRF | Exact names and terms |
+
+The retrievers for these strategies are in the `praisonai` package. `register_default_retrievers()` from `praisonai.adapters.retrievers` adds them to the registry. An agent with `knowledge=` does not read this registry: call a retriever yourself.
 
 ## Classes
 
@@ -81,9 +83,20 @@ class RetrieverProtocol(Protocol):
         self,
         query: str,
         top_k: int = 10,
+        filter: Optional[Dict[str, Any]] = None,
         **kwargs
     ) -> List[RetrievalResult]:
         """Retrieve relevant documents."""
+        ...
+
+    async def aretrieve(
+        self,
+        query: str,
+        top_k: int = 10,
+        filter: Optional[Dict[str, Any]] = None,
+        **kwargs
+    ) -> List[RetrievalResult]:
+        """Async version of retrieve."""
         ...
 ```
 
@@ -94,15 +107,15 @@ class RetrieverProtocol(Protocol):
 Combine results from multiple retrievers using RRF.
 
 ```python
-from praisonaiagents.knowledge.retrieval import reciprocal_rank_fusion
+from praisonaiagents.knowledge.retrieval import RetrievalResult, reciprocal_rank_fusion
 
 # Results from multiple queries/retrievers
-results_a = [{"id": "1", "score": 0.9}, {"id": "2", "score": 0.8}]
-results_b = [{"id": "2", "score": 0.95}, {"id": "3", "score": 0.7}]
+results_a = [RetrievalResult(text="One", score=0.9, doc_id="1"), RetrievalResult(text="Two", score=0.8, doc_id="2")]
+results_b = [RetrievalResult(text="Two", score=0.95, doc_id="2"), RetrievalResult(text="Three", score=0.7, doc_id="3")]
 
 # Fuse with RRF (k=60 is standard)
 fused = reciprocal_rank_fusion([results_a, results_b], k=60)
-# Returns: [{"id": "2", "rrf_score": ...}, {"id": "1", ...}, {"id": "3", ...}]
+print([result.doc_id for result in fused])  # ['2', '1', '3'], and score is now the RRF score
 ```
 
 ### merge_adjacent_chunks
@@ -141,6 +154,7 @@ response = agent.chat("What is the architecture?")
 ## Creating Custom Retrievers
 
 ```python
+import asyncio
 from praisonaiagents.knowledge.retrieval import (
     RetrievalStrategy,
     RetrievalResult,
@@ -151,21 +165,24 @@ class MyRetriever:
     name = "my_retriever"
     strategy = RetrievalStrategy.BASIC
     
-    def __init__(self, vector_store, **config):
-        self.store = vector_store
+    def __init__(self, documents, **config):
+        self.documents = documents
     
-    def retrieve(
-        self,
-        query: str,
-        top_k: int = 10,
-        **kwargs
-    ) -> List[RetrievalResult]:
-        # Custom retrieval logic
-        ...
+    def retrieve(self, query, top_k=10, filter=None, **kwargs):
+        # Your own search goes here
+        hits = [text for text in self.documents if query.lower() in text.lower()]
+        return [RetrievalResult(text=text, score=1.0) for text in hits[:top_k]]
+    
+    async def aretrieve(self, query, top_k=10, filter=None, **kwargs):
+        return await asyncio.to_thread(self.retrieve, query, top_k, filter, **kwargs)
 
 # Register
 registry = get_retriever_registry()
 registry.register("my_retriever", MyRetriever)
+
+# Create and use it
+retriever = registry.get("my_retriever", documents=["Green tea", "Black coffee"])
+print(retriever.retrieve("tea")[0].text)  # Green tea
 ```
 
 ## Thread Safety
@@ -180,5 +197,5 @@ Safe to call from multiple agents at once — no external locking required. Sinc
 
 - All utility functions are pure Python (no external deps)
 - RRF fusion is O(n log n) where n is total results
-- Chunk merging is O(n) with single pass
+- Chunk merging sorts the chunks, then needs one pass
 - `RetrieverRegistry` operations acquire a lightweight lock — negligible overhead in single-threaded use, no `KeyError` or iteration errors under concurrent register/clear

@@ -24,17 +24,25 @@ pip install praisonaiagents
 ## Quick Start
 
 ```python
-from praisonaiagents.compaction import ContextCompactor
+from praisonaiagents.compaction import CompactionStrategy, ContextCompactor
+
+messages = [{"role": "system", "content": "You are helpful."}]
+for i in range(40):
+    messages.append({"role": "user", "content": f"Question {i}. " * 100})
+    messages.append({"role": "assistant", "content": f"Answer {i}. " * 100})
 
 # Create a compactor
 compactor = ContextCompactor(
     max_tokens=8000,
-    strategy="summarize"
+    strategy=CompactionStrategy.SUMMARIZE,
 )
 
 # Compact messages when needed
-compacted = compactor.compact(messages)
+compacted, result = compactor.compact(messages)
+print(result.original_tokens, result.compacted_tokens)
 ```
+
+`compact()` returns the new list of messages and a `CompactionResult`. The samples below use the same `messages`.
 
 ## Classes
 
@@ -66,7 +74,7 @@ compactor = ContextCompactor(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `max_tokens` | `int` | `8000` | Maximum context tokens |
-| `target_tokens` | `int` | `None` | Target tokens after compaction |
+| `target_tokens` | `int` | `None` | Target tokens after compaction. `None` means 75% of `max_tokens` |
 | `strategy` | `CompactionStrategy` | `TRUNCATE` | Compaction strategy enum |
 | `preserve_system` | `bool` | `True` | Keep system messages |
 | `preserve_recent` | `int` | `5` | Recent messages to preserve |
@@ -101,7 +109,7 @@ config = CompactionConfig(
 )
 ```
 
-### Default prefix
+#### Default prefix
 
 Read the default anti-injection prefix from a `CompactionConfig`:
 
@@ -115,15 +123,15 @@ print(CompactionConfig().compaction_prefix)
 
 | Attribute | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enabled` | `bool` | `True` | Enable context compaction |
+| `enabled` | `bool` | `True` | Not read by `ContextCompactor` |
 | `max_tokens` | `int` | `8000` | Maximum tokens before compaction |
 | `target_tokens` | `int` | `6000` | Target tokens after compaction |
 | `preserve_system` | `bool` | `True` | Always keep system messages |
 | `preserve_recent` | `int` | `5` | Keep last N messages |
-| `auto_compact` | `bool` | `True` | Automatically compact when needed |
-| `compaction_prefix` | `str` | a built-in text | Anti-injection framing prepended to summaries |
-| `structured_template` | `bool` | `True` | Use organized section template for summaries |
-| `iterative_update` | `bool` | `True` | Merge previous summary on re-compaction |
+| `auto_compact` | `bool` | `True` | Not read by `ContextCompactor`: call `compact()` yourself |
+| `compaction_prefix` | `str` | a built-in text | Anti-injection framing. `compact()` puts it before the summary of `LLM_SUMMARIZE` when no `llm_summarize_fn` is set |
+| `structured_template` | `bool` | `True` | Has no effect on the summaries yet |
+| `iterative_update` | `bool` | `True` | Has no effect yet. Use `enable_iterative_summary` |
 | `min_savings_pct` | `float` | `10.0` | Skip compaction if projected saving < N% (0–100) |
 | `max_consecutive_low_savings` | `int` | `2` | Abort after N low-savings attempts (anti-thrashing) |
 | `tool_prune_before_summarise` | `bool` | `True` | Deduplicate tool results before summarisation |
@@ -137,9 +145,12 @@ Available compaction strategies.
 ```python
 from praisonaiagents.compaction import CompactionStrategy
 
-CompactionStrategy.SUMMARIZE  # Summarize old messages
-CompactionStrategy.TRUNCATE   # Remove oldest messages
-CompactionStrategy.SLIDING    # Sliding window approach
+CompactionStrategy.TRUNCATE       # Remove oldest messages
+CompactionStrategy.SLIDING        # Sliding window approach
+CompactionStrategy.SMART          # The same result as SLIDING
+CompactionStrategy.SUMMARIZE      # Keep the start of old messages, without a model
+CompactionStrategy.LLM_SUMMARIZE  # Summarize with your llm_summarize_fn
+CompactionStrategy.PRUNE          # Shorten old tool results
 ```
 
 #### CompactionStrategy.from_policy_value
@@ -179,12 +190,10 @@ Available since PraisonAI [#5197](https://github.com/MervinPraison/PraisonAI/pul
 Result of a compaction operation.
 
 ```python
-from praisonaiagents.compaction import CompactionResult
-
-result = compactor.compact(messages)
+compacted, result = compactor.compact(messages)
 print(result.original_tokens)
 print(result.compacted_tokens)
-print(result.messages)
+print(len(compacted), result.messages_removed)
 ```
 
 #### Attributes
@@ -211,7 +220,7 @@ print(result.messages)
 
 When built-in tool pruning alone fits the budget, `compact()` returns early with `strategy_used=CompactionStrategy.PRUNE`, `summary=""`, and `messages_removed=0` — no LLM call is made. See the Tiered Early Exit section in [Context Compaction](/features/context-compaction) for the exact conditions.
 
-**Note:** Compacted messages may include `_compacted=True`, `_anti_injection=True`, and `_original_count=N` metadata flags.
+**Note:** The summary message of `LLM_SUMMARIZE` has the extra keys `_compacted=True` and `_original_count=N`.
 
 ---
 
@@ -317,9 +326,17 @@ class CustomSummaryBuilder:
 ### Injecting Custom Protocols
 
 ```python
-from praisonaiagents.compaction import ContextCompactor
+from praisonaiagents.compaction import CompactionStrategy, ContextCompactor
 
-compactor = ContextCompactor(max_tokens=8000)
+async def llm_summarize(prompt):
+    # Your LLM call here
+    return "Summary of the conversation..."
+
+compactor = ContextCompactor(
+    max_tokens=8000,
+    strategy=CompactionStrategy.LLM_SUMMARIZE,
+    llm_summarize_fn=llm_summarize,
+)
 
 # Inject custom implementations
 compactor.tool_pruner = CustomPruner()
@@ -327,8 +344,10 @@ compactor.message_formatter = CustomFormatter()
 compactor.summary_builder = CustomSummaryBuilder()
 
 # Now compactor uses your custom logic
-result = compactor.compact(messages)
+compacted, result = compactor.compact(messages)
 ```
+
+The pruner is used with every strategy, the formatter only with `LLM_SUMMARIZE` and an `llm_summarize_fn`. No strategy calls the summary builder yet.
 
 ---
 
@@ -362,7 +381,7 @@ if compactor.needs_compaction(messages):
 
 ```python
 import asyncio
-from praisonaiagents.compaction import ContextCompactor
+from praisonaiagents.compaction import CompactionStrategy, ContextCompactor
 
 async def llm_summarize(prompt):
     # Your LLM call here
@@ -370,6 +389,7 @@ async def llm_summarize(prompt):
 
 compactor = ContextCompactor(
     max_tokens=4000,
+    strategy=CompactionStrategy.LLM_SUMMARIZE,  # needed, else the function is not called
     llm_summarize_fn=llm_summarize
 )
 
@@ -389,13 +409,7 @@ asyncio.run(main())
 ### With Agent
 
 ```python
-from praisonaiagents import Agent
-from praisonaiagents.compaction import ContextCompactor
-
-compactor = ContextCompactor(
-    max_tokens=8000,
-    strategy="summarize"
-)
+from praisonaiagents import Agent, ManagerConfig
 
 agent = Agent(
     name="Assistant",
@@ -408,26 +422,26 @@ agent = Agent(
 ### Summarize Strategy
 
 ```python
-from praisonaiagents.compaction import ContextCompactor
+from praisonaiagents.compaction import CompactionStrategy, ContextCompactor
 
 compactor = ContextCompactor(
     max_tokens=4000,
-    strategy="summarize",
+    strategy=CompactionStrategy.SUMMARIZE,
     preserve_recent=10  # Keep last 10 messages
 )
 
 # Old messages are summarized into a single message
-result = compactor.compact(long_conversation)
+compacted, result = compactor.compact(messages)
 ```
 
 ### Sliding Window
 
 ```python
-from praisonaiagents.compaction import ContextCompactor
+from praisonaiagents.compaction import CompactionStrategy, ContextCompactor
 
 compactor = ContextCompactor(
     max_tokens=4000,
-    strategy="sliding"
+    strategy=CompactionStrategy.SLIDING
 )
 
 # Keeps most recent messages within token budget

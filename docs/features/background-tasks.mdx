@@ -74,18 +74,28 @@ asyncio.run(main())
 <Step title="Recipe in the background">
 
 ```python
+import time
 from praisonai import recipe
+from praisonaiagents.background import get_background_runner
 
-task = recipe.run_background(
+handle = recipe.run_background(
     "my-recipe",
     input={"query": "What is AI?"},
     config={"max_tokens": 1000},
     session_id="session_123",
     timeout_sec=300,
 )
-print(f"Task ID: {task.task_id}")
-task.wait()
+print(f"Task ID: {handle.task_id}")
+
+task = get_background_runner().get_task(handle.task_id)
+while not task.is_completed:
+    time.sleep(1)
+print(task.result)
 ```
+
+<Warning>
+In 4.12.0, awaiting `wait()` or `cancel()` of the returned handle raises `AttributeError`. Get the task from the shared runner, as shown here, or pass `on_complete=`.
+</Warning>
 
 </Step>
 <Step title="Async callers (FastAPI / Jupyter)">
@@ -94,15 +104,16 @@ Inside a running event loop (a FastAPI handler, a Jupyter cell, or any `async de
 
 ```python
 from praisonai import recipe
+from praisonaiagents.background import get_background_runner
 
 async def handler():
-    task = await recipe.arun_background(
+    handle = await recipe.arun_background(
         "my-recipe",
         input={"query": "What is AI?"},
         config={"max_tokens": 1000},
     )
-    result = await task.wait()
-    return result
+    task = get_background_runner().get_task(handle.task_id)
+    return await task.wait()
 ```
 
 <Warning>
@@ -148,7 +159,7 @@ elif task.status == TaskStatus.RUNNING:
 
 ## In-session `/tasks` command
 
-Inspect and cancel background tasks from inside a `praisonai code` session or a bot chat, without leaving it.
+Inspect and cancel background tasks from inside a bot chat, without leaving it. In 4.12.0 the command works only in bots: `praisonai chat` answers `Unknown command`, and `praisonai code` opens no session.
 
 | Command | Purpose |
 |---------|---------|
@@ -161,31 +172,31 @@ Type `/tasks` after you started a background task to check on it without leaving
 ```text
 > /tasks
 🧩 Background tasks:
-• aa1b2c… research — running (35%)
-• ff9d3e… summary  — completed (100%)
+• aa1b2c3d research — running (0%)
+• ff9d3e10 summary — completed (100%)
 
 Use /tasks <id> for detail or /tasks cancel <id>.
 
-> /tasks aa1b2c
-🧩 Task aa1b2c — research
-Status: running  |  Progress: 35%
+> /tasks aa1b2c3d
+🧩 Task aa1b2c3d — research
+Status: running  |  Progress: 0%
 
-> /tasks cancel aa1b2c
-✅ Cancelled task aa1b2c.
+> /tasks cancel aa1b2c3d
+✅ Cancelled task aa1b2c3d.
 ```
 
-The REPL, bots, and CLI all read the same shared runner, so a task appears wherever you look for it.
+Give the full id. The progress stays at 0% until the task ends, unless your code calls `task.update_progress()`. Each process has its own shared runner, so `/tasks` lists the tasks of the bot's own process, not those of another program.
 
 ```mermaid
 sequenceDiagram
     participant User
-    participant Surface as REPL / Bot / CLI
+    participant Surface as Bot
     participant Runner as Shared BackgroundRunner
     participant Task as BackgroundTask
 
     User->>Surface: /tasks
     Surface->>Runner: get_background_runner()
-    Runner-->>Surface: task list (owner-scoped in bots)
+    Runner-->>Surface: task list (only the caller's tasks)
     Surface-->>User: compact table
     User->>Surface: /tasks cancel <id>
     Surface->>Runner: cancel_task_sync(id)
@@ -196,24 +207,24 @@ sequenceDiagram
 ```
 
 <Note>
-In bot chats, `/tasks` is **per-user**: a caller can only see and cancel tasks whose `metadata["user_id"]` matches their bot user id. Tasks submitted from the CLI or REPL without a `user_id` are **not** exposed to bot users — fail-closed by design.
+In bot chats, `/tasks` is **per-user**: a caller can only see and cancel tasks whose `metadata["user_id"]` matches their bot user id. Tasks without a `user_id` are **not** exposed to bot users — fail-closed by design. `submit()` and `submit_agent()` set none, so add it yourself: `task.metadata["user_id"] = "<bot user id>"`.
 </Note>
 
 The same command works in Telegram, Slack, and Discord — see [Bot Chat Commands](/features/bot-commands#tasks).
 
 `/tasks` now also lists background subagents (chat-spawned jobs) owned by the caller — see [Background Subagents](/features/background-subagents) and [Bot Commands → /tasks](/features/bot-commands#tasks).
 
-### Common Pattern: check on a background run from anywhere
+### Common Pattern: check on a background run from the chat
 
 <Steps>
-<Step title="Kick off a background task in praisonai code">
-Ask the agent for a long research task with `background=True`. The agent replies with a task id and keeps chatting.
+<Step title="Kick off a background task in the chat">
+Ask a bot whose agent has the [subagent tool](/features/background-subagents) for a long research task in the background. The agent gets a job id at once and keeps chatting.
 </Step>
 <Step title="Peek a few minutes later">
-Type `/tasks` — the research shows as `running` at 60%. Type `/tasks <id>` for the current progress detail.
+Type `/tasks` — the research shows as `running`. Type `/tasks <id>` for the status, and for the result once it is done.
 </Step>
-<Step title="Switch to your Telegram bot">
-Type `/tasks` there. Because bot `/tasks` is per-user scoped, you see only the tasks you submitted from Telegram — the REPL ones stay hidden.
+<Step title="Other users see only their own">
+Because `/tasks` is per-user scoped, another user of the same bot does not see your research.
 </Step>
 <Step title="Cancel when no longer needed">
 `/tasks cancel <id>` — an agent launched with `submit_agent()` actually stops (PR [#7271](https://github.com/MervinPraison/PraisonAI/pull/7271)); before #7271 only the future was cancelled while the worker thread kept running. The cancel also ends a model request in progress, and waits only for a running tool or an open approval. A `background=True` subagent is only marked cancelled: its result is dropped, but it runs on until it returns.
@@ -227,12 +238,12 @@ Every inspection surface resolves the **same** process-wide runner through `get_
 ```python
 from praisonaiagents.background import get_background_runner
 
-# Same runner across REPL /tasks, bot /tasks
-# and recipe.arun_background, created on the first call.
+# One runner per process, created on the first call.
+# bot /tasks and recipe.arun_background use it.
 runner = get_background_runner()
 ```
 
-`/tasks` sees the same tasks regardless of which surface submitted them. `BackgroundRunner` is still available directly for advanced users who need a private runner.
+Submit to this runner when `/tasks` should list the task. `BackgroundRunner` is still available directly for advanced users who need a private runner.
 
 <Note>
 Since PR [#5238](https://github.com/MervinPraison/PraisonAI/pull/5238) the shared runner's task registry is guarded by an internal `threading.Lock` — inspecting or mutating it from any thread (REPL, TUI, CLI, `submit_sync`, `clear_completed`, `list_tasks`) is safe against a concurrent submit on the background event-loop thread. No code change is needed by users; the previously-latent race (`RuntimeError: dictionary changed size during iteration`) is closed.
@@ -268,9 +279,9 @@ sequenceDiagram
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `timeout_sec` | 300 | Maximum execution time (5 minutes) |
-| `max_concurrent` | 5 | Maximum concurrent tasks |
-| `cleanup_delay_sec` | 3600 | Time before completed tasks are cleaned up |
+| `timeout_sec` | none | Time limit of a background recipe in seconds. Without it the recipe runs until it ends |
+| `max_concurrent` | 5 | Maximum concurrent tasks on the shared runner. In 4.12.0 another value has no effect |
+| `BackgroundConfig.cleanup_delay` | 300 | Seconds a completed task stays listed at least |
 
 <Note>
 Concurrent recipe completions are safe. When multiple `arun_background()` recipes finish nearly simultaneously (default `max_concurrent=5`), each `RunHistory.store()` takes an in-process `RLock` plus a POSIX `fcntl` advisory lock and writes `index.json` atomically. No entry is silently dropped, and a crash mid-write cannot leave the index truncated. See [Run History → Thread- and process-safety](/cli/recipe-runs#thread--and-process-safety).
@@ -351,8 +362,8 @@ For simpler use cases, use `BackgroundJobManager` for synchronous job management
 ```python
 from praisonaiagents.background.job_manager import BackgroundJobManager, JobStatus
 
-# Create manager with auto-background threshold
-manager = BackgroundJobManager(auto_background_threshold=5.0)
+# At most 4 jobs run at once, more jobs wait
+manager = BackgroundJobManager(max_workers=4)
 
 # Start a job
 job_id = manager.start_job(lambda: expensive_computation())
@@ -544,6 +555,7 @@ print(f"Result: {task.result}")  # {'result': 15}
 Submit an Agent task from synchronous code. Resolves the agent's callable (`start` → `chat` → `run`) automatically.
 
 ```python
+import time
 from praisonaiagents import Agent
 from praisonaiagents.background.runner import BackgroundRunner
 
@@ -555,7 +567,11 @@ task = runner.submit_agent_sync(
     prompt="What are the top AI trends in 2026?",
     name="research-task"
 )
-# task.result will contain the agent's response when done
+
+# The task ends with your program, so keep the program running
+while not task.is_completed:
+    time.sleep(1)
+print(task.result)
 ```
 
 ### cancel_task_sync()
@@ -616,8 +632,9 @@ loop = ScheduleLoop(
     on_trigger=handle_job,
     tick_seconds=30,  # check every 30 seconds
 )
-loop.start()   # daemon thread — won't block
+loop.start()   # daemon thread — won't block, ends with your program
 # loop.stop()  # clean shutdown when needed
+# loop.run_forever()  # instead of start(): blocks until Ctrl+C
 ```
 
 ### Combined Example: Scheduler + Background
@@ -640,11 +657,12 @@ def on_schedule_fire(job):
     task = runner.submit_agent_sync(agent, job.message, name=f"schedule-{job.name}")
     print(f"→ Background task {task.id} started for '{job.name}'")
 
-loop = ScheduleLoop(on_trigger=on_schedule_fire, tick_seconds=30)
-loop.start()
-
-# Agent creates schedules that now actually fire!
+# The agent creates the schedule
 agent.start("Remind me to check email every morning at 7am")
+
+# The loop fires it. Keep the program running, stop it with Ctrl+C
+loop = ScheduleLoop(on_trigger=on_schedule_fire, tick_seconds=30)
+loop.run_forever()
 ```
 
 | Parameter | Type | Default | Description |
@@ -657,6 +675,7 @@ agent.start("Remind me to check email every morning at 7am")
 |--------|-------------|
 | `loop.start(on_due=None, store=None)` | Start polling (no-op if already running). Optional `on_due` callback replaces the internal claim+fire path — lets an external caller drive *when* firing happens. Optional `store` overrides the configured store before starting. Zero-arg call is unchanged. |
 | `loop.fire_due()` | Claim + fire one tick's worth of due jobs **without** starting the daemon thread. Use from external providers (webhook, cron, systemd). Serialized under a per-instance lock. |
+| `loop.run_forever(poll_seconds=None)` | Same as `start()`, but in the calling thread: blocks until Ctrl+C |
 | `loop.stop(timeout=5.0)` | Signal stop and wait for thread exit |
 | `loop.is_running` | Whether the daemon thread is alive |
 
@@ -692,7 +711,7 @@ assert br._bg_loop is None  # Not created until needed
     Set `BackgroundConfig(max_concurrent_tasks=...)` to match CPU and API rate limits — unbounded parallelism can exhaust tokens or file handles.
   </Accordion>
   <Accordion title="Always await task.wait with a timeout">
-    Background work can hang on tool calls; pass `timeout=` so your main loop can cancel or retry instead of blocking forever.
+    Background work can hang on tool calls; pass `timeout=` so your main loop does not block forever. When the time is up, `task.wait(timeout=...)` cancels the task and raises `TimeoutError`.
   </Accordion>
   <Accordion title="Pair with ScheduleLoop for cron-style work">
     Fire scheduled jobs into `BackgroundRunner.submit_agent_sync` so reminders run without blocking the scheduler thread.
