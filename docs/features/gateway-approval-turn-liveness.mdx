@@ -5,14 +5,14 @@ description: "/stop unblocks a bot parked on a pending approval, and a late revi
 icon: "hourglass-end"
 ---
 
-When a user hits `/stop` (or supersedes the turn with a new message in `busy_mode="interrupt"`), any approval the turn was waiting on is cancelled — the bot replies immediately instead of hanging, and a late Allow tap for that stopped turn is dropped.
+When a user sends `/stop`, the Telegram approval card the turn was waiting on is cancelled — the bot replies instead of hanging, and a late Approve tap for that stopped turn is dropped.
 
 ```mermaid
 graph LR
     Turn[🤖 Turn awaiting approval] --> Approval[🔒 Pending approval]
     Approval --> Stop[🛑 /stop or supersede]
     Stop --> Cancel[✅ Cancelled fail-closed]
-    Cancel --> Late[👆 Late Allow tap dropped]
+    Cancel --> Late[👆 Late Approve tap dropped]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
@@ -32,8 +32,8 @@ While a turn is parked on a human approval it **releases its admission slot**, s
 ## Quick Start
 
 <Steps>
-<Step title="Run a bot with interrupt mode and presentation approval">
-Set `busy_mode="interrupt"` and give the agent a `PresentationApprovalBackend`. The turn-liveness wiring is automatic.
+<Step title="Run a bot with presentation approval">
+Give the agent a `PresentationApprovalBackend`. The turn-liveness wiring is automatic.
 
 ```python
 from praisonaiagents import Agent
@@ -43,7 +43,7 @@ from praisonai.bots import PresentationApprovalBackend, TelegramBot
 agent = Agent(
     name="Ops",
     instructions="Ask before destructive tools.",
-    approval=PresentationApprovalBackend(   # Allow/Deny buttons in the chat
+    approval=PresentationApprovalBackend(   # Approve/Deny buttons in the chat
         allowed_actors={"12345"},  # Telegram user ids that may decide
         target="12345",            # the chat that receives the card
     ),
@@ -54,7 +54,6 @@ bot = TelegramBot(
     token="YOUR_TOKEN",
     agent=agent,
     config=BotConfig(allowed_users=["12345"]),  # who may write to the bot
-    busy_mode="interrupt",       # turn-liveness cancellation wired automatically
 )
 
 import asyncio
@@ -63,40 +62,43 @@ asyncio.run(bot.start())
 </Step>
 
 <Step title="Scenario A — /stop unblocks a parked turn">
-Trigger a tool that needs approval, then send `/stop` before you tap Allow. The turn unwinds immediately instead of hanging on the approval wait.
+Trigger a tool that needs approval, then send `/stop` before you tap Approve. Within about a second the wait ends, and the card loses its buttons and shows the outcome.
 
 ```
 User: delete the /tmp/cache directory
-Bot:  🔒 Approval needed: execute_command (Allow / Deny)
+Bot:  Tool Approval Required: execute_command (Approve / Deny)
 User: /stop
 Bot:  ✅ Current task cancelled. Send a new message to start fresh.
+Card: 🛑 Cancelled: the turn was stopped or replaced
+      Not run: execute_command
 ```
-
-The awaiting tool call resolves with `reason="cancelled"` — the bot replies rather than parking indefinitely.
 </Step>
 
-<Step title="Scenario B — a late Allow tap is dropped">
-Tap **Allow** on that stopped turn's card after `/stop`. Nothing happens: no stale tool runs, no stale reply lands.
+<Step title="Scenario B — a late Approve tap is dropped">
+Tap **Approve** just after `/stop`, before the card changes. The tool does not run, and the card still ends as cancelled.
 
 ```
 User: /stop            # turn already stopped above
-User: (taps Allow on the old approval card)
-Bot:  ⚠️ Approval no longer applicable
+User: (taps Approve on the old approval card)
+Card: 🛑 Cancelled: the turn was stopped or replaced
+      Not run: execute_command
 ```
-
-The resolution is dropped fail-closed and recorded with `reason="superseded"` in the audit trail.
 </Step>
 </Steps>
 
 <Note>
-No new user-facing config is introduced. The binding is wired automatically when a bot uses `busy_mode` with `SessionRunControl` (for example Telegram with `busy_mode="interrupt"`). Requests that carry no `session_id`/`run_generation` behave exactly as before.
+The card changes in both scenarios need a release after PraisonAI 4.12.0 ([PR #8541](https://github.com/MervinPraison/PraisonAI/pull/8541)). Up to 4.12.0, the card keeps its buttons after `/stop`, and the turn waits until someone taps or the approval times out. The tool does not run in either case. For all texts a card can show, see [What the User Sees](/features/telegram-durable-approval#what-the-user-sees).
 </Note>
 
 ---
 
 ## How It Works
 
-A gateway approval request can optionally bind to the **turn liveness** of the originating run via `session_id` + `run_generation`. When the run is stopped or superseded, the gateway fail-closes any pending future and drops any resolution that arrives afterwards.
+There are two approval paths, and each checks the turn in its own way.
+
+**Telegram cards:** while it waits, `PresentationApprovalBackend` checks about once a second whether the turn is still running. When it is not, the request is refused and the card is replaced by the outcome.
+
+**Gateway approvals:** a request in `ExecApprovalManager` can optionally bind to the **turn liveness** of the originating run via `session_id` + `run_generation`. When the run is stopped or superseded, the gateway fail-closes any pending future and drops any resolution that arrives afterwards.
 
 ```mermaid
 sequenceDiagram
@@ -158,6 +160,8 @@ graph TB
 
 ## What Triggers the Cancel
 
+This table is for gateway approvals in code that uses `SessionRunControl`.
+
 | Trigger | Path | Cancels approval? |
 |---------|------|-------------------|
 | `/stop` command | `SessionRunControl.stop()` → `on_supersede` | ✅ Yes |
@@ -175,8 +179,8 @@ graph TB
 No new user-facing config, and a no-op for unbound requests. Existing single-turn flows are unchanged.
 </Note>
 
-- The binding is **automatic** when a bot uses `busy_mode` with `SessionRunControl` (e.g. Telegram with `busy_mode="interrupt"`).
-- Approvals **not** stamped with `session_id`/`run_generation` — anything outside the bot → gateway path today — are always considered live and keep behaving exactly as before.
+- Telegram cards need no setting. Gateway approvals are bound only when your code passes `session_id` and `run_generation` with the request and sets `on_supersede`. The built-in bots [do not use busy modes](/features/bot-run-control).
+- Gateway approvals **not** stamped with `session_id`/`run_generation` — anything outside the bot → gateway path today — are always considered live and keep behaving exactly as before.
 - Today's single-turn / no-supersede flows behave identically; the cancel path only runs when a turn is actually stopped or superseded.
 
 ---
@@ -196,6 +200,10 @@ An un-coercible `run_generation` logs a warning and registers the approval **unb
 Cancelling generation N does not affect generation N+1 on the same session. A fresh turn started after the stop is unaffected and resolves normally.
 </Accordion>
 
+<Accordion title="Card edit is best-effort">
+If Telegram refuses to change the card, for example because it was deleted, the outcome is sent as a new message. If that fails too, the request stays refused and the tool does not run.
+</Accordion>
+
 <Accordion title="Callback failures are swallowed">
 The `on_supersede` callback is best-effort. Any exception is logged and swallowed (see `_notify_supersede`) so `/stop` and interrupt handling are never broken by a missing gateway package or manager.
 </Accordion>
@@ -206,8 +214,8 @@ The `on_supersede` callback is best-effort. Any exception is logged and swallowe
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Prefer busy_mode='interrupt' for the strongest benefit">
-Turn-liveness cancellation matters most when the latest message should win. In `busy_mode="interrupt"`, a superseding message (or `/stop`) cancels the abandoned turn's pending approval so the bot never hangs on a decision for a turn the user already replaced.
+<Accordion title="In a custom bot, prefer busy_mode='interrupt'">
+This applies to code that uses `SessionRunControl`. Turn-liveness cancellation matters most when the latest message should win. In `busy_mode="interrupt"`, a superseding message (or `/stop`) cancels the abandoned turn's pending approval so the bot never hangs on a decision for a turn the user already replaced.
 </Accordion>
 
 <Accordion title="Why busy_mode='queue' does not cancel a running turn's approval">
@@ -233,10 +241,10 @@ Without the callback, the old silent-hang behaviour returns.
 </Accordion>
 
 <Accordion title="Verifying the fix locally">
-Run the bot with `busy_mode="interrupt"`, trigger an approval, and issue `/stop`:
+Run the bot from the Quick Start, trigger an approval, and send `/stop`:
 
-- The awaiting tool call must unwind with `reason="cancelled"`.
-- A late reviewer Allow for the stopped turn must be a no-op with `reason="superseded"` in the audit trail.
+- The card must change to "🛑 Cancelled: the turn was stopped or replaced" and lose its buttons.
+- The tool must not run.
 </Accordion>
 </AccordionGroup>
 
@@ -255,7 +263,7 @@ Run the bot with `busy_mode="interrupt"`, trigger an approval, and issue `/stop`
   The persistence side — pending approvals that survive a restart
 </Card>
 <Card title="Telegram Durable Approval" icon="shield-check" href="/features/telegram-durable-approval">
-  The transport side — Allow/Deny buttons on chat
+  The transport side — Approve/Deny buttons on chat
 </Card>
 <Card title="Gateway Scoped Approvals" icon="user-check" href="/features/gateway-scoped-approvals">
   Per-request reviewer custody on the same manager
