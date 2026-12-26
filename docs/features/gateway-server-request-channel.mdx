@@ -5,7 +5,7 @@ description: "Reconnect-safe interactive requests (approval / choice / input) fr
 icon: "right-left"
 ---
 
-A blocked HITL turn asks any connected gateway client for an approval, a choice, free-text input, or a masked secret — and the request survives every reconnect until the client answers or the turn times out.
+A tool or a callback of yours asks a connected gateway client for an approval, a choice, free-text input, or a masked secret. The request survives every reconnect until the client answers or the time runs out.
 
 ```mermaid
 graph LR
@@ -23,25 +23,60 @@ graph LR
 ```
 
 <Note>
-The gateway ships in the `praisonai-bot` package. `praisonai serve gateway` works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration). No operator action is required to opt in beyond running the gateway.
+The gateway ships in the `praisonai-bot` package. For a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration). This channel needs a gateway that you start from Python: call `register_request_channel(gateway.request_channel)` before you start it, as in Step 1. `praisonai serve gateway` does not bind it.
 </Note>
+
+<Warning>
+The approval of a dangerous tool does not use this channel. It goes to the approval backend of the agent. To let an operator answer it through the gateway, use `approval=GatewayApprovalBackend()`, see [Approval Attribution](/features/gateway-approval-attribution).
+</Warning>
 
 ## Quick Start
 
 <Steps>
 
-<Step title="Run an agent that blocks on approval">
+<Step title="Bind the channel and ask from a tool">
 
-An agent that already elicits approval gets this path automatically once a running gateway binds the request channel — no extra flags.
+Bind the channel once, before the gateway starts. A tool then finds it with `get_request_channel()`.
 
 ```python
-from praisonaiagents import Agent
+import asyncio
+import uuid
 
-agent = Agent(name="assistant", instructions="Ask before deleting anything.", approval=True)
-# When this agent turn runs under a running gateway and blocks on approval,
-# the connected client sees an approval prompt automatically.
-agent.start("Clean up old logs.")
+from praisonaiagents import Agent
+from praisonaiagents.gateway import GatewayServerRequest
+from praisonaiagents.session.context import get_request_channel, register_request_channel
+from praisonai.gateway import WebSocketGateway
+
+gateway = WebSocketGateway(port=8765)
+
+async def restart_service(name: str) -> str:
+    """Restart a service in the region that the user picks."""
+    channel = get_request_channel()
+    sessions = gateway.list_sessions()
+    if channel is None or len(sessions) != 1:
+        return "Cannot ask: exactly one client session must be open."
+    reply = await channel.request(
+        GatewayServerRequest(
+            request_id=str(uuid.uuid4()),
+            kind="choice",
+            prompt=f"Where should {name} be restarted?",
+            options=["eu", "us"],
+            session_id=sessions[0],
+        )
+    )
+    return "No answer." if reply is None else f"Restarted {name} in {reply.value}."
+
+agent = Agent(name="assistant", instructions="Restart services on request.", tools=[restart_service])
+
+async def main():
+    gateway.register_agent(agent)
+    register_request_channel(gateway.request_channel)
+    await gateway.start()
+
+asyncio.run(main())
 ```
+
+A tool does not learn which session its turn belongs to. This sample therefore works with one open session. With several sessions, the tool has to know the session id from elsewhere.
 
 </Step>
 
@@ -60,7 +95,8 @@ async def on_frame(raw, ws):
         await ws.send(json.dumps({
             "type": "server_reply",
             "request_id": req["request_id"],
-            "value": "allow",
+            # the user's answer; for a "choice" it must be one of the options
+            "value": req["options"][0] if req.get("options") else "allow",
         }))
 ```
 
@@ -105,14 +141,15 @@ from praisonaiagents.session.context import get_request_channel
 
 async def clear_apt_cache() -> str:
     channel = get_request_channel()
-    if channel is None:  # not running under a gateway (CLI / one-shot)
-        return "No gateway client available to ask for a password."
+    sessions = gateway.list_sessions()
+    if channel is None or len(sessions) != 1:  # never ask the wrong person for a password
+        return "Cannot ask: exactly one client session must be open."
     reply = await channel.request(
         GatewayServerRequest(
             request_id=str(uuid.uuid4()),
             kind="secret",
             prompt="sudo password?",
-            session_id=SESSION_ID,  # the gateway session this turn runs in
+            session_id=sessions[0],
         )
     )
     if reply is None:
@@ -121,7 +158,7 @@ async def clear_apt_cache() -> str:
     return "Cache cleared." if ok else "sudo failed."  # opaque result only
 
 agent = Agent(name="ops", instructions="You can run shell commands.", tools=[clear_apt_cache])
-agent.start("Clear the apt cache.")
+gateway.register_agent(agent)  # the gateway and the channel are those of Step 1
 ```
 
 </Step>
@@ -155,7 +192,7 @@ sequenceDiagram
     Agent->>User: (real reply)
 ```
 
-The core reaches the channel through a task-local slot: `get_request_channel()` returns the bound implementation (or `None` in CLI/one-shot, falling back to the existing elicitation path). The gateway registers the channel with `register_request_channel(...)` at the start of a turn and restores the previous slot with `clear_request_channel(token)` — the same pattern as the outbound messenger and conversation requester.
+A tool reaches the channel through a task-local slot: `get_request_channel()` returns the bound channel, or `None` when nothing is bound. You register the channel with `register_request_channel(gateway.request_channel)` in the task that starts the gateway, and every turn of that gateway then sees it. `clear_request_channel(token)` restores the previous value.
 
 ---
 
@@ -304,7 +341,7 @@ graph LR
 
 ## Backward Compatibility
 
-Unbound (CLI / one-shot) behaviour is unchanged — `get_request_channel()` returns `None` and existing elicitation paths run as before. The `praisonai-bot` import of the two core shapes is guarded, so it keeps working against an older core. There is no new user-authored surface, no new `Agent` parameter, and no new dependency.
+Without a bound channel, `get_request_channel()` returns `None`, also inside a gateway, and nothing else changes. The `praisonai-bot` import of the two core shapes is guarded, so it keeps working against an older core. There is no new `Agent` parameter and no new dependency.
 
 ---
 
@@ -435,7 +472,7 @@ The inbound frame codec that decodes `server_reply`.
 </Card>
 
 <Card title="Approval Protocol" icon="shield-check" href="/features/approval-protocol">
-The elicitation surface the blocked turn calls into.
+How the approval of dangerous tools works. It is separate from this channel.
 </Card>
 
 <Card title="Gateway Operator Scopes" icon="key" href="/features/gateway-operator-scopes">
@@ -447,7 +484,7 @@ The terminal-side sibling capability.
 </Card>
 
 <Card title="Gateway Scoped Approvals" icon="user-lock" href="/features/gateway-scoped-approvals">
-Durable allow-always grants that compose with an approval-kind reply.
+Durable allow-always grants for `GatewayApprovalBackend`. They do not apply to this channel.
 </Card>
 
 <Card title="Secret Egress Sentinels" icon="shield-halved" href="/features/secret-egress-sentinels">

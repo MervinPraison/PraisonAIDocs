@@ -125,12 +125,15 @@ agent = Agent(
 
 <Step title="Full Configuration">
 ```python
+from praisonaiagents import Agent
+from praisonai.bots import SlackApproval
+
 agent = Agent(
     name="Admin",
     instructions="...",
     approval={
         "enabled": True,
-        "backend": "slack",
+        "backend": SlackApproval(channel="C0123456789"),  # needs SLACK_BOT_TOKEN
         "approve_all_tools": False,
         "timeout": 120,
         "approve_level": "high",
@@ -708,17 +711,19 @@ A session grant picked at the prompt is now remembered for the rest of the run:
 ```python
 from praisonaiagents import Agent
 
-agent = Agent(name="Shell", instructions="Run shell commands.", tools=["shell"])
+agent = Agent(name="Shell", instructions="Run shell commands.", tools=["execute_command"])
 
-# First call — ConsoleBackend prompts; user picks [s] this session.
-agent.chat("git status")
+# First call: the terminal asks, the user picks [s] this session.
+agent.chat("Run git status")
 
-# Every later matching call is served from the registry — no re-prompt.
-agent.chat("git status --short")
-agent.chat("git log --oneline -n 5")
+# The same command: no question.
+agent.chat("Run git status")
+
+# Another command: asks again.
+agent.chat("Run git log")
 ```
 
-Before PR #4878 the second and third calls each re-prompted because the session grant was never persisted; after PR #4878 they run silently.
+Before PR #4878 the second call asked again too.
 
 <Note>
 **Fail-closed contract preserved.** No standing grant → the backend is asked. A denied backend response is still a denial. A one-shot `[o]` once approval is *not* recorded as a standing session grant. A grant-lookup or bookkeeping exception → the historical behaviour is preserved (the code falls through and asks).
@@ -766,8 +771,7 @@ from praisonaiagents import Agent
 agent = Agent(
     name="Coder",
     instructions="Edit files as requested",
-    tools=["edit_file", "write_file"],
-    approval=True,   # console prompt now shows a diff for edit_file / write_file
+    tools=["edit_file", "write_file"],   # the terminal prompt shows a diff for both
 )
 agent.start("Add type hints to utils.py")
 ```
@@ -831,7 +835,7 @@ This is the core-SDK console preview — it reaches any backend. The `praisonai-
 ## Configuration
 
 <Warning>
-The default `console` backend needs a sync call stack. Calling a sync `@require_approval` tool from an async context raises `PermissionError` **before** the backend is asked — see [Denial guarantees](#denial-guarantees) (guarantee 5). Configure a non-console backend or drive the agent from sync code.
+Calling a sync `@require_approval` function yourself inside a running event loop raises `PermissionError` before any backend is asked, see [Denial guarantees](#denial-guarantees) (guarantee 5). Make the function `async`, or let an agent call it: `agent.achat(...)` and `agent.astart(...)` ask as usual.
 </Warning>
 
 ### Strict approval values
@@ -872,7 +876,7 @@ Importing `require_approval` from `praisonaiagents` needs PraisonAI 4.12.0 or la
 | 2 | Denials are never cached | Denying `write_file(path='/etc/passwd')` once does not silently deny the next identical call — the backend is asked again. Only *approvals* are cached (see [Argument-aware approval cache](#argument-aware-approval-cache)), so an approved tool that is [retried after its own timeout](/features/tool-retry-policy#outer-wall-clock-timeouts-retry-only-for-idempotent-tools) is not asked about again. |
 | 3 | Fail-closed on backend errors | If the approval backend raises, the call is denied with `PermissionError: Approval request failed for <tool>`. The tool body never runs on a broken backend. |
 | 4 | Approver rewrites are applied | If the approval callback returns `modified_args={"target": "sandbox"}`, the tool runs with the rewritten values — the callback can sanitise a dangerous call into a safe one. When an agent [retries](/features/tool-retry-policy) the tool, by default each attempt keeps the edited arguments and the approver is asked once (after PraisonAI 4.12.0). See [Approval edits and retries](#approval-edits-and-retries). |
-| 5 | Sync tools refuse from async contexts | Calling a sync `@require_approval` tool from inside a running event loop raises `PermissionError` without asking the backend, because the default console prompt cannot do I/O on the loop. Use an async tool or a non-console backend. |
+| 5 | Sync tools refuse from async contexts | Calling a sync `@require_approval` tool from inside a running event loop raises `PermissionError` whichever backend is set. Tools that an agent calls are not affected. Use an async tool, or let an agent call it. |
 | 6 | Callback return value | Judged by `explicit_approval()`; a dict is unpacked via `['approved']`. `"ok"`, `"false"` and other unclear values deny. |
 | 7 | Time runs while a person decides | With [`max_execution_time`](/features/execution-time-caps#what-a-timeout-stops), the wait for an answer counts towards the limit. When the time is up the turn ends, the tool does not run, and a late approval is not remembered. |
 
@@ -1034,30 +1038,29 @@ See [Run › YAML Workflows Are Permission-Gated](/cli/run#yaml-workflows-are-pe
 
 ## Using approval with async agents
 
-When using async agents (`.achat()`, `.astart()`, or async tools), the default `console` backend will fail with `PermissionError`. Configure a non-console backend:
+In a terminal, `.achat()` and `.astart()` ask with the same prompt as `.start()`. A service has no terminal, so dangerous tools are refused there. Give the agent a backend that asks somewhere else:
 
 ```python
-from praisonaiagents import Agent
-from praisonaiagents.approval import get_approval_registry, WebhookBackend
+import asyncio
 
-# Configure webhook backend for async compatibility
-get_approval_registry().set_backend(
-    WebhookBackend(url="http://localhost:8080/approve")
-)
+from praisonaiagents import Agent
+from praisonai.bots import WebhookApproval
 
 agent = Agent(
     name="AsyncBot",
     instructions="Process requests asynchronously",
-    approval=True
+    tools=["delete_file"],
+    approval=WebhookApproval(webhook_url="http://localhost:8080/approve"),
 )
 
-# This now works with async agents
-await agent.astart("Delete old files")
+asyncio.run(agent.astart("Delete old files"))
 ```
 
-A backend set this way also decides about calls that a rule in your config or an `--allow` option allows.
+Do not use `approval=True` here: it approves every call without asking.
 
-Available non-console backends: `webhook`, `http`, `slack`, `telegram`, `discord`, `agent`.
+Backends that need no terminal: `WebhookApproval`, `HTTPApproval`, `SlackApproval`, `TelegramApproval` and `DiscordApproval` from `praisonai.bots`, and `AgentApproval` from `praisonaiagents.approval`.
+
+A backend on the agent also decides about calls that a rule in your config or an `--allow` option allows. A backend set for the whole process with `get_approval_registry().set_backend(...)` does that too, but it does not replace `approval=` on the agent.
 
 ## Argument-aware approval cache
 
@@ -1072,7 +1075,6 @@ graph LR
     Call[🔧 Tool Call] --> Key{🔑 Cache Key}
     Key -->|same args| Hit[✅ Cached — skip prompt]
     Key -->|different args| Miss[🛡️ New prompt]
-    Key -->|critical tool| Always[⚠️ Always prompt]
 
     classDef callNode fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef key fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -1082,7 +1084,7 @@ graph LR
     class Call callNode
     class Key key
     class Hit hit
-    class Miss,Always miss
+    class Miss miss
 ```
 
 The cache key formula is:
@@ -1093,9 +1095,9 @@ The cache key formula is:
 
 So `write_file({"path": "/tmp/a.txt"})` and `write_file({"path": "/tmp/b.txt"})` produce **different** keys and each requires its own approval.
 
-**Critical-risk tools** (`execute_command`, `kill_process`, `execute_code`) always re-prompt regardless of the cache — `is_already_approved` returns `False` unconditionally for them.
+**How long an answer lasts.** `[o] once` allows this call. An identical call that follows in the same run may not ask again, so press `[n]` when you do not want it repeated. `[s] this session` covers the same file or the same command, for this agent, until the program ends. Critical-risk tools (`execute_command`, `kill_process`, `execute_code`) follow the same rule.
 
-For persistent approvals across sessions, see [Reusable Approval Scopes](/features/reusable-approval-scopes) — once [PraisonAI PR #2576](https://github.com/MervinPraison/PraisonAI/pull/2576) is merged, the pattern will be auto-derived from a command-arity table so `git status -s` and `git status --short` share one rule (`bash:git status *`).
+For persistent approvals across sessions, see [Reusable Approval Scopes](/features/reusable-approval-scopes). The pattern is derived from the command, so `git status -s` and `git status --short` share one rule (`bash:git status *`). In PraisonAI 4.12.0, an agent that you start from Python saves this rule but still asks in the next run.
 
 **Worked example**:
 
@@ -1105,17 +1107,17 @@ from praisonaiagents import Agent
 agent = Agent(
     name="FileBot",
     instructions="Write files as requested",
-    approval=True,
+    tools=["write_file"],
 )
 
-# First call — prompts for approval
-agent.start("Write 'hello' to /tmp/a.txt")
+# Asks. Press [s] to allow writes to this file until the program ends.
+agent.start("Write 'hello' to a.txt")
 
-# Second call with SAME path — no prompt (cached)
-agent.start("Write 'hello again' to /tmp/a.txt")
+# The same path: no question, also with another text
+agent.start("Write 'hello again' to a.txt")
 
-# Third call with DIFFERENT path — prompts again
-agent.start("Write 'world' to /tmp/b.txt")
+# Another path: asks again
+agent.start("Write 'world' to b.txt")
 ```
 
 <Note>
@@ -1377,7 +1379,7 @@ The in-process approval registry is now agent-scoped too: an in-context approval
 
 | Error | Cause | Fix |
 |-------|--------|-----|
-| `PermissionError: Approval request failed for <tool>` | Async agent with console backend, or the backend raised (fail-closed) | Configure a non-console backend — see [Denial guarantees](#denial-guarantees) |
+| `PermissionError: Approval request failed for <tool>` | You called a sync gated function inside a running event loop, or the backend raised (fail-closed) | Let an agent call it, make it `async`, or repair the backend, see [Denial guarantees](#denial-guarantees) |
 | `RuntimeError: Tool '<tool>' requires approval but cannot use console I/O from async context.` | Same root cause, surfaced earlier | Same fix |
 | Tool I expected to be called was never tried by the model | Tool name is in the active deny set / preset and is pruned from the LLM's view | Either widen permissions (e.g. `approval="full"`) or change your `permissions` rules; check the agent's `_perm_deny` at runtime |
 | Toggled a deny rule mid-session but the model still saw the tool | Older release cached the already-pruned tool list | Upgrade `praisonai-agents` — pruning now re-runs on every call |
