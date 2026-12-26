@@ -123,6 +123,7 @@ sequenceDiagram
     Scheduler->>Tracker: observe(record, state)
     alt alert due
         Tracker-->>Scheduler: Incident (state="alerted")
+        Scheduler->>Store: save incident (not yet alerted)
         Scheduler->>Delivery: send "⚠ job failing: <error>"
     else duplicate or below threshold
         Tracker-->>Scheduler: None (silent)
@@ -138,6 +139,8 @@ sequenceDiagram
 | `succeeded` (nothing open) | No-op |
 | `skipped` / `no_change` | Ignored — neither failure nor recovery |
 | `missed` | Ignored — a suppressed occurrence is not a failure. See [Misfire Policy](/features/scheduler-misfire-policy). |
+
+**Jobs that fail before they can run** follow the same path: "Agent resolution failed", "No agent found" and "command failed to launch" each alert once, then send one recovery note on the next success. Before [PR #8376](https://github.com/MervinPraison/PraisonAI/pull/8376), these three failures never sent an alert. A command that starts but exits with an error, including "command not found", opens no incident: its output is delivered on every run.
 
 Curious how this is wired end-to-end? See [Scheduled Run Policy → Failure Alerting — Once Per Incident](/features/scheduled-run-policy#failure-alerting-once-per-incident).
 
@@ -283,6 +286,39 @@ The recovery note is only sent when `deliver_on_failure` is on — it is the mir
 
 <Note>
 The recovery note is committed to durable state **only after** it is delivered. If the recovery send fails, the incident stays open and the next successful run retries the note exactly once.
+
+Since [PR #8376](https://github.com/MervinPraison/PraisonAI/pull/8376), a failure alert works slightly differently: the incident is saved **before** the send, and marked as alerted only after delivery, so a retry finds the same incident. If a second error replaces one you were already told about, the recovery note is still owed until a run succeeds.
+</Note>
+
+---
+
+## Why "The Same" Alert Still Gets Through
+
+Each failure alert and recovery note carries a key for its own incident, so the gateway does not mistake a new alert for a repeat of an old one.
+
+```mermaid
+sequenceDiagram
+    participant Scheduler
+    participant Gateway
+    participant Operator
+
+    Scheduler->>Gateway: Run 1 fails: 401 (incident A, failed)
+    Gateway->>Operator: ⚠️ failed: 401
+    Scheduler->>Gateway: Run 2 succeeds (incident A, recovered)
+    Gateway->>Operator: ✅ recovered
+    Scheduler->>Gateway: Run 3 fails: 401 (incident B, failed)
+    Note over Gateway: Same text, new key: not a repeat
+    Gateway->>Operator: ⚠️ failed: 401
+```
+
+The key is built from the job, the error signature, when the incident started, the type of notice (failed or recovered) and the target chat. A retry of one notice keeps its key. Before [PR #8376](https://github.com/MervinPraison/PraisonAI/pull/8376), the gateway compared only the text and dropped a repeated alert for at least 7 days.
+
+<Note>
+A notice has no key when its incident cannot be saved: the job's saved state would exceed 16 KB (for example, a very long error), the job has `delete_after_run=True`, or the store keeps no job state. The gateway then treats equal text as a repeat.
+</Note>
+
+<Note>
+With the default `alert_after_failures=1`, a job that alternates between two different errors alerts on **every** change. A value of `2` or more reduces this noise, but each change restarts the count: a job whose error changes on every run then **never** alerts.
 </Note>
 
 ---

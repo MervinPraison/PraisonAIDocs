@@ -50,8 +50,13 @@ agent = Agent(
     instructions="Run code safely",
     sandbox=SandboxConfig.novita(),
 )
-agent.start("Print the current directory tree")
+result = agent.execute_code_sync("print('Hello from Novita')")
+print(result.stdout)
 ```
+
+<Note>
+`sandbox=` sets where your own `execute_code_sync()` calls run. It does not give the model a tool to run code.
+</Note>
 
 </Step>
 </Steps>
@@ -80,7 +85,98 @@ sequenceDiagram
     Novita->>Cloud: kill sandbox
 ```
 
+When a command ends with a non-zero exit code, `result.error` names that code, even if the command wrote only to stdout. `result.exit_code`, `result.stdout` and `result.stderr` are set as well. This needs `praisonai-sandbox` 0.3.15 or newer ([#8354](https://github.com/MervinPraison/PraisonAI/pull/8354)).
+
 `NovitaSandbox` implements the standard `SandboxProtocol` — `start`, `stop`, `execute`, `run_command`, `read_file`, `write_file`, `list_files`, `get_status`, `cleanup`, and `reset` — so it works anywhere the other cloud backends work.
+
+---
+
+## Failing Commands
+
+A command that fails still returns its real exit code and everything it printed.
+
+```python
+from praisonaiagents import Agent, SandboxConfig
+
+agent = Agent(
+    name="Tester",
+    instructions="Explain test failures.",
+    sandbox=SandboxConfig.novita(),
+)
+result = agent.execute_code_sync("print('2 tests failed'); raise SystemExit(1)")
+print(result.exit_code, result.stdout)  # 1 2 tests failed
+
+agent.start(f"Explain this test output: {result.stdout}")
+```
+
+<Info>
+Failing-command output, lifetime renewal and binary-safe files need `praisonai-sandbox` 0.3.15 or newer ([PR #8347](https://github.com/MervinPraison/PraisonAI/pull/8347)).
+</Info>
+
+```mermaid
+graph LR
+    A[⏱️ Renew lifetime] --> B[⚙️ Run command]
+    B --> C{🔍 Result?}
+    C -->|exit 0| D[✅ COMPLETED]
+    C -->|other exit code| E[❌ FAILED<br/>code + output]
+    C -->|time limit| F[⌛ TIMEOUT]
+
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fail fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class A config
+    class B process
+    class C,F decision
+    class D ok
+    class E fail
+```
+
+| `SandboxResult` | Non-zero exit | Time limit reached |
+|--------|------|---------|
+| `status` | `SandboxStatus.FAILED` | `SandboxStatus.TIMEOUT` |
+| `exit_code` | The real exit code | `None` |
+| `stdout` / `stderr` | What the command printed | Empty |
+| `error` | A message with the exit code and stderr, such as `Command exited with code 1 and error: …` | The error message |
+
+The word "timeout" in a command's own output does not turn `FAILED` into `TIMEOUT`.
+
+---
+
+## Binary Files
+
+Images, archives and other binary files keep every byte when you write and read them.
+
+```python
+import asyncio
+from praisonaiagents import Agent, SandboxConfig
+
+agent = Agent(
+    name="Grapher",
+    instructions="Work with images.",
+    sandbox=SandboxConfig.novita(),
+)
+
+async def main():
+    # One sandbox for the whole block; it stops at the end
+    async with agent.get_sandbox_manager() as sandbox:
+        await sandbox.write_file("/tmp/data.bin", b"\x89PNG\r\n\x00\xff")
+        data = await sandbox.read_file("/tmp/data.bin")
+        print(type(data))  # <class 'bytes'>
+
+asyncio.run(main())
+```
+
+`read_file` returns `str` for UTF-8 text, `bytes` for anything else, and `None` if the read fails.
+
+<Warning>
+Known gaps with `tools_run_on="novita"`:
+
+- A command that follows another one can fail with `Event loop is closed`, although it may already have run in the sandbox. Use `execute_code_sync()` or the block above instead.
+- The provider's `download_file` damages binary files, and its `upload_file` stops with an error for them ([PR #8347](https://github.com/MervinPraison/PraisonAI/pull/8347)).
+</Warning>
 
 ---
 
@@ -91,9 +187,10 @@ sequenceDiagram
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `sandbox_type` | `str` | `"novita"` | Selected automatically by `.novita()` |
+| `resource_limits.timeout_seconds` | `int` | `60` | Time limit for each command, not the lifetime of the sandbox |
 | `NOVITA_API_KEY` | env var | _(required)_ | Novita API key; the sandbox is unavailable without it |
 
-The sandbox honours the shared `resource_limits.timeout_seconds` from `SandboxConfig` when creating the remote environment.
+Raise the limit for code that runs longer than 60 seconds.
 
 ```python
 from praisonaiagents import Agent, SandboxConfig
@@ -107,8 +204,43 @@ agent = Agent(
     instructions="Analyze data with Python.",
     sandbox=config,
 )
-agent.start("Read CSV data and create a summary")
+result = agent.execute_code_sync("print(sum(range(1_000_000)))")
+print(result.stdout)
 ```
+
+---
+
+## Lifetime and Auto-Shutdown
+
+A sandbox starts with a lifetime of 300 seconds, and every command renews it.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Novita as NovitaSandbox
+    participant Cloud as Novita Cloud
+
+    User->>Agent: execute_code_sync(code)
+    Agent->>Novita: execute(code)
+    Novita->>Cloud: set_timeout(300)
+    Novita->>Cloud: commands.run("python3 -c ...")
+    Cloud-->>Novita: exit code 1 + output
+    Novita-->>Agent: SandboxResult(FAILED, exit_code=1, stdout=...)
+    Agent-->>User: exit code and output
+```
+
+| When | Lifetime from that moment |
+|------|---------------------------|
+| The sandbox starts | 300 seconds |
+| Before each command | 300 seconds, or `timeout_seconds + 60` if that is longer |
+| `read_file`, `write_file` or `list_files` | Not renewed |
+
+If the renewal fails, the sandbox logs a warning and still runs the command.
+
+<Warning>
+A running sandbox can cost money until it stops. `execute_code_sync()` stops its sandbox for you. When you create `NovitaSandbox` yourself, call `stop()` as soon as you finish.
+</Warning>
 
 ---
 

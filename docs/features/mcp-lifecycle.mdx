@@ -96,7 +96,7 @@ sequenceDiagram
 |---|---|
 | 1. Enter | The `with` block opens the MCP connection |
 | 2. Use | The agent calls MCP-provided tools |
-| 3. Exit | `shutdown()` closes subprocesses, streams, and sockets |
+| 3. Exit | `shutdown()` closes subprocesses, streams, and sockets, except [SSE connections](#remote-tools-and-connections) |
 
 ## Agent-Managed Cleanup
 
@@ -218,7 +218,7 @@ with MCP(command) as mcp:
 
 ### `shutdown()`
 
-Explicitly close all connections and cleanup resources:
+Explicitly close connections and clean up resources (SSE connections [stay open](#remote-tools-and-connections)):
 
 ```python
 mcp = MCP("uvx mcp-server-time")
@@ -238,7 +238,7 @@ mcp.shutdown()
 | Transport | Client method invoked | Cleanup performed |
 |---|---|---|
 | Stdio | subprocess terminate + stream close | Sentinel → thread join → subprocess terminate |
-| SSE | HTTP stream close | Stream close |
+| SSE | None | Not closed by `shutdown()`; closes on garbage collection, see [Remote tools and connections](#remote-tools-and-connections) |
 | HTTP Stream | `close()` → signals owning task | Session and stream contexts close on the task that opened them |
 | WebSocket | `close()` (fallback) | Socket close |
 
@@ -315,9 +315,35 @@ Explicit `shutdown()` behaves exactly as before. GC safety is a safety net, not 
 `WebSocketMCPClient.close(wait=False)` and `HTTPStreamMCPClient.close()` schedule cleanup on the event loop that owns the session (captured when the client starts). HTTP-Stream teardown also runs when a caller closes from another thread or event loop. The transport can send a session DELETE when a session was established. Added for HTTP-Stream in [PR #7209](https://github.com/MervinPraison/PraisonAI/pull/7209). Benign `404`/`405`/`410` replies to that DELETE log at `DEBUG`, not `WARNING` — see [Transports → Troubleshooting](/mcp/transports#troubleshooting).
 </Info>
 
+### Remote tools and connections
+
+A Streamable HTTP or SSE connection stays open while you hold the `MCP` object or any of its tools.
+
+```python
+from praisonaiagents import Agent, MCP
+
+agent = Agent(
+    instructions="Use the remote tools to answer.",
+    tools=[*MCP("https://api.example.com/mcp")],
+)
+agent.start("What time is it in UTC?")
+```
+
+| Situation | Streamable HTTP | SSE |
+|---|---|---|
+| You hold any tool | Stays open | Stays open |
+| You drop the `MCP` object and all its tools | Closes on a later garbage collection | Closes on a later garbage collection |
+| You call `shutdown()` while holding tools | Closes now; later calls return an error | Stays open |
+
+`agent.close()` does not close servers you unpacked with `*`. To close a Streamable HTTP server at a set time, use `with MCP(...) as mcp:` or pass `tools=[MCP(...)]` and call `agent.close()`. Neither closes an SSE connection.
+
+<Note>
+In `praisonaiagents` 1.11.0 and earlier, `[*MCP(url)]`, `list(MCP(url))` and `MCP(url).get_tools()` lost the connection, and tool calls failed with `ClosedResourceError` or a timeout. Keeping the `MCP` object, as in `tools=MCP(url)`, avoids this. Fixed in [PR #8323](https://github.com/MervinPraison/PraisonAI/pull/8323) for [issue #8309](https://github.com/MervinPraison/PraisonAI/issues/8309). See [combining servers](/features/mcp#best-practices).
+</Note>
+
 ## Connection Types
 
-MCP supports multiple connection types, all with proper cleanup:
+MCP supports multiple connection types:
 
 ```python
 # Stdio
@@ -333,7 +359,7 @@ with MCP("http://localhost:8080/mcp") as mcp: ...
 with MCP("ws://localhost:8080") as mcp: ...
 ```
 
-All four transports now close uniformly on `shutdown()`. HTTP-stream and WebSocket close via the `close()` fallback inside `MCP.shutdown()` — previously these two leaked subprocesses/threads on shutdown, while stdio and SSE cleaned up correctly.
+Stdio, HTTP-stream and WebSocket close on `shutdown()`. HTTP-stream and WebSocket close via the `close()` fallback inside `MCP.shutdown()`. SSE has no explicit close: its connection ends when [nothing holds the server or its tools](#remote-tools-and-connections).
 
 ## Long-running processes
 
@@ -388,6 +414,10 @@ async def handle_request(prompt: str) -> str:
     ) as agent:
         return await agent.achat(prompt)
 ```
+
+<Warning>
+Do not unpack servers with `*MCP(...)` once per request. `agent.close()` does not close them, so connections and local server processes pile up until Python collects them. SSE connections pile up in either form, so create one SSE `MCP` object and reuse it.
+</Warning>
 
 ## Crash Recovery
 

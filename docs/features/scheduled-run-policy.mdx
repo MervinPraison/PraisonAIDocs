@@ -76,7 +76,7 @@ The gateway rebuilds the policy from `gateway.yaml` on **every tick**, so a live
 
 ### What the gateway counts as a failed run
 
-An agent job fails when its turn raises an error, when its agent is not found, when the prompt scan blocks it, or when its pinned model has changed. A command job fails when the command exits with a code other than `0`.
+An agent job fails when its turn raises an error, when a [time limit](/features/execution-time-caps) or a cancel cuts the turn, when its agent is not found, when the prompt scan blocks it, or when its pinned model has changed. A command job fails when the command exits with a code other than `0`.
 
 <Warning>
 A plain agent whose model request fails returns `None` and raises no error. The gateway records that run as `succeeded`. `AgentScheduler` and `AsyncAgentScheduler` count it as failed, see [When a run counts as failed](/features/async-agent-scheduler#when-a-run-counts-as-failed).
@@ -374,6 +374,8 @@ sequenceDiagram
 | `deliver` | Result sent to delivery target; failure summary sent if `deliver_on_failure=True` |
 | `restore` | Agent tools restored to original state after the run |
 
+Tools that an MCP server adds during the run are not part of it, even if the policy would allow them ([PraisonAI PR #8355](https://github.com/MervinPraison/PraisonAI/pull/8355)).
+
 <Note>
 **Model drift fails closed too.** A [pinned job](/features/scheduler-model-pin) whose resolved model has drifted from its snapshot is recorded `failed` with no model turn taken — and `deliver_on_failure=True` surfaces that drift summary to the delivery target, exactly like a blocked prompt scan.
 </Note>
@@ -447,6 +449,34 @@ graph TB
 | **Deny-list** | Block specific risky tools while keeping everything else | `RunPolicy(denied_toolsets={"shell", "filesystem"})` |
 | **Allow-list** | Sensitive deployments — only curated tools permitted | `RunPolicy(allowed_toolsets={"search", "summarise"})` |
 
+### MCP servers in a scheduled run
+
+`denied_toolsets` and `allowed_toolsets` judge each tool inside an MCP server, so a run can keep the server without the tools you deny.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.mcp import MCP
+from praisonaiagents.scheduler import ScheduleRunner, FileScheduleStore
+from praisonai_bot.scheduler import ScheduledAgentExecutor
+from praisonai.scheduler.run_policy import RunPolicy, DEFAULT_DENIED_TOOLSETS
+
+files = MCP("npx -y @modelcontextprotocol/server-filesystem /tmp").with_tool_prefix("files")
+agent = Agent(name="Reporter", instructions="Summarise the files in /tmp.", tools=files)
+
+executor = ScheduledAgentExecutor(
+    runner=ScheduleRunner(FileScheduleStore()),
+    agent_resolver=lambda _id: agent,
+    # Scheduled runs keep the server without files_write_file
+    run_policy=RunPolicy(denied_toolsets=DEFAULT_DENIED_TOOLSETS | {"write_file"}),
+)
+```
+
+With a prefix, `denied_toolsets` matches the short name (`write_file`) and the offered name (`files_write_file`). `allowed_toolsets` needs the offered name. Only the exact names you list are dropped: `files_append_file` stays in this example. To limit a run to known tools, use `allowed_toolsets`. See [MCP Tool Names in Rules](/features/mcp-tool-names-in-rules).
+
+<Warning>
+Before [PR #8351](https://github.com/MervinPraison/PraisonAI/pull/8351), the policy did not look inside an MCP server in a list: `denied_toolsets` left all its tools available, and `allowed_toolsets` dropped the whole server. For unpacked tools (`tools=[*server]`) of HTTP, SSE and WebSocket servers, `allowed_toolsets` used the short name: change it to the offered name. With `tools=MCP(...)` outside a list, the run failed.
+</Warning>
+
 ---
 
 ## Failure Alerting — Once Per Incident
@@ -503,10 +533,10 @@ agent.start("Every day at 02:00, brief last-night activity to slack:#eng.")
 | Success after an alerted incident | incident alerted | `✅ Scheduled job '<name>' recovered.` (one note) |
 | Success with no open incident | clean | Silent |
 | Failure with `deliver_on_failure=False` | any | Silent (no-op) |
-| Failure with no state store attached | any | Falls back to per-tick delivery (prior behaviour preserved) |
+| Failure with no state store attached | any | Falls back to per-tick delivery (prior behaviour preserved); the gateway still drops equal text as a repeat |
 
 <Note>
-A failed send does **not** consume the alert or the recovery note — the incident state is committed only after delivery lands. If the channel is down, the next tick re-observes and retries the alert; the next success retries the recovery note.
+A failed send does **not** consume the alert or the recovery note — the incident is marked as alerted only after the alert lands, and an alerted incident closes only after its recovery note lands. If the channel is down, the next tick re-observes and retries the alert; the next success retries the recovery note.
 </Note>
 
 <Note>
@@ -693,7 +723,7 @@ if result.status == "succeeded" and result.delivery_error:
 #   result.delivered is False  ⇔  it did not, and delivery_error is populated
 ```
 
-A failed send does not consume the alert. When a failure summary or recovery note does not reach the channel, the incident state is left un-committed, so the next tick re-observes and retries the alert and the next success retries the recovery note (see `test_incident_wiring.py::TestDeliveryFailureRetry`).
+A failed send does not consume the alert. When a failure summary or recovery note does not reach the channel, the incident is not marked as alerted or closed, so the next tick re-observes and retries the alert and the next success retries the recovery note (see `test_incident_wiring.py::TestDeliveryFailureRetry`).
 </Accordion>
 </AccordionGroup>
 

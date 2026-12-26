@@ -96,7 +96,7 @@ A reasoning model honours `reasoning_effort` on the streaming path too.
 ```python
 from praisonaiagents import Agent
 
-agent = Agent(instructions="Solve tricky problems step by step.", model="o4-mini")
+agent = Agent(instructions="Solve tricky problems step by step.", model="gpt-6.2-sol")
 
 for chunk in agent.start(
     "Design a load balancer for a spiky workload.",
@@ -158,7 +158,7 @@ Leave a key out and it never reaches the provider — the provider's own default
 from praisonaiagents import Agent
 
 # Attribute is used when the call kwarg isn't passed.
-agent = Agent(instructions="Reason carefully.", model="o4-mini", reasoning_effort="high")
+agent = Agent(instructions="Reason carefully.", model="gpt-6.2-sol", reasoning_effort="high")
 
 for chunk in agent.start("Design a load balancer for a spiky workload.", stream=True):
     print(chunk, end="", flush=True)
@@ -175,7 +175,7 @@ Keep `max_tokens` small for interactive UIs to bound latency and cost.
 Streaming can fail mid-flight — a context-length overflow, a provider hiccup, a sync adapter that refuses to stream — and when it does, `start(stream=True)` and `iter_stream()` fall back to a single non-streaming `chat()` call so your caller still gets an answer.
 
 <Note>
-**Committed turns are surfaced, not silently retried.** A streamed turn is *committed* the moment it yields its first non-empty text chunk to your code, or starts running a local tool. If the same turn fails after that, the original error is raised — no `chat()` fallback runs, because a replay would either duplicate text you already received or run a tool a second time. Failures **before** the first chunk (including pre-dispatch connect / DNS / TLS errors) still fall back exactly as before. Turns that expose `tools` are additionally covered by the replay-safety gate — see [Replay-Safe Retries → Streaming → Non-Streaming Fallback is Gated Too](/features/replay-safe-retries#streaming--non-streaming-fallback-is-gated-too).
+**Committed turns are surfaced, not silently retried.** A streamed turn is *committed* the moment it yields its first non-empty text chunk to your code, or starts running a local tool. If the same turn fails after that, the original error is raised — no `chat()` fallback runs, because a replay would either duplicate text you already received or run a tool a second time. Failures **before** the first chunk (including pre-dispatch connect / DNS / TLS errors) still fall back exactly as before, except an [out-of-credit error](/features/openai-client-retries#out-of-credit-errors-are-sent-once) from the built-in OpenAI client. Turns that expose `tools` are additionally covered by the replay-safety gate — see [Replay-Safe Retries → Streaming → Non-Streaming Fallback is Gated Too](/features/replay-safe-retries#streaming--non-streaming-fallback-is-gated-too).
 </Note>
 
 ```mermaid
@@ -248,7 +248,7 @@ Joining the fallback chunks gives back the exact answer, character for character
 
 Since PraisonAI [PR #8002](https://github.com/MervinPraison/PraisonAI/pull/8002), a broken stream never hands you error text as if it were the answer.
 
-- **Nothing sent yet** (no text, no tool call): the agent asks again without streaming and yields that answer.
+- **Nothing sent yet** (no text, no tool call): the agent asks again without streaming and yields that answer. An [out-of-credit error](/features/openai-client-retries#out-of-credit-errors-are-sent-once) from the built-in OpenAI client ends the turn instead.
 - **Cut after text was sent, or after tools ran**: the stream raises.
 
 The exception can be `LLMResponseError` or the provider's own (LiteLLM raises `MidStreamFallbackError`, for example), so catch `Exception`:
@@ -267,7 +267,7 @@ except Exception as e:
 
 | Situation | Now |
 |---|---|
-| Stream fails or comes back empty before any text or tool call | Asked again without streaming; that answer is yielded |
+| Stream fails or comes back empty before any text or tool call | Asked again without streaming; that answer is yielded. Not for an out-of-credit error from the built-in OpenAI client |
 | LiteLLM / Gemini stream is cut after text was sent | Raises (used to yield `"Error: ..."` as text) |
 | Gemini reply is empty but finished normally | A valid empty answer, not an error |
 | OpenAI chat stream ends after text with no end marker (a `finish_reason`, or a last chunk with usage) | Raises on `api.openai.com`; only a warning on compatible servers that never send one |
@@ -377,7 +377,7 @@ Since PraisonAI PR [#7094](https://github.com/MervinPraison/PraisonAI/pull/7094)
 </Note>
 
 <Note>
-**No-credit refusals show OpenAI's reason.** When OpenAI refuses a streamed call for lack of credit, the printed error and `agent._last_error` now carry OpenAI's message. Before [PR #8042](https://github.com/MervinPraison/PraisonAI/pull/8042), `achat(..., stream=True)` reported only `"The model call returned no response"`. The agent call itself does not raise: `achat()` returns `None`, and `start(stream=True)` tries once more without streaming, then yields nothing. The lower-level `OpenAIClient.process_stream_response` and its async twin now **raise** for a no-credit refusal; a rate limit or a bad API key still returns `None` there.
+**No-credit refusals show OpenAI's reason.** When OpenAI refuses a streamed call for lack of credit, the printed error and `agent._last_error` now carry OpenAI's message. Before [PR #8042](https://github.com/MervinPraison/PraisonAI/pull/8042), `achat(..., stream=True)` reported only `"The model call returned no response"`. The agent call itself does not raise: `achat()` returns `None`, and `start(stream=True)` yields nothing. Since [PR #8375](https://github.com/MervinPraison/PraisonAI/pull/8375) the built-in OpenAI client [sends the request once](/features/openai-client-retries#out-of-credit-errors-are-sent-once), with no second try without streaming. The lower-level `OpenAIClient.process_stream_response` and its async twin now **raise** for a no-credit refusal; a rate limit or a bad API key still returns `None` there.
 </Note>
 
 ---
@@ -609,6 +609,8 @@ for chunk in agent.iter_stream("Summarise the onboarding policy"):
 
 When your agent uses tools, streaming happens in two phases: the initial response that decides to call tools, and a follow-up response that synthesizes the tool results.
 
+Give one stream its own tools with `agent.iter_stream(prompt, tools=[...])` or `agent.start(prompt, stream=True, tools=[...])`: the stream runs the tools in that list. The agent's other tools are refused for that turn — see [Per-Turn Tools](/features/per-turn-tools).
+
 Tools can also emit incremental progress while they run using `emit_tool_progress()` — these arrive as `TOOL_PROGRESS` events in your stream callback before the tool returns its result. See [Tool Progress Streaming](/features/tool-progress-streaming).
 
 <Note>
@@ -766,7 +768,7 @@ Since [PR #8185](https://github.com/MervinPraison/PraisonAI/pull/8185), a cancel
 
 Providers that cannot stream with tools run a bounded, non-streamed tool loop under the hood.
 
-Any provider whose `_supports_streaming_tools()` returns `False` takes this path — currently **Anthropic** (`anthropic/claude-sonnet-4-20250514`), **Gemini** (`gemini/gemini-2.0-flash`), and **Ollama** (`ollama/llama3.2`).
+Any provider whose `_supports_streaming_tools()` returns `False` takes this path — currently **Anthropic** (`anthropic/claude-sonnet-5-5`), **Gemini** (`gemini/gemini-3.8-flash`), and **Ollama** (`ollama/llama3.2`).
 
 ```mermaid
 sequenceDiagram

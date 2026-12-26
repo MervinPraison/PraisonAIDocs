@@ -75,7 +75,7 @@ praisonai run agents.yaml
 ```bash
 praisonai run \
   --allow 'read:*' \
-  --allow 'execute_command:git *' \
+  --allow 'bash:git *' \
   --deny 'bash:rm *' \
   --permission-default ask \
   agents.yaml
@@ -104,7 +104,7 @@ agent = Agent(
 
 <Step title="In project config">
 
-Put `deny` and `ask` rules in the project's `.praisonai/config.yaml`. Each `praisonai run agents.yaml` in the folder uses them:
+Put `deny` and `ask` rules in the project's `.praisonai/config.yaml`. Every command that runs an agent in the folder uses them:
 
 ```yaml
 # .praisonai/config.yaml
@@ -120,10 +120,10 @@ Put `allow` rules in your own config file, where they apply to every project:
 # ~/.praisonai/config.yaml
 permissions:
   rules:
-    - { pattern: "execute_command:git *", action: allow }
+    - { pattern: "bash:git *", action: allow }
 ```
 
-List them under `rules:`, so that they are checked before a project's `default:`.
+A `default:` is checked after all rules of its file, wherever you write it. Your own rules come before those of a project.
 
 <Note>
 `allow` rules in a project's `.praisonai/config.yaml` are ignored with a warning. See [Project-File Trust](/features/project-file-trust).
@@ -166,8 +166,9 @@ Argument-scoped patterns like `bash:rm *` and `write:/etc/*` are enforced at **b
 |---|---|
 | `read:*` | Any read tool call (**does not authorise secret files** — see below) |
 | `read:*.env` / `read:*.pem` / `read:id_rsa` | Secret-specific reads — required to opt in to reading credential files |
-| `bash:git *` | Git shell commands |
+| `bash:git *` | Git shell commands. Rules on a shell command start with `bash:`, also for the tool `execute_command` |
 | `write:/etc/*` | Writes under `/etc/` (including truncating redirections) |
+| `edit:notes.txt` | Edits of that file, in every spelling of its path: relative, absolute, with `~` or through a symlink. The same holds for `write:`, `delete:`, `move:` and `copy:` |
 | `tool:delete_*` | MCP-namespaced tool names — matched against the bare or `tool:<name>` form |
 | `external_dir:/data/*` | Allow access to `/data/` when `workspace_root` is set — automatic on Agent-built managers since PR [#5305](https://github.com/MervinPraison/PraisonAI/pull/5305) |
 | `external_dir:~/*` | Allow access to home directory when `workspace_root` is set — automatic on Agent-built managers since PR [#5305](https://github.com/MervinPraison/PraisonAI/pull/5305) |
@@ -178,6 +179,52 @@ Argument-scoped patterns like `bash:rm *` and `write:/etc/*` are enforced at **b
 </Warning>
 
 `read:` rules apply to every read, search, and listing tool. A `"read:config/secrets/*": "deny"` rule denies those files whether the agent reaches them via `read_file`, `grep`, `search_files`, `ast_grep_*`, `lsp_*`, or as the source of `copy_file` / `move_file`. An approved selector covers only the files it selects: `safe/.env` does not cover `private/.env`; `*.env` covers both. See [Path-Aware Read Permissions](/features/path-aware-read-permissions).
+
+### MCP tools with a prefix
+
+With `with_tool_prefix("srv")`, the server's tool `search` is offered to the model as `srv_search`, and a rule can use either name to restrict it.
+
+```mermaid
+graph TB
+    Rule{"Which name does<br/>my rule match?"}
+    Rule -->|"deny or ask"| Both["search or srv_search"]
+    Rule -->|"allow"| Offered["srv_search only"]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef restrict fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef allow fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Rule question
+    class Both restrict
+    class Offered allow
+```
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.mcp import MCP
+
+files = MCP("npx -y @modelcontextprotocol/server-filesystem /tmp").with_tool_prefix("files")
+
+agent = Agent(
+    name="Assistant",
+    instructions="Help with the files in /tmp.",
+    tools=files,
+    approval={"permissions": {"write_file": "ask", "delete_file": "deny"}},
+)
+agent.start("Which files are in /tmp?")
+```
+
+| Rules, in this order | Result for `srv_search` |
+|---|---|
+| `search: deny` or `tool:search: deny` | Denied |
+| `search: ask` | Asks. A saved approval of `srv_search` answers it |
+| `search: allow`, then `"*": deny` | Denied, because the `allow` needs the offered name |
+| `srv_search: allow`, then `"*": deny` | Allowed |
+| `srv_search: allow`, then `"*": ask` | Allowed, `"*"` does not ask again |
+
+<Warning>
+Before [PR #8351](https://github.com/MervinPraison/PraisonAI/pull/8351), calls to tools of HTTP, SSE and WebSocket servers were checked under the short name only. Rewrite an `allow` for such a tool with the offered name. See [MCP Tool Names in Rules](/features/mcp-tool-names-in-rules).
+</Warning>
 
 ### external_dir: targets
 
@@ -214,8 +261,8 @@ permissions:
 |---|---|---|
 | Per-agent definition (`allow` only in `~/.praisonai/agents/`) | `mode:` / `permission:` in `.praisonai/agents/*.{md,yaml}` | `mode: read-only` |
 | Project config (`deny` and `ask` only) | `.praisonai/config.yaml` `permissions:` | `"bash:rm *": deny` |
-| Your own config | `~/.praisonai/config.yaml` `permissions:` | `"execute_command:git *": allow` |
-| YAML | Top-level or per-agent `approval.permissions:` in `agents.yaml` | `"bash:rm *": deny` |
+| Your own config | `~/.praisonai/config.yaml` `permissions:` | `"bash:git *": allow` |
+| YAML | Top-level `permissions:`, or `permissions:` or `approval.permissions:` of one agent, in agents, workflow, recipe, template and scheduled files | `"bash:rm *": deny` |
 | CLI | `--allow`, `--deny`, `--permissions <file>`, `--permission-default` | `--deny 'bash:rm *'` |
 | Python | `ApprovalConfig(permissions={...})` | `{"read:*": "allow"}` |
 
@@ -223,7 +270,133 @@ permissions:
 A config object with **no** `permissions=` (e.g. `ApprovalConfig(timeout=30)` or `{"timeout": 30}`) inherits the env-driven default deny set — so you get a safe baseline "for free" when you only tune `timeout=`, `backend=`, etc. Passing `permissions={}` (an explicit empty policy) opts out. See [Approval → Config objects never weaken the default deny set](/features/approval#config-objects-never-weaken-the-default-deny-set).
 </Note>
 
-**Precedence:** agent definition `mode:` / `permission:` → agent-level `approval.permissions` → top-level `agents.yaml` `permissions:` → `.praisonai/config.yaml` `permissions:` → CLI `--allow`/`--deny` (override file) → `--permission-default` → built-in defaults. CLI flags override config-yaml rules per-pattern. See [Agent Presets & Modes](/features/agent-presets-and-modes) for the full per-agent permission reference.
+### How rules combine
+
+Your rules are the `permissions:` of your config files, with the command line options on top. They apply to every agent that the CLI builds:
+
+| Command | Your rules |
+|---|---|
+| `run`, with a prompt, a file, `--agent` or `--profile`, in every output mode | ✅ Apply |
+| `chat`, `code`, `loop`, `tracker`, `workflow`, `recipe`, `templates run`, `session resume` and `praisonai "<prompt>"` | ✅ Apply |
+| Long-running commands such as `praisonai gateway start`, and servers that run with `--reload` or several workers | ✅ Apply |
+| `praisonai-bot`, which an installed gateway service also uses, and `praisonai-mcp serve` | ✅ Apply. They need the `praisonai-code` package for this; without it, a warning says that the rules are not applied |
+| Commands that build no agent, such as `auth`, `config`, `models` and `version` | Not read |
+
+`run` and `workflow run` take `--allow`, `--deny`, `--permissions` and `--permission-default`. For the other commands, use a config file.
+
+An `allow` rule of yours also answers the approval that a tool such as `write_file` or `execute_command` needs by default. Approval backends that you set in Python, also with `set_backend()` or `set_approval_callback()`, still decide.
+
+<Note>
+Some commands run agents that answer other people. There, your `allow` rules do not answer this approval, for any agent of the process. Your `deny` and `ask` rules still apply. These commands are:
+
+- `praisonai serve`, except `serve acp` and `serve lsp`
+- the jobs API, `recipe serve`, `mcp serve`, `call`, `app` and `dashboard`
+- `Agent.launch()` in Python
+- bots and the gateway, which have their own settings, such as [`allow_shell`](/features/bot-shell-execution) and `auto_approve_tools`
+
+If your own Python program serves agents to other people, call `let_user_rules_approve(False)` from `praisonaiagents.permissions.user_rules`.
+</Note>
+
+Your rules are checked in this order:
+
+1. The options on the command line
+2. Your own config file, with its `default:` last
+3. The project's config file. If both files set `default:`, the stricter one applies
+4. `--permission-default`, or an option for `"*"`, which replaces the `default:` of the files
+
+The file or agent that you run can have rules too:
+
+| Situation | Result |
+|---|---|
+| Your rule and a rule of the file or agent both match | The stricter one applies: `deny`, then `ask`, then `allow` |
+| Your rule and the file's rule have the same pattern | Your rule replaces the file's rule |
+| Your rule says `ask`, and the file allows the call | You are asked, however the file writes its pattern |
+| You have a broad `allow` or `ask`, and a narrower `deny` | The `deny` applies, also when it is listed last |
+| You allow a tool by name: `execute_command: allow` | It covers every part of a compound command. An `ask` or `deny` rule on one part still counts |
+| You allow commands, and one uses a path or a `cwd` outside the project | It needs an [`external_dir:` rule](#external_dir-targets) or an approval. `"*": allow` covers other folders too |
+| You allow a command, and the call sets variables in it, as in `A=1 pytest` | It needs a rule for that part too: `bash:pytest *` and `bash:A=1 *`, or a rule for all commands |
+| You allow a command, and the call has an `env` argument | It needs `"*": allow`, or `tool:execute_command:*: allow` next to the rule for the command |
+| You have a rule on `edit:` or `write:` for a file, and the agent uses `apply_patch` | A `deny` or `ask` on a file that the patch names counts |
+| You list a narrow `allow` before a broader `deny` | The `allow` applies to its own pattern: `bash:git *: allow`, then `bash:*: deny` |
+| You list `"*"` last, or use `--permission-default` | It is the default for calls that no other rule matches |
+| You allow everything: `"*": allow` | Secret files such as `.env` still ask. To allow one, name it: `read:.env: allow` |
+| A project's config file has rules too | They come after yours, and cannot weaken your `deny` or `ask` rules |
+| Your organisation enforces a [managed policy](/features/managed-config) | It replaces the `permissions:` of the other config files. Options add rules after its own. If it asks about a tool or a command, such as `execute_command: ask` or `bash:git *: ask`, no `--allow` lifts that, and a warning names the option |
+| A config file cannot be loaded | You see a warning, and the rules of the other files and the options still apply. `run` stops with an error on some invalid files |
+| You saved an "always" answer | It answers an `ask` rule for the same command, `cwd` and `env`. Your `deny` rule still applies |
+| `--approval none` | Rules still apply, and a call that you allow runs |
+| `--approval plan` | An `allow` rule does not approve a change |
+| `--approval bypass`, or an agent in `bypass` mode | Your `deny` rules still apply, and so do those of the YAML file |
+| The file sets `permission_mode: plan` or `dont_ask`, and you have rules | The mode stays in force. A backend that you name with `--approval` replaces it |
+| You run `tracker run`, `tracker batch` or `tracker judge` | They approve every call, so an `ask` rule has no effect. A `deny` rule still applies |
+
+Actions may be written in any letter case. A rule with an unknown action is reported once and left out. A `deny` or `ask` rule with an invalid `priority` or `agent_name` still applies, without that value.
+
+See [Agent Presets & Modes](/features/agent-presets-and-modes) for the rules of an agent definition.
+
+### When there is no terminal
+
+In CI, in a scheduled job or behind a pipe, nobody may be there to answer an `ask` rule:
+
+| Run | What happens on `ask` |
+|---|---|
+| `run "<prompt>"` without `--approval` | Refused at once |
+| `run <file>.yaml`, `run --agent` | Refused after about one second without an answer |
+| `run`, for a command that no rule is about | Refused, as in a run without rules |
+| `workflow run`, when the agent reads a file | Refused at once |
+| `workflow run`, for other tools | Refused after about one second without an answer |
+| `run` with a named backend, such as `--approval console` | Waits for an answer |
+| Rules given to `Agent(approval=...)` in Python | Waits for an answer, as long as standard input is open. A file read is refused at once |
+| Rules about `copy_file` or `move_file` in Python | Refused after about one second without an answer |
+
+When you start to type an answer, you get one more second to finish the line.
+
+If you type on a terminal but send the output to a file, you cannot see a question. A command that no rule is about is then refused at once.
+
+For a run that nobody watches, put an `allow` rule before the rule that asks:
+
+```bash
+praisonai run --allow 'read:*' --allow 'bash:git status*' --permission-default deny "Summarise the changes"
+```
+
+When a file read is refused, the message names the rule to add. `PRAISONAI_AUTO_APPROVE=true` answers the prompts of an `ask` rule for you, and `deny` rules still apply. In `run "<prompt>"`, `execute_command` still needs an `allow` or `ask` rule that matches the command.
+
+### Workflow, recipe and scheduled files
+
+A top-level `permissions:` block works in these files too. It covers every agent in the file, and the steps that name no agent:
+
+```yaml
+# workflow.yaml
+name: tidy
+permissions:
+  "read:*": allow
+  "bash:rm *": deny
+
+agents:
+  worker:
+    role: Worker
+    goal: Tidy the project
+    instructions: Tidy the project
+    tools: [read_file]
+
+steps:
+  - agent: worker
+    action: List the unused imports
+```
+
+```bash
+praisonai workflow run workflow.yaml --deny 'read:secrets/*'
+```
+
+The block must be a mapping of pattern to action. Any other value, such as a list or `false`, stops the run with an error.
+
+- **What `allow` settles.** In a workflow, recipe or template file it settles only the permission rules: a tool that needs an approval by default, such as `write_file`, still asks for one. In `agents.yaml` and in scheduled files an `allow` also gives that approval.
+- **Included files.** The rules of a workflow file also hold in the files that it includes. For the same pattern, the rule of the included file counts.
+- **One agent.** A `deny` at the top of the file also holds next to an `allow` of one agent, unless that `allow` is narrower.
+- **Templates and dashboard workflows with `steps`.** Put the rules at the top of the file. Rules on the agent of one step stop with an error.
+- **Scheduled files with rules.** Write `agents` as a list. A mapping of names stops with an error.
+- **Files for another framework**, such as `crewai` or `autogen`. `deny` and `ask` rules stop with an error. `allow` rules give a warning.
+- **`--approval`.** `run --approval auto workflow.yaml` also answers the `ask` rules of the file and of the files it includes, and those for steps that name no agent. `workflow run` does not have that option.
 
 Load from file:
 

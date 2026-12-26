@@ -234,7 +234,7 @@ A tool that the source agent is not allowed to use is not shared, even when both
 | On the source agent | What the target gets |
 |---|---|
 | A [permission rule](/features/permissions) that denies a tool | Every shared tool except that one |
-| `approval="read_only"` | No [risky tools](/features/approval) such as `write_file` or `execute_command` |
+| `approval="read_only"` | No [risky tools](/features/approval) such as `write_file` or `execute_command`. For an MCP server started with a command and a tool prefix, add names such as `srv_write_file` to `blocked_tools`, because they are still shared |
 | `approval="plan"` | Only read-only tools |
 | `approval="dont_ask"` | Only tools that need no approval |
 
@@ -247,11 +247,139 @@ gatekeeper = Agent(
 )
 ```
 
+Only rules that deny a whole tool remove it from what the target gets. A handoff does not use up approvals that were given for one use.
+
+### A shared tool keeps its question
+
+`ask` rules and rules on arguments, such as `"bash:rm *": "deny"`, go with the shared tool. They are checked at every call the target makes during the handoff.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Source as Source Agent
+    participant Target as Target Agent
+
+    User->>Source: Request
+    Source->>Target: Handoff with shared tools
+    Target->>Target: Calls write_file
+    Note over Source,Target: Rules of source and target are checked
+    Target->>User: Source has an ask rule, so approve?
+    User-->>Target: Yes
+    Target-->>User: Result
+```
+
+```python
+from praisonaiagents import Agent, handoff
+from praisonaiagents.tools import write_file
+
+writer = Agent(name="Writer", instructions="Write files", tools=[write_file])
+
+auditor = Agent(
+    name="Auditor",
+    instructions="Hand writing tasks to Writer",
+    tools=[write_file],
+    approval={"permissions": {"write:*.env": "deny", "write:*": "ask"}},
+    handoffs=[handoff(writer)],
+)
+auditor.start("Write a summary to notes.txt")  # Writer asks before it writes, and cannot write prod.env
+```
+
+Put the narrow `deny` first: of two rules that match the same path, the first one counts.
+
+| On the source agent | During the handoff |
+|---|---|
+| `deny` rule on arguments | A matching call is refused |
+| `ask` rule | The call goes to approval. A target in `plan` or `dont_ask` refuses it. A target with `approval=True`, in `bypass`, or in `accept_edits` for a [file tool](/features/permission-modes#what-accept-edits-approves), runs it without asking you |
+| `approval="accept_edits"` | The source's `ask` rules do not count for file tools. The target's own approval still does |
+| `plan`, `dont_ask` or `--plan` | For a tool that asks only for some actions (`approval_actions`), such as `send` but not `list`, the actions that ask are refused |
+| `approval="bypass"` | The source's rules do not count, except your own `deny` rules (config file or `--deny`) |
+| Its own approval backend | It answers when only the source's `ask` rule matches and the target has no backend of its own. One that approves everything runs the call without asking you. If a rule of the target asks too, the target's own approval decides |
+
+In a chain of handoffs, the rules of every earlier agent count and the strictest one wins. If several of them ask, a backend that approves everything answers only when each of them has one. With `tool_policy_mode="passthrough"`, no rules go along.
+
+<Note>
+Up to PraisonAI 4.11.0 (before [PR #8355](https://github.com/MervinPraison/PraisonAI/pull/8355)), `ask` rules and rules on arguments stayed on the source agent, so a shared tool could run without its question.
+</Note>
+
+### One-time rules across a handoff
+
+A one-time denial on either agent refuses one matching call during the handoff, then it is used up, with `chat()` and `achat()` alike.
+
+```python
+from praisonaiagents import Agent, handoff
+from praisonaiagents.permissions import PermissionManager
+from praisonaiagents.tools import write_file
+
+manager = PermissionManager()
+manager.approve("write:notes.txt", approved=False, scope="once")
+
+writer = Agent(name="Writer", instructions="Write files", tools=[write_file])
+lead = Agent(name="Lead", instructions="Hand writing tasks to Writer", tools=[write_file],
+             approval={"permissions": manager}, handoffs=[handoff(writer)])
+
+lead.start("Write a summary to notes.txt")  # the first write is refused, a second one asks you
+```
+
 <Warning>
-Only rules that deny a whole tool affect sharing. Rules on arguments, such as `"bash:rm *": "deny"`, and `ask` rules stay on the source agent. Add them to the target too if it needs them.
+Name the call, not only the tool: `write:notes.txt`, or `tool:note:*` for your own tool `note` that takes arguments. A one-time denial of a bare name, such as `write_file` or `tool:note`, is used up before the agent calls the tool, so it does not refuse the call. To refuse every call, use a `deny` rule.
 </Warning>
 
-A handoff does not use up approvals that were given for one use.
+A denial does not count when the agent that has it uses `approval="bypass"`. One on the source counts only in `intersect` mode, from PraisonAI 4.12.0.
+
+To look at a decision without using it up, see [Approval scope lifecycle](/features/permissions#approval-scope-lifecycle). For how a backend is chosen, see [Approval Protocol](/features/approval-protocol).
+
+---
+
+## Who answers an ask?
+
+If the target has no approval backend of its own, the agent whose `ask` rule matches the call decides who is asked.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Source as Source (approval=True)
+    participant Middle
+    participant Target as Target (ask rule)
+
+    User->>Source: Request
+    Source->>Middle: Handoff
+    Middle->>Target: Handoff
+    Target->>Target: Calls note, own rule asks
+    Note over Source,Target: Source approves everything, but it is not its rule
+    Target->>User: Approve note?
+    User-->>Target: Yes
+    Target-->>User: Result
+```
+
+The first row that fits counts:
+
+| Situation | Who answers |
+|---|---|
+| The target has its own backend, such as `approval=True` or `approval=MyBackend()` | The target's backend, for every agent's rule |
+| The target's own rule asks | The default backend |
+| A backend is set in the [approval registry](/features/approval-protocol#other-methods), for the target or for all agents | The default backend, not the one of an earlier agent |
+| Only rules of earlier agents ask | The backend of the nearest one that asks, skipping agents with `approval=True`. If it has none, the default backend. If all of them approve everything, the call runs without a question |
+
+The default backend is the one in the approval registry, or else the console. In a terminal, a target created without `approval` always uses the console. Presets such as `approval="read_only"` do not set a backend.
+
+An earlier agent in `bypass`, or in `accept_edits` for a file tool, is skipped, because its rules do not ask.
+
+<Warning>
+An `ask` rule does not guarantee a question. Nobody is asked when:
+
+- the target has `approval=True`, is in `bypass`, or is in `accept_edits` and calls a file tool
+- the registry backend that answers is an `AutoApproveBackend`
+- `PRAISONAI_AUTO_APPROVE=true` or another [standing grant](/features/approval#standing-grants-and-attached-backends) applies
+- the rule is on an earlier agent and the handoff uses `passthrough`
+
+Do not give an agent a tool that must never run.
+</Warning>
+
+See [Approval Protocol](/features/approval-protocol#after-a-handoff) for a full example.
+
+<Note>
+This needs PraisonAI 4.12.0 or newer ([PR #8357](https://github.com/MervinPraison/PraisonAI/pull/8357)). Up to 4.11.0, `ask` rules and rules on arguments, such as `"bash:rm *": "deny"`, stay on the source agent. Add them to the target too if it needs them.
+</Note>
 
 ---
 
@@ -273,7 +401,11 @@ source = Agent(
 )
 ```
 
-With a prefix, a tool has two names: `srv_write_file` and the server's own `write_file`. `blocked_tools` accepts either. In permission rules, use the prefixed name, because the server's own name does not work for servers started with a command.
+With a prefix, a tool has two names: `srv_write_file` and the server's own `write_file`. `blocked_tools` accepts either. So do `deny` and `ask` permission rules, while an `allow` needs the prefixed name. See [MCP Tool Names in Rules](/features/mcp-tool-names-in-rules).
+
+<Note>
+Since [PR #8351](https://github.com/MervinPraison/PraisonAI/pull/8351), a tool that the target's own rules deny under either name is not offered to the model during the handoff. Before, a rule on the server's own name could leave the tool offered.
+</Note>
 
 Tools given as schema dicts are matched by their function name.
 

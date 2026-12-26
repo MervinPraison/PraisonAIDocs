@@ -91,7 +91,7 @@ flowchart TD
 | Value | Behavior |
 |-------|----------|
 | `"stop"` (default) | Failing step aborts the whole workflow, `status="failed"`. Downstream steps do not run. Exception is not fed to the next step. |
-| `"continue"` | Failing step is recorded as `failed`; the workflow keeps going. Final `status="failed"` if any step failed. At the top level the next step receives `Error: <message>`; inside a pattern such as `loop` or `parallel` it does not. |
+| `"continue"` | Failing step is recorded as `failed`; the workflow keeps going. Final `status="failed"` if any step failed. A step that raises has the output `None`; its error text is in the step's `error` field and never reaches the next step. |
 | `"retry"` | Adds no attempts of its own — `max_retries` sets those. If the step still fails, the workflow continues, as with `"continue"`. |
 
 ## Retry Configuration
@@ -112,6 +112,7 @@ flow.start("go")
 
 - **`max_retries`** — how many extra attempts before the step is considered failed (default `3`).
 - **`is_retryable`** — set `False` on your exception class to short-circuit retries for known non-retryable failures.
+- **Out of time or cancelled** — a step whose agent ran out of its own [time limit](/features/execution-time-caps#in-a-team-workflow-or-handoff), or whose turn was cancelled, is not retried, whatever `max_retries` says. Its tools may already have run.
 - Backoff between attempts is `2 ** (attempt - 1)` seconds.
 
 ## YAML Workflows
@@ -293,7 +294,7 @@ Only step outputs count as missing. A loop item or one of your own `variables` t
 This needs PraisonAI 4.10.0 or newer. In 4.9.12 the later prompt holds the literal text `{{previous_output}}`, or `None` for `{{step_name_output}}`, and a parallel branch that raised is listed as `parallel_0`, `parallel_1`, and so on.
 </Note>
 
-A step that **raises** is different. See the next section.
+A step that **raises** has no output either, so later prompts see the same empty text. With `process="hierarchical"`, `{{previous_output}}` keeps the last successful output instead.
 
 ### `on_error="continue"` keeps running
 
@@ -315,11 +316,13 @@ result = workflow.start("go")
 print(result["status"])  # "failed" — the run keeps going but reports failure
 ```
 
-Inside a pattern such as `loop` or `parallel`, the exception text is never fed to the next step.
+The exception text is never fed to the next step, at the top level or inside a pattern such as `loop` or `parallel`.
 
-<Warning>
-A step at the top level of `steps=[...]` that raises with `on_error="continue"` does pass `"Error: <message>"` on as its output, so the next prompt contains it. Return a safe value from your handler if the message may hold private details.
-</Warning>
+<Note>
+The text is still in the result (`error`, `failure_reason`, and the `output` of a failed `include`), in logs and in the `on_step_error` hook. Keep private details out of your exception messages.
+</Note>
+
+A later `loop(over=...)` that reads the output of a step that raised runs no items. See [Looping over the output of a failed step](/features/workflow-loop#looping-over-the-output-of-a-failed-step).
 
 ## Reading the Result
 
@@ -329,12 +332,22 @@ Inspect `result["status"]` and each step's `error` field to find what failed.
 On `status="failed"`, `result["output"]` is `None` and `result["error"]` carries the root-cause exception text. Read `result["steps"][i]["output"]` for the partial values that did run. This holds for both the default and `process="hierarchical"` runs.
 </Note>
 
+Each entry in `result["steps"]` describes one step:
+
+| Field | Meaning |
+|-------|---------|
+| `output` | The step's output. `None` when a top-level step raised; a guardrail failure keeps the rejected text |
+| `status` | `"failed"` for a failed step |
+| `error` | Why the step failed. Absent on successful steps, so read it with `.get("error")` |
+
+Use `status`, not `output`, to spot a failed step: inside a pattern or with `process="hierarchical"`, its entry can show an earlier step's output. With `process="hierarchical"`, the reason is usually in `failure_reason` instead of `error`.
+
 ```python
 result = workflow.start("go")
 if result["status"] == "failed":
     for step in result["steps"]:
-        if step.get("error"):
-            print(f"{step['step']} failed: {step['error']}")
+        if step.get("status") == "failed":
+            print(f"{step['step']} failed: {step.get('error') or step.get('failure_reason')}")
 ```
 
 You can also read `workflow.step_statuses` for a per-step status map after the run.
@@ -390,6 +403,10 @@ As of PraisonAI [#4203](https://github.com/MervinPraison/PraisonAI/pull/4203), `
 
 <Warning>
 Runs that previously reported `completed` while containing a failed step now correctly report `failed`. If you built on the old (broken) behaviour you may see "new" failures appear — this is intentional, the old behaviour was silent data corruption. See PR [#4194](https://github.com/MervinPraison/PraisonAI/pull/4194).
+</Warning>
+
+<Warning>
+Since PraisonAI 4.12.0 ([#8354](https://github.com/MervinPraison/PraisonAI/pull/8354)), a step that raises has the output `None`. Before, a top-level step had the output `"Error: <message>"`, and the next step received it. If your code looks for that text, read the step's `error` field instead.
 </Warning>
 
 ## Best Practices
