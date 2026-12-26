@@ -220,7 +220,7 @@ Each top-level key maps to a per-channel or per-check sub-object:
   "probes":     { "<channel>": { "ok": bool, "platform": str, "bot_username": str?, "error": str? } },
   "secrets":    { "<channel>": { "<field>": "available" | "configured-but-unavailable" | "configured" | "missing" } },
   "shell":      { "ok": bool, "message": str, "issues": [str] },
-  "runtime":    { "ok": bool, "message": str },
+  "runtime":    { "ok": bool, "host": str, "port": int, "info": {}, "health": {}, "ready": {}, "live": {} },
   "running":    { "ok": bool, "message": str },
   "inbound":    { "ok": bool, "message": str, "events": [str] },
   "duplicates": { "ok": bool, "message": str, "duplicates": [str] },
@@ -339,6 +339,115 @@ Lowering `stale_after` / `startup_grace` too aggressively causes false-positive 
 ```bash
 praisonai gateway test --config bot.yaml --check-runtime --json
 ```
+
+### Readiness response
+
+`/ready` tells a load balancer whether to send traffic to the gateway, and names each channel it knows is down.
+
+This agent answers on two channels, so it stays reachable on Slack when Discord fails:
+
+```yaml
+# gateway.yaml
+agents:
+  support:
+    instructions: "Answer customer questions."
+    model: gpt-6-luna
+
+channels:
+  slack:
+    platform: slack
+    token: "${SLACK_BOT_TOKEN}"
+    app_token: "${SLACK_APP_TOKEN}"
+  discord:
+    platform: discord
+    token: "${DISCORD_BOT_TOKEN}"
+```
+
+```bash
+curl -i http://127.0.0.1:8765/ready
+```
+
+With Discord down and Slack up, the gateway answers `200`:
+
+```json
+{
+  "ready": true,
+  "failing": [],
+  "degraded": ["channel:discord"],
+  "uptime": 842.1
+}
+```
+
+If both channels are `FAILED`, the answer is `503` and both are in `failing`. When Slack is up again, the answer is `200` and only Discord is in `degraded`.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `ready` | bool | `true` when `failing` is empty. |
+| `failing` | list | Reasons the gateway is not ready. Any entry gives `503`. |
+| `degraded` | list | Channels that are down but do not block readiness. They never change the status code. |
+| `uptime` | float | Seconds since the gateway started. |
+
+```mermaid
+graph TB
+    A[📡 GET /ready] --> B{Starting, draining,<br/>event loop blocked, or<br/>channel state unreadable?}
+    B -->|Yes| F[❌ 503<br/>reason in failing]
+    B -->|No| C{Any FAILED channel?}
+    C -->|No| OK[✅ 200]
+    C -->|Yes| D{Is another<br/>channel serving?}
+    D -->|No| G[❌ 503<br/>FAILED channels in failing]
+    D -->|Yes| P[⚠️ 200<br/>FAILED channels in degraded]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A input
+    class B,C,D check
+    class F,G bad
+    class P warn
+    class OK good
+```
+
+| Condition | Entry | List |
+|-----------|-------|------|
+| Gateway is draining | `draining` | `failing` |
+| Gateway has not finished starting | `startup-pending` | `failing` |
+| Event loop does not respond | `event-loop` | `failing` |
+| Channel state cannot be read | `channel:supervisor-error` | `failing` |
+| Channel is `FAILED`, no other channel is serving | `channel:<name>` | `failing` |
+| Channel is `FAILED`, another channel is serving | `channel:<name>` | `degraded` |
+| Channel is waiting to retry | `channel:<name>` | `degraded` |
+| Channel credential was rejected (`CREDENTIAL_UNAVAILABLE`) | `channel:<name>` | `degraded` |
+| Channel was skipped because it has no token | `channel:<name>` | `degraded` |
+| Channel is paused or stopped | none | neither |
+
+A channel is serving when it is connected and not paused, failed, waiting to retry, or waiting for a credential. Webhook channels count as serving too, unless they have recorded an error. Both lists can have entries at once, for example when one channel is `FAILED` and the only other one is waiting to retry; the answer is then `503`.
+
+<Warning>
+`503` no longer catches one dead channel. Keep that alert for full outages, and also alert when `degraded` is not empty. Older gateways have no `degraded` field and answer `503` for any `FAILED` channel.
+</Warning>
+
+<Note>
+`200` does not prove that a channel is serving. If every channel is waiting to retry, has no valid credential, or is paused, `/ready` still answers `200`, because those channels can recover without a restart.
+</Note>
+
+`/ready` needs no token, so anyone who can reach it can read the channel names in both lists. It never includes error text.
+
+### Degraded channels in the CLI
+
+`--check-runtime` prints the degraded channels under the endpoint results:
+
+```text
+gateway info   ✓  HTTP 200
+gateway health ✓  HTTP 200
+gateway ready  ✓  HTTP 200
+gateway live   ✓  HTTP 200
+  - degraded: 'channel:discord'
+```
+
+Degraded channels do not fail the runtime check. `gateway test` also probes each channel's credential, so it still exits `1` if the channel is down because of a bad or missing token. With `--json`, read the list from `runtime.ready.body.degraded`.
 
 ### Credential probe warnings
 
@@ -528,6 +637,8 @@ from praisonai_bot.gateway.preflight import (
 | `InboundCheckResult` | `ok`, `proves`, `since_seconds`, `mentions_in_window`, `last_mention_at`, `last_mention_text`, `no_inbound_in_window`, `metrics_inbound_total`, `metrics_inbound_delta`, `hint`, `log_path` |
 | `DuplicateService` | `label`, `installed`, `running`, `pid`, `plist_path`, `token_fingerprints` |
 | `DuplicateCheckResult` | `ok`, `services`, `shared_tokens`, `hermes_platforms`, `pid_lock`, `warnings` |
+
+For the `/ready` probe, `body` is the [readiness response](#readiness-response): `check_runtime(path).to_dict()["ready"]["body"]["degraded"]` lists the degraded channels. `body` is `None` when the gateway cannot be reached, and older gateways send no `degraded`.
 
 <Note>
 Since [#4197](https://github.com/MervinPraison/PraisonAI/pull/4197), the `pid_lock` dict (from `GatewayPIDLock.get_lock_info()`) includes an optional `create_time: float | None` field, and `is_running` returns `True` only when the PID **and** the fingerprint match. Older 4-line lock files (no fingerprint) fall back to the previous PID-only check.
