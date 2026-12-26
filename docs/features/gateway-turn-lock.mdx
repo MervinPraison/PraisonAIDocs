@@ -59,17 +59,15 @@ Two or more gateway processes sharing a session need a distributed lease so two 
 
 ```python
 import asyncio
-from praisonaiagents import Agent
 from praisonaiagents.gateway import GatewayConfig, TurnLockConfig
 from praisonai_bot.gateway import WebSocketGateway
 
 gateway = WebSocketGateway(
     config=GatewayConfig(
-        turn_lock=TurnLockConfig(backend="redis", ttl=60.0),
+        turn_lock=TurnLockConfig(backend="redis", url="redis://localhost:6379"),
     ),
 )
-gateway.register_agent(Agent(name="Support", instructions="Help users"), agent_id="support")
-asyncio.run(gateway.start())
+asyncio.run(gateway.start_with_config("gateway.yaml"))   # your agents and channels
 ```
 
 </Step>
@@ -81,7 +79,7 @@ gateway:
   turn_lock:
     backend: redis   # local | redis
     ttl: 60          # lease TTL in seconds
-    # url: redis://...   # optional; overrides the gateway's RedisConfig
+    url: ${REDIS_URL}   # needed here; without it the lock stays local
 ```
 
 An invalid value stops the start with an error. A change needs a restart of the gateway.
@@ -120,7 +118,7 @@ sequenceDiagram
 |---|---|---|
 | `TurnLockConfig` | Core (`praisonaiagents.gateway`) | Selects `local` or `redis`; wired as `turn_lock=…` on `GatewayConfig` |
 | `build_turn_lock` | Wrapper (`praisonai_bot.bots._redis_turn_lock`) | Factory that picks the backend from `TurnLockConfig` + the gateway's `RedisConfig`; fails **open** to a local lock (and records a degraded entry) if Redis is unreachable |
-| `RedisTurnLock` | Wrapper (`praisonai_bot.bots._redis_turn_lock`) | Distributed, `LockMap`-compatible lock — `.get(key)` returns an async context manager holding a cluster-wide lease keyed on the resolved session id. Auto-renews at ~`ttl/3`; releases with an owner-checked compare-and-del |
+| `RedisTurnLock` | Wrapper (`praisonai_bot.bots._redis_turn_lock`) | Distributed, `LockMap`-compatible lock — `.get(key)` returns an async context manager holding a cluster-wide lease keyed on the resolved session id. Auto-renews at ~`ttl/3`; releases with an owner-checked compare-and-del. Also carries a `/stop` between replicas (internal `request_stop` / `take_stop`); a stop-request key never equals a lease key, because it uses `turnlock-stop:` instead of `turnlock:` |
 | `LockMap` (default) | Wrapper (`praisonai_bot._lockmap`) | In-process default — today's `asyncio.Lock`, byte-for-byte |
 
 Release is owner-checked and idempotent: only the exact owner token that claimed the lease may release it, so an expired or reclaimed lease is a harmless no-op, never another replica's lease.
@@ -160,6 +158,62 @@ While degraded, turns serialise per-process only (cross-replica ordering pauses 
 
 ---
 
+## Cross-replica stop
+
+With the Redis backend, the turn lock also carries a `/stop` from one gateway replica to the one actually running the turn.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant B as Replica B
+    participant Redis
+    participant A as Replica A<br/>(runs the turn)
+
+    User->>B: /stop
+    B->>Redis: Stop request (kept 10 s)
+    B-->>User: ⏳ A stop request was sent to the others
+    A->>Redis: Check for a request (about every 1 s)
+    Redis-->>A: Stop request
+    Note over A: Cancels the run
+```
+
+There is no extra setting. Run every replica with the same bot account and the same Redis. A Telegram bot is an exception: the gateway polls, and Telegram allows one polling process per bot token.
+
+```yaml
+gateway:
+  turn_lock:
+    backend: redis
+    url: ${REDIS_URL}
+```
+
+That's it — `/stop` sent to any replica now reaches the run, within the limits below.
+
+| Deployment | What `/stop` does |
+|---|---|
+| `backend: local` (default) | Cancels only a run on the replica that got `/stop`. No Redis call. |
+| Several replicas, `backend: redis` | Cancels the run on the replica that holds it. |
+| Several replicas, Redis lock degraded | Cancels only a run on the replica that got `/stop`, until a later turn there reaches Redis again. |
+
+The sender gets one of these replies:
+
+| Reply | When |
+|---|---|
+| `✅ Current task cancelled. Send a new message to start fresh.` | The sender had a run on this replica. |
+| `⏳ No task runs on this gateway replica. A stop request was sent to the others.` | Nothing ran here, and the Redis lock is in use, even with a single replica. It does not confirm that the request arrived, or that a run exists or has ended. |
+| `ℹ️ No active task to cancel.` | Nothing ran here, and the lock is local or degraded. |
+
+<Warning>
+**Known limits**
+
+- **Another chat's run can be stopped.** The replica that gets `/stop` first cancels a run of yours it holds itself, even one in another chat. Only if it holds none does it ask the others. There, a run in the chat where you sent `/stop` goes first; if there is none, your run in another chat is cancelled about 2–3 s later.
+- **Some channels do not name the chat.** Only Telegram, Discord and Slack do. On others, such as WhatsApp, `/stop` can cancel your run in any chat.
+- **Race with a fresh run.** If the sender starts another run within ≈ 1 s of `/stop`, that new run's watcher can discard the pending request before the intended run's watcher takes it.
+- **Shared-token bots on one platform.** Bots on the same platform with the same Redis prefix and no configured token share a scope key — a `/stop` on one can cancel the sender's run on another.
+- **Not included** (still open in [#6893](https://github.com/MervinPraison/PraisonAI/issues/6893)): shared `/queue` slot, steering across replicas, WebSocket sessions.
+</Warning>
+
+---
+
 ## Health & observability
 
 The fail-open behaviour surfaces through the same tools that report every other degraded gateway capability.
@@ -187,12 +241,12 @@ The fail-open behaviour surfaces through the same tools that report every other 
 |---|---|---|---|
 | `backend` | `str` | `"local"` | `"local"` (in-process `asyncio.Lock`) or `"redis"` (distributed lease, cluster-wide serialisation). Any other value raises `ValueError`. |
 | `ttl` | `float` | `60.0` | Lease TTL in seconds for the `"redis"` backend — how long a crashed holder's lease survives before it is reclaimable. The lease auto-renews at ~`ttl/3` while a turn runs. Inert for `"local"`. Rejects `<= 0`. |
-| `url` | `Optional[str]` | `None` | Optional Redis URL for the `"redis"` backend. When set, overrides `RedisConfig`; when omitted, reuses the gateway's `RedisConfig`. Redacted (`"***"`) in `to_dict()`. |
+| `url` | `Optional[str]` | `None` | Optional Redis URL for the `"redis"` backend. When set, overrides `RedisConfig`; when omitted, reuses the gateway's `RedisConfig`, which only Python can set. Always set `url` in `gateway.yaml`. Redacted (`"***"`) in `to_dict()`. |
 
 The `enabled` property returns `True` only when a distributed backend is selected (`backend != "local"`).
 
 <Note>
-Lease keys are namespaced as `{RedisConfig.prefix}turnlock:{session_id}`, defaulting to `praison:turnlock:` when no prefix is set. Operators sharing one Redis across environments should set distinct `RedisConfig.prefix` values so leases never collide.
+Lease keys are namespaced as `{RedisConfig.prefix}turnlock:{session_id}`, defaulting to `praison:turnlock:` when no prefix is set. Operators sharing one Redis across environments should set distinct `RedisConfig.prefix` values so leases never collide. `gateway.yaml` cannot set a prefix, so give each environment its own Redis or database number there, e.g. `redis://localhost:6379/1`.
 </Note>
 
 <CardGroup cols={2}>
@@ -243,7 +297,7 @@ The lease auto-renews at ~`ttl/3` while a turn runs, so a turn longer than `ttl`
 </Accordion>
 
 <Accordion title="Reuse the gateway's RedisConfig unless you need a separate store">
-Leave `url` unset and the distributed lock reuses the gateway's configured `RedisConfig`. Set `url` only when the lock lives on a different Redis than push/delivery — when both are set, `url` wins.
+In Python, leave `url` unset and the distributed lock reuses the gateway's configured `RedisConfig`. Set `url` only when the lock lives on a different Redis than push/delivery — when both are set, `url` wins.
 </Accordion>
 
 <Accordion title="Watch the doctor for a degraded turn lock">
