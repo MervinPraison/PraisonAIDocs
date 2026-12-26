@@ -107,7 +107,7 @@ sequenceDiagram
 |------|-------------|
 | First 429 | Executor reads `Retry-After`, sets `job.hold_until = now + window + slack` |
 | `mark_run` | Persists `hold_until` so the park survives a restart |
-| Notice | One "held until N" message via the de-duplicating incident path |
+| Notice | One "held until N" message via the de-duplicating incident path, or a [failure alert](#when-the-job-will-not-run-again) if the job will not run again |
 | Intervening ticks | `is_due` returns `False` while `now < hold_until` — no run, no delivery |
 | First legal tick | Run reaches the model; `_clear_quota_hold` lifts the park on success |
 | Fresh 429 | Re-parks past the new window (never shortens an existing later hold) |
@@ -147,6 +147,8 @@ Only a rate-limit / quota failure that carries a usable reset window parks the j
 | 429 with `Retry-After` header (HTTP-date, RFC 7231) | ✅ Yes | Parsed via stdlib; parked past that instant + slack |
 | 429 with `retry_after` attribute on the exception | ✅ Yes | Same as above |
 | 429 message text like `retry after 30 seconds` | ✅ Yes | Extracted from the message |
+| 429 whose `Retry-After` is only on the provider error behind it (`raise ... from provider_error`) | ✅ Yes | The reset time is read from every error in the `__cause__` chain; the outer error must itself be a rate-limit error |
+| 429 from LiteLLM with the header in `litellm_response_headers` | ✅ Yes | Read like a normal `Retry-After` header |
 | 429 with **no** reset hint at all | ❌ No | No usable window — falls through to today's behaviour |
 | Non-quota failure (validation, network, 5xx) | ❌ No | Not a rate-limit signal |
 | A prior hold in the future, new (shorter) window | Prior wins | A hold is never *shortened* by a later failure |
@@ -157,9 +159,35 @@ A single hold is bounded to **24 hours** (`_MAX_HOLD_SECONDS`), so a bogus or hu
 
 ---
 
+## When the Job Will Not Run Again
+
+A job with no run left after the hold sends the normal failure alert instead of "held until N".
+
+```mermaid
+graph TB
+    Limit[❌ Rate limit with a reset time] --> Save[💾 Hold saved on the job]
+    Save --> Q{Will the job run<br/>after the hold?}
+    Q -->|Yes| Hold[⏸️ Held until notice]
+    Q -->|No| Alert[📣 Failure alert]
+
+    classDef fail fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef keep fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Limit,Alert fail
+    class Save config
+    class Q question
+    class Hold keep
+```
+
+This applies to one-time jobs, a job on its last `max_runs`, and a job whose `until` date comes before the hold ends. The hold is saved either way, so a `once` or `max_runs=1` job that you [resume](/features/scheduler-run-isolation) early still waits for the reset. An `at:` job with neither setting stays enabled but does not run again: give it a new time.
+
+---
+
 ## Interplay with Incidents
 
-The hold notice **is not gated** on `alert_after_failures` — a job configured to alert only after N failures would otherwise park silently and the operator would never learn it was held. Failure and recovery accounting still folds through the incident tracker for consistency. See [Scheduler Incidents](/features/scheduler-incidents).
+The hold notice **is not gated** on `alert_after_failures` — a job configured to alert only after N failures would otherwise park silently and the operator would never learn it was held. A [failure alert](#when-the-job-will-not-run-again) sent in its place does follow `alert_after_failures`; with a value above `1`, a `once` job sends no alert, because its failures are not counted across runs. Failure and recovery accounting still folds through the incident tracker for consistency. See [Scheduler Incidents](/features/scheduler-incidents).
 
 ## Interplay with Delivery
 
