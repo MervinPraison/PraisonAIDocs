@@ -97,7 +97,7 @@ sequenceDiagram
 | OpenAI response retrieve | `GET /v1/responses/{id}` | Fetches the current status + output of a background/stored run |
 | OpenAI response cancel | `POST /v1/responses/{id}/cancel` | Stops an in-flight background run cooperatively |
 | OpenAI models | `GET /v1/models` | Lists gateway-registered agent IDs |
-| MCP JSON-RPC | `POST /mcp` | Methods: `initialize`, `tools/list`, `tools/call` |
+| MCP JSON-RPC | `POST /mcp` | Methods: `initialize`, `tools/list`, `tools/call`. A [failed turn](#when-a-turn-fails) returns `isError: true` |
 
 Call the OpenAI surface with any standard client:
 
@@ -234,7 +234,7 @@ sequenceDiagram
 | `in_progress` | Task is running the agent turn |
 | `completed` | Turn finished; `output`, `output_text`, `usage` are populated |
 | `cancelled` | The run's cancel route (or task cancel) fired before completion |
-| `failed` | The turn raised an exception, or the admission gate rejected it (`error.message` explains) |
+| `failed` | The [turn failed](#when-a-turn-fails), or the admission gate rejected it (`error.message` explains) |
 
 A `completed` response always carries an assistant message (even with empty `text`), so a client reading `output[0]` keeps working. Polling the same completed response returns the same `output[0].id` each time.
 
@@ -355,7 +355,7 @@ requests.post("http://127.0.0.1:8765/v1/chat/completions", json=body, headers=he
 | **First use of a key** | Run is created; the key is recorded with a fingerprint of the request body. |
 | **Retry, same key + equivalent body** | The original run is returned. For `/v1/responses` background runs, you see the run's **current** state (`completed` with the real `output_text` once it finishes), not the stale `queued` snapshot. |
 | **Same key + materially different body** | `409 Conflict` with `error.type: "invalid_request_error"` — the gateway refuses to silently honour either request. |
-| **Retry after a turn that was cut** | The stored `500` is returned again. The agent does not run. See [When a turn is cut](#when-a-turn-is-cut). |
+| **Retry after a turn that failed** | The agent runs again only if no tool ran and the turn was not cut. Otherwise the stored `500` is returned. See [When a turn fails](#when-a-turn-fails). |
 | **Concurrent retry while the first run is still working** | The second POST waits for the first run and gets the same response — not a second run. |
 
 ### User Flow
@@ -401,28 +401,82 @@ Because the key store is in-process and bounded (cap 1024), a flood of unkeyed b
 
 ---
 
-## When a Turn Is Cut
+## When a Turn Fails
 
-A turn that the agent's [time limit](/features/execution-time-caps) or a cancel ended is an error, not an answer.
+A turn whose model call failed, or that a [time limit](/features/execution-time-caps) or a cancel ended, is an error, not an answer.
 
-`POST /v1/chat/completions` and `POST /v1/responses` answer with status `500` and the header `x-should-retry: false`, which stops the OpenAI SDKs from sending the request again:
+`POST /v1/chat/completions` and `POST /v1/responses` answer with status `500`:
 
 ```json
 {
   "error": {
-    "message": "The turn reached its time limit before it finished.",
+    "message": "The model provider rejected the credentials.",
     "type": "server_error",
-    "code": "timeout",
+    "code": "auth",
     "param": null
   }
 }
 ```
 
-`code` is `timeout` or `cancelled`. The turn's tools may have run, so the same `Idempotency-Key` returns this error again. A new key runs the agent again and can repeat a payment or a message, so check first what the cut run did.
+`code` is one of the [turn error codes](/features/gateway-turn-error-codes#error-codes), such as `auth`, `rate_limit`, `billing`, `timeout` or `cancelled`. `message` is a fixed safe text. The provider's own text is only in the gateway log.
 
-[Background runs](#background-runs) answer `202` as always. A cut run ends as `failed` or `cancelled`, and a retry with its key returns that run.
+Catch it with the OpenAI SDK:
 
-With `stream: true` on `/v1/chat/completions` the `200` is already sent, so the same object arrives as the last `data:` frame. No `finish_reason: "stop"` and no `data: [DONE]` follow it.
+```python
+from openai import APIStatusError, OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8765/v1", api_key="gateway-token")
+
+try:
+    reply = client.chat.completions.create(
+        model="assistant",
+        messages=[{"role": "user", "content": "Hello"}],
+        extra_headers={"Idempotency-Key": "req-123"},
+    )
+    print(reply.choices[0].message.content)
+except APIStatusError as error:
+    print(error.status_code, error.code, error.message)
+```
+
+### Retry headers
+
+Two headers tell the OpenAI SDKs when to send a failed request again by themselves:
+
+| Header | Sent when |
+|--------|-----------|
+| `Retry-After: <seconds>` | The provider asked for a wait and a retry can help. The full wait is passed on, without a cap. |
+| `x-should-retry: false` | A retry cannot help or is not safe: the error is not `retryable`, a tool already ran, or the wait is longer than 60 seconds. |
+
+### Retry with the same `Idempotency-Key`
+
+| What happened | The same key again |
+|---------------|--------------------|
+| The model call failed before any tool ran | Runs the agent again |
+| The model call failed after a tool ran, or a time limit or a cancel cut the turn | Returns the stored `500`. The agent does not run |
+| A second request was waiting for the one that failed | Gets the same `500`, with the same body and headers |
+
+A new key always runs the agent again and can repeat a payment or a message, so check first what the failed run did.
+
+### Background runs, MCP and streams
+
+These do not say whether a tool ran, so check before you send the request again, even for `rate_limit`.
+
+**[Background runs](#background-runs)** answer `202` as always. A failed run ends as `failed` with the safe text in `error.message`, a cancelled one as `cancelled`. A retry with its key returns that run, even if no tool ran. Use a new key to run the agent again.
+
+**MCP** `tools/call` returns the safe text with `isError: true`:
+
+```json
+{
+  "content": [{ "type": "text", "text": "The model provider rejected the credentials." }],
+  "isError": true
+}
+```
+
+**Streams** (`stream: true` on `/v1/chat/completions`) have already sent their `200`, so the error object arrives as the last `data:` frame. No `finish_reason: "stop"` and no `data: [DONE]` follow it.
+
+<Note>
+This needs a release with [PraisonAI PR #8438](https://github.com/MervinPraison/PraisonAI/pull/8438). Before it, a failed model call usually answered with an empty text and success. Turns that were cut already answered `500`.
+</Note>
 
 ---
 
