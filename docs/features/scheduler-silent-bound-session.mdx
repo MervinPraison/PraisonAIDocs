@@ -5,26 +5,60 @@ description: "Run a scheduled job inside a named conversation with no notificati
 icon: "bell-slash"
 ---
 
-A scheduled job can keep a conversation open without sending anything — set `session_target: main` and `session_id: <conv>` in `gateway.yaml` and omit `deliver:`.
+A scheduled job can run silently inside any named conversation, on a copy of your agent when the agent uses another session or none.
+
+```python
+import asyncio
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.scheduler import FileScheduleStore, Schedule, ScheduleJob, ScheduleRunner
+from praisonai_bot.scheduler import ScheduledAgentExecutor
+
+# This agent chats in session "chat"
+agent = Agent(
+    name="personal",
+    instructions="Track decisions",
+    memory=MemoryConfig(session_id="chat", user_id="user"),
+)
+
+# Its scheduled job runs in session "decisions"
+store = FileScheduleStore(store_dir=".praison/schedules")
+if store.get_by_name("recheck") is None:
+    store.add(ScheduleJob(
+        name="recheck",
+        schedule=Schedule(kind="every", every_seconds=1800),
+        message="Check the open decisions.",
+        session_target="main",
+        session_id="decisions",
+    ))
+
+executor = ScheduledAgentExecutor(ScheduleRunner(store), agent_resolver=lambda agent_id: agent)
+asyncio.run(executor.run_loop())
+```
 
 ```mermaid
 graph LR
-    Tick[⏰ Tick] --> Bound[🎯 Bound session]
-    Bound --> Agent[🤖 Agent in session]
-    Agent --> Quiet[🙊 No delivery]
-    Quiet --> History[💾 History updated]
+    Tick[⏰ Tick] --> Same{🔍 Agent's own session?}
+    Same -->|Yes| Self[🤖 Agent itself]
+    Same -->|No, can be copied| Copy[🤖 Copy in that session]
+    Same -->|No, cannot be copied| Fail[⛔ Run fails]
+    Self --> History[💾 History updated, nothing sent]
+    Copy --> History
 
     classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
-    classDef quiet fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
     class Tick config
-    class Bound process
-    class Agent agent
-    class Quiet quiet
+    class Same process
+    class Self,Copy agent
+    class Fail warn
     class History ok
 ```
+
+<Note>
+Running on a copy needs a `praisonai-bot` release newer than 0.3.15. In 0.3.15 the job fails with `cannot switch sessions`, unless the agent is built with `memory=MemoryConfig(session_id=...)` for that session.
+</Note>
 
 ## Quick Start
 
@@ -46,7 +80,7 @@ schedules:
 praisonai gateway start --config gateway.yaml
 ```
 
-The `personal` agent must be configured for that session, e.g. `memory=MemoryConfig(session_id="decisions")`, or accept `session_id=` in its `chat` method.
+The `personal` agent needs no session setting: the job runs on a copy of it in `decisions`, and each run remembers the earlier ones.
 </Step>
 
 <Step title="Python">
@@ -96,22 +130,65 @@ The LLM-callable `schedule_add` tool deliberately does not bind the execution se
 sequenceDiagram
     participant Scheduler
     participant Agent
+    participant Copy
     participant History
 
     Scheduler->>Agent: run "Check the open decisions." in session "decisions"
-    alt Agent is bound to "decisions"
-        Agent->>History: Turn appended
+    alt Agent already uses "decisions"
+        Agent->>History: Turn added to "decisions"
         Agent-->>Scheduler: Success (nothing delivered)
-    else Agent is bound to another session
-        Agent-->>Scheduler: Run fails — nothing sent, history untouched
+    else Agent uses another session, or none
+        Agent->>Copy: Copy the agent into "decisions"
+        Copy->>History: Turn added to "decisions"
+        Copy-->>Scheduler: Success (nothing delivered)
+    else Agent cannot be copied
+        Agent-->>Scheduler: Run fails, history untouched
     end
 ```
 
-When the agent cannot switch sessions and is bound to a different one, the run fails with:
+A custom agent whose `chat` method has a `session_id` parameter gets the session directly, without a copy.
+
+### What the copy carries over
+
+The copy works like the original agent, only in another conversation.
+
+```mermaid
+graph LR
+    Agent[🤖 Agent] -->|settings and tools| Copy[🤖 Copy]
+    Copy --> History[💾 Named session]
+    Copy -->|usage| Budget[💰 Shared max_budget]
+    Agent -->|usage| Budget
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    class Agent,Copy agent
+    class Budget config
+    class History ok
+```
+
+| What | In the scheduled run |
+|------|----------------------|
+| Model | Same model, provider and endpoint, also for fallback models |
+| Approvals, tool choice, workspace, session store | Same as the original |
+| Tools | Same tools; the gateway also applies its [run policy](/features/scheduled-run-policy) to the copy |
+| `max_budget` | [Shared](/features/agent-max-budget): scheduled runs use up the original's budget too |
+| The original agent | Its `chat_history`, `session_id()` and `tools` are the same after the run |
+
+### When the copy is refused
+
+The run fails when the agent uses another session, or none, and cannot be copied safely:
+
+- It is a custom wrapper rather than an `Agent`, so it has no copy method.
+- It is a `RouterAgent`, or your own subclass with its own `__init__`, whose settings a copy would lose.
+- Its model backend cannot be deep-copied.
+- It has its own `backend` or runtime, message steering, a policy, or live memory without a `MemoryConfig` (for example `learn=True` on its own).
 
 ```
-Session 'decisions' is unavailable: agent 'personal' cannot switch sessions. Use an agent configured with memory=MemoryConfig(session_id=...) for that session, or set session_target='isolated'.
+Session 'decisions' is unavailable: agent 'personal' cannot be copied for another session. Use an agent configured with memory=MemoryConfig(session_id=...) for that session, or set session_target='isolated'.
 ```
+
+`MemoryConfig` is set in Python. If you switch to `session_target: isolated` in YAML, remove `session_id` as well.
 
 ### Which session runs
 
@@ -123,6 +200,8 @@ For each job, the executor picks the conversation like this:
 | `session_target: main` + `deliver.session_id: Y` only (legacy) | `Y` |
 | `session_target: main`, neither set | `cron_<job.id>` (per-job session) |
 | `session_target: isolated` | always `cron_<job.id>` — `session_id` and `deliver.session_id` are ignored for execution |
+
+Only the first row applies to a built-in `Agent`. In the other cases it runs in its own session, because its `chat` method takes no `session_id`.
 
 ### Validation rules
 
@@ -141,7 +220,7 @@ For an explicitly bound session, `idle_only: true` is **fail-safe**. A tick is s
 
 ## Real User-Interaction Flow
 
-> A personal assistant checks every 30 minutes whether any open decisions have been resolved, inside the `decisions` conversation. The user sees nothing until they return to that chat and ask — the agent's memory is already up to date.
+> A personal assistant checks every 30 minutes whether any open decisions have been resolved, inside the `decisions` conversation. The user sees nothing until they return to that chat and ask — the conversation is already up to date. The same assistant can keep a `journal` conversation with a second schedule, and its own chat stays as it was.
 
 ---
 
@@ -186,8 +265,16 @@ schedules:
 Don't mix scheduled turns into the user's live chat unless you also set `idle_only: true`.
 </Accordion>
 
-<Accordion title="Configure the agent for the bound session">
-Build the agent with `memory=MemoryConfig(session_id=...)` for that session, or give it a `chat` method that accepts `session_id=`. A mismatch fails the run by design.
+<Accordion title="Configure the session only when the agent cannot be copied">
+Most agents need no session setting. An agent listed under [When the copy is refused](#when-the-copy-is-refused) must be built with `memory=MemoryConfig(session_id=...)` for the bound session. A custom wrapper can accept `session_id` in its `chat` method instead.
+</Accordion>
+
+<Accordion title="Check the spelling of session_id">
+A mistyped `session_id` gives no error. The job starts a new, empty conversation under that name.
+</Accordion>
+
+<Accordion title="Set user_id when the agent uses memory">
+Without `MemoryConfig(user_id=...)`, each run gets a new, empty long-term memory folder. With it, all sessions of that user share long-term memory, so a fact from one conversation can appear in another. The conversation history stays separate either way.
 </Accordion>
 
 <Accordion title="Pair with idle_only for shared chat sessions">
