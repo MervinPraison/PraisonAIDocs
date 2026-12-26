@@ -13,9 +13,7 @@ agent.start("Inspect and retry failed messages from the dead-letter queue.")
 ```
 
 
-When `agent.chat()` fails, the Inbound DLQ persists the user's message so operators can inspect and replay it later.
-
-The user sends a channel message; if the LLM fails, the message is queued for operator replay.
+When a bot turn fails, the Inbound DLQ keeps the user's message so operators can inspect and replay it later. A model call that the provider rejects counts too, for example on an expired key or an empty quota.
 
 ```mermaid
 graph LR
@@ -71,7 +69,17 @@ praisonai bot dlq purge --yes
 
 ## How It Works
 
-The user sends a message; if the LLM call fails, the message is persisted to the DLQ so an operator can replay it later. A turn that was cancelled or [ran out of time](/features/execution-time-caps#in-a-bot-the-gateway-or-the-command-line) is not kept, because its tools may have run.
+The user sends a message; if the LLM call fails, the message is persisted to the DLQ so an operator can replay it later. The user also gets a [failure reply](/features/failure-reply) on most channels.
+
+| How the turn ended | Kept in the DLQ? |
+|---|---|
+| The model call failed: expired key, no quota, a timeout at the provider | Yes |
+| Any failure after a tool had run | No. A replay would run the tool again |
+| Cancelled, or out of time ([agent or bot limit](/features/execution-time-caps#in-a-bot-the-gateway-or-the-command-line)) | No. Its tools may have run |
+
+<Note>
+Keeping failed model calls and checking for tools, also in a replay, need a `praisonai-bot` release with [PraisonAI PR #8494](https://github.com/MervinPraison/PraisonAI/pull/8494) and a matching `praisonaiagents`. Upgrade them together. Older releases keep every entry whose replay failed, even after a tool ran.
+</Note>
 
 ```mermaid
 sequenceDiagram
@@ -184,6 +192,39 @@ praisonai bot dlq purge
 praisonai bot dlq purge --yes  # skip confirmation
 ```
 
+Without `--path`, these commands read `$PRAISONAI_DLQ_PATH` or `~/.praisonai/dlq.sqlite`. Give them the [file of your bot](#default-behaviour-no-config-needed):
+
+```bash
+praisonai bot dlq replay --config bot.yaml --path ~/.praisonai/state/telegram/inbound_dlq.sqlite
+```
+
+### When a replay fails
+
+`praisonai bot dlq replay` keeps an entry that failed before any tool ran, so you can try again. It removes an entry that failed after a tool ran, or whose turn was cancelled or hit the agent's own time limit, because another replay could repeat the tool.
+
+A webhook sender also retries by itself after status `500`. Check that the event was not handled already before you replay it.
+
+```mermaid
+graph TB
+    Fail[⚠️ Replay failed] --> Tool{Tool ran, cancelled or<br/>agent time limit?}
+    Tool -->|No| Keep[💾 Entry kept]
+    Tool -->|Yes| Remove[🗑 Entry removed]
+    Keep --> Exit[Exit code 1]
+    Remove --> Exit
+
+    classDef err fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef keep fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Fail,Exit err
+    class Tool check
+    class Keep keep
+    class Remove tool
+```
+
+A removed entry counts as failed in the last line, `Replay done: succeeded=…, failed=…, remaining=…`. The exit code is `1` if an entry was removed, or if one failed and entries remain, so a CI job can check it.
+
 ## Advanced: manual instantiation
 
 Most users get the DLQ automatically. For custom setups outside `build_session_manager`, create it directly:
@@ -258,19 +299,28 @@ Existing `inbound_dlq.sqlite` files are migrated in place on first open (an `aut
   </Tab>
   <Tab title="Replay">
     ```python
+    from praisonai_bot.bots import BotSessionManager
+    from praisonai_bot.bots._turn_outcome import may_repeat  # needs PraisonAI PR #8494
+
+    # No dlq= here, so a failed replay is not added a second time
+    mgr = BotSessionManager(platform="telegram")
+
     async def handler(entry):
         try:
             await mgr.chat(agent, entry.user_id, entry.prompt,
                            chat_id=entry.chat_id,
                            user_name=entry.user_name)
             return True   # success → entry deleted
-        except Exception:
-            return False  # keep entry, increment attempts
+        except Exception as exc:
+            # False keeps the entry. True deletes it, because a tool may have run.
+            return not may_repeat(exc)
 
     succeeded, failed = await dlq.replay(handler)
     ```
 
-    `praisonai bot dlq replay` re-applies the `tool_policy` saved in `entry.authority` to each replayed turn. Entries with an empty `authority` (parked before the upgrade) replay with the agent's full toolset.
+    An entry deleted because a tool may have run counts as `succeeded` here. Only the CLI counts it as failed.
+
+    `praisonai bot dlq replay` re-applies the `tool_policy` saved in `entry.authority` to each replayed turn. Entries with an empty `authority` (parked before the upgrade) replay with the agent's full toolset. So does the handler above, for every entry: use the CLI if your routes have a `tool_policy`.
 
     Writing a custom DLQ class? `BotSessionManager` only passes `authority=` when your `enqueue()` accepts it, so existing duck-typed DLQs keep working.
   </Tab>
