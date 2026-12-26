@@ -5,7 +5,7 @@ description: "Catch and recover from agent, tool, and LLM errors"
 icon: "shield-alert"
 ---
 
-Structured exceptions tell you what failed, whether to retry, and which agent or run was involved, without parsing raw tracebacks. Two kinds of failure do not raise: the model gets the error of a tool as its result, and a failed model call makes `start()` and `chat()` return `None`.
+Structured exceptions tell you what failed, whether to retry, and which agent or run was involved, without parsing raw tracebacks. Two kinds of failure do not raise: the model gets the error of a tool as its result, and a failed model call makes `start()` and `chat()` return `None`. One exception: if the model or the address does not exist (404), the call raises an error.
 
 ```python
 from praisonaiagents import Agent, PraisonAIError
@@ -15,11 +15,11 @@ agent = Agent(name="assistant", instructions="Be helpful")
 try:
     reply = agent.start("Say hello in one sentence.")
     if reply is None and agent.last_stop_reason == "error":
-        print("The model could not be reached.")
+        print("The model call failed.")
     else:
         print(reply)
 except PraisonAIError as e:
-    print(f"{e.error_category}: {e.message} (agent={e.agent_id}, run={e.run_id})")
+    print(f"{type(e).__name__} [{e.error_category}]: {e}")
 ```
 
 The user runs the agent; a failure shows up as a typed `PraisonAIError`, or as `None` with `agent.last_stop_reason == "error"`.
@@ -57,14 +57,14 @@ try:
     result = agent.start("Say hello in one sentence.")
     print(result)
 except PraisonAIError as e:
-    print(f"{e.error_category}: {e.message} (agent={e.agent_id}, run={e.run_id})")
+    print(f"{type(e).__name__} [{e.error_category}]: {e}")
 ```
 
 </Step>
 
 <Step title="Let the model deal with a failed tool">
 
-An error in a tool does not end the turn. The model receives `{"error": "float division by zero"}` as the result and answers.
+An error in a tool does not end the turn. The model receives the text of the error, here "float division by zero", as the result and answers.
 
 ```python
 from praisonaiagents import Agent, tool, ToolExecutionError
@@ -79,7 +79,7 @@ agent = Agent(instructions="Use divide.", tools=[divide])
 try:
     print(agent.start("Divide 10 by 0."))   # the model explains the problem
 except ToolExecutionError as e:
-    # Only when the model keeps repeating a call that cannot work
+    # Only when the model keeps repeating a call that cannot work, or the tool keeps failing
     print(f"Tool {e.tool_name} was stopped: {e.message}")
 ```
 
@@ -117,15 +117,16 @@ sequenceDiagram
     A-->>U: answer of the model
 ```
 
-Every structured error carries `message`, `agent_id`, `run_id`, `error_category`, and `is_retryable`. Subclasses add domain fields such as `tool_name` or `model_name`.
+Every structured error carries `message`, `agent_id`, `run_id`, `error_category`, and `is_retryable`. Subclasses add domain fields such as `tool_name` or `model_name`. The module exceptions and most wrapper exceptions below have no `message`: use `str(e)`.
 
 | Class | When raised | Key fields | Default retryable |
 |---|---|---|---|
 | `PraisonAIError` | Base — catch-all | `error_category`, `context` | `False` |
 | `ToolExecutionError` | The turn is stopped because of a tool, for example by the loop guard (`HALT`) | `tool_name` | `True` |
-| `LLMError` | A model call fails. The agent handles it and returns `None`; hooks receive it | `model_name` | `False` |
+| `LLMError` | A model call fails. The agent handles it and returns `None`; the `agent.on_error` callback receives it. A 404 is raised | `model_name` | `False` |
 | `ValidationError` | Invalid config or input | `field_name` | `False` |
-| `NetworkError` | External service unreachable | `service_name`, `status_code` | `True` |
+| `NetworkError` | For your own tools and plugins; the SDK does not raise it | `service_name`, `status_code` | `True` |
+| `BudgetExceededError` | `max_budget` is reached | `limit`, `used` | `False` |
 
 `LLMResponseError` is not in this list. It is a plain `Exception`, see [LLM Response Errors](#llm-response-errors).
 
@@ -155,9 +156,9 @@ These 15 module-level exceptions also inherit from `PraisonAIError`. Each keeps 
 `praisonaiagents.config.loader` has a separate, unrelated `ConfigValidationError` (config-file errors) that is **not** a `PraisonAIError`. Only the gateway one above is.
 </Note>
 
-`error_category` uses typed kinds such as `rate_limit`, `auth`, `context_overflow`, and `billing`.
+A failed model call has a kind such as `rate_limit`, `auth`, `context_overflow` or `billing`. For the `LLMError` that `agent.on_error` receives, read `error.context["error_category"]`.
 
-`LLMResponseError` is raised by a direct call of `LLM.get_response()`. An `Agent` does not raise it. See [LLMResponseError](/sdk/praisonaiagents/llm/llm#llmresponseerror).
+`LLMResponseError` is raised by a direct call of `LLM.get_response()`. An `Agent` raises it only for a 404. See [LLMResponseError](/sdk/praisonaiagents/llm/llm#llmresponseerror).
 
 ---
 
@@ -170,13 +171,13 @@ from praisonaiagents.llm import LLMResponseError
 ```
 
 <Note>
-`agent.start()` and `agent.chat()` do not raise it. They return `None`, and `agent.last_stop_reason` is `"error"`, see [Observing a terminal LLM failure](#observing-a-terminal-llm-failure).
+`agent.start()` and `agent.chat()` raise it only when the model or the address does not exist (404). For other failures they return `None`, and `agent.last_stop_reason` is `"error"`, see [Observing a terminal LLM failure](#observing-a-terminal-llm-failure).
 </Note>
 
 | Exception | Module | Raised when |
 |---|---|---|
 | `LLMResponseError` | `praisonaiagents.llm` | The tool-calling loop in `LLM.get_response()` fails |
-| `LLMContextLengthExceededException` | `praisonaiagents.llm` | The prompt exceeds the model's context window |
+| `LLMContextLengthExceededException` | `praisonaiagents.llm` | The prompt exceeds the model's context window, in `LLM.get_response_async()` |
 
 `LLMResponseError` carries a `message` attribute describing the iteration that failed and chains the original exception via `raise … from e`, so `e.__cause__` holds the underlying error.
 
@@ -184,7 +185,7 @@ from praisonaiagents.llm import LLMResponseError
 
 ## Wrapper exceptions (`praisonai.*`)
 
-`PraisonAIError` now catches every root exception in the `praisonai` wrapper too, so one `except` handler covers both tiers.
+`PraisonAIError` also catches the wrapper exceptions in the table below, so one `except` handler covers both tiers.
 
 ```python
 from praisonaiagents import PraisonAIError
@@ -264,6 +265,8 @@ if reply is None and agent.last_stop_reason == "error":
 
 The reason is reset to `"completed"` at the start of every turn, so an `"error"` from a previous turn cannot leak into the next one.
 
+With `agent.start(..., stream=True)` a failed turn gives no chunks instead of `None`. Check `agent.last_stop_reason` after the loop. A stream that breaks after text was sent raises the error, see [When a stream fails](/features/streaming#when-a-stream-fails).
+
 To run your own function for each failed turn, set `agent.on_error`:
 
 ```python
@@ -294,12 +297,13 @@ A failed turn ends with the `ON_ERROR` hook as its terminal event: `BEFORE_AGENT
 
 ## Tool Failure Behavior
 
-The same rules hold for `start()`, `chat()` and `achat()`:
+These rules hold for `start()`, `chat()` and `achat()`, except where noted:
 
-1. **The tool raises an exception.** The model gets `{"error": "<text of the exception>"}` as the result and can correct the call or explain the problem.
+1. **The tool raises an exception.** Timeouts, rate limits and connection errors are tried again first. Then the model gets the text of the error as the result, for example `{"error": "404 not found"}`, and can correct the call or explain the problem.
 2. **The tool returns `{"error": "..."}`.** The model gets the dict in the same way.
-3. **The call is refused**, for example by an approval, a permission, a policy or a guardrail. The model gets the refusal as an error dict and is told not to repeat the call.
+3. **The call is refused**, for example by an approval, a permission, a policy or a guardrail. The model gets the refusal as an error and can choose another way.
 4. **The model repeats a call that does not help.** The [Loop Guard](/features/loop-guard) stops the turn with `ToolExecutionError`.
+5. **The tool keeps failing.** After 5 failures in a row, the [circuit breaker](/features/tool-circuit-breaker) blocks the tool. `start()` and `chat()` then raise `ToolExecutionError`, while `achat()` gives the error to the model. The same holds for a tool marked `idempotent = True` that times out on every try.
 
 ```mermaid
 graph TB
@@ -309,7 +313,7 @@ graph TB
         STool -->|raises| SReturn[📄 Error dict goes to the model]
         STool -->|returns error dict| SReturn
         STool -->|refused| SReturn
-        STool -->|same result again and again| SRaise[🛑 ToolExecutionError]
+        STool -->|same call or failure again and again| SRaise[🛑 ToolExecutionError]
         SReturn --> SAns[✅ The model corrects the call or answers]
     end
 
@@ -335,7 +339,7 @@ def fetch(url: str) -> str:
 
 agent = Agent(instructions="Use fetch.", tools=[fetch])
 
-# The model sees {"error": "404 not found"} and tells the user
+# The model sees "404 not found" and tells the user
 print(agent.start("Fetch https://example.com"))
 print(asyncio.run(agent.achat("Fetch https://example.com")))
 ```
@@ -350,16 +354,13 @@ The answer of a turn with a failed tool looks like any other answer. When it mat
 
 ## Common Patterns
 
-**Try again when the model could not be reached, fail on config bugs:**
+**Try again when the model could not be reached:**
 
 ```python
 import time
-from praisonaiagents import Agent, ValidationError
+from praisonaiagents import Agent
 
-try:
-    agent = Agent(name="assistant", instructions="Be helpful")
-except ValidationError:
-    raise  # fix the config, a retry does not help
+agent = Agent(name="assistant", instructions="Be helpful")  # a wrong argument raises ValueError or TypeError here
 
 for attempt in range(3):
     reply = agent.start("Explain what an agent is.")
@@ -420,8 +421,8 @@ In `process="hierarchical"` runs, `BudgetExceededError` and `InterruptedError` r
 Include `e.error_category`, `e.agent_id`, and `e.run_id` in observability hooks — they correlate across multi-agent runs.
 </Accordion>
 
-<Accordion title="Don't swallow ValidationError">
-Validation failures usually mean a programming or config bug. Fix the root cause instead of retrying blindly.
+<Accordion title="Don't swallow ValueError and TypeError from the constructor">
+They usually mean a programming or config bug. Fix the root cause instead of retrying blindly.
 </Accordion>
 
 <Accordion title="Pair with loop guard for retry loops">
@@ -432,7 +433,7 @@ Loop-guard `HALT` raises `ToolExecutionError`. Combine with [Loop Guard](/featur
 When the model cannot be reached, `start()` and `chat()` return `None`. Check `agent.last_stop_reason == "error"` before you use the answer.
 </Accordion>
 <Accordion title="Use PraisonAIError as the top-level catch for the whole wrapper">
-Every `praisonai.*` root exception (`RecipeError`, `CLIExecutionError`, `JobQueueFull`, `ToolTimeoutError`, and the rest listed under [Wrapper exceptions](#wrapper-exceptions-praisonai)) inherits from `praisonaiagents.PraisonAIError`. The 15 [module exceptions](#module-exceptions) — gateway config/transport, bots capability/contract, auth, agent attachments/serialize, eval datasets, tools resolver, workflow state, knowledge cloud, runtime portable, and session encryption — are reachable the same way. One top-level `except PraisonAIError` works as a safety net — reserve specific types for branches that handle the failure differently.
+The exceptions listed under [Wrapper exceptions](#wrapper-exceptions-praisonai) inherit from `praisonaiagents.PraisonAIError`. The 15 [module exceptions](#module-exceptions) — gateway config/transport, bots capability/contract, auth, agent attachments/serialize, eval datasets, tools resolver, workflow state, knowledge cloud, runtime portable, and session encryption — are reachable the same way. One top-level `except PraisonAIError` works as a safety net — reserve specific types for branches that handle the failure differently.
 </Accordion>
 </AccordionGroup>
 

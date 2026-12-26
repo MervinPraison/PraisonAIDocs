@@ -117,7 +117,7 @@ sequenceDiagram
     Agent->>Journal: append(iteration, index=0)
     Note over Agent: 💥 CRASH before step 1
 
-    User->>Agent: resume(run_id)
+    User->>Agent: chat(task) with resume_run_id
     Agent->>Journal: replay_index(run_id)
     Journal-->>Agent: {(0, "model_decision"): ..., (0, "tool_result"): ...}
     Note over Agent: seq 0 recorded — return cached, do NOT re-call LLM/tool
@@ -167,7 +167,9 @@ The journal is a zero-dependency SQLite primitive with a single constructor argu
 | `KIND_TOOL_RESULT` | `"tool_result"` | `{"result": ...}` | Memoised on replay so side-effecting tools are not re-run. |
 | `KIND_APPROVAL` | `"approval"` | `{"decision": ...}` | For your own code. PraisonAI does not write approvals into the journal. |
 | `KIND_ITERATION` | `"iteration"` | `{"index": int}` | Loop cursor — restored on resume via `last_iteration()`. |
-| `KIND_VERIFICATION` | `"verification"` | `{"name", "success", ...}` | Result of a verification check in an autonomous or goal loop. |
+| `KIND_VERIFICATION` | `"verification"` | `{"name", "success", ...}` | For your own code. The checks of an autonomous or goal loop run after the turn's journal is closed, so they are normally not in it. |
+
+These are shapes for your own loop. An agent with `ExecutionConfig(durable=True)` writes `{"message": ...}` as `model_decision`, adds `tool_call_id` to `tool_call` and `tool_result`, and records only steps that call a tool. A model call whose tool had not finished is made again on resume.
 
 **`JournalEvent` dataclass**
 
@@ -188,7 +190,7 @@ The journal is a zero-dependency SQLite primitive with a single constructor argu
 | `task` | `str` | `""` | Task label at open time. |
 | `status` | `str` | `"running"` | One of `running`, `done`, `succeeded`, `failed`, `cancelled`. |
 | `outcome` | `Optional[str]` | `None` | Terminal outcome string (as passed to `close_run`). |
-| `checkpoint_id` | `Optional[str]` | `None` | Binds the files store — a resume restores this checkpoint before replaying. |
+| `checkpoint_id` | `Optional[str]` | `None` | Id of a files checkpoint, for your own code. A resume does not restore it: restore it yourself first. |
 | `created_at` | `float` | `time.time()` | Wall-clock at first open. Preserved on reopen. |
 | `updated_at` | `float` | `time.time()` | Wall-clock at latest write. |
 | `metadata` | `Dict[str, Any]` | `{}` | Free-form JSON dict. |
@@ -207,6 +209,7 @@ The journal is a zero-dependency SQLite primitive with a single constructor argu
 | `replay_index` | `replay_index(run_id) -> Dict[(seq, kind), payload]` | Memoised lookup used during resume: a hit returns the recorded result instantly; a miss = real work restarts there. |
 | `last_iteration` | `last_iteration(run_id) -> Optional[int]` | Highest journalled iteration index — restores the loop cursor exactly on resume. |
 | `assert_replay_order` | `assert_replay_order(run_id, expected)` | Determinism guardrail. `expected` accepts either `(seq, kind)` tuples (preferred, position-aware) or bare `kind` strings (kind-only compare). Raises `RuntimeError` on mismatch. |
+| `delete_run` | `delete_run(run_id)` | Remove the run and all its events. |
 | `close` | `close()` | Close the underlying SQLite connection. |
 
 Import the primitive and its event kind constants directly:
@@ -259,11 +262,15 @@ def run_tool(seq):
     # …live tool call here, then journal.append(...) the new result
 ```
 
-**Resume interrupted runs after a restart.** Any run still `running` after a crash is a resume candidate — nothing resumes it for you.
+**Resume interrupted runs after a restart.** Any run still `running` after a crash is a resume candidate — nothing resumes it for you. The list also holds runs that another process is still working on, so resume only when no other process uses this journal.
 
 ```python
 from praisonaiagents import Agent, ExecutionConfig
 from praisonaiagents.runtime import RunJournal
+
+def look_up(name: str) -> str:
+    """Look up a customer."""
+    return f"{name}: gold customer"
 
 journal = RunJournal()
 for run_id in journal.interrupted_runs():
@@ -272,10 +279,14 @@ for run_id in journal.interrupted_runs():
         continue
     agent = Agent(
         name=meta.agent,
+        instructions="Look up the customer, then answer.",  # the same as in the first run
+        tools=[look_up],  # the same tools as in the first run
         execution=ExecutionConfig(durable=True, resume_run_id=run_id),
     )
     agent.chat(meta.task)  # must be the recorded task
 ```
+
+A tool that had started but has no result runs again on resume if it is marked `@tool(restart_safe=True)`, or if it is not marked and its name has no word such as `write`, `send` or `delete`. Mark every tool that pays, sends or writes with `@tool(restart_safe=False)`. See [Restart-Safety Contract](/features/durable-tool-runs#restart-safety-contract-for-tools).
 
 <Warning>
 Autonomous and goal loops (`run_autonomous`, `run_goal`) cannot be resumed by run id — only a single `chat()` turn can.
@@ -295,7 +306,7 @@ Write an event at every point where a second execution would be wasteful (`model
 </Accordion>
 
 <Accordion title="Bind a checkpoint_id before appending tool events">
-`open_run(..., checkpoint_id=...)` (or a later `set_checkpoint`) is what lets a resume restore the workspace to a consistent state before replaying — otherwise replay may run against a workspace that has drifted.
+Store the id with `open_run(..., checkpoint_id=...)` or `set_checkpoint`. A resume does not restore the workspace: read `run_meta(run_id).checkpoint_id` and restore that checkpoint yourself before you resume.
 </Accordion>
 
 <Accordion title="Use assert_replay_order() in tests, not in production hot loops">
@@ -312,7 +323,7 @@ The full `(seq, kind)` position-aware compare is the determinism guardrail — p
 Tracks run status (queued/running/done) — the journal tracks the per-event cursor.
 </Card>
 <Card title="Checkpoints" icon="clock-rotate-left" href="/features/checkpoints">
-Workspace file snapshots bound via `checkpoint_id` for restore-before-replay.
+Workspace file snapshots. Store their id in `checkpoint_id` and restore them yourself before a resume.
 </Card>
 <Card title="Durable Approvals" icon="database" href="/features/durable-approvals">
 Approval requests and answers in their own SQLite file, separate from this journal.

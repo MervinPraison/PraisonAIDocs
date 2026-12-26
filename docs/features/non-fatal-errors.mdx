@@ -18,7 +18,7 @@ PraisonAIAgents(agents=[agent], tasks=[task]).start()
 The user runs a workflow; callback or memory failures surface on the task output without stopping the run.
 
 <Note>
-**Important Change**: LLM errors are no longer non-fatal by default. They now raise `LLMError` exceptions instead of being captured as non-fatal errors. See [Structured LLM Errors](/features/structured-llm-errors) for details.
+A failed model call is not a non-fatal error. The task gets the status `failed`, and `start(return_dict=True)` gives the reason in `task_errors`. See [Structured LLM Errors](/features/structured-llm-errors) for details.
 </Note>
 
 ```mermaid
@@ -54,15 +54,15 @@ def my_callback(output):
     raise RuntimeError("downstream webhook timed out")
 
 agent = Agent(name="Reporter", instructions="Summarise the input.")
-task = Task(description="Summarise 'hello'", agent=agent, callback=my_callback)
+task = Task(description="Summarise 'hello'", agent=agent, on_task_complete=my_callback)
 
 workflow = PraisonAIAgents(agents=[agent], tasks=[task])
 workflow.start()
 
-if task.output.callback_error:
-    print("Callback failed:", task.output.callback_error)
-if task.output.non_fatal_errors:
-    for err in task.output.non_fatal_errors:
+if task.result and task.result.callback_error:
+    print("Callback failed:", task.result.callback_error)
+if task.non_fatal_errors:
+    for err in task.non_fatal_errors:
         print("Non-fatal:", err)
 ```
 </Step>
@@ -78,7 +78,7 @@ agent = Agent(name="Reporter", instructions="Summarise the input.")
 task = Task(
     description="Summarise 'hello'",
     agent=agent,
-    callback=my_callback,
+    on_task_complete=my_callback,
     fail_on_callback_error=True,  # re-raise instead of capturing
 )
 
@@ -106,6 +106,13 @@ sequenceDiagram
     User->>Agent: Request
     Agent->>Task: Execute
     Task->>Task: Run agent
+    Task->>Memory: Store output
+    alt Memory fails
+        Memory-->>Task: Exception
+        Task->>Task: Capture error
+        Note over Task: Adds to non_fatal_errors
+    end
+
     Task->>Callback: Execute callback
     
     alt Callback succeeds
@@ -116,20 +123,13 @@ sequenceDiagram
         Note over Task: Sets callback_error<br/>Adds to non_fatal_errors
     end
 
-    Task->>Memory: Store output
-    alt Memory fails
-        Memory-->>Task: Exception
-        Task->>Task: Capture error
-        Note over Task: Adds to non_fatal_errors
-    end
-
     Task-->>Agent: TaskOutput
     Agent-->>User: Result + errors
 ```
 
 | Surface | Type | When populated |
 |---------|------|----------------|
-| `TaskOutput.callback_error` | `Optional[str]` | Only if a `callback` function raises |
+| `TaskOutput.callback_error` | `Optional[str]` | Only if the `on_task_complete` function raises |
 | `TaskOutput.non_fatal_errors` | `Optional[list[str]]` | All non-fatal errors (memory ops + callback) from this run |
 | `Task.non_fatal_errors` | `list[str]` | Same list, available on the Task instance directly |
 
@@ -154,17 +154,16 @@ Earlier versions carried a failure from one batch item or an earlier `start()` i
 
 ### Non-Fatal Errors (Captured)
 These errors are captured and stored in `non_fatal_errors` without stopping task execution:
-- **Callback failures**: Exceptions in task `callback` functions
-- **Memory operation failures**: Memory storage, retrieval, or quality check failures
-- **Non-critical integrations**: Optional service failures
+- **Callback failures**: Exceptions in the `on_task_complete` function of a task
+- **Memory operation failures**: Storing the result in memory, or its quality check, fails
 
 ### Fatal Errors
 These errors stop the task:
 - **LLM errors**: The model call fails. The task gets the status `failed`, and the reason is in `task_errors` of the result. Nothing is raised.
-- **A turn stopped by the loop guard**: The model repeats the same call without progress.
+- **A turn stopped by the loop guard**: The model repeats the same call without progress. `start()` raises `ToolExecutionError`.
+- **Validation errors**: A wrong argument raises when you create the agent, the task or the team.
 
 An error inside a tool is not fatal. The model gets it as the result of the call and goes on. See [Error Handling → Tool Failure Behavior](/features/error-handling#tool-failure-behavior).
-- **Validation errors**: Configuration or input validation failures
 
 ```python
 from praisonaiagents import Agent, Task, PraisonAIAgents
@@ -176,7 +175,7 @@ agent = Agent(name="Test Agent", instructions="Process input")
 task = Task(
     description="Process data", 
     agent=agent, 
-    callback=failing_callback
+    on_task_complete=failing_callback
 )
 
 workflow = PraisonAIAgents(agents=[agent], tasks=[task])
@@ -204,16 +203,18 @@ def critical_callback(output):
     pass
 
 agent = Agent(name="Worker", instructions="Process the data.")
-task = Task(description="Process input", agent=agent, callback=critical_callback)
+task = Task(description="Process input", agent=agent, on_task_complete=critical_callback)
 
 workflow = PraisonAIAgents(agents=[agent], tasks=[task])
 workflow.start()
 
 # Only proceed if callback succeeded
-if task.output.callback_error is None:
+if task.result is None:
+    print("The task failed")
+elif task.result.callback_error is None:
     print("Safe to continue to next task")
 else:
-    print("Workflow failed - callback error:", task.output.callback_error)
+    print("Workflow failed - callback error:", task.result.callback_error)
 ```
 
 ### Pattern B: Route failures to alerting system
@@ -279,8 +280,8 @@ graph LR
 Always inspect the output before chaining tasks. A task that completed with non-fatal errors may not have produced the expected result.
 
 ```python
-if task.output.non_fatal_errors:
-    print("Task completed with issues:", task.output.non_fatal_errors)
+if task.non_fatal_errors:
+    print("Task completed with issues:", task.non_fatal_errors)
     # Decide whether to continue or retry
 ```
 </Accordion>
@@ -301,18 +302,19 @@ if memory_errors:
 No. A task callback runs **exactly once** per run, even when its body raises `TypeError`. The real error is recorded once in `callback_error` and `non_fatal_errors`. If you still see duplicate side effects, something in your own code calls the callback twice.
 </Accordion>
 
-<Accordion title="Raise explicitly for critical callbacks">
-If a callback must block the workflow on failure, re-raise inside it. The framework currently captures the message but does NOT re-raise automatically.
+<Accordion title="Stop the workflow when a critical callback fails">
+An error in a callback is only recorded, also when you re-raise it. Set `fail_on_callback_error=True` on the task to stop the workflow.
 
 ```python
 def critical_callback(output):
-    try:
-        # Critical operation
-        result = send_to_external_api(output.raw)
-    except Exception as e:
-        # Log the error and re-raise to stop the workflow
-        log.error(f"Critical callback failed: {e}")
-        raise  # This will stop the entire workflow
+    send_to_external_api(output.raw)
+
+task = Task(
+    description="Process input",
+    agent=agent,
+    on_task_complete=critical_callback,
+    fail_on_callback_error=True,  # start() raises the error
+)
 ```
 </Accordion>
 </AccordionGroup>
