@@ -22,10 +22,10 @@ The agent runs a semantic search; an async knowledge store queries the vector ba
 ```mermaid
 graph LR
     subgraph "Async Knowledge Flow"
-        A[🤖 Agent] --> B[🔄 PraisonAIDB]
-        B --> C{📊 instanceof?}
+        A[🤖 Agent] --> B[🔄 PersistenceOrchestrator]
+        B --> C{📊 Async search?}
         C -->|AsyncKnowledgeStore| D[⚡ await store.search]
-        C -->|KnowledgeStore| E[🔄 run_sync]
+        C -->|KnowledgeStore| E[🔄 asyncio.to_thread]
         D --> F[💾 Vector DB]
         E --> F
     end
@@ -91,7 +91,7 @@ class MyAsyncKnowledgeStore(AsyncKnowledgeStore):
 
 ```python
 import asyncio
-from praisonaiagents import Agent, embed, tool
+from praisonaiagents import Agent, aembed, tool
 from praisonai.persistence import PersistenceOrchestrator
 
 orchestrator = PersistenceOrchestrator(knowledge_store=MyAsyncKnowledgeStore())
@@ -99,7 +99,7 @@ orchestrator = PersistenceOrchestrator(knowledge_store=MyAsyncKnowledgeStore())
 @tool
 async def search_docs(query: str) -> str:
     """Search the indexed documents."""
-    vector = embed(query).embeddings[0]
+    vector = (await aembed(query)).embeddings[0]
     documents = await orchestrator.aretrieve_knowledge(vector, collection="docs", limit=5)
     return "\n\n".join(document.content for document in documents)
 
@@ -114,35 +114,35 @@ print(asyncio.run(agent.achat("Summarise our onboarding docs.")))
 </Steps>
 
 <Note>
-These ABCs give third-party native-async backends a formal interface to subclass. Shipped async backends still subclass the sync `KnowledgeStore` and route through `run_sync` wrappers; they will migrate onto the async ABC in a follow-up PR. Dispatch via `PraisonAIDB._dispatch_async` continues to work for both styles.
+These ABCs give third-party native-async backends a formal interface to subclass. Shipped async backends still subclass the sync `KnowledgeStore` and route through `run_sync` wrappers; they will migrate onto the async ABC in a follow-up PR. `PersistenceOrchestrator.aretrieve_knowledge` and `aadd_knowledge` work with both styles.
 </Note>
 
 ---
 
 ## How It Works
 
-A sync caller inside a running loop dispatches to the async store through `PraisonAIDB._dispatch_async`.
+An async caller awaits `PersistenceOrchestrator.aretrieve_knowledge`, which awaits `search` of the async store. A sync store is searched in a thread.
 
 ```mermaid
 sequenceDiagram
     participant Caller
-    participant PraisonAIDB
+    participant Orchestrator as PersistenceOrchestrator
     participant AsyncStore as AsyncKnowledgeStore
     participant VectorDB
 
-    Caller->>PraisonAIDB: search("docs", embedding)
-    PraisonAIDB->>PraisonAIDB: isinstance(store, AsyncKnowledgeStore)?
-    PraisonAIDB->>AsyncStore: await store.search("docs", embedding)
+    Caller->>Orchestrator: await aretrieve_knowledge(embedding, "docs")
+    Orchestrator->>Orchestrator: Is store.search async?
+    Orchestrator->>AsyncStore: await store.search("docs", embedding)
     AsyncStore->>VectorDB: similarity query
     VectorDB-->>AsyncStore: matches
-    AsyncStore-->>PraisonAIDB: List[KnowledgeDocument]
-    PraisonAIDB-->>Caller: results
+    AsyncStore-->>Orchestrator: List[KnowledgeDocument]
+    Orchestrator-->>Caller: results
 ```
 
 | Component | Role |
 |-----------|------|
 | **Caller** | Agent or application requesting a search |
-| **PraisonAIDB** | Routes the call based on store type via `isinstance()` |
+| **PersistenceOrchestrator** | Awaits an async `search`, runs a sync one in a thread |
 | **AsyncKnowledgeStore** | Handles native-async vector operations |
 | **VectorDB** | Qdrant, Pinecone, pgvector, or custom storage |
 
@@ -181,14 +181,28 @@ The ABC also ships `__aenter__` / `__aexit__` for `async with` usage.
 Subclass `AsyncKnowledgeStore` (not `KnowledgeStore`) when your vector backend is natively async:
 
 ```python
-from praisonai.persistence import AsyncKnowledgeStore
+from praisonai.persistence import AsyncKnowledgeStore, KnowledgeDocument
 
 class QdrantAsyncKnowledgeStore(AsyncKnowledgeStore):
     def __init__(self, client):
         self._client = client
 
     async def search(self, collection, query_embedding, limit=5, filters=None, score_threshold=None):
-        return await self._client.search(collection, query_embedding, limit=limit)
+        # Turn `filters` into a `query_filter` if you use them
+        result = await self._client.query_points(
+            collection,
+            query=query_embedding,
+            limit=limit,
+            score_threshold=score_threshold,
+        )
+        return [
+            KnowledgeDocument(
+                id=str(point.id),
+                content=(point.payload or {}).get("content", ""),
+                metadata=point.payload or {},
+            )
+            for point in result.points
+        ]
 
     async def close(self):
         await self._client.close()
@@ -225,14 +239,14 @@ async with MyAsyncKnowledgeStore() as store:
 
 <AccordionGroup>
 <Accordion title="Subclass AsyncKnowledgeStore for Native-Async Backends">
-Inherit the async ABC so `isinstance()` dispatch awaits your methods directly:
+Inherit the async ABC and write `async def` methods, which are awaited directly:
 
 ```python
 # ✅ Good - native async dispatch
 class MyStore(AsyncKnowledgeStore):
     async def search(self, collection, query_embedding, limit=5, filters=None, score_threshold=None): ...
 
-# ❌ Bad - sync ABC forces run_sync shims
+# ❌ Slower - a sync search needs a thread for each call
 class MyStore(KnowledgeStore):
     def search(self, collection, query_embedding): ...
 ```

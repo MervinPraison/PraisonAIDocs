@@ -127,7 +127,7 @@ agent = Agent(
 ## The Adapter Is the Single Source of Truth
 
 <Note>
-As of PR #3515, a configured adapter handles **store, search, reset, and delete** for every provider — not just `sqlite` / `in_memory`. Data written through a registered adapter (e.g. `dakera`) is now findable, resettable, and deletable through that same adapter. No `sqlite` fallback or dual-write pattern is needed.
+As of PR #3515, a configured adapter handles **store, search, reset, and delete** for every provider — not just `sqlite` / `in_memory`. Data written through a registered adapter (e.g. `dakera`) is now findable, resettable, and deletable through that same adapter. No `sqlite` fallback or dual-write pattern is needed. Deleting needs a `delete_memory` that accepts `tier=`. The built-in Dakera adapter does not accept it in praisonaiagents 1.12.0, so `Memory.delete_long_term()` raises `TypeError` there.
 </Note>
 
 Previously, `search`, `reset`, and `delete` only delegated to the adapter when the provider was hardcoded `sqlite` or `in_memory`. Any other registered adapter stored data correctly but reads hit the empty legacy tables and returned `[]` — memory was effectively write-only. All four operation paths now gate symmetrically on whether an adapter is configured.
@@ -148,7 +148,7 @@ agent.start("What did I tell you about my deadline?")  # now finds it
 ```
 
 <Warning>
-Memory-storage failures now surface as explicit errors when an adapter is configured. A failed long-term store raises `RuntimeError` instead of silently dropping the write to a schema-incompatible legacy table. Wrap `agent.start()` when using a custom adapter that may reject writes.
+Memory-storage failures now surface as explicit errors when an adapter is configured. `Memory.store_long_term()` raises `RuntimeError` when the adapter fails, instead of silently dropping the write to a schema-incompatible legacy table. `agent.start()` does not raise: the agent still answers and logs `Long-term memory turn persistence failed`. Watch the log when your adapter may reject writes.
 </Warning>
 
 ## How It Works
@@ -175,7 +175,7 @@ sequenceDiagram
 
 ## Every operation routes through the adapter
 
-Once you register an adapter (e.g. `add_memory_adapter("dakera", DakeraAdapter)`) and set `memory={"backend": "dakera"}` on the agent — or pass the adapter directly — **every read and every write** routes through it: `store_*`, `search_*`, `reset_*`, and `delete_*`. There is no `provider in {sqlite, in_memory}` gate.
+Once you register an adapter (e.g. `add_memory_adapter("dakera", DakeraAdapter)`) and set `memory={"backend": "dakera"}` on the agent, **every read and every write** routes through it: `store_*`, `search_*`, `reset_*`, and `delete_*`. There is no `provider in {sqlite, in_memory}` gate. An adapter object passed directly (`memory=MyAdapter()`) also stores every turn, but the agent does not search it at the start of a turn. Use the registered name when the agent should recall.
 
 ```mermaid
 graph LR
@@ -193,10 +193,10 @@ graph LR
     class AD adapter
 ```
 
-Before this became symmetric, a registered adapter's writes went to its own table while every `search_*` looked at the legacy `long_mem` table the adapter never created — so searches returned `[]` and resets/deletes no-op'd. Store, search, reset, and delete now share one source of truth. The dedicated `chroma` / `mem0` / `mongodb` write paths still take priority for those providers.
+Before this became symmetric, a registered adapter's writes went to its own table while every `search_*` looked at the legacy `long_mem` table the adapter never created — so searches returned `[]` and resets/deletes no-op'd. Store, search, reset, and delete now share one source of truth. For `chroma`, `mem0` and `mongodb`, `Memory` writes through the adapter first, and searches with the client of that provider first.
 
 <Warning>
-An adapter that implements `store_long_term` **must** implement `search_long_term` (and, for reset/delete to work, `reset_short_term` / `reset_long_term` / `delete_memory(memory_id, tier=...)`). If a store succeeds but the adapter store fails, `store_long_term` now raises `RuntimeError("Long-term store failed via memory adapter; the legacy long_mem table is not schema-compatible.")` — a surfaced failure rather than the previous silent drop.
+An adapter that implements `store_long_term` **must** implement `search_long_term` (and, for reset/delete to work, `reset_short_term` / `reset_long_term` / `delete_memory(memory_id, tier=...)`). If the adapter's `store_long_term` fails, `Memory.store_long_term` now raises `RuntimeError("Long-term store failed via memory adapter; the legacy long_mem table is not schema-compatible.")` — a surfaced failure rather than the previous silent drop.
 </Warning>
 
 ## Built-in Adapters
@@ -221,6 +221,8 @@ Heavy backends register as **factories** in `praisonaiagents.memory.adapters.fac
 | Adapter | `reset_short_term` | `reset_long_term` | Notes |
 | --- | --- | --- | --- |
 | `ChromaMemoryAdapter` (default) | ✅ | ✅ | STM + LTM share one collection — resetting either clears both |
+| `SqliteMemoryAdapter` | ✅ | ✅ | |
+| `InMemoryAdapter` | ✅ | ✅ | |
 | `DakeraMemoryAdapter` | ✅ | ✅ | Tier-scoped (`working` / `episodic`) |
 | `Mem0MemoryAdapter` | ❌ (logs warning) | ❌ (logs warning) | |
 | `MongoDBMemoryAdapter` | ❌ (logs warning) | ❌ (logs warning) | |
@@ -231,10 +233,10 @@ Heavy backends register as **factories** in `praisonaiagents.memory.adapters.fac
 
 ## Register Your Own Adapter
 
-Implement `MemoryProtocol` — at minimum: `store_short_term`, `search_short_term`, `store_long_term`, `search_long_term`, and `get_all_memories`.
+Implement `MemoryProtocol` — at minimum: `store_short_term`, `search_short_term`, `store_long_term`, `search_long_term`, and `get_all_memories`. Let `__init__` accept `**kwargs`: `Memory` passes its settings to it. If the class cannot be created with them, `Memory` logs a warning and stores in SQLite instead.
 
 <Note>
-As of PR #3855, `search_short_term` / `search_long_term` accept `metadata_filter` and `user_id` as first-class kwargs. Add both to your adapter signature so the class-body methods can delegate scoping to it — `user_id` takes precedence over any `metadata_filter["user_id"]`, keeping tenant isolation intact.
+As of PR #3855, `Memory.search_short_term` / `Memory.search_long_term` accept `metadata_filter` and `user_id` as first-class kwargs. `user_id` takes precedence over any `metadata_filter["user_id"]`, keeping tenant isolation intact. `Memory` does not pass them to a custom adapter: it asks for more rows and filters them by their `metadata`. So return each row with the `metadata` it was stored with, or a search with `user_id` finds nothing.
 </Note>
 
 <Note>
@@ -284,7 +286,7 @@ from praisonaiagents import has_memory_adapter, list_memory_adapters, add_memory
 if not has_memory_adapter("redis"):
     add_memory_adapter("redis", RedisMemoryAdapter)
 
-print(list_memory_adapters())  # ['sqlite', 'in_memory', 'mem0', 'chroma', 'mongodb', 'dakera', 'redis']
+print(list_memory_adapters())  # ['chroma', 'dakera', 'in_memory', 'mem0', 'mongodb', 'redis', 'sqlite']
 ```
 
 ## Best Practices
@@ -305,7 +307,7 @@ Implement `close()` on adapters that hold clients (MongoDB, ChromaDB). `Session.
 <Accordion title="List registered adapters at runtime">
 ```python
 from praisonaiagents import list_memory_adapters
-print(list_memory_adapters())  # ['sqlite', 'in_memory', 'mem0', 'chroma', 'mongodb', 'dakera', ...]
+print(list_memory_adapters())  # ['chroma', 'dakera', 'in_memory', 'mem0', 'mongodb', 'sqlite', ...]
 ```
 </Accordion>
 
@@ -316,13 +318,15 @@ Task-callback and knowledge-search paths dispatch writes to memory adapters via 
 import threading
 
 class MyAdapter:
-    def __init__(self):
+    def __init__(self, **kwargs):
         self._lock = threading.RLock()
         self._store = {}
 
-    def store_long_term(self, memory_id, content, **kwargs):
+    def store_long_term(self, text, metadata=None, **kwargs):
         with self._lock:
-            self._store[memory_id] = content
+            memory_id = str(len(self._store))
+            self._store[memory_id] = {"id": memory_id, "text": text, "metadata": metadata or {}}
+            return memory_id
 ```
 </Accordion>
 </AccordionGroup>

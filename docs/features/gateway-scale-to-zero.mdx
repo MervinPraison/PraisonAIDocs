@@ -11,12 +11,21 @@ The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` 
 
 
 ```python
-from praisonaiagents import Agent
+import time
+from praisonaiagents.gateway import ScaleToZeroPolicy
 
-agent = Agent(name="assistant", instructions="Be helpful.")
-# Scale-to-zero idles the runtime until the next user message wakes the agent
-agent.start("Anyone there?")
+policy = ScaleToZeroPolicy(idle_timeout_minutes=5, wake_url="https://my-bot.fly.dev/_wake")
+
+# The gateway asks the policy this question every 30 seconds
+decision = policy.is_idle(
+    running_turns=0,
+    last_inbound_ts=time.time() - 600,
+    has_background_work=False,
+    now=time.time(),
+)
+print(decision.idle, decision.reason)  # True idle for 600s with nothing in flight
 ```
+
 A scale-to-zero policy quiesces the gateway and (optionally) suspends the compute host when no turn is in flight and no background work is pending, then wakes on the next inbound message.
 
 The user is idle; the gateway scales workers to zero and wakes them when the next message arrives.
@@ -69,7 +78,7 @@ botos = BotOS(
 botos.run()
 ```
 
-The gateway now ticks every 30 seconds. After 5 minutes of silence with no turns in flight, it stops transports and calls your `_on_quiesce` hook (if set). The next `POST /_wake` brings it back.
+The gateway now ticks every 30 seconds. After 5 minutes of silence with no turns in flight, it stops transports and calls your `_on_quiesce` hook (if set). `BotOS` has no HTTP server, so your own wake route must call `await botos.wake()` to bring it back. See [Fly Machines auto-suspend](#fly-machines-auto-suspend).
 
 </Step>
 
@@ -145,13 +154,17 @@ praisonai gateway start --config gateway.yaml
 
 The gateway serves normally, then quiesces after `idle_minutes` of no inbound or in-flight work. The next client frame, channel message, or `POST /_wake` wakes it — the `/_wake` route is built in.
 
+A dormant `WebSocketGateway` keeps its socket, its channel connections and its scheduler running. It saves compute only when you set an `on_quiesce` hook (`gateway._on_quiesce`) that suspends the host.
+
 </Step>
 
-<Step title="Primary runtime — enable via CLI flags (no YAML)">
+<Step title="Primary runtime — enable via CLI flags (no lifecycle block)">
 
 ```bash
-praisonai gateway start --scale-to-zero --idle-minutes 10
+praisonai gateway start --config gateway.yaml --scale-to-zero --idle-minutes 10
 ```
+
+The flags need a gateway config with your agents and channels. They have no effect with `--agents`.
 
 The flags synthesize a `lifecycle:` block, so CLI overrides win over `gateway.yaml`. No `wake_url` is needed — the listening socket is an inherent self-wake path.
 
@@ -200,7 +213,7 @@ sequenceDiagram
 |-----------|--------|
 | **Evaluation tick** | Every 30 seconds — lightweight, zero LLM calls |
 | **Guard 1 — in-flight turns** | `running_turns > 0` blocks dormancy; a message being processed can never be dropped. Chat channels count too, until the reply is sent |
-| **Guard 2 — background work** | Any enabled scheduled job keeps the gateway resident |
+| **Guard 2 — background work** | On `BotOS`, any enabled scheduled job keeps the gateway resident. On `WebSocketGateway`, only messages waiting in a session inbox do; scheduled jobs do not block dormancy, but they still run while the host is up |
 | **Guard 3 — idle timeout** | `elapsed < idle_timeout_seconds` blocks dormancy |
 | **Arm gating** | `should_arm` returns `False` when `wake_url=None` — the policy logs and stays always-on rather than quiescing into an unrecoverable state |
 | **Self-wake paths** | On `WebSocketGateway`, `/ws` client frames **and** channel inbound (Telegram, webhooks, Slack, Discord, WhatsApp, Signal) both end dormancy. `POST /_wake` is the explicit path for a host autostart proxy or cron pinger. |
@@ -355,7 +368,7 @@ The `lifecycle` field is emitted only when a lifecycle feature is configured, so
 
 ## Hot Reload
 
-Enabling or disabling scale-to-zero via a `gateway.yaml` reload takes effect without a full process restart. The gateway rebuilds the pure policy and cancels or relaunches only the idle loop whose enablement changed — an unchanged `lifecycle:` block leaves running tasks untouched. See [Gateway Hot Reload](/features/gateway-hot-reload).
+Enabling or disabling scale-to-zero via a `gateway.yaml` reload takes effect without a full process restart. The gateway rebuilds the pure policy and cancels or relaunches only the idle loop whose enablement changed — an unchanged `lifecycle:` block leaves running tasks untouched. A new `idle_minutes` or `wake_url` alone needs a restart, because the running loop keeps its old policy. See [Gateway Hot Reload](/features/gateway-hot-reload).
 
 ---
 
@@ -383,6 +396,7 @@ curl -X POST https://my-bot.fly.dev/_wake \
 **Standalone `BotOS`** — you still provide the wake route yourself:
 
 ```python
+import os
 import httpx
 from praisonaiagents import Agent
 from praisonai.bots import BotOS, Bot
@@ -400,7 +414,7 @@ async def suspend_fly_machine():
     async with httpx.AsyncClient() as client:
         await client.post(
             "https://api.machines.dev/v1/apps/my-bot/machines/MY_MACHINE_ID/stop",
-            headers={"Authorization": f"Bearer {FLY_API_TOKEN}"},
+            headers={"Authorization": f"Bearer {os.environ['FLY_API_TOKEN']}"},
         )
 
 botos = BotOS(bots=[Bot("telegram", agent=agent)], idle_policy=policy)
@@ -426,7 +440,7 @@ agent = Agent(name="assistant", instructions="Help users")
 policy = ScaleToZeroPolicy(
     enabled=os.getenv("SCALE_TO_ZERO") == "1",
     idle_timeout_minutes=5,
-    wake_url=os.getenv("WAKE_URL", ""),
+    wake_url=os.getenv("WAKE_URL"),  # None when unset, so the policy does not arm
 )
 
 botos = BotOS(bots=[Bot("telegram", agent=agent)], idle_policy=policy)
@@ -480,7 +494,7 @@ Test that `curl -X POST https://your-bot.example.com/_wake -H "Authorization: Be
 </Accordion>
 
 <Accordion title="Don't disable scheduled jobs to force idle">
-The policy already blocks dormancy whenever any enabled scheduled job exists. If you want true scale-to-zero, audit `praisonai schedule list` and disable jobs that should not keep the bot resident. Never rely on a long timeout to "outlast" a scheduled job — the job will prevent quiescing for as long as it is enabled.
+On `BotOS`, any enabled scheduled job already blocks dormancy. On `WebSocketGateway` it does not: if you set an `on_quiesce` hook that suspends the host, scheduled jobs cannot run while the host is down. If you want true scale-to-zero, audit `praisonai schedule list` and disable jobs that should not keep the bot resident. Never rely on a long timeout to "outlast" a scheduled job — on `BotOS` the job will prevent quiescing for as long as it is enabled.
 </Accordion>
 
 </AccordionGroup>
@@ -489,7 +503,7 @@ The policy already blocks dormancy whenever any enabled scheduled job exists. If
 
 ## Scheduled delivery when the gateway is asleep
 
-An enabled scheduled job keeps the gateway resident. If you instead run the schedule out of process with the gateway scaled to zero, delivery still lands — the run falls back to a per-platform standalone HTTPS sender for Telegram, Slack, Discord, WhatsApp, and Signal, using each platform's own env (`{PLATFORM}_BOT_TOKEN`, or the WhatsApp / Signal env vars). Each send is retried in-process on transient failures with exponential backoff, so a 429 or a brief 5xx does not silently drop the brief. See [Out-of-process delivery](/features/scheduler-delivery#out-of-process-delivery).
+On `BotOS`, an enabled scheduled job keeps the gateway resident. If you instead run the schedule out of process with the gateway scaled to zero, delivery still lands — the run falls back to a per-platform standalone HTTPS sender for Telegram, Slack, Discord, WhatsApp, and Signal, using each platform's own env (`{PLATFORM}_BOT_TOKEN`, or the WhatsApp / Signal env vars). Each send is retried in-process on transient failures with exponential backoff, so a 429 or a brief 5xx does not silently drop the brief. See [Out-of-process delivery](/features/scheduler-delivery#out-of-process-delivery).
 
 ---
 

@@ -101,16 +101,17 @@ Agent cloning creates a fresh instance with the same configuration but isolated 
 | Attribute | Behaviour in clone |
 |---|---|
 | `name`, `role`, `goal`, `backstory`, `instructions` | Copied as-is |
-| `llm`, `base_url`, `api_key`, `auth` | Copied as-is |
+| `llm`, `base_url`, `api_key`, `auth` | Copied as-is. From a dict or an `LLM` object given as `model=`, the clone keeps only the model name in praisonaiagents 1.12.0, so pass `base_url=` and `api_key=` as arguments |
 | `tools` | Shallow-copied (`list(self.tools)`) |
 | `handoffs` | Reset to `None` (channels should not share handoffs) |
 | Feature configs: `knowledge`, `planning`, `reflection`, `web`, `context`, `autonomy`, `output`, `execution`, `templates`, `caching`, `hooks`, `skills`, `learn`, `sandbox` | Forwarded from the stored `_<name>_config` attributes |
 | `guardrails`, `approval` | Forwarded from the stored `_<name>_config` attributes (**since PraisonAI [#4285](https://github.com/MervinPraison/PraisonAI/pull/4285)** — earlier releases dropped both silently on the clone; see the Note below) |
 | `policy`, `auto_memory`, `output_style`, `reasoning_effort`, `thinking_budget` set on the agent later | Forwarded since PraisonAI 4.12.0; the clone shares the policy engine (see the Note below) |
 | `rules` | Forwarded as a copy since PraisonAI 4.12.0 |
-| `memory=MemoryConfig(...)` / `memory=db("…")` / `memory={"…": …}` | Config re-resolved per clone → **isolated backend** |
-| `memory=<live Memory / FileMemory instance>` | Deep-copied (or rebuilt from `type(mem)(mem.cfg)`); on failure clones share it and a `logging.warning` is emitted |
-| `tool_config` (which holds `timeout`, `retry_policy`, `parallel`), `runtime` / `_runtime_config` | Forwarded |
+| `memory=MemoryConfig(...)` / `memory={"…": …}` | Config re-resolved per clone → **isolated backend**, as long as the config names no `user_id` or file (see [Memory isolation](#memory-isolation)) |
+| `memory=<live Memory / FileMemory instance>` | Deep-copied (or rebuilt from `type(mem)(mem.cfg)`); on failure, which includes every `FileMemory`, clones share it and a `logging.warning` is emitted |
+| `tool_config` (which holds `timeout`, `retry_policy`, `parallel`) | Forwarded |
+| `runtime` / `_runtime_config` | Not forwarded in praisonaiagents 1.12.0: the clone runs without it. Build one `Agent` per channel when you set `runtime=` |
 | `cli_backend` | Forwarded (**deprecated** — use `runtime` instead) |
 | `interrupt_controller` | **Fresh instance** (no cross-channel interference) |
 | `__cache_lock` (`threading.RLock`) | **Fresh instance** |
@@ -120,7 +121,7 @@ Agent cloning creates a fresh instance with the same configuration but isolated 
 | `LLM._current_agent_name_var` (per-agent ContextVar) | **Fresh instance** (no cross-clone bleed; PR [#5332](https://github.com/MervinPraison/PraisonAI/pull/5332)) |
 
 <Note>
-**Per-clone memory isolation (fixed in PraisonAI #3769):** `clone_for_channel()` now guarantees each clone gets its own memory store when memory is configured via `MemoryConfig`/`db()`/dict. If you passed a **live** `Memory`/`FileMemory` instance instead, the clone rebuilds a fresh backend from its stored config; if that isn't possible, the clones share the backend and a `WARNING` is logged: `"clone_for_channel: could not isolate the live memory backend; clones will share it. Pass memory via MemoryConfig/db() for per-channel isolation."` For guaranteed per-channel/per-user isolation, prefer `MemoryConfig` or `db("sqlite:./channel.db")` over a shared live backend.
+**Per-clone memory isolation (fixed in PraisonAI #3769):** `clone_for_channel()` now guarantees each clone gets its own memory store when memory is configured via `MemoryConfig`/dict without a `user_id` or a file. If you passed a **live** `Memory`/`FileMemory` instance instead, the clone rebuilds a fresh backend from its stored config; if that isn't possible, the clones share the backend and a `WARNING` is logged: `"clone_for_channel: could not isolate the live memory backend; clones will share it. Pass memory via MemoryConfig/db() for per-channel isolation."` For per-channel/per-user isolation, prefer `MemoryConfig` over a shared live backend. With `MemoryConfig(db=db(database_url="sqlite:///channel.db"))` all clones write to that database, each with a session of its own.
 </Note>
 
 <Note>
@@ -180,7 +181,7 @@ graph LR
     class M1,M2 store
 ```
 
-**Recommended (fully isolated):** pass memory as a config, not a live instance. Each clone re-resolves the config into its own fresh backend.
+**Recommended (fully isolated):** pass memory as a config, not a live instance. Each clone re-resolves the config into its own fresh backend. A `user_id` or `db_path` in the config is the same one for every clone. For one store per channel that you name yourself, build one agent per channel as shown below.
 
 ```python
 from praisonaiagents import Agent, MemoryConfig
@@ -188,14 +189,29 @@ from praisonaiagents import Agent, MemoryConfig
 base = Agent(
     name="Support",
     instructions="Help customers.",
-    memory=MemoryConfig(backend="mem0"),   # or a db() config, or a dict
+    memory=MemoryConfig(backend="sqlite"),   # or a dict
 )
 
-telegram = base.clone_for_channel()  # its own mem0 backend
-discord  = base.clone_for_channel()  # its own mem0 backend, no cross-talk
+telegram = base.clone_for_channel()  # its own SQLite files
+discord  = base.clone_for_channel()  # its own SQLite files, no cross-talk
 ```
 
-**Live-instance memory** works too — the clone rebuilds a fresh backend of the same type per clone (via `deepcopy`, or `type(mem)(mem.cfg)` as a fallback). If isolation is genuinely impossible (a custom backend without a `cfg` attribute), the clone logs a warning and falls back to sharing so `clone_for_channel()` never hard-fails.
+These stores are new in every process. For memory that lasts and still belongs to one channel, build one agent per channel with its own `user_id`:
+
+```python
+from praisonaiagents import Agent, MemoryConfig
+
+agents = {
+    channel: Agent(
+        name="Support",
+        instructions="Help customers.",
+        memory=MemoryConfig(backend="sqlite", user_id=f"support-{channel}"),
+    )
+    for channel in ("telegram", "discord")
+}
+```
+
+**Live-instance memory** works too — the clone rebuilds a fresh backend of the same type per clone (via `deepcopy`, or `type(mem)(mem.cfg)` as a fallback). If isolation is genuinely impossible (a `FileMemory`, or a custom backend without a `cfg` attribute), the clone logs a warning and falls back to sharing so `clone_for_channel()` never hard-fails.
 
 ```python
 from praisonaiagents import Agent
@@ -204,14 +220,14 @@ from praisonaiagents.memory import Memory
 base = Agent(
     name="Support",
     instructions="Help customers.",
-    memory=Memory(config={"provider": "sqlite"}),   # live instance
+    memory=Memory(config={"provider": "in_memory"}),   # live instance
 )
 
-telegram = base.clone_for_channel()  # a fresh Memory with the same config per clone
+telegram = base.clone_for_channel()  # a fresh, empty Memory with the same config
 ```
 
 <Warning>
-If you see the log line `clone_for_channel: could not isolate the live memory backend; clones will share it`, switch to a `MemoryConfig` / `db()` / dict config to guarantee isolation.
+If you see the log line `clone_for_channel: could not isolate the live memory backend; clones will share it`, switch to a `MemoryConfig` or dict config without a `user_id` or a file.
 </Warning>
 
 ---
@@ -346,7 +362,7 @@ If a tool holds mutable per-channel state, wrap it in a factory function or use 
 </Accordion>
 
 <Accordion title="Prefer MemoryConfig / db() over a live backend when cloning">
-A `MemoryConfig` or `db("…")` is a *description* of a backend — each clone builds its own from it. A live `Memory(...)` instance is a *single store* passed by reference; even after #3769 we fall back to sharing it if we can't rebuild. Users who want a guaranteed independent store per Telegram/Discord/tenant clone should pass config, not an instance.
+A `MemoryConfig` is a *description* of a backend — each clone builds its own from it. A live `Memory(...)` instance is a *single store* passed by reference; even after #3769 we fall back to sharing it if we can't rebuild. Users who want a guaranteed independent store per Telegram/Discord/tenant clone should pass config, not an instance.
 
 When you clone with `MemoryConfig(backend=..., config={...})`, each clone rebuilds its own store using the same backend — the outer `backend=` is preserved even when a `config=` dict is supplied.
 </Accordion>

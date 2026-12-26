@@ -1,7 +1,7 @@
 ---
 title: "Gateway Metrics"
 sidebarTitle: "Gateway Metrics"
-description: "Prometheus-format counters, gauges, and latency histograms from the PraisonAI gateway"
+description: "Prometheus-format message counters and gauges from the PraisonAI gateway, and latency histograms for your own code"
 icon: "chart-line"
 ---
 
@@ -10,7 +10,7 @@ The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` 
 </Note>
 
 
-Scrape `GET /metrics` on the PraisonAI gateway to feed Prometheus — counters, gauges, **and latency histograms** for every hop of the message flow, zero new dependencies.
+Scrape `GET /metrics` on the PraisonAI gateway to feed Prometheus — inbound message counts, session, queue and event-loop gauges, plus any counter you record yourself, with zero new dependencies. The `GatewayMetrics` class behind it also records latency histograms in your own code.
 
 ```python
 from praisonaiagents import Agent
@@ -20,7 +20,10 @@ agent = Agent(name="assistant", instructions="Be helpful")
 
 metrics = GatewayMetrics()
 with metrics.timer("gateway_turn_latency_seconds", labels={"platform": "telegram"}):
-    agent.start("Handle user messages while metrics export on GET /metrics")
+    agent.start("Say hello")
+
+# Your own registry: it is not part of the gateway's GET /metrics
+print(metrics.render_prometheus())
 ```
 
 ```bash
@@ -28,7 +31,7 @@ curl -sH "Authorization: Bearer $GATEWAY_AUTH_TOKEN" http://localhost:8765/metri
 ```
 
 
-The user scrapes `GET /metrics` while messaging the gateway; counters, gauges, and latency histograms record inbound, agent, and outbound hops.
+The user scrapes `GET /metrics` while messaging the gateway; a counter records inbound messages per channel, and gauges show sessions, queues and channel recoveries.
 
 ```mermaid
 graph LR
@@ -55,13 +58,26 @@ graph LR
 <Steps>
   <Step title="Start the gateway with auth_token set">
     ```yaml
+    agents:
+      assistant:
+        instructions: "You are a helpful assistant."
+
+    channels:
+      telegram:
+        platform: telegram
+        token: ${TELEGRAM_BOT_TOKEN}
+        routing:
+          default: assistant
+
     gateway:
       host: "0.0.0.0"
       port: 8765
       auth_token: ${GATEWAY_AUTH_TOKEN}
+      allowed_origins: ["https://ops.example.com"]   # required when host is not loopback
     ```
     ```bash
-    export GATEWAY_AUTH_TOKEN=secret
+    # Placeholder values such as "secret" are refused on 0.0.0.0
+    export GATEWAY_AUTH_TOKEN="$(openssl rand -hex 16)"
     praisonai gateway start --config gateway.yaml
     ```
   </Step>
@@ -75,36 +91,33 @@ graph LR
 
   <Step title="Read the Prometheus exposition output">
     ```
-    # HELP channel_restarts_total Total channel restarts performed by supervision.
-    # TYPE channel_restarts_total counter
-    channel_restarts_total{channel="telegram"} 2.0
-    # HELP messages_dispatched_total Total inbound messages dispatched to an agent run.
-    # TYPE messages_dispatched_total counter
-    messages_dispatched_total 184.0
     # HELP messages_inbound_total Total inbound messages received by the gateway.
     # TYPE messages_inbound_total counter
-    messages_inbound_total 187.0
-    # HELP outbound_failed_total Total outbound messages that failed delivery.
-    # TYPE outbound_failed_total counter
-    outbound_failed_total{channel="discord"} 1.0
-    # HELP outbound_sent_total Total outbound messages successfully delivered.
-    # TYPE outbound_sent_total counter
-    outbound_sent_total{channel="telegram"} 184.0
+    messages_inbound_total{channel="telegram"} 187.0
     # HELP active_sessions Current number of active gateway sessions.
     # TYPE active_sessions gauge
     active_sessions 5.0
+    # HELP admission_in_flight admission_in_flight
+    # TYPE admission_in_flight gauge
+    admission_in_flight 1.0
+    # HELP admission_queued admission_queued
+    # TYPE admission_queued gauge
+    admission_queued 0.0
     # HELP channel_recoveries Total supervision recoveries per channel.
     # TYPE channel_recoveries gauge
     channel_recoveries{channel="telegram"} 2.0
-    # HELP gateway_turn_latency_seconds Turn latency (inbound received -> reply delivered).
-    # TYPE gateway_turn_latency_seconds histogram
-    gateway_turn_latency_seconds_bucket{platform="telegram",le="0.1"} 0
-    gateway_turn_latency_seconds_bucket{platform="telegram",le="0.25"} 1
-    gateway_turn_latency_seconds_bucket{platform="telegram",le="0.5"} 3
-    gateway_turn_latency_seconds_bucket{platform="telegram",le="1.0"} 5
-    gateway_turn_latency_seconds_bucket{platform="telegram",le="+Inf"} 5
-    gateway_turn_latency_seconds_sum{platform="telegram"} 1.87
-    gateway_turn_latency_seconds_count{platform="telegram"} 5
+    # HELP event_loop_lag_ms event_loop_lag_ms
+    # TYPE event_loop_lag_ms gauge
+    event_loop_lag_ms 0.0
+    # HELP inbox_pending inbox_pending
+    # TYPE inbox_pending gauge
+    inbox_pending 0.0
+    # HELP outbox_dead_letter outbox_dead_letter
+    # TYPE outbox_dead_letter gauge
+    outbox_dead_letter 0.0
+    # HELP outbox_pending outbox_pending
+    # TYPE outbox_pending gauge
+    outbox_pending 0.0
     ```
   </Step>
 </Steps>
@@ -160,17 +173,19 @@ The `/metrics` endpoint uses the same `_check_auth` gate as other operational en
 | Method | How |
 |--------|-----|
 | **Cookie session** | Active browser session |
-| **Loopback bypass** | Requests from `127.0.0.1` / `::1` bypass token check |
+| **Loopback bypass** | Requests from `127.0.0.1` / `::1` bypass the token check when the gateway itself listens on a loopback address |
 | **Bearer token** | `Authorization: Bearer <token>` header |
 | **Query param** | `?token=<token>` (deprecated) |
 
-Returns `401` if token is required but missing; `403` on token mismatch.
+Returns `401` if token is required but missing; `403` on token mismatch; `429` after 10 wrong tokens in a minute from the same remote address.
 
 <Note>
-If `auth_token` is not set in the gateway config, the endpoint is open to all callers. Set `auth_token` before binding to non-loopback addresses.
+If `auth_token` is not set, the gateway uses `GATEWAY_AUTH_TOKEN`. Without either, it creates a temporary token on a loopback address, and refuses to start on any other address.
 </Note>
 
 ### Counters
+
+The gateway itself counts `messages_inbound_total` and `prompt_cache_invalidations_total`. The other names have a ready help text, but they appear on `/metrics` only when your code calls [`gateway.record_metric()`](#recording-a-custom-counter) with them.
 
 | Name | Help |
 |------|------|
@@ -183,30 +198,35 @@ If `auth_token` is not set in the gateway config, the endpoint is open to all ca
 | `approval_decided_total` | Total approval requests decided (allowed or denied). |
 | `channel_errors_total` | Total channel errors observed by supervision. |
 | `channel_restarts_total` | Total channel restarts performed by supervision. |
+| `prompt_cache_invalidations_total` | Total turns whose prompt prefix changed from the previous turn, invalidating the provider prompt cache. |
 
 ### Gauges
 
 | Name | Help |
 |------|------|
-| `outbox_depth` | Current number of messages pending outbound delivery. |
-| `approval_pending` | Current number of approvals awaiting a decision. |
 | `active_sessions` | Current number of active gateway sessions. |
 | `channel_recoveries` | Total supervision recoveries per channel. |
+| `admission_in_flight`, `admission_queued` | Agent runs in progress, and turns waiting for a slot. |
+| `inbox_pending` | Messages waiting in session inboxes. |
+| `outbox_pending`, `outbox_dead_letter` | Replies waiting for delivery, and replies that were given up. |
+| `event_loop_lag_ms` | Event-loop lag, measured when the gateway watchdog is on. |
+
+The names `outbox_depth` and `approval_pending` also have a help text, but the gateway does not set them. Use them in your own `GatewayMetrics` registry.
 
 **Labels:** Counters and gauges accept an arbitrary `labels` dict (string→string). Channel-scoped metrics use `labels={"channel": <name>}`. Labels are rendered as sorted, deterministic `name{a="b",c="d"} value`.
 
 <Note>
-`messages_inbound_total` is incremented on every inbound message via `_record_channel_inbound`, carrying a single `channel` label — one time series per configured channel (including Telegram polling injected through `_inject_routing_handler`). The `praisonai gateway test --check-inbound` command scrapes this counter to compute a per-window delta as live-delivery proof. See [Inbound tier](/features/gateway-readiness#inbound-tier-check-inbound).
+`messages_inbound_total` is incremented on every inbound channel message via `_record_channel_inbound` (messages from `/ws` clients are not counted), carrying a single `channel` label — one time series per configured channel (including Telegram polling injected through `_inject_routing_handler`). The `praisonai gateway test --check-inbound` command scrapes this counter to compute a per-window delta as live-delivery proof. See [Inbound tier](/features/gateway-readiness#inbound-tier-check-inbound).
 </Note>
 
 ### Histograms
 
-Histograms record latency distributions per hop, so you can compute p50/p95/p99 straight from `/metrics`.
+Histograms record latency distributions, so you can compute p50/p95/p99. The gateway does not record any histogram itself, and `gateway.record_metric()` is for counters only. Record them in your own `GatewayMetrics` registry and serve its `render_prometheus()` text from your own endpoint.
 
 ```mermaid
 graph LR
     Stage[⏱️ Stage] -->|observe seconds| Hist[📊 Histogram]
-    Hist -->|_bucket _sum _count| Endpoint[(📈 /metrics)]
+    Hist -->|_bucket _sum _count| Endpoint[(📈 your endpoint)]
     Endpoint --> Percentiles[p50 / p95 / p99]
 
     classDef stage fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -218,7 +238,7 @@ graph LR
     class Percentiles ok
 ```
 
-Five histograms are pre-registered with help text:
+Five histogram names have a ready help text:
 
 | Name | Help |
 |------|------|
@@ -253,7 +273,7 @@ from praisonai.gateway.server import WebSocketGateway
 
 gateway = WebSocketGateway.from_config_file("gateway.yaml")
 
-gateway.record_metric("messages_inbound_total", labels={"channel": "telegram"})
+gateway.record_metric("outbound_sent_total", labels={"channel": "telegram"})
 ```
 
 ### Fetching a JSON snapshot in tests
@@ -261,24 +281,24 @@ gateway.record_metric("messages_inbound_total", labels={"channel": "telegram"})
 ```python
 snap = gateway.metrics_snapshot()
 # {
-#   "counters":  {"messages_inbound_total{channel=\"telegram\"}": 1.0, ...},
+#   "counters":  {"outbound_sent_total{channel=\"telegram\"}": 1.0, ...},
 #   "gauges":    {"active_sessions": 5.0, ...},
-#   "histograms":{
-#       "gateway_turn_latency_seconds_count":               2.0,
-#       "gateway_turn_latency_seconds_sum":                 1.8,
-#       "gateway_turn_latency_seconds_bucket{le=\"0.5\"}":  1.0,
-#       "gateway_turn_latency_seconds_bucket{le=\"2.5\"}":  2.0,
-#   },
+#   "histograms": {},
 # }
 ```
 
+`GatewayMetrics.snapshot()` has the same shape. There, a recorded histogram gives the keys `gateway_turn_latency_seconds_count`, `gateway_turn_latency_seconds_sum` and one `gateway_turn_latency_seconds_bucket{le="0.5"}` per bucket.
+
 ### Prometheus scrape config
+
+Prometheus does not replace `${...}` in this file, so put the token in a file of its own.
 
 ```yaml
 scrape_configs:
   - job_name: praisonai-gateway
     metrics_path: /metrics
-    bearer_token: ${GATEWAY_AUTH_TOKEN}
+    authorization:
+      credentials_file: /etc/prometheus/gateway_token
     static_configs:
       - targets: ["gateway.internal:8765"]
 ```
@@ -345,31 +365,31 @@ The bucket set is pinned to the histogram name on first observation — re-obser
 
 <AccordionGroup>
   <Accordion title="Set auth_token before binding to non-loopback">
-    Always configure `auth_token` in `gateway.yaml` when your gateway binds to `0.0.0.0` or a public address. Without it, `/metrics` is open to the network.
+    Always configure `auth_token` in `gateway.yaml` when your gateway binds to `0.0.0.0` or a public address. Without a token (there or in `GATEWAY_AUTH_TOKEN`), or with a placeholder such as `secret`, the gateway refuses to start on such an address.
   </Accordion>
 
   <Accordion title="Use a scrape interval of 5s or longer">
     Gauges are sampled on each scrape. Scraping more frequently than every 5 seconds wastes resources without adding useful resolution — gateway state changes at human timescales.
   </Accordion>
 
-  <Accordion title="Alert on outbound_failed_total and channel_restarts_total">
-    These two counters surface delivery problems immediately. Configure Prometheus alerting rules on their rates:
+  <Accordion title="Alert on outbox_dead_letter and channel_recoveries">
+    The gateway sets these two gauges itself, and they surface delivery problems. Configure Prometheus alerting rules on them:
     ```yaml
     - alert: GatewayOutboundFailures
-      expr: rate(outbound_failed_total[5m]) > 0
+      expr: outbox_dead_letter > 0
       for: 1m
-    - alert: GatewayChannelRestarts
-      expr: rate(channel_restarts_total[5m]) > 0.1
-      for: 2m
+    - alert: GatewayChannelRecoveries
+      expr: delta(channel_recoveries[5m]) > 0
     ```
+    Use `outbound_failed_total` and `channel_restarts_total` in a rule only when your own code records them, or the alert never fires.
   </Accordion>
 
   <Accordion title="Don't depend on push frequency for gauges">
-    `active_sessions`, `outbox_depth`, and `approval_pending` are point-in-time samples taken at scrape time — they are not time-averaged. Use them as snapshots, not as rate inputs.
+    `active_sessions`, `inbox_pending`, and `outbox_pending` are point-in-time samples taken at scrape time — they are not time-averaged. Use them as snapshots, not as rate inputs.
   </Accordion>
 
   <Accordion title="Alert on p95/p99 turn latency">
-    Turn-latency histograms feed SLOs directly. Use `histogram_quantile` over the `_bucket` rate to alert on p95:
+    When your code records `gateway_turn_latency_seconds` and serves it, use `histogram_quantile` over the `_bucket` rate to alert on p95:
     ```yaml
     - alert: GatewayTurnLatencyHigh
       expr: |
@@ -385,7 +405,7 @@ The bucket set is pinned to the histogram name on first observation — re-obser
 ---
 
 <Note>
-Histograms now cover turn / LLM / tool / queue-wait / outbound **latency distributions** — use them for SLOs (p50/p95/p99). For per-stage **error spans** and cross-service correlation, attach a hook via [Gateway Tracing Hook](/features/gateway-tracing-hook).
+`GatewayMetrics` has histogram names for turn / LLM / tool / queue-wait / outbound **latency distributions**. Record them in your own code for SLOs (p50/p95/p99). For per-stage **error spans** and cross-service correlation, attach a hook via [Gateway Tracing Hook](/features/gateway-tracing-hook).
 </Note>
 
 ## Related

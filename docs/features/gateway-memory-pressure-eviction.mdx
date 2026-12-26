@@ -12,25 +12,25 @@ from praisonaiagents import Agent
 from praisonai_bot.gateway import WebSocketGateway
 
 # On a cgroup-aware Linux host with a session store (SQLite is the default),
-# the gateway automatically soft-evicts the coldest idle sessions under memory
-# pressure — both the agent's warm cache AND its live gateway session, before
-# the OOM killer fires. No config needed.
+# the gateway automatically soft-evicts the coldest idle live sessions under
+# memory pressure, before the OOM killer fires. No config needed.
 gateway = WebSocketGateway()
 gateway.register_agent(Agent(name="Support", instructions="Help users"))
 ```
 
-The same guard runs behind a multi-channel `BotOS` deployment:
+The warm caches of a chat bot's session manager use the same planner, but neither `BotOS` nor the gateway sweeps them for you. Call the sweep from your own timer:
 
 ```python
-from praisonaiagents import Agent
-from praisonai.bots import BotOS
+from praisonaiagents.session.store import DefaultSessionStore
+from praisonai_bot.bots._session import BotSessionManager
+from praisonai_bot.gateway import CgroupMemoryPressure
 
-agent = Agent(name="Support", instructions="Help users")
+# A persistent session store is what makes a cache rebuildable.
+# Without one, nothing is evicted.
+session_manager = BotSessionManager(store=DefaultSessionStore("./sessions"))
 
-# A persistent session store (SQLite, Postgres) is what makes soft
-# eviction rebuildable, so it must be configured for eviction to be active.
-bot = BotOS(agent=agent, platforms=["telegram"])
-bot.run()
+evicted = session_manager.sweep_under_pressure(CgroupMemoryPressure())
+print(evicted)  # 0 until memory use passes 90% of the limit
 ```
 
 Each evicted cache or session is transparently rebuilt from the persisted session store on its next turn or `join` — cheap and lossless, with no user-visible impact.
@@ -90,9 +90,9 @@ graph LR
     class WEnact,GEnact enact
 ```
 
-**Layer 1** (existing) sheds warm per-session **agent caches** — the chat history plus agent object held by `BotSessionManager`. **Layer 2** (new in PR #5237) sheds live **`WebSocketGateway` session objects** — the `GatewaySession` with its pending inbox, protocol cursors, executing-turn flag, and event log. Both call the **same** pure planner ([`plan_pressure_evictions`](#plan-pressure-evictions)) with [`WarmSession`](#warmsession) facts, and both read the **same** [`CgroupMemoryPressure`](#using-cgroupmemorypressure) probe. The decision is central; the enactors are layer-local.
+**Layer 1** (existing) sheds warm per-session **agent caches** — the chat history held in memory by `BotSessionManager`. **Layer 2** (new in PR #5237) sheds live **`WebSocketGateway` session objects** — the `GatewaySession` with its pending inbox, protocol cursors, executing-turn flag, and event log. Both call the **same** pure planner ([`plan_pressure_evictions`](#plan-pressure-evictions)) with [`WarmSession`](#warmsession) facts, and both read the **same** [`CgroupMemoryPressure`](#using-cgroupmemorypressure) probe. The decision is central; the enactors are layer-local.
 
-**Which layer sheds first?** On a running gateway both sweeps run on the housekeeping tick — the warm-cache one from `BotSessionManager` (inside `BotOS`) and the gateway-session one from `WebSocketGateway._liveness_loop`. Together they cover both memory sources.
+**Which layer runs by itself?** Only layer 2: `WebSocketGateway._liveness_loop` calls it on the housekeeping tick. Nothing calls `BotSessionManager.sweep_under_pressure()` for you, not even `BotOS`, so run it from your own timer if you want layer 1.
 
 ---
 
@@ -101,15 +101,16 @@ graph LR
 <Steps>
 
 <Step title="On by default on cgroup-aware Linux hosts">
-No knob to set. On a Linux host that can read a cgroup v1/v2 memory limit, the gateway samples RSS and soft-evicts the coldest rebuildable caches under pressure on its periodic tick. On a host that can't report a cgroup limit (macOS/Windows, unconstrained host), the sweep is a no-op — legacy behaviour is preserved exactly.
+No knob to set. On a Linux host that can read a cgroup v1/v2 memory limit, `WebSocketGateway` samples RSS and soft-evicts the coldest live sessions without a connected client on its periodic tick. On a host that can't report a cgroup limit (macOS/Windows, unconstrained host), the sweep is a no-op — legacy behaviour is preserved exactly.
 
 ```python
+import asyncio
 from praisonaiagents import Agent
-from praisonai.bots import BotOS
+from praisonai_bot.gateway import WebSocketGateway
 
-agent = Agent(name="Support", instructions="Help users")
-bot = BotOS(agent=agent, platforms=["telegram"])
-bot.run()
+gateway = WebSocketGateway()
+gateway.register_agent(Agent(name="Support", instructions="Help users"))
+asyncio.run(gateway.start())
 ```
 </Step>
 
@@ -125,11 +126,11 @@ from praisonai_bot.bots._session import BotSessionManager
 session_manager = BotSessionManager(store=DefaultSessionStore("./sessions"))
 ```
 
-For a full `BotOS` deployment, configure the store through `gateway.yaml` (`session.persist: true`) — see [Gateway Session Persistence](/features/gateway-session-persistence).
+The gateway's own sessions use a SQLite store by default (`session.persist: true`), and channel bots use the default session store, so both are already persistent. See [Gateway Session Persistence](/features/gateway-session-persistence).
 </Step>
 
 <Step title="Trigger the sweep yourself">
-Running the session manager standalone (no `BotOS`)? Call the enactor directly with the concrete cgroup probe:
+No built-in loop sweeps the warm caches. Call the enactor yourself with the concrete cgroup probe:
 
 ```python
 from praisonai_bot.gateway import CgroupMemoryPressure
@@ -293,10 +294,10 @@ The gateway's own enactor sheds cold live `GatewaySession` objects before the ke
 | Live WebSocket bound (`session_id ∈ _client_sessions.values()`) | Ordinary `message` frames look the session up in `_sessions` directly and would be silently dropped (only `hello`/`join` rehydrate) — evicting a bound session would strand its client. Re-checked at enact time. | `test_gateway_never_evicts_session_with_live_client`, `test_gateway_sheds_disconnected_but_keeps_bound_session` |
 | Failed final persist (`store.add_message` raises **or** returns `False`) | Under pressure the live session may hold the only copy of recent messages/events. If persisting the final snapshot fails, the session is retained in memory and the sweep counts it as un-shed. | `test_gateway_keeps_session_when_persist_fails`, `test_gateway_keeps_session_when_store_returns_false` |
 
-**Interaction with `close_session(persist=True)`.** The sweep does not call `close_session` directly — it uses a stricter helper (`_evict_persisted_session`) that only drops the in-memory session **after** the final `store.add_message` write returns truthy (or `None`, for legacy stores that don't report).
+**Interaction with `close_session(persist=True)`.** The sweep does not call `close_session` directly — it uses a stricter helper (`_evict_persisted_session`) that only drops the in-memory session **after** the final `store.add_message` write neither raised nor returned `False` (`None`, from legacy stores that don't report, counts as success).
 
 <Warning>
-`_evict_persisted_session` is **stricter** than the ordinary `close_session(persist=True)` path. `close_session` best-effort persists but still drops the in-memory object even when the store write fails; under memory pressure that would be data loss, because the live session may hold the only copy of recent messages. The pressure enactor therefore retains the session in memory on any failed persist — a raised exception **or** a falsy `add_message` return — and counts it as un-shed.
+`_evict_persisted_session` is **stricter** than the ordinary `close_session(persist=True)` path. `close_session` best-effort persists but still drops the in-memory object even when the store write fails; under memory pressure that would be data loss, because the live session may hold the only copy of recent messages. The pressure enactor therefore retains the session in memory on any failed persist — a raised exception **or** an `add_message` that returns `False` — and counts it as un-shed.
 </Warning>
 
 **Headroom.** The gateway sweeper uses `_pressure_headroom = 0.9` (matching the warm-cache default). It sheds until RSS ≤ `headroom × budget`, re-sampling anonymous RSS after each eviction and stopping as soon as it fits — never more (`test_gateway_sheds_coldest_session_first_until_within_budget`, `test_gateway_noop_when_within_budget`, `test_gateway_noop_when_no_sessions`).
@@ -340,7 +341,7 @@ The `resume_window` TTL stamped on each eviction is the persistence contract tha
 
 ## Runs even when liveness is disabled
 
-Since PR #5237, the housekeeping loop that drives this sweep no longer exits when `LivenessConfig(enabled=False)` / `interval_ms=0` — only the `PING`/reap logic is gated. When liveness is disabled the loop falls back to the config's default interval so the pressure sweep still fires. This preserves the OOM guard as a hard invariant that does not depend on any other feature being enabled.
+Since PR #5237, the housekeeping loop that drives this sweep no longer exits when `interval_ms=0` turns liveness off — only the `PING`/reap logic is gated. The loop then falls back to the default interval of 30 seconds, so the pressure sweep still fires. (`enabled: false` alone does not turn liveness off.) This preserves the OOM guard as a hard invariant that does not depend on any other feature being enabled.
 
 See [Gateway Liveness](/features/gateway-liveness) for how the always-on housekeeping tick composes with the ping/reap logic.
 
@@ -418,7 +419,7 @@ A Fly machine with a **512 MiB** cgroup limit hosts a Telegram bot that has accu
 
 1. `CgroupMemoryPressure` reads `cgroup_limit_mb() = 512`, `anon_rss_mb() = 490`.
 2. `plan_pressure_evictions` names the **40 evictable** sessions LRU-first (in-flight and unflushed ones are skipped).
-3. `sweep_under_pressure` evicts down the list, re-sampling RSS, and stops at **~460 MiB**.
+3. `sweep_under_pressure`, called from your timer, evicts down the list, re-sampling RSS, and stops at **~460 MiB**.
 4. Those users get their cache rebuilt transparently on their next turn.
 
 No user-visible impact. No OOM kill.
@@ -434,7 +435,7 @@ A gateway with a **512 MiB** cgroup limit is serving **80 concurrent WebSocket c
 5. It re-samples RSS after each eviction and stops when RSS is back inside the target, well before it exhausts the 25 candidates.
 6. When one of those users re-joins, the gateway rehydrates the session from the store transparently — no user-visible impact, no OOM kill, no dropped socket.
 
-On each periodic tick the gateway already runs `reap_stale`; the new sweep sits alongside it and is a no-op when the host has no cgroup limit:
+For layer 1, run both sweeps from your own timer. The gateway calls neither `reap_stale` nor this sweep, and the pressure sweep is a no-op when the host has no cgroup limit:
 
 ```python
 from praisonai_bot.gateway import CgroupMemoryPressure
@@ -458,8 +459,8 @@ from praisonai.bots import BotOS
 
 agent = Agent(name="Support", instructions="Help users")
 
-# Admission side: shed new turns under RSS pressure. Eviction side is on by
-# default on cgroup-aware hosts — together they cover both memory sources.
+# Admission side: shed new turns under RSS pressure. BotOS does not evict
+# warm caches by itself; call sweep_under_pressure() for the eviction side.
 bot = BotOS(agent=agent, platforms=["telegram"], max_rss_mb=512)
 bot.run()
 ```

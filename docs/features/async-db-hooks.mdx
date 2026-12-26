@@ -25,7 +25,7 @@ agent = Agent(
 
 
 <Warning>
-**Breaking Change in PR #1829**: The `async_*` prefixed methods have been removed from async stores. The orchestrator now uses `isinstance(store, AsyncConversationStore)` for dispatch instead of runtime method introspection.
+**Breaking Change in PR #1829**: The `async_*` prefixed methods have been removed from `AsyncConversationStore` and from the async stores for SQLite and PostgreSQL. The async stores for MySQL and MongoDB still have them.
 
 ```python
 # Before (removed)
@@ -69,6 +69,9 @@ from praisonai import PraisonAIDB
 
 async def main():
     async with PraisonAIDB("sqlite:///agent_data.db") as db:
+        # Create the session first: messages need one
+        await db.aon_agent_start("assistant", "chat_123", user_id="user_456")
+
         # Store user message
         await db.aon_user_message(
             session_id="chat_123",
@@ -119,7 +122,7 @@ sequenceDiagram
     participant Store as Storage Backend
     
     Agent->>Adapter: aon_user_message()
-    Adapter->>Adapter: isinstance(store, AsyncConversationStore)
+    Adapter->>Adapter: Does the store have an async method?
     alt Native async support
         Adapter->>Store: await store.add_message()
         Store-->>Adapter: Result
@@ -130,21 +133,23 @@ sequenceDiagram
     Adapter-->>Agent: Success
 ```
 
-| Method | Purpose | Async Detection |
-|--------|---------|----------------|
-| `aon_agent_start` | Agent session start | Dispatches via isinstance(store, AsyncConversationStore) |
-| `aon_user_message` | User message logging | Dispatches via isinstance(store, AsyncConversationStore) |
-| `aon_agent_message` | Agent response logging | Dispatches via isinstance(store, AsyncConversationStore) |
-| `aon_tool_call` | Tool execution logging | Dispatches via isinstance(store, AsyncConversationStore) |
-| `aon_agent_end` | Agent session end | Dispatches via isinstance(store, AsyncConversationStore) |
+| Method | Purpose |
+|--------|---------|
+| `aon_agent_start` | Agent session start |
+| `aon_user_message` | User message logging |
+| `aon_agent_message` | Agent response logging |
+| `aon_tool_call` | Tool execution logging |
+| `aon_agent_end` | Agent session end |
+
+All of them look at the methods of the store: an `async_*` method is used when the store has one, otherwise an `async def` method is awaited, and a sync method runs in a thread.
 
 ### Shared dispatch for both entry points
 
 Both persistence entry points flow through the same async-store dispatch.
 
-As of PR [#4394](https://github.com/MervinPraison/PraisonAI/pull/4394), the async-store dispatch (`isinstance(store, AsyncConversationStore)` → `await store.method(...)` vs. `asyncio.to_thread(store.method, ...)`) lives on `PraisonAIDB`, in its internal `_call_store` / `_dispatch_async` helpers.
+As of PR [#4394](https://github.com/MervinPraison/PraisonAI/pull/4394), the async-store dispatch (`async def` method → `await store.method(...)`, sync method → `asyncio.to_thread(store.method, ...)`) lives on `PraisonAIDB`, in its internal `_call_store` / `_dispatch_async` helpers.
 
-The same `isinstance()` dispatch pattern now has formal `AsyncStateStore` / `AsyncKnowledgeStore` siblings ([PR #5403](https://github.com/MervinPraison/PraisonAI/pull/5403)), even though the built-in state and knowledge stores are not yet rewired onto them. See [Async State Store](/features/async-state-store) and [Async Knowledge Store](/features/async-knowledge-store).
+The same pattern now has formal `AsyncStateStore` / `AsyncKnowledgeStore` siblings ([PR #5403](https://github.com/MervinPraison/PraisonAI/pull/5403)), even though the built-in state and knowledge stores are not yet rewired onto them. See [Async State Store](/features/async-state-store) and [Async Knowledge Store](/features/async-knowledge-store).
 
 `PersistenceOrchestrator.on_message` / `aon_message` / `on_agent_end` / `aon_agent_end` delegate to those helpers instead of keeping a second copy, so the async/sync-store behaviour is identical no matter which entry point you pick — `MemoryConfig(db=PraisonAIDB(...))` or the orchestrator-based [`wrap_agent_with_persistence` / `PersistentAgent` / `create_persistent_session`](/features/orchestrator-persistence).
 
@@ -162,10 +167,10 @@ The adapter's async init/close is **cross-loop safe**: the same `PraisonAIDB` ca
 
 ### Sync reads from inside a running loop
 
-Bare sync reads reached from inside a running event loop fail loudly instead of silently dropping the read.
+With an async store, bare sync reads reached from inside a running event loop fail loudly instead of silently dropping the read. With a sync store they return the value, but block the loop while they read.
 
 <Warning>
-**Bare sync reads from inside a running loop fail loudly.** Calling a sync hook whose store op is a bare read — `get`, `get_session`, `get_messages`, or `list_sessions` — from **inside a running event loop** raises `RuntimeError` steering you to the async surface. In previous releases it silently returned `None`: a resumed session looked empty. Outside a loop, sync reads resolve the coroutine transparently. Writes are unaffected — they remain uuid-keyed fire-and-forget on the bridge.
+**Bare sync reads of an async store from inside a running loop fail loudly.** Calling a sync hook whose store op is a bare read — `get`, `get_session`, `get_messages`, or `list_sessions` — from **inside a running event loop** raises `RuntimeError` steering you to the async surface. In previous releases it silently returned `None`: a resumed session looked empty. Outside a loop, sync reads resolve the coroutine transparently. Writes are unaffected — they remain uuid-keyed fire-and-forget on the bridge.
 
 Fixed in PR [#4821](https://github.com/MervinPraison/PraisonAI/pull/4821), fixes [#4820](https://github.com/MervinPraison/PraisonAI/issues/4820).
 </Warning>
@@ -205,13 +210,16 @@ import asyncio
 from praisonai.db.adapter import PraisonAIDB
 
 async def main():
-    db = PraisonAIDB("sqlite:///agent_data.db")
+    # Runs are kept in the state store, so state_url is needed.
+    db = PraisonAIDB("sqlite:///agent_data.db", state_url="memory://")
+    db.on_run_start("chat_123", "run_1", input_content="Hello")
 
     # Sync completion hook from inside a running loop — persists, never raises.
     db.on_run_end("chat_123", "run_1", output_content="done", status="completed")
 
     # The write is fire-and-forget on the bridge; flush it before reading back.
     await asyncio.to_thread(db.flush_pending_writes)
+    print(db.get_runs("chat_123"))
 
 asyncio.run(main())
 ```
@@ -248,7 +256,7 @@ graph TB
 
 ### State-store lifecycle key
 
-The wrapper writes both start and end under `agent:{session_id}`, so the end transition updates the same record the start wrote instead of a disconnected one.
+`aon_agent_start` and `aon_agent_end` write both start and end under `agent:{session_id}`, so the end transition updates the same record the start wrote instead of a disconnected one.
 
 Start previously used `agent:{session_id}:{agent_id or name}` and end wrote a separate record. Consumers who query the state store directly must update their key format to `agent:{session_id}`.
 
@@ -355,7 +363,8 @@ async def agent_lifecycle():
             content="Analysis complete: 1000 rows, 5 columns found."
         )
         
-        # End session — no longer takes name / agent_id
+        # End session — no longer takes name / agent_id.
+        # Its metadata is kept only with a state store (state_url).
         await db.aon_agent_end(session_id, metadata={"outcome": "ok"})
 ```
 
@@ -367,8 +376,9 @@ async def agent_lifecycle():
 from praisonai.persistence import PersistenceOrchestrator
 
 # MyStore is a subclass of ConversationStore or of AsyncConversationStore.
-# Run this inside an async function.
+# agent is your Agent. Run this inside an async function.
 async with PersistenceOrchestrator(conversation_store=MyStore()) as orchestrator:
+    await orchestrator.aon_agent_start(agent, "session_1")  # creates the session
     await orchestrator.aon_message("session_1", "user", "Hello")
 ```
 
@@ -385,6 +395,7 @@ Manual `aclose()` is now safe and idempotent — calling it twice does nothing h
 ```python
 # ✅ Good: cleanup runs even on error
 async with PraisonAIDB("sqlite:///agent.db") as db:
+    await db.aon_agent_start("Assistant", "session")  # creates the session
     await db.aon_user_message("session", "Hello")
 
 # ✅ Also fine: aclose() is idempotent and safe to call
@@ -400,6 +411,7 @@ await db.aclose()
 ```python
 db = PraisonAIDB("sqlite:///agent.db")
 with db:
+    db.on_agent_start("Assistant", "session")  # creates the session
     db.on_user_message("session", "Hello")   # first use
 # ...later in the same process...
 with db:
@@ -415,6 +427,8 @@ A sync store runs in a thread. For many conversations at the same time, subclass
 All hooks accept optional metadata dictionaries:
 
 ```python
+from datetime import datetime, timezone
+
 metadata = {
     "user_id": "user_123",
     "session_type": "chat",
@@ -437,11 +451,13 @@ Both sync and async context managers are supported:
 # Sync context (for mixed sync/async code)
 with PraisonAIDB("sqlite:///agent.db") as db:
     # Use sync methods
+    db.on_agent_start("Assistant", "session")
     db.on_user_message("session", "Hello")
 
 # Async context (for async agents)  
 async with PraisonAIDB("sqlite:///agent.db") as db:
     # Use async methods
+    await db.aon_agent_start("Assistant", "session")
     await db.aon_user_message("session", "Hello")
 ```
 </Accordion>

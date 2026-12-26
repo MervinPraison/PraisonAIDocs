@@ -28,8 +28,8 @@ The gateway itself builds its policy from one setting, `gateway.per_user_per_min
 graph LR
     subgraph "Rate Limit Policy Seam"
         R[Client Request] --> C{check identity, scope, now}
-        C -->|allowed=True| G[✅ Gateway accepts]
-        C -->|allowed=False| L[🚫 RATE_LIMITED + retry_after_seconds]
+        C -->|allowed=True| G[✅ Run the agent]
+        C -->|allowed=False| L[🚫 Refuse + retry_after_seconds]
     end
     classDef req fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
@@ -108,24 +108,24 @@ assert isinstance(MyPolicy(), RateLimitPolicyProtocol)  # runtime-checkable
 
 ```mermaid
 sequenceDiagram
-    participant Client as WebSocket client
-    participant GW as WebSocketGateway
+    participant Client
+    participant Handler as Your handler
     participant Policy as RateLimitPolicy.check
-    participant Turn as Turn handler
+    participant Agent
 
-    Client->>GW: Hello / send message
-    GW->>Policy: check(identity=user_id, scope=platform, now=t)
+    Client->>Handler: Send message
+    Handler->>Policy: check(identity=user_id, scope=platform, now=t)
     alt allowed=True
-        Policy-->>GW: RateLimitDecision(allowed=True)
-        GW->>Turn: Dispatch turn
-        Turn-->>Client: Response
+        Policy-->>Handler: RateLimitDecision(allowed=True)
+        Handler->>Agent: Run turn
+        Agent-->>Client: Response
     else allowed=False
-        Policy-->>GW: RateLimitDecision(allowed=False, retry_after_seconds=5.0)
-        GW-->>Client: ConnectErrorCode.RATE_LIMITED\n(HelloError.retry_after_seconds=5.0)
+        Policy-->>Handler: RateLimitDecision(allowed=False, retry_after_seconds=5.0)
+        Handler-->>Client: Please try again in 5 seconds
     end
 ```
 
-`allowed=False` maps to `ConnectErrorCode.RATE_LIMITED` on the wire and sets `HelloError.retry_after_seconds` so clients know when to retry. Wire details are in [Gateway Handshake Protocol](/features/gateway-handshake-protocol).
+The gateway has separate limits for connection attempts and wrong tokens. Those answer with `ConnectErrorCode.RATE_LIMITED`, usually with `HelloError.retry_after_seconds`, so clients know when to retry. They do not use this policy. Wire details are in [Gateway Handshake Protocol](/features/gateway-handshake-protocol).
 
 ---
 
@@ -151,8 +151,8 @@ A frozen dataclass returned by every `check()` call.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `allowed` | `bool` | `True` → request passes; `False` → reject with `RATE_LIMITED` error |
-| `retry_after_seconds` | `float` | Hint to the client: how long to wait before retrying. Sent as `HelloError.retry_after_seconds` on the wire. |
+| `allowed` | `bool` | `True` → request passes; `False` → refuse the request |
+| `retry_after_seconds` | `float \| None` | Hint to the client: how long to wait before retrying. `None` (the default) when allowed. |
 
 ### `RateLimitPolicyProtocol`
 
@@ -176,7 +176,7 @@ Config-driven, dependency-free default. Keyed per `(scope, identity)`.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `max_requests` | `int` | `0` | Ceiling per `(scope, identity)` in the window. **`0` disables limiting entirely.** |
-| `window_seconds` | `float` | `60.0` | Rolling window width in seconds. Must be `> 0`. |
+| `window_seconds` | `float` | `60.0` | Window width in seconds. The window starts with the first request of the key, and the count starts again when it ends. Must be `> 0`. |
 | `lockout_seconds` | `float` | `0.0` | Cooldown after ceiling breach. During lockout, every `check()` returns `allowed=False`. |
 
 ```python
@@ -220,7 +220,7 @@ QUOTAS = {"premium": 120, "free": 10}
 
 class TierLimiter:
     def __init__(self):
-        self._counts = {}
+        self._windows = {}  # identity -> (window start, count)
 
     def _get_tier(self, identity: str) -> str:
         return "premium" if identity.startswith("p_") else "free"
@@ -228,16 +228,20 @@ class TierLimiter:
     def check(self, *, identity: str, scope: str, now: float) -> RateLimitDecision:
         tier = self._get_tier(identity)
         quota = QUOTAS[tier]
-        count = self._counts.get(identity, 0)
+        start, count = self._windows.get(identity, (now, 0))
+        if now - start >= 60:
+            start, count = now, 0  # a new minute
         if count >= quota:
-            return RateLimitDecision(allowed=False, retry_after_seconds=60.0)
-        self._counts[identity] = count + 1
+            return RateLimitDecision(allowed=False, retry_after_seconds=60 - (now - start))
+        self._windows[identity] = (start, count + 1)
         return RateLimitDecision(allowed=True, retry_after_seconds=0.0)
 ```
 
 ### Disable rate limiting (legacy always-allow)
 
 ```python
+from praisonaiagents.gateway import SlidingWindowRateLimitPolicy
+
 limiter = SlidingWindowRateLimitPolicy(max_requests=0)  # 0 = disabled
 ```
 
@@ -274,7 +278,7 @@ The same user may appear across Telegram and Discord. Scope per `(identity, scop
 
 <Accordion title="Use runtime_checkable for duck-typing">
 
-`RateLimitPolicyProtocol` is `@runtime_checkable` — use `isinstance(my_policy, RateLimitPolicyProtocol)` to verify your custom class satisfies the contract before injecting it.
+`RateLimitPolicyProtocol` is `@runtime_checkable` — use `isinstance(my_policy, RateLimitPolicyProtocol)` to verify your custom class satisfies the contract before you use it.
 </Accordion>
 
 </AccordionGroup>
