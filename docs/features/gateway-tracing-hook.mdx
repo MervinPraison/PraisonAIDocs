@@ -1,7 +1,7 @@
 ---
 title: "Gateway Tracing Hook"
 sidebarTitle: "Tracing Hook"
-description: "Emit OpenTelemetry-compatible spans across the gateway pipeline via a zero-cost core seam"
+description: "Publish start and end events for every agent turn with one line of YAML"
 icon: "route"
 ---
 
@@ -9,28 +9,203 @@ icon: "route"
 The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` still works exactly as documented here; for a standalone install see [praisonai-bot Migration](/guides/praisonai-bot-migration).
 </Note>
 
-A gateway trace hook measures agent turns and records their correlation IDs. With tracing enabled, `WebSocketGateway` emits an `agent.run` span around a turn.
+Gateway tracing publishes a start and an end event for each agent turn, with its timing and outcome.
 
 ```mermaid
 graph LR
-    Request[User message] --> Gateway[WebSocket gateway]
-    Gateway --> Span[agent.run span]
-    Span --> Turn[Agent turn]
-    Turn --> Reply[Reply]
+    User[👤 Message] --> Gateway[🚪 Gateway]
+    Gateway --> Start[gateway.stage.started]
+    Start --> Agent[🤖 Agent turn]
+    Agent --> End[gateway.stage.ended]
+    End --> Reply[✅ Reply]
     classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef result fill:#10B981,stroke:#7C90A0,color:#fff
-    class Request,Turn input
-    class Gateway,Span process
+    class User,Agent input
+    class Gateway,Start,End process
     class Reply result
 ```
 
 ## Quick Start
 
+<Note>
+`gateway.tracing`, `--tracing` and traces of channel turns need a `praisonai-bot` release after 0.3.15 ([PR #8591](https://github.com/MervinPraison/PraisonAI/pull/8591)). Older releases reject the setting and the flag.
+</Note>
+
+<Steps>
+<Step title="Turn it on in gateway.yaml">
+
+```yaml
+agents:
+  support:
+    instructions: "Help the customer."
+    model: gpt-6-luna
+
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["123456789"]     # your Telegram user ID
+    routes:
+      default: support
+
+gateway:
+  tracing: true    # off by default
+```
+
+```bash
+praisonai gateway start --config gateway.yaml
+```
+
+</Step>
+
+<Step title="Or use the flag">
+
+`--tracing` needs no YAML change, and `--no-tracing` turns tracing off even when the YAML turns it on.
+
+```bash
+praisonai gateway start --config gateway.yaml --tracing
+```
+
+</Step>
+
+<Step title="See each turn">
+
+The events stay inside the gateway process, so your subscriber must run there too. A separate script receives nothing.
+
+<Tabs>
+<Tab title="Python script">
+
+This script starts the gateway itself, in place of `praisonai gateway start`. Save it as `watch.py` next to the `gateway.yaml` above and run `python watch.py`.
+
+```python
+import asyncio
+
+from praisonai_bot.gateway.server import WebSocketGateway
+from praisonaiagents.bus import get_default_bus
+from praisonaiagents.gateway.trace_events import GATEWAY_STAGE_ENDED
+
+
+def show(event):
+    data = event.data
+    platform = data["attrs"].get("platform", "websocket")
+    print(f"{platform} {data['stage']} {data['outcome']} in {data['duration_ms']:.1f} ms")
+
+
+get_default_bus().subscribe(show, event_types=GATEWAY_STAGE_ENDED)
+asyncio.run(WebSocketGateway().start_with_config("gateway.yaml"))
+```
+
+</Tab>
+<Tab title="Plugin">
+
+A [plugin](/features/plugins) works with `praisonai gateway start`. Save it as `~/.praisonai/plugins/print_traces.py`; the header at the top is required.
+
+```python
+"""
+Plugin Name: Print Traces
+Description: Print each traced gateway turn
+Version: 1.0.0
+"""
+from praisonaiagents.bus import get_default_bus
+from praisonaiagents.gateway.trace_events import GATEWAY_STAGE_ENDED
+
+
+def show(event):
+    data = event.data
+    platform = data["attrs"].get("platform", "websocket")
+    print(f"{platform} {data['stage']} {data['outcome']} in {data['duration_ms']:.1f} ms", flush=True)
+
+
+get_default_bus().subscribe(show, event_types=GATEWAY_STAGE_ENDED)
+```
+
+Allow plugins in `~/.praisonai/.env`. This runs every plugin file in that folder and turns on every installed plugin, so keep only files you trust there. Start the gateway from a folder other than your home folder, or the plugin is refused.
+
+```bash
+PRAISONAI_PLUGINS=true
+PRAISONAI_ALLOW_PLUGIN_DISCOVERY=true
+```
+
+</Tab>
+</Tabs>
+
+Send the bot a message, and the gateway prints one line for the turn:
+
+```text
+telegram agent.run ok in 812.4 ms
+```
+
+</Step>
+</Steps>
+
+<Warning>
+Events carry no message text, but the `session` value **can contain a user's phone number or email address**, for example on WhatsApp, Signal and email. Treat the events as personal data.
+</Warning>
+
+### Which setting wins
+
+The highest row that is set decides.
+
+| Setting | Type | Default | Notes |
+|---------|------|---------|-------|
+| `WebSocketGateway(trace_hook=...)` in Python | `GatewayTraceHook` | `None` | Never replaced by the settings below |
+| `--tracing` / `--no-tracing` | flag | not set | Works with `--config` and with `--agents` |
+| `gateway.tracing` in YAML | `bool` | `None` (off) | Also takes a variable: `tracing: "${TRACE_ME}"` with `true` or `false`. The gateway does not start if the variable is unset |
+
+<Note>
+The gateway reads `gateway.tracing` once, at start. An edit while it runs restarts all channels but does not change tracing. To apply it, stop the gateway and start it again. `praisonai gateway restart` also applies it, unless the last start had `--tracing` or `--no-tracing`: a direct restart repeats that flag, and the flag wins over the file.
+</Note>
+
+---
+
+## What Gets Traced
+
+Every channel and WebSocket turn produces the same pair of `agent.run` events.
+
+```mermaid
+graph LR
+    subgraph "Any inbound turn"
+        TG[📱 Telegram]
+        DC[💬 Discord]
+        SL[💼 Slack]
+        WA[📞 WhatsApp]
+        WS[🌐 WebSocket]
+    end
+    TG --> Stage[agent.run]
+    DC --> Stage
+    SL --> Stage
+    WA --> Stage
+    WS --> Stage
+    Stage --> Start[gateway.stage.started]
+    Stage --> End[gateway.stage.ended]
+    classDef inbound fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef event fill:#10B981,stroke:#7C90A0,color:#fff
+    class TG,DC,SL,WA,WS inbound
+    class Stage proc
+    class Start,End event
+```
+
+The other built-in channels, such as email, Signal and Linear, are traced too. Each event describes its turn in `attrs`:
+
+| `attrs` key | Channel turn | WebSocket turn |
+|-------------|--------------|----------------|
+| `platform` | Channel type, such as `"telegram"` or `"slack"` | Not set |
+| `agent` | Agent name | Agent ID |
+| `session` | Storage key of the sender, also in a shared group chat | Gateway session ID |
+
+[Inbound hook](/features/gateway-hooks) turns look like WebSocket turns, with a `session` that starts with `hook:`. Scheduled jobs, `/v1` HTTP API turns, and messages that never reach an agent, such as `/help` in a channel, produce no events.
+
+---
+
+## Custom Hooks in Python
+
+Write your own hook when you embed the gateway and want to decide where each span goes.
+
 <Steps>
 <Step title="Simple Usage — the safe, zero-cost default">
 
-Do nothing and the gateway holds a no-op hook. Every `stage(...)` returns a null context manager that ignores its arguments, so tracing adds negligible overhead until you attach a real exporter.
+Do nothing and the gateway holds a no-op hook. Every `stage(...)` returns a null context manager that ignores its arguments, so tracing adds negligible overhead until you turn it on or pass a hook.
 
 ```python
 from praisonaiagents.gateway import NULL_GATEWAY_TRACE_HOOK
@@ -87,7 +262,7 @@ gateway = WebSocketGateway(trace_hook=tracer)
 gateway.register_agent(Agent(name="Support", instructions="Help customers."), agent_id="support")
 ```
 
-The gateway passes the correlation ID, session ID, and agent ID to the hook for each turn. Your hook decides where to record them.
+The gateway passes the correlation ID and the [`attrs` values](#what-gets-traced) to the hook for each turn. Your hook decides where to record them.
 
 </Step>
 
@@ -119,11 +294,11 @@ With the no-op default, `extract_carrier` returns `None` and `stage` ignores `pa
 
 ## Zero-dependency diagnostics with EventBusGatewayTraceHook
 
-`EventBusGatewayTraceHook` is a drop-in `GatewayTraceHook` that publishes `gateway.stage.started` / `gateway.stage.ended` events on an [EventBus](/features/event-bus), so you can observe gateway turns without adding an OpenTelemetry dependency.
+`EventBusGatewayTraceHook` is a drop-in `GatewayTraceHook` that publishes `gateway.stage.started` / `gateway.stage.ended` events on an [EventBus](/features/event-bus), so you can observe gateway turns without adding an OpenTelemetry dependency. `gateway.tracing: true` and `--tracing` attach it for you on the default bus; attach it yourself to use another bus.
 
 ```mermaid
 graph LR
-    User[👤 Turn arrives] --> GW[🚪 WebSocketGateway]
+    User[👤 Turn arrives] --> GW[🚪 Gateway]
     GW --> Hook[📡 EventBusGatewayTraceHook]
     Hook --> Start[gateway.stage.started]
     Hook --> End[gateway.stage.ended]
@@ -195,8 +370,8 @@ A user sends a turn, the gateway runs it, and your subscriber receives one `agen
 | `outcome` | Fires when | `error_type` |
 |-----------|-----------|--------------|
 | `ok` | The stage body completes normally | `None` |
-| `cancelled` | `asyncio.CancelledError` propagates out of the stage | `"CancelledError"` |
-| `error` | Any other exception propagates out of the stage | Exception class name, e.g. `"TimeoutError"` |
+| `cancelled` | `asyncio.CancelledError` propagates out of the stage, as when a WebSocket turn passes `per_turn_timeout` | `"CancelledError"` |
+| `error` | Any other exception propagates out of the stage, as when a channel turn passes its time limit or a user stops a turn | Exception class name, e.g. `"TimeoutError"` or `"InterruptedError"` |
 
 The exception is always re-raised — the hook records it, never swallows it.
 
@@ -224,7 +399,7 @@ with hook.stage("agent.run", correlation_id="turn-42", parent_carrier=parent, se
 
 <AccordionGroup>
 <Accordion title="Subscribers run inline — enqueue, don't do I/O">
-`publish` calls subscribers on the gateway's turn path. Push the event onto a queue and do network or disk work elsewhere.
+`publish` calls subscribers on the gateway's event loop, so a slow one delays every channel. Push the event onto a queue and do network or disk work elsewhere.
 </Accordion>
 <Accordion title="Keep sensitive strings out of attributes">
 `str`, `int`, `float`, `bool` and `None` attribute values are published verbatim — including session ids. Other values become their type name (e.g. `"dict"`).
@@ -245,20 +420,20 @@ The hook is a synchronous context-manager factory, so it wraps both sync and asy
 
 ```mermaid
 sequenceDiagram
-    participant User as User
-    participant GW as WebSocketGateway._drive_turn
-    participant Hook as trace.stage("agent.run") — wired today
-    participant Agent as Agent
-    participant Tracer as Exporter
+    participant User as 👤 Telegram user
+    participant GW as 🚪 Gateway
+    participant Hook as Trace hook
+    participant Agent as 🤖 support agent
+    participant Sub as Subscriber or exporter
 
-    User->>GW: Inbound turn (correlation_id=c1)
-    GW->>Hook: stage("agent.run", correlation_id="c1", session, agent)
-    Hook->>Tracer: start span "agent.run"
-    GW->>Agent: astart(text)
+    User->>GW: "Where is my order?"
+    GW->>Hook: stage("agent.run", correlation_id, session, agent, platform)
+    Hook->>Sub: agent.run started
+    GW->>Agent: run the turn
     Agent-->>GW: reply
     GW->>Hook: exit with-block
-    Hook->>Tracer: end span (mark failed if exception)
-    GW-->>User: reply
+    Hook->>Sub: agent.run ended (outcome, duration)
+    GW-->>User: "Your order ships tomorrow."
 ```
 
 | Step | What happens |
@@ -270,9 +445,9 @@ sequenceDiagram
 
 **Stages fired today**
 
-| Stage | Fired by `WebSocketGateway` today? | Where |
-|-------|-----------------------------------|-------|
-| `agent.run` | ✅ Yes ([PR #7128](https://github.com/MervinPraison/PraisonAI/pull/7128)) | `WebSocketGateway._drive_turn` |
+| Stage | Fired today? | Where |
+|-------|--------------|-------|
+| `agent.run` | ✅ Yes ([PR #7128](https://github.com/MervinPraison/PraisonAI/pull/7128), [PR #8591](https://github.com/MervinPraison/PraisonAI/pull/8591)) | `WebSocketGateway._drive_turn` and, for channels, `BotSessionManager.chat` |
 | `inbound` | ❌ Not yet | Planned |
 | `admit` | ❌ Not yet | Planned |
 | `llm.call` | ❌ Not yet | Planned |
@@ -389,7 +564,7 @@ In `NullGatewayTraceHook`, `inject_context` is a no-op that leaves `carrier` unt
 
 ## Canonical Stage Names
 
-`GATEWAY_TRACE_STAGES` is a tuple of the seven canonical span names, so a tracer plugin and the wrapper agree on names without importing each other. Only `agent.run` is fired by `WebSocketGateway` today — see [Stages fired today](#how-it-works).
+`GATEWAY_TRACE_STAGES` is a tuple of the seven canonical span names, so a tracer plugin and the wrapper agree on names without importing each other. Only `agent.run` is fired today — see [Stages fired today](#how-it-works).
 
 | Stage name | Fires around |
 |------------|--------------|
@@ -567,7 +742,10 @@ With the no-op default, `stage` ignores `parent_carrier` and behaves exactly as 
 graph TB
     Q{What do you need?}
     Q -->|Nothing — just run<br/>the gateway| Null[NULL_GATEWAY_TRACE_HOOK<br/>zero cost, default]
-    Q -->|Turn timing + outcomes<br/>without OTel| Bus[EventBusGatewayTraceHook<br/>publishes on EventBus]
+    Q -->|Turn timing + outcomes<br/>without OTel| Conf{How do you start<br/>the gateway?}
+    Conf -->|With a gateway.yaml| Yaml[gateway.tracing: true]
+    Conf -->|Without editing YAML,<br/>or with --agents| Flag[--tracing]
+    Conf -->|From Python,<br/>on your own bus| Bus[EventBusGatewayTraceHook]
     Q -->|Export to Jaeger / Tempo /<br/>Datadog / etc.| Plugin[praisonai-plugins OTel hook]
     Q -->|Something bespoke| Custom[Implement the stage<br/>protocol yourself]
 
@@ -575,9 +753,9 @@ graph TB
     classDef opt fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class Q q
+    class Q,Conf q
     class Null,Plugin,Custom opt
-    class Bus ok
+    class Yaml,Flag,Bus ok
 ```
 
 <Info>
@@ -594,6 +772,9 @@ The additions in [#4103](https://github.com/MervinPraison/PraisonAI/pull/4103) a
 </Card>
 <Card title="Bot Gateway" icon="server" href="/features/bot-gateway">
   Multi-bot WebSocket gateway — the host whose pipeline these spans wrap
+</Card>
+<Card title="Event Bus" icon="tower-broadcast" href="/features/event-bus">
+  Subscribe to the trace events
 </Card>
 <Card title="Gateway Metrics" icon="chart-line" href="/features/gateway-metrics">
   Prometheus counters — the other observability rail alongside traces
