@@ -73,10 +73,14 @@ Declare a `webhook` channel in `gateway.yaml`. The gateway recognises `webhook` 
 
 ```yaml
 # gateway.yaml
+agents:
+  triage:
+    instructions: "Sort new GitHub issues by priority."
+
 channels:
   github:
-    type: webhook
-    path: /hooks/github
+    type: webhook             # no token: the signature proves the sender
+    path: /hooks/github       # the URL only if you also set webhook_port
     verify:
       hmac:
         header: X-Hub-Signature-256
@@ -96,6 +100,12 @@ channels:
 ```bash
 praisonai gateway start --config gateway.yaml
 ```
+
+In GitHub, enter `https://<your gateway>/webhooks/github` as the payload URL: `/webhooks/` and the channel name.
+
+<Note>
+This file needs a release after PraisonAI 4.13.0 ([PR #8832](https://github.com/MervinPraison/PraisonAI/pull/8832)). Up to 4.13.0, the gateway wants `platform: webhook` and a `token:` with any text, does not accept `routes:` as a list, and may need `--no-preflight` to start.
+</Note>
 
 <Note>
 Multiple `webhook` channels? Leave `webhook_port` unset and they all serve behind one gateway URL at `/webhooks/<channel>` — no port collisions. See [Shared Webhook Ingress](/features/shared-webhook-ingress).
@@ -204,7 +214,7 @@ graph LR
 | `config` | `BotConfig \| None` | `None` | Optional bot config; defaults to `BotConfig(token=token, mode="webhook")` |
 | `path` | `str` | `"/webhook"` | HTTP path served (leading `/` auto-added) |
 | `webhook_port` | `Optional[int]` | `None` | Port for a standalone aiohttp listener. `None` (default) → the channel is served through the gateway's shared listener at `/webhooks/<channel>` (see [Shared Webhook Ingress](/features/shared-webhook-ingress)). Set an int to bind a private server (opt-out; backward-compatible) |
-| `verify` | `Mapping \| verifier \| None` | `None` | A verifier object exposing `.verify(...)` (returned as-is) or a `{"hmac": {...}}` mapping (constructs an `HmacWebhookVerifier`). `None` disables signature verification |
+| `verify` | `Mapping \| verifier \| None` | `None` | A verifier object exposing `.verify(...)` (returned as-is) or a `{"hmac": {...}}` mapping (constructs an `HmacWebhookVerifier`). With `None`, every event gets `401`, and a bot with its own port usually does not start |
 | `routes` | `list[WebhookRoute \| dict]` | `[]` | Route list. Empty list → single catch-all route matching every event |
 
 `WebhookRoute` decides which events fire and how the prompt is built.
@@ -212,7 +222,7 @@ graph LR
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `when` | filter tree \| `None` | `None` | Declarative predicate; `None`/`{}` matches everything |
-| `agent` | `str \| None` | `None` | Informational — the adapter uses its bound `agent` |
+| `agent` | `str \| None` | `None` | In `gateway.yaml`, the agent of the channel, see [One agent per channel](#one-agent-per-channel). In Python, `WebhookBot` always runs its own `agent` |
 | `prompt` | `str \| None` | `None` | `{{ dotted.path }}` template. `None` → raw JSON payload |
 | `silent` | `bool` | `False` | Ack (HTTP 200) without running the agent |
 
@@ -292,6 +302,36 @@ graph TB
 3. `X-Delivery-Id` header, or
 4. `Stripe-Signature` header, otherwise
 5. deterministic `webhook-<sha256(path + "\0" + raw_body)>` fallback, so redeliveries collapse to one journaled run even for generic senders.
+
+### One agent per channel
+
+A webhook channel in `gateway.yaml` runs one agent, so add a second channel for a second agent.
+
+It runs the agent that its `routes:` name. If they name none, the gateway's default agent answers, which is usually the first one in the file.
+
+`routes:` is a list of event filters on a webhook channel only. Other channels map a chat type to an agent, such as `{default: assistant}`.
+
+| Error when the gateway loads the file | Fix |
+|---|---|
+| `channel 'github' names more than one agent in its routes (helper, triage); a webhook channel runs one agent, so use one channel for each agent` | Name the same agent in all `routes:`, and in `routing:` if you use it |
+| `channel 'telegram': 'routes' must map a context to an agent, for example {default: assistant}. Only a webhook channel takes a list` | Write a map, or set `type: webhook` |
+| `channel 'github' route '1' -> unknown agent 'triag'; did you mean 'triage'?` | Use a name from `agents:`. Route `1` is the first in the list |
+
+Start this file with `praisonai gateway start`. `praisonai bot start` ignores both the list and `agents:`, and sends every signed event to a default assistant.
+
+When you edit `agents:` while the gateway runs, each webhook channel restarts to pick up its new agent. Up to PraisonAI 4.13.0, restart the gateway yourself.
+
+### Check the signing secret
+
+`praisonai gateway doctor --config gateway.yaml` fails a webhook channel that has no secret, because every event would get `401`:
+
+```
+no signing secret, so every event is refused; set verify: {hmac: {header: ..., secret: ...}}
+```
+
+You also see this when the variable in `secret: ${GITHUB_WEBHOOK_SECRET}` is not set. If no other channel is ready, `gateway start` stops.
+
+Up to PraisonAI 4.13.0, the check fails every webhook channel with `Adapter does not support probe()`, even one with a secret.
 
 ---
 
@@ -410,10 +450,12 @@ await bot.start()
 
 <AccordionGroup>
 <Accordion title="Always set an HMAC secret in production">
-Signature verification is opt-in — a `webhook` channel with no `verify` block accepts unsigned traffic. Set `verify.hmac.secret` from an env var before exposing the endpoint.
+A `webhook` channel without a secret answers every event with `401`. Set `verify.hmac.secret` from an environment variable. `PRAISONAI_INSECURE_WEBHOOKS=true` turns the check off for every `webhook` channel, even one with a secret, so use it only for tests on your own computer.
+
+The signature is the only check: `allowed_users`, `blocklist` and `unknown_user_policy` have no effect on this channel.
 
 <Warning>
-The `verify` extra declared in a `bot.yaml` is now forwarded correctly through `praisonai bot start` (and `praisonai bot run --platform webhook`). Previously the `start` path silently dropped it, replacing your configured verifier with the adapter's unverified default — accepting unsigned traffic. Re-check your exit code and logs after upgrading to confirm verification is active.
+The `verify` extra declared in a `bot.yaml` is now forwarded correctly through `praisonai bot start` (and `praisonai bot run --platform webhook`). Previously the `start` path silently dropped it, replacing your configured verifier with the adapter's default, which has no secret. Re-check your exit code and logs after upgrading to confirm verification is active.
 </Warning>
 </Accordion>
 
