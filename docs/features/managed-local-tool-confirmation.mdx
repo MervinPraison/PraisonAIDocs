@@ -1,0 +1,308 @@
+---
+title: "Approving Local Tools"
+sidebarTitle: "Tool Confirmation (Local)"
+description: "Ask the user before each tool runs on a LocalAgent"
+icon: "shield-check"
+---
+
+`LocalAgent` can ask you before each tool runs.
+
+```python
+from praisonaiagents import Agent
+from praisonai import LocalAgent, LocalAgentConfig
+
+def approve(info):
+    answer = input(f"Allow {info['name']}({info['input']})? y/n ")
+    return answer.strip().lower() == "y"
+
+local = LocalAgent(
+    config=LocalAgentConfig(model="gpt-6-luna", tools=["read_file"]),
+    on_tool_confirmation=approve,
+)
+
+agent = Agent(name="reader", backend=local)
+print(agent.start("Summarise notes.txt"))
+```
+
+The user sends a request, answers `y` or `n` for each tool, and gets the reply.
+
+```mermaid
+graph LR
+    subgraph "Tool Confirmation"
+        A[📝 Request] --> B[🤖 LocalAgent]
+        B --> C{🙋 Your function}
+        C -->|True| D[🔧 Run tool]
+        C -->|Anything else| E[🚫 Deny]
+        D --> F[✅ Reply]
+        E --> F
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ask fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,B agent
+    class C,E ask
+    class D tool
+    class F result
+```
+
+<Warning>
+This needs a PraisonAI release after 4.13.0 ([PR #8791](https://github.com/MervinPraison/PraisonAI/pull/8791)). Up to 4.13.0, `LocalAgent` accepted the function but never called it, so it could not stop a tool.
+</Warning>
+
+## Quick Start
+
+<Steps>
+<Step title="Ask in the terminal">
+Pass a function that returns `True` to allow the tool:
+
+```python
+from praisonaiagents import Agent
+from praisonai import LocalAgent, LocalAgentConfig
+
+def approve(info):
+    answer = input(f"Allow {info['name']}({info['input']})? y/n ")
+    return answer.strip().lower() == "y"
+
+local = LocalAgent(
+    config=LocalAgentConfig(
+        model="gpt-6-luna",
+        tools=[{
+            "type": "custom",
+            "name": "note",
+            "description": "Keep a note.",
+            "input_schema": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        }],
+    ),
+    on_tool_confirmation=approve,
+    on_custom_tool=lambda name, args: f"saved: {args['text']}",
+)
+
+agent = Agent(name="ops", backend=local)
+print(agent.start("Take a note: buy milk"))
+```
+</Step>
+
+<Step title="Ask with an async function">
+Use `async def` in a web app or a bot, and start the agent with `astart()`. The function waits until your click handler answers:
+
+```python
+import asyncio
+from praisonaiagents import Agent
+from praisonai import LocalAgent, LocalAgentConfig
+
+questions = asyncio.Queue()
+
+async def approve(info):
+    answer = asyncio.get_running_loop().create_future()
+    await questions.put((info, answer))
+    return await answer
+
+async def click_yes():  # stands in for the button in your page
+    while True:
+        info, answer = await questions.get()
+        print("Allowed:", info["name"], info["input"])
+        if not answer.done():
+            answer.set_result(True)
+
+async def main():
+    local = LocalAgent(
+        config=LocalAgentConfig(model="gpt-6-luna", tools=["list_files"]),
+        on_tool_confirmation=approve,
+    )
+    button = asyncio.create_task(click_yes())
+    print(await Agent(name="ops", backend=local).astart("Which files are here?"))
+    button.cancel()
+
+asyncio.run(main())
+```
+
+This example says yes to everything. In a real app, show the arguments, and accept a click only for its own question and from the user who was asked.
+</Step>
+
+<Step title="Set the function later">
+Add, replace or remove the function with `update_agent()`:
+
+```python
+from praisonai import LocalAgent, LocalAgentConfig
+
+local = LocalAgent(config=LocalAgentConfig(model="gpt-6-luna"))
+
+local.update_agent(on_tool_confirmation=lambda info: info["name"] == "read_file")
+local.update_agent(on_tool_confirmation=None)  # stop asking
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+The agent waits for your answer before each tool, one tool at a time.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant LocalAgent
+    participant Callback as Your function
+    participant Tool
+
+    User->>Agent: "Take a note: buy milk"
+    Agent->>LocalAgent: Run the turn
+    LocalAgent->>Callback: name, input, tool_use_id
+    Note over LocalAgent,Callback: With astart(), an async function runs on your event loop, which stays free
+    Callback->>User: Allow note?
+    User-->>Callback: Yes
+    Callback-->>LocalAgent: True
+    LocalAgent->>Tool: Run
+    Tool-->>LocalAgent: "saved: buy milk"
+    LocalAgent-->>Agent: Final message
+    Agent-->>User: "Noted."
+```
+
+Your function receives a dict:
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `name` | `str` | Tool the agent wants to use |
+| `input` | `dict` | Copy of the arguments. Changing it does not change the call |
+| `tool_use_id` | `str` or `None` | ID of this call, when there is one |
+
+Your answer decides what happens:
+
+| Your function | What happens |
+|---------------|--------------|
+| Returns `True` | The tool is allowed |
+| Returns `False` | The tool is denied |
+| Returns anything else, such as `None`, `"yes"` or `1` | The tool is denied and a warning is logged |
+| Raises an error | The tool is denied and a warning is logged |
+| Is async and gives no answer in 290 seconds, or is cancelled | The tool is denied and a warning is logged |
+| Is not set | The agent does not ask |
+
+After a denial, the model is told that the tool was denied and the turn continues.
+
+<Note>
+Your function is asked first. Tools that PraisonAI counts as dangerous, such as `write_file` and `execute_command`, still go through [normal approval](/features/approval#what-counts-as-dangerous) after you return `True`, and also when no function is set. That approval asks in the terminal. Without one, as in most web apps and bots, these tools are refused even if you return `True`.
+</Note>
+
+---
+
+## Plain or Async?
+
+Pick the kind of function that fits where the answer comes from.
+
+```mermaid
+graph TB
+    Q{Where does the<br/>answer come from?}
+    Q -->|Terminal prompt| P[def approve]
+    Q -->|A rule in your code| P
+    Q -->|Button in a web page| A[async def approve]
+    Q -->|Slack or Discord button| A
+    P --> S["agent.start()"]
+    A --> T["await agent.astart()"]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef option fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class P,A option
+    class S,T result
+```
+
+With `await agent.astart()`, your app keeps running while it waits, so it can handle the click. Inside an async app, `agent.start()` blocks everything, so the click never arrives.
+
+<Note>
+Agents hosted by Anthropic or OpenAI differ: an `async def` function is denied there, and they ask only for tools that need approval. If you share a function, keep it plain and return `True` or `False`. See [Approving Tools](/features/hosted-agent#approving-tools). Other hosted providers, such as `docker` and `e2b`, ignore the function.
+</Note>
+
+---
+
+## Configuration Options
+
+Pass the function to `LocalAgent`, or set it in `LocalAgentConfig`.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `on_tool_confirmation` | function | `None` | Called before each tool. Plain or async |
+
+If both are set, the one in the config is used. Pass a method of an object, such as `ui.approve`, to `LocalAgent`, because the config makes a copy of the object.
+
+`LocalManagedAgent` and `LocalManagedConfig` take the same option.
+
+---
+
+## Common Patterns
+
+### Allow some tools, ask for the rest
+
+Return `True` for the tools you trust, and ask about the others.
+
+```python
+from praisonaiagents import Agent
+from praisonai import LocalAgent, LocalAgentConfig
+
+def approve(info):
+    if info["name"] in ("read_file", "list_files"):
+        return True
+    answer = input(f"Allow {info['name']}({info['input']})? y/n ")
+    return answer.strip().lower() == "y"
+
+local = LocalAgent(
+    config=LocalAgentConfig(model="gpt-6-luna"),
+    on_tool_confirmation=approve,
+)
+
+agent = Agent(name="ops", backend=local)
+print(agent.start("List the files here and summarise the newest one"))
+```
+
+`read_file` can read every file in the folder you start Python in, including `.env`.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Return True or False">
+Only `True` allows a tool. A function that forgets `return` gives `None`, which denies. Compare the answer, as in `answer == "y"`, instead of returning the text.
+</Accordion>
+
+<Accordion title="Answer in time">
+An async function has 290 seconds, then the tool is denied. A plain function is usually not cut off: the turn waits, and a late `True` still runs the tool. Add your own time limit if you need one.
+</Accordion>
+
+<Accordion title="Expect questions about built-in tools">
+A `tools` list with only custom tools also gives the agent the built-in file, command and search tools. Your function is asked about those too, so check `info["name"]`.
+</Accordion>
+
+<Accordion title="Change the function between conversations">
+`update_agent()` rebuilds the agent on the next call, and the chat history so far is not sent to the model again. Set the function before the first message when you can.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Local Agent" icon="desktop" href="/features/local-agent">
+  Run the agent loop on your machine with any LLM
+</Card>
+<Card title="Local Managed Agents" icon="server" href="/concepts/managed-agents-local">
+  Sessions, tools and packages of local managed agents
+</Card>
+<Card title="Hosted Agent" icon="cloud" href="/features/hosted-agent#approving-tools">
+  Approve tools of an agent that runs in the cloud
+</Card>
+<Card title="Approval" icon="shield" href="/features/approval">
+  Normal approval for dangerous tools
+</Card>
+</CardGroup>
