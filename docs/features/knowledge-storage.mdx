@@ -5,16 +5,16 @@ description: "Where agent knowledge is persisted, how to change it, and how to r
 icon: "database"
 ---
 
-Knowledge persists to an absolute, per-project Chroma store so unrelated projects never share one on-disk database.
+Knowledge persists to an absolute, per-project store so projects in different folders never share one on-disk database.
 
 ```mermaid
 graph LR
     subgraph "Knowledge storage"
         A[🧑 Agent] --> B[📚 Knowledge]
-        B --> C{🔧 path set?}
-        C -->|No| D[📁 .praisonai/knowledge/chroma]
-        C -->|Yes| E[📁 Your path]
-        D --> F[(🗃️ Chroma)]
+        B --> C{🔧 Own location set?}
+        C -->|No| D[📁 .praisonai]
+        C -->|Yes| E[📁 Your location]
+        D --> F[(🗃️ Chroma or SQLite)]
         E --> F
     end
 
@@ -46,7 +46,7 @@ agent = Agent(
 agent.start("Summarize the docs")
 ```
 
-Data lands at `<project>/.praisonai/knowledge/chroma`.
+Data lands in `<project>/.praisonai/`. This needs `pip install 'praisonaiagents[knowledge]'`.
 </Step>
 
 <Step title="Choose your own location">
@@ -74,14 +74,18 @@ agent.start("Summarize the docs")
 
 ## Where Is My Data Stored?
 
-Omit `path` and Knowledge persists to an absolute directory derived from your project root.
+Chroma and SQLite save inside `<project>/.praisonai/` by default, where `<project>` is the folder you run from.
 
-| Setting | Location |
-|---------|----------|
-| Default (no `path`) | `<project>/.praisonai/knowledge/chroma` |
-| Explicit `path` | Exactly the directory you provide |
+| Backend | Default | Set your own location |
+|---------|---------|-----------------------|
+| Chroma, from `Agent(knowledge=[...])` | `<project>/.praisonai/` (`chroma.sqlite3` and its index folders) | `vector_store.config.path` (a directory) |
+| Chroma, from `Knowledge()` | `<project>/.praisonai/knowledge/chroma` | `vector_store.config.path` (a directory) |
+| Chroma, from `praisonai knowledge index` | `<project>/.praisonai/knowledge/<collection>` | `knowledge.vector_store.config.path` in a `--config` file |
+| SQLite | `<project>/.praisonai/knowledge/knowledge.db` | `vector_store.config.db_path` (a file) |
 
-The default is **absolute** and **per-project**, so two projects — or a test harness that changes directories — never write to the same sqlite file.
+All defaults are **per-project**, so projects in different folders never write to the same store.
+
+SQLite is used when you choose it, when `chromadb` or `markitdown` is not installed, or when Chroma cannot open its store. PraisonAI 4.12.0 and earlier save it to `./knowledge.db`, and later releases keep using that file until the new one exists. See [SQLite Backend](/features/knowledge-backends#sqlite-backend).
 
 <Note>
 Earlier releases defaulted to the cwd-relative string `"knowledge_db"`, which let unrelated projects collide. Upgrade to the release built from PraisonAI PR [#4422](https://github.com/MervinPraison/PraisonAI/pull/4422) for the isolated default.
@@ -98,51 +102,72 @@ from praisonaiagents import Knowledge
 
 kb = Knowledge(config={
     "vector_store": {
+        "provider": "chroma",
         "config": {"path": "/data/shared/chroma"}
     }
 })
 
-kb.add("research.pdf")
+kb.add("research.pdf", user_id="alice")
 ```
 
-An explicitly configured `path` always wins over the default.
+For SQLite, set `db_path`:
+
+```python
+from praisonaiagents import Knowledge
+
+kb = Knowledge(config={
+    "vector_store": {
+        "provider": "sqlite",
+        "config": {"db_path": "./my.db"}
+    }
+})
+```
+
+Your location wins over the default for the backend it belongs to. If Chroma falls back to SQLite, `path` is ignored and the default SQLite file is used.
 
 ---
 
 ## What If the Store Is Corrupt?
 
-A corrupt, locked, or version-mismatched Chroma store now raises a `RuntimeError` instead of crashing the interpreter.
+If Chroma cannot open its store, your agent keeps running on the default SQLite store and logs a warning.
 
 ```
-RuntimeError: Chroma persist failed at '<path>' (PanicException: <text>).
-Pass a fresh directory via knowledge config vector_store.config.path.
+Knowledge provider 'chroma' failed to initialize (...); falling back to a different backend.
 ```
 
-ChromaDB's rust bindings can raise a `PanicException` (a `BaseException`, not `Exception`) that previously unwound through `Agent.start` and killed Python — on Windows this showed up as a SIGSEGV or hang ([issue #4376](https://github.com/MervinPraison/PraisonAI/issues/4376)). The SDK now catches it and re-raises an actionable Python error, while `KeyboardInterrupt` still propagates so Ctrl-C keeps working.
+SQLite uses keyword search and does not read what Chroma saved. `Knowledge()` without a `provider` falls back without a warning.
 
-Directory indexing behaves the same: a backend panic on one file surfaces as `RuntimeError: Knowledge indexing backend crashed on <file>` rather than terminating the process.
+If Chroma crashes later, while indexing a file in a folder, you get `RuntimeError: Knowledge indexing backend crashed on <file>`. Older releases could crash Python instead ([issue #4376](https://github.com/MervinPraison/PraisonAI/issues/4376)).
 
-**Recovery:** delete the persist directory and re-index, or point `path` at a fresh directory.
+**Recovery:** point `path` at a fresh directory, and your sources are indexed again.
 
 ```python
-import shutil
 from praisonaiagents import Agent
 
-shutil.rmtree(".praisonai/knowledge/chroma", ignore_errors=True)
-
-agent = Agent(name="Research Assistant", knowledge=["docs/"])
-agent.start("Re-index and answer")
+agent = Agent(
+    name="Research Assistant",
+    knowledge={
+        "sources": ["docs/"],
+        "vector_store": {"config": {"path": ".praisonai/knowledge/chroma-new"}},
+    },
+)
+agent.start("Summarize the docs")
 ```
+
+<Warning>
+Do not delete the whole `.praisonai` folder. It can also hold your config, rules and SQLite store.
+</Warning>
 
 ---
 
 ## Configuration Options
 
-Chroma persistence is controlled by a single option under `vector_store.config`.
+Chroma and SQLite each have one storage option under `vector_store.config`.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `path` | `str` | `<project>/.praisonai/knowledge/chroma` (absolute, per project) | Directory where the Chroma sqlite store is persisted. Optional — omit to use the per-project default. |
+| `path` | `str` | `<project>/.praisonai` for an Agent, `<project>/.praisonai/knowledge/chroma` for `Knowledge()` (absolute, per project) | Directory where the Chroma sqlite store is persisted. Optional — omit to use the per-project default. |
+| `db_path` | `str` | `<project>/.praisonai/knowledge/knowledge.db` (absolute, per project) | SQLite database file. Used only with `"provider": "sqlite"`. Its folder must already exist. |
 
 ---
 
@@ -157,8 +182,8 @@ Leave `path` unset and rely on the per-project default. Each project keeps its o
 Point `path` at a stable, absolute directory when multiple services must read the same knowledge base, or when deploying where the working directory changes.
 </Accordion>
 
-<Accordion title="Recover instead of retrying on a panic">
-A `RuntimeError: Chroma persist failed ...` means the store is corrupt or locked. Delete the directory or switch to a fresh `path` — re-running against the same broken store repeats the failure.
+<Accordion title="Recover instead of retrying a broken store">
+A `Knowledge provider 'chroma' failed to initialize` warning means Chroma could not open its store. If Chroma is installed, switch to a fresh `path` — re-running against the same broken store falls back to SQLite again.
 </Accordion>
 
 <Accordion title="Isolate per environment">
