@@ -313,9 +313,26 @@ await operator.connect();
 - Without `authScopes`, every client that may connect is asked and may answer.
 - `setApprovalBackend()` is for the whole program, so it also covers agents outside the gateway.
 
-### Watch a Session
+### Watch or Co-write a Session
 
-`sessionVisibility: 'read_only'` lets other clients follow a session. They see the questions, the words and the tool calls, and cannot write. The default is `'private'`.
+`sessionVisibility` says what the other tokens in `authScopes` may do in a session. The default is `'private'`: nothing.
+
+```mermaid
+graph TB
+    Start{What do you want<br/>to do in the session?} -->|Start my own| Owner[Owner<br/>no role]
+    Start -->|Write in somebody else's| Member["role: 'member'<br/>gateway: 'shared'"]
+    Start -->|Only follow it| Viewer["role: 'viewer'<br/>gateway: 'read_only' or 'shared'"]
+
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Start check
+    class Owner,Member,Viewer tool
+```
+
+#### Watch
+
+With `'read_only'` or `'shared'`, others can follow the questions, the words and the tool calls of a session, but not write.
 
 ```typescript
 import { GatewayClient } from 'praisonai/gateway/client';
@@ -336,6 +353,125 @@ await viewer.connect();
 ```
 
 This needs the scope `read`. A token without `write` can only watch the sessions of others, also without `role`.
+
+#### Several People in One Session
+
+With `'shared'`, from version 1.15.0, several people write in one session with one agent, like a group chat.
+
+```mermaid
+graph LR
+    Owner[Owner<br/>started it] <--> Session[One session]
+    Members[Members<br/>read and write] <--> Session
+    Session --> Viewers[Viewers<br/>only read]
+    Session <--> Agent[One agent]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef owner fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class Owner owner
+    class Members,Session,Viewers tool
+```
+
+<Steps>
+
+<Step title="Share the sessions">
+```typescript title="server.ts" no-check
+import { Agent } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const gateway = new WebSocketGateway({
+  sessionVisibility: 'shared',
+  authScopes: {
+    [process.env.ALICE_TOKEN!]: ['read', 'write'],
+    [process.env.BOB_TOKEN!]: ['read', 'write']
+  },
+  agents: {
+    helper: new Agent({ instructions: 'You help a small team think out loud.' })
+  }
+});
+
+await gateway.start();
+```
+</Step>
+
+<Step title="Alice starts a session">
+```typescript title="alice.ts"
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const alice = new GatewayClient({
+  url: 'ws://127.0.0.1:8765/ws',
+  agentId: 'helper',
+  token: process.env.ALICE_TOKEN
+});
+
+await alice.connect();
+console.log('Session:', alice.sessionId); // Bob needs it
+console.log(await alice.send('Give me three names for our new coffee blend.'));
+```
+</Step>
+
+<Step title="Bob joins and asks too">
+```typescript title="bob.ts" no-check
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const bob = new GatewayClient({
+  url: 'ws://127.0.0.1:8765/ws',
+  agentId: 'helper',
+  token: process.env.BOB_TOKEN,
+  sessionId: process.env.SESSION_ID, // the one Alice's program printed
+  role: 'member',
+  onFrame: (frame) => {
+    if (frame.type === 'message') console.log(`${frame.data.sender}: ${frame.data.content}`);
+    if (frame.type === 'response' && frame.status === 'final') console.log(`helper: ${frame.content}`);
+  }
+});
+
+await bob.connect();
+await bob.send('Which of them is the shortest?');
+```
+
+Bob also sees what was said before joining:
+
+```text
+owner: Give me three names for our new coffee blend.
+helper: Morning Ember, Slow Harbor, Velvet Peak.
+member-2: Which of them is the shortest?
+helper: Slow Harbor.
+```
+</Step>
+
+</Steps>
+
+Everybody gets every question and every answer.
+
+```mermaid
+sequenceDiagram
+    participant Owner
+    participant Member
+    participant Gateway
+    participant Agent
+
+    Owner->>Gateway: message
+    Member->>Gateway: message (waits)
+    Gateway-->>Owner: message (sender: owner)
+    Gateway-->>Member: message (sender: owner)
+    Gateway->>Agent: question of the owner
+    Agent-->>Gateway: answer
+    Gateway-->>Owner: response (final)
+    Gateway-->>Member: response (final)
+    Gateway->>Agent: question of the member, and so on
+```
+
+- A member's token needs `read` and `write`. Otherwise `connect()` fails with the code `auth_unauthorized`.
+- `sender` is `owner` for the person who started the session, and `member-2`, `member-3` and so on for the others. `client.sender` is your own name. The agent is not told who asks.
+- Give each person a token of their own in `authScopes`. With one `authToken` for all, or none, everybody who has the session id can take the session over as its owner, whatever `sessionVisibility` says.
+- The session id is the invitation: every token with `read` and `write` for this agent can join with it. Members can make the agent use all its tools.
+- Messages are answered in the order they came in. Up to 50 of each person may wait.
+- 50 members can be connected to one session. The gateway remembers 200 of them, so who comes back with a token of their own gets the same name.
+- A member may stop the answer that is being written. `abort(true)` also cancels the waiting messages: a member's own, or everybody's for the owner.
+- The session stays with the person who started it, also while they are away. Members can go on writing.
 
 ---
 
@@ -612,7 +748,7 @@ Add your own with `gateway.metrics.inc('tickets_total', 1, { team: 'support' })`
 | `authToken` | `string` | `GATEWAY_AUTH_TOKEN` | Required for every other `host` |
 | `authScopes` | `Record<string, string[] \| { scopes, agents }>` | - | [What each token may do](#who-may-do-what) |
 | `approvalTimeout` | `number` | `120` | Seconds a tool waits for [approval](#approve-tools) |
-| `sessionVisibility` | `'private'` or `'read_only'` | `'private'` | Whether others may [watch a session](#watch-a-session) |
+| `sessionVisibility` | `'private'`, `'read_only'` or `'shared'` | `'private'` | Whether others may [watch or co-write a session](#watch-or-co-write-a-session) |
 | `allowedOrigins` | `string[]` | own address | Web pages of other sites that may connect |
 | `maxConnections` | `number` | `1000` | Clients at the same time |
 | `maxPayload` | `number` | `1048576` | Largest message in bytes |
@@ -629,14 +765,14 @@ Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`,
 | `agentId` | `string` | required | The agent to talk to |
 | `token` | `string` | - | Token of the gateway |
 | `sessionId` | `string` | new session | Continue this session |
-| `role` | `'viewer'` | - | Only watch the session `sessionId` |
+| `role` | `'viewer'` or `'member'` | - | How to join the session `sessionId` of somebody else: `'viewer'` only watches, `'member'` [writes too](#several-people-in-one-session) |
 | `onApproval` | `(request) => boolean` | - | A tool asks: `true` allows it, `false` refuses it, nothing leaves it open |
 | `reconnect` | `boolean` | `true` | Connect again after a dropped connection |
 | `onFrame` | `(frame) => void` | - | Sees every message of the gateway |
 
 Methods: `connect()`, `send(text, onToken)`, `stream(text)`, `abort()` to cancel the answer, `abort(true)` to cancel waiting messages too, `approve(requestId, allow)`, `close()`.
 
-The client runs in Node.js and in a browser. The Python `GatewayClient` works with this server too.
+The client runs in Node.js and in a browser. The Python `GatewayClient` works with this server too, but cannot join the session of somebody else.
 
 ---
 
@@ -721,5 +857,8 @@ With `capabilities: ['streaming']` you also get `token_stream`, `tool_call_strea
   </Card>
   <Card title="AgentOS" icon="server" href="/js/agentos">
     Agents over HTTP
+  </Card>
+  <Card title="Session Sharing" icon="users" href="/features/gateway-session-sharing">
+    The same feature in Python and TypeScript
   </Card>
 </CardGroup>
