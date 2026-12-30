@@ -96,7 +96,7 @@ sequenceDiagram
 |---|---|
 | 1. Enter | The `with` block opens the MCP connection |
 | 2. Use | The agent calls MCP-provided tools |
-| 3. Exit | `shutdown()` closes subprocesses, streams, and sockets, except [SSE connections](#remote-tools-and-connections) |
+| 3. Exit | `shutdown()` closes subprocesses, streams, and sockets |
 
 ## Agent-Managed Cleanup
 
@@ -218,14 +218,14 @@ with MCP(command) as mcp:
 
 ### `shutdown()`
 
-Explicitly close connections and clean up resources (SSE connections [stay open](#remote-tools-and-connections)):
+Explicitly close connections and clean up resources:
 
 ```python
 mcp = MCP("uvx mcp-server-time")
 mcp.shutdown()
 ```
 
-`shutdown()` closes an MCP connection. For stdio transports it enqueues a sentinel on the runner queue, **joins the background thread**, and lets the transport terminate its child process. For HTTP-stream / WebSocket transports it dispatches to `close()` (or `aclose()` if awaitable). It is idempotent — a second call is a no-op — and it never raises: cleanup errors are swallowed as best-effort.
+`shutdown()` closes an MCP connection. For stdio transports it enqueues a sentinel on the runner queue, **joins the background thread**, and lets the transport terminate its child process. For HTTP-stream / SSE / WebSocket transports it dispatches to `close()` (or `aclose()` if awaitable). It is idempotent — a second call is a no-op — and it never raises: cleanup errors are swallowed as best-effort.
 
 <Note>
 `shutdown()` now joins the runner thread and terminates the stdio subprocess in the same call. In long-lived processes (gateways, API servers, notebooks, CI parallel tests) this prevents one leaked `npx` / `node` child per agent lifecycle — a regression fixed in [PR #5078](https://github.com/MervinPraison/PraisonAI/pull/5078).
@@ -238,8 +238,7 @@ mcp.shutdown()
 | Transport | Client method invoked | Cleanup performed |
 |---|---|---|
 | Stdio | subprocess terminate + stream close | Sentinel → thread join → subprocess terminate |
-| SSE | None | Not closed by `shutdown()`; closes on garbage collection, see [Remote tools and connections](#remote-tools-and-connections) |
-| HTTP Stream | `close()` → signals owning task | Session and stream contexts close on the task that opened them |
+| SSE, HTTP Stream | `close()` → signals owning task | Session and stream contexts close on the task that opened them |
 | WebSocket | `close()` (fallback) | Socket close |
 
 ### Idempotency & retry
@@ -305,7 +304,7 @@ graph LR
 | Stdio runner thread | Signalled, then joined; subprocess terminated | Signalled only, no join (daemon thread exits on its own) |
 | Server-name registration | Released under the lock | Released without waiting; queued if the lock is busy |
 | WebSocket transport | Waits for the close to finish | `close(wait=False)` only schedules the close |
-| HTTP-Stream transport | Signals the owning task, with a wait of up to 5 seconds from synchronous code | Signals owning task without waiting |
+| SSE and HTTP-Stream transports | Signal the owning task, with a wait of up to 5 seconds from synchronous code | Signal the owning task without waiting |
 
 <Note>
 Explicit `shutdown()` behaves exactly as before. GC safety is a safety net, not a replacement: use `with MCP(...) as mcp:` or call `shutdown()` for deterministic teardown.
@@ -333,9 +332,13 @@ agent.start("What time is it in UTC?")
 |---|---|---|
 | You hold any tool | Stays open | Stays open |
 | You drop the `MCP` object and all its tools | Closes on a later garbage collection | Closes on a later garbage collection |
-| You call `shutdown()` while holding tools | Closes now; later calls return an error | Stays open |
+| You call `shutdown()` while holding tools | Closes now; later calls return an error | Closes now; later calls return an error |
 
-`agent.close()` does not close servers you unpacked with `*`. To close a Streamable HTTP server at a set time, use `with MCP(...) as mcp:` or pass `tools=[MCP(...)]` and call `agent.close()`. Neither closes an SSE connection.
+`agent.close()` does not close servers you unpacked with `*`. To close a remote server at a set time, use `with MCP(...) as mcp:` or pass `tools=[MCP(...)]` and call `agent.close()`.
+
+<Note>
+In `praisonaiagents` 1.13.0 and earlier, `shutdown()` and `agent.close()` do not close an SSE connection. It closes once nothing holds the server or its tools, so create one SSE `MCP` object and reuse it. Changed in [PR #8750](https://github.com/MervinPraison/PraisonAI/pull/8750).
+</Note>
 
 <Note>
 In `praisonaiagents` 1.11.0 and earlier, `[*MCP(url)]`, `list(MCP(url))` and `MCP(url).get_tools()` lost the connection, and tool calls failed with `ClosedResourceError` or a timeout. Keeping the `MCP` object, as in `tools=MCP(url)`, avoids this. Fixed in [PR #8323](https://github.com/MervinPraison/PraisonAI/pull/8323) for [issue #8309](https://github.com/MervinPraison/PraisonAI/issues/8309). See [combining servers](/features/mcp#best-practices).
@@ -359,7 +362,7 @@ with MCP("http://localhost:8080/mcp") as mcp: ...
 with MCP("ws://localhost:8080") as mcp: ...
 ```
 
-Stdio, HTTP-stream and WebSocket close on `shutdown()`. HTTP-stream and WebSocket close via the `close()` fallback inside `MCP.shutdown()`. SSE has no explicit close: its connection ends when [nothing holds the server or its tools](#remote-tools-and-connections).
+All four close on `shutdown()` (SSE [after 1.13.0](#remote-tools-and-connections)). SSE, HTTP-stream and WebSocket close via the `close()` fallback inside `MCP.shutdown()`.
 
 ## Long-running processes
 
@@ -416,12 +419,14 @@ async def handle_request(prompt: str) -> str:
 ```
 
 <Warning>
-Do not unpack servers with `*MCP(...)` once per request. `agent.close()` does not close them, so connections and local server processes pile up until Python collects them. SSE connections pile up in either form, so create one SSE `MCP` object and reuse it.
+Do not unpack servers with `*MCP(...)` once per request. `agent.close()` does not close them, so connections and local server processes pile up until Python collects them.
 </Warning>
 
 ## Crash Recovery
 
 A crashed stdio server respawns on the next call, up to 3 times, and the call that saw the crash is not replayed. See [Auto-respawn on crash](/mcp/stdio#auto-respawn-on-crash).
+
+Remote servers get a new session instead, see [Remote servers reconnect on their own](/features/mcp#remote-servers-reconnect-on-their-own).
 
 ---
 
