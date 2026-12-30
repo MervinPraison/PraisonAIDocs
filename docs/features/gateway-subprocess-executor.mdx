@@ -1,0 +1,256 @@
+---
+title: "Gateway Subprocess Executor"
+sidebarTitle: "Subprocess Executor"
+description: "Run each WebSocket turn in its own process, so a stuck turn is ended without stopping the gateway"
+icon: "shield-halved"
+---
+
+With `executor: {kind: subprocess}`, each turn of a WebSocket session runs in its own process, so a stuck or crashed turn ends alone and the gateway keeps serving everyone else.
+
+```yaml
+# gateway.yaml
+agents:
+  support:
+    role: "Customer support"
+    instructions: "Help users with their questions."
+
+channels:
+  local: {}     # no messaging app, only WebSocket clients
+
+gateway:
+  executor:
+    kind: subprocess
+```
+
+```mermaid
+graph LR
+    S1[👤 Session A] --> W1[⚙️ Process A]
+    S2[👤 Session B] --> W2[⚠️ Process B<br/>stuck]
+    W1 --> R1[✅ Reply]
+    W2 --> K[🛑 Process B ended]
+    K --> GW[✅ Gateway keeps<br/>serving A]
+
+    classDef session fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef worker fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef bad fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class S1,S2 session
+    class W1 worker
+    class W2,K bad
+    class R1,GW good
+```
+
+<Note>
+Needs a `praisonai-bot` newer than 0.3.15; older versions refuse the key ([PraisonAI #8600](https://github.com/MervinPraison/PraisonAI/pull/8600)).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Turn it on">
+
+Save the `gateway.yaml` above and start the gateway:
+
+```bash
+praisonai gateway start --config gateway.yaml
+```
+
+Clients connect to the [gateway WebSocket](/gateway) as before.
+
+</Step>
+
+<Step title="Add limits">
+
+End a turn that takes too long or uses too much memory:
+
+```yaml
+# gateway.yaml
+agents:
+  support:
+    role: "Customer support"
+    instructions: "Help users with their questions."
+
+channels:
+  local: {}     # no messaging app, only WebSocket clients
+
+gateway:
+  max_concurrent_runs: 4     # at most 4 turns at a time
+  queue_depth: 32            # more turns wait; without this they are refused
+  executor:
+    kind: subprocess
+    limits:
+      wall_seconds: 120      # end the turn after 2 minutes
+      memory_mb: 4096        # Linux only
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+The gateway starts a new process for each turn, sends it the message and the chat history, and waits for one answer.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Gateway
+    participant Worker as Turn process
+
+    User->>Gateway: message
+    Gateway->>Worker: start, send message and history
+    alt answers in time
+        Worker-->>Gateway: result and cost
+        Gateway-->>User: reply
+    else stuck, crashed or stopped
+        Gateway->>Worker: end the process and what it started
+        Gateway-->>User: final frame with the reason
+    end
+    User->>Gateway: next message
+    Gateway->>Worker: start a new process
+```
+
+<Warning>
+This is not a sandbox. The process runs as the same user, with the same files, network and environment variables as the gateway. For untrusted code, use a [sandbox](/features/sandbox).
+</Warning>
+
+### Which turns get their own process
+
+| Turn | Where it runs |
+|---|---|
+| WebSocket session, agent listed under `agents:` | Its own process |
+| WebSocket session, agent added only in Python | The gateway, with one warning in the log |
+| Telegram, Slack, Discord, terminal and other channels | The gateway |
+| [Inbound hooks](/features/gateway-hooks), schedules and the HTTP API | The gateway |
+
+### What the client receives
+
+Every ended turn still sends its final `response` frame.
+
+| What happened | `content` | `outcome` |
+|---|---|---|
+| `wall_seconds` passed, or the process crashed | `Turn cancelled: worker wedged; session will be re-placed.` | `error`, code `transient`, `retryable: false` |
+| `/stop` or an `abort` frame | `Error: Turn cancelled: <reason>`. The reason is `user` unless the `abort` frame gives another | `error`, code `cancelled` (`timeout` if the reason ends in `timeout`), `retryable: false` |
+| [`per_turn_timeout`](/features/gateway-abort-and-timeout) passed | `Turn cancelled: exceeded per-turn timeout.` | `ok` |
+| The agent itself failed | `Error: ...` | The same [error code](/features/gateway-turn-error-codes) as without the executor |
+
+`retryable` is `false` because the tools of an ended turn may already have run. The gateway log gives the reason, such as `no answer within 120 seconds`.
+
+---
+
+## Configuration Options
+
+All keys go under `gateway.executor` in `gateway.yaml`; an unknown key or a limit of zero or less stops the start with an error.
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `kind` | `"in_process"` \| `"subprocess"` | — (required) | Where turns of WebSocket sessions run. Without the `executor:` block, they run in the gateway. |
+| `limits.wall_seconds` | `float` | `None` | End the process after this many seconds. The time to start the process counts. |
+| `limits.memory_mb` | `int` | `None` | Address space of the process, and of each program it starts. Set it well above the memory they really use. Not applied on Windows and macOS. |
+
+The limits apply only with `kind: subprocess`.
+
+<Note>
+An executor set in Python with [`GatewayConfig(executor=...)`](/features/gateway-turn-executor) wins, and the whole YAML block is then ignored. A typed `MultiChannelGatewayConfig` drops `executor`, so start from the YAML file.
+</Note>
+
+---
+
+## Should I Use It?
+
+```mermaid
+graph TB
+    Q{Can a turn hang<br/>or crash?} -->|No| IN[in_process]
+    Q -->|Yes| A{Does the agent need<br/>tool approvals or<br/>live tokens?}
+    A -->|Yes| IN2[in_process with<br/>per_turn_timeout]
+    A -->|No| SUB[subprocess with<br/>wall_seconds]
+
+    classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef def fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef sub fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q,A q
+    class IN,IN2 def
+    class SUB sub
+```
+
+A turn in its own process differs from a normal one:
+
+| Topic | In its own process |
+|---|---|
+| Tools that need approval | Always refused, also with an `allow` rule or `PRAISONAI_AUTO_APPROVE=true` |
+| Live tokens | Not streamed. The client gets the full reply at the end |
+| Hooks added in Python | Do not run. `hooks_outbound` from the YAML does |
+| `max_budget` | Adds up the agent's turns in their own process since the gateway started. The cost of ended turns, and of turns that ran in the gateway, is not counted |
+| Programs that a tool leaves running | End with the turn. One in a session of its own, such as an MCP server, can outlive an ended turn. On Windows, others can too |
+| Two identical messages waiting during a gateway restart | Can leave one extra copy in the chat history |
+
+---
+
+## Common Patterns
+
+These snippets show only the `gateway:` part of the file.
+
+**Long-running tools** — set `wall_seconds` well above your slowest normal turn, so only a real hang is ended:
+
+```yaml
+gateway:
+  executor:
+    kind: subprocess
+    limits:
+      wall_seconds: 600
+```
+
+**Agents from YAML and Python together** — `wall_seconds` covers only turns in their own process. `per_turn_timeout` covers every WebSocket turn, and the shorter limit wins:
+
+```yaml
+gateway:
+  per_turn_timeout: 60
+  executor:
+    kind: subprocess
+    limits:
+      wall_seconds: 90
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Measure the extra time per turn">
+Each turn starts Python and builds the agent again. This adds from about one second to several, depending on the machine, the tools and the MCP servers.
+</Accordion>
+
+<Accordion title="Set max_concurrent_runs">
+Every running turn is a process with its own memory. [`max_concurrent_runs`](/features/gateway-admission-control) limits how many run at the same time. Set `queue_depth` too, or extra turns are refused with a busy message.
+</Accordion>
+
+<Accordion title="Keep agents that need approval in the gateway">
+Nobody can approve a tool in a separate process, so such a tool is refused. Run an agent that needs approvals on a gateway without this executor.
+</Accordion>
+
+<Accordion title="Restart the gateway after a change">
+`executor` is read when the gateway starts. A [config reload](/features/gateway-config-reload) keeps the old executor and the old limits.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Gateway Turn Executor" icon="shield" href="/features/gateway-turn-executor">
+  The protocol behind it, for your own executor
+</Card>
+<Card title="Abort & Timeout" icon="circle-stop" href="/features/gateway-abort-and-timeout">
+  Stop a running turn or limit its time
+</Card>
+<Card title="Turn Error Codes" icon="triangle-exclamation" href="/features/gateway-turn-error-codes">
+  What a client should do after a failed turn
+</Card>
+<Card title="Gateway Subprocess Guard" icon="terminal" href="/features/gateway-subprocess-guard">
+  Time limits for the gateway's own git commands
+</Card>
+</CardGroup>
