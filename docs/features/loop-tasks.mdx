@@ -9,13 +9,13 @@ Loop tasks turn a single task into one subtask per row of a CSV or text file —
 
 ```mermaid
 graph LR
-    CSV[📄 rows.csv] --> Loop[🔁 Loop Task]
+    Before[🤖 Task before] --> Loop[🔁 Loop Task]
+    CSV[📄 rows.csv] --> Loop
     Loop --> R1[🤖 Subtask row 1]
-    Loop --> R2[🤖 Subtask row 2]
-    Loop --> Rn[🤖 Subtask row N]
-    R1 --> Out[✅ Combined output]
-    R2 --> Out
-    Rn --> Out
+    R1 --> R2[🤖 Subtask row 2]
+    R2 --> Rn[🤖 Subtask row N]
+    Rn -->|result of the last row| After[🤖 Next task]
+    After --> Out[✅ Result]
 
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
@@ -24,7 +24,7 @@ graph LR
 
     class CSV input
     class Loop process
-    class R1,R2,Rn agent
+    class Before,R1,R2,Rn,After agent
     class Out output
 ```
 
@@ -56,7 +56,29 @@ workflow.start()
 ```python
 import asyncio
 
-asyncio.run(workflow.astart())   # per-row expansion works here too (SDK ≥ 2026-07-27)
+asyncio.run(workflow.astart())   # runs the same rows
+```
+</Step>
+
+<Step title="Mid-workflow loop">
+Put a loop between two other tasks with `next_tasks`.
+
+```python
+from praisonaiagents import Agent, Task, PraisonAIAgents
+
+with open("energy_topics.csv", "w") as f:
+    f.write("Solar power\nWind energy\nHydropower\n")
+
+writer = Agent(name="Writer", instructions="Answer in one line")
+
+intro = Task(name="intro", description="Write a title for an energy newsletter", agent=writer,
+             is_start=True, next_tasks=["per_topic"])
+per_topic = Task(name="per_topic", description="Summarise this topic:", agent=writer,
+                 task_type="loop", input_file="energy_topics.csv", next_tasks=["outro"])
+outro = Task(name="outro", description="Write a closing line that follows the last summary", agent=writer)
+
+workflow = PraisonAIAgents(agents=[writer], tasks=[intro, per_topic, outro], process="workflow")
+print(workflow.start())   # the answer of outro, the last task
 ```
 </Step>
 </Steps>
@@ -65,7 +87,7 @@ asyncio.run(workflow.astart())   # per-row expansion works here too (SDK ≥ 202
 
 ## How It Works
 
-The workflow reads `input_file` before the run loop begins and expands the loop task into one subtask per row.
+When the workflow reaches the loop task, it reads `input_file` and runs one subtask per row.
 
 ```mermaid
 sequenceDiagram
@@ -74,22 +96,41 @@ sequenceDiagram
     participant Subtasks
     participant Agent
 
-    Workflow->>File: read rows before run loop
+    Workflow->>File: read rows when the loop is reached
     File-->>Workflow: row 1 … row N
-    Workflow->>Subtasks: create research_each_0 … research_each_N
+    Workflow->>Subtasks: create research_each_1 … research_each_N
     loop each row (sequential)
         Workflow->>Agent: run subtask with description + row
         Agent-->>Workflow: TaskOutput
     end
-    Workflow-->>Workflow: aggregate when all complete
+    Workflow->>Agent: run the next task with the result of the last row
 ```
 
 | Step | What happens |
 |------|--------------|
-| Read file | Workflow reads `input_file` once, before the first task runs |
-| Expand | Each row becomes a subtask named `<original_name>_<row_index>` |
+| Read file | Workflow reads `input_file` when it reaches the loop, so an earlier task can write the file |
+| Expand | Each row becomes a subtask named `<original_name>_<row_number>`, starting at 1 (in a text file, blank lines count too) |
 | Run | Subtasks execute sequentially, each with its row below the description |
-| Aggregate | Result returned when all subtasks complete |
+| Continue | The next task runs once, after the last row |
+
+### What the next task sees
+
+The task after a mid-workflow loop receives the result of the **last completed row**, not of every row.
+
+<Note>
+A loop with `is_start=True` passes no result on. Put a task before the loop when the next task needs the result of the last row.
+</Note>
+
+### When the file is missing or empty
+
+A file that cannot be read fails the loop task; an empty file does not.
+
+| `input_file` | What happens |
+|---|---|
+| Missing | The loop task is `failed` and the workflow stops. The reason is in [`task_errors`](/features/agentteam-supported-params#what-applies-where) |
+| Missing, with `on_error="continue"` on the loop task | The loop task is `failed` and the next task runs |
+| Empty | No rows run and the next task runs |
+| Not set | The loop reads `tasks.csv` from the working directory |
 
 ---
 
@@ -117,8 +158,10 @@ graph TB
 
 ## Sync vs Async
 
+`workflow.start()` and `await workflow.astart()` run a loop task the same way at the start, in the middle or at the end of a workflow.
+
 <Note>
-Loop pre-expansion runs identically for `workflow.start()` and `await workflow.astart()`. Prior to SDK versions from 2026-07-27 the async path ran the loop task once as an ordinary task and ignored `input_file`; **prior to PR [#5320](https://github.com/MervinPraison/PraisonAI/pull/5320) (2026-09-30) the async path also silently skipped a mid-workflow loop task with no `input_file` set** — sync `workflow()` defaulted it to `tasks.csv`, async `aworkflow()` did not. Both start-task and mid-workflow loop-task fallbacks now match across sync and async. If you were using async workflows with `task_type="loop"` reached via `next_tasks` / `condition`, upgrade to pick up the fix.
+Loops after another task need a `praisonaiagents` release newer than 1.13.0. In older releases, `astart()` skips the rows of a loop between two tasks, `start()` runs the rows twice when the loop comes last, and the next task does not receive the result of the loop. There, a file that cannot be read raises a `ValidationError` for every loop, also with `on_error="continue"`.
 </Note>
 
 ---
@@ -146,33 +189,33 @@ workflow = PraisonAIAgents(agents=[summariser], tasks=[loop_task], process="work
 workflow.start()
 ```
 
-### Loop then post-process each row
+### Loop over a file that an earlier task writes
+
+The loop reads the file once per team, so create a new team to loop over a changed file.
 
 ```python
 from praisonaiagents import Agent, Task, PraisonAIAgents
 
-extractor = Agent(name="Extractor", instructions="Extract the key fact from the row")
-formatter = Agent(name="Formatter", instructions="Format the fact as a bullet point")
+writer = Agent(name="Writer", instructions="Reply with plain text only")
 
-extract = Task(
-    name="extract_row",
-    description="Extract the key fact:",
-    expected_output="A single fact",
-    agent=extractor,
-    task_type="loop",
-    input_file="scraped.csv",
+list_topics = Task(
+    name="list_topics",
+    description="List three renewable energy sources, one per line, without numbers",
+    agent=writer,
     is_start=True,
-    next_tasks=["format_row"],
+    output_file="topics.txt",
+    next_tasks=["write_each"],
 )
 
-format_row = Task(
-    name="format_row",
-    description="Format as a bullet point",
-    expected_output="A markdown bullet",
-    agent=formatter,
+write_each = Task(
+    name="write_each",
+    description="Write one sentence about:",
+    agent=writer,
+    task_type="loop",
+    input_file="topics.txt",
 )
 
-workflow = PraisonAIAgents(agents=[extractor, formatter], tasks=[extract, format_row], process="workflow")
+workflow = PraisonAIAgents(agents=[writer], tasks=[list_topics, write_each], process="workflow")
 workflow.start()
 ```
 
@@ -183,7 +226,7 @@ workflow.start()
 <AccordionGroup>
 
 <Accordion title="Omit input_file to default to tasks.csv">
-When `task_type="loop"` and no `input_file` is set, the workflow reads `tasks.csv` from the working directory. This applies to both the **start** loop task **and** loop tasks reached mid-workflow via `next_tasks` / `condition` routing — in sync (`workflow.start()`) and async (`workflow.astart()`) engines equally. See the `Sync vs Async` note above for the version history.
+When `task_type="loop"` and no `input_file` is set, the workflow reads `tasks.csv` from the working directory. This applies to both the **start** loop task **and** loop tasks reached mid-workflow via `next_tasks` / `condition` routing.
 
 ```python
 Task(name="loop_it", description="Process this row:", agent=agent, task_type="loop", is_start=True)
@@ -202,8 +245,10 @@ The text of a row is added below the description. A CSV row with two or more col
 Subtasks execute one after another. Use `AgentFlow.parallel` when you want fan-out across rows.
 </Accordion>
 
-<Accordion title="A single failing row doesn't abort the workflow">
-Other rows still run. Check per-subtask `TaskOutput` to find which rows failed.
+<Accordion title="A failing row stops the workflow">
+A row that still fails after its retries stops the workflow like any other failed task: later rows and tasks do not run. `workflow.start()` then returns a dict with the reason in `task_errors`. `on_error="continue"` on the loop task covers a file that cannot be read, not a failing row.
+
+The `loop()` step of AgentFlow handles failures differently, see [Workflow Loop](/features/workflow-loop#error-handling).
 </Accordion>
 
 </AccordionGroup>
@@ -219,5 +264,9 @@ AgentFlow-level loops over a CSV as a pipeline step
 
 <Card title="Workflow Repeat" icon="rotate" href="/features/workflow-repeat">
 Repeat a step until a condition is met — no file needed
+</Card>
+
+<Card title="AgentTeam Processes" icon="diagram-project" href="/features/agentteam-processes">
+Sequential, hierarchical and workflow teams
 </Card>
 </CardGroup>
