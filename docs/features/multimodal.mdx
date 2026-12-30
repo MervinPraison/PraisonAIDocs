@@ -5,7 +5,7 @@ description: "Guide for creating and using multimodal AI agents in PraisonAI for
 icon: "images"
 ---
 
-Multimodal agents process text, images, and video in a single workflow — attach media to tasks or pass ephemeral attachments at chat time.
+Multimodal agents process text, images, and video in a single workflow — attach media to tasks or pass attachments at chat time.
 
 ```python
 from praisonaiagents import Agent
@@ -345,14 +345,14 @@ task = Task(
   <Accordion title="Write clear task descriptions">
     Break complex analyses into steps and specify expected output format in each task.
   </Accordion>
-  <Accordion title="Prefer ephemeral attachments for large media">
-    Use `attachments=` on `agent.chat()`, `agent.start()` (streaming or not), or `ephemeral()` so image bytes do not fill chat history.
+  <Accordion title="Send large media once">
+    Wrap one-off image questions in [`agent.ephemeral()`](/features/ephemeral-turns), or set `PRAISONAI_HISTORY_IMAGES=0`, so large images are not [sent again with later turns](#images-across-turns).
   </Accordion>
 </AccordionGroup>
 
-## Ephemeral Attachments
+## Attachments in a Conversation
 
-Send files to the agent for analysis without storing them in chat history. Essential for preventing context window overflow when processing multiple files.
+Attach files to a turn; `agent.chat_history` keeps the text only, and after PraisonAI 4.13.0 images are [sent again with later turns](#images-across-turns).
 
 `attachments=` now accepts **images, PDFs, audio, video, text files, URLs, `data:` URIs, and `pathlib.Path` objects** — not only images. Each entry is routed by its type and the model's capability.
 
@@ -370,15 +370,13 @@ The full attachment router — the raise-vs-warn split, the capability helpers, 
         memory=True
     )
 
-    # Image is analyzed but NOT stored in history
     response = agent.chat(
-        prompt="What's in this image?",     # ← Stored in history
-        attachments=["photo.jpg"],           # ← NOT stored (ephemeral)
+        prompt="What's in this image?",     # ← stored in chat_history
+        attachments=["photo.jpg"],           # ← kept beside it, not in the text
     )
 
-    # Agent remembers the question, not the image data
-    response = agent.chat("What did I ask about earlier?")
-    # Agent: "You asked 'What's in this image?' and I told you..."
+    # After PraisonAI 4.13.0, the image is sent again with this question
+    response = agent.chat("And in the left corner?")
     ```
   </Tab>
   <Tab title="Streaming">
@@ -393,7 +391,7 @@ The full attachment router — the raise-vs-warn split, the capability helpers, 
     for chunk in agent.start(
         "What is in this image?",
         stream=True,
-        attachments=["photo.jpg"],   # ← reaches the vision model, not stored in history
+        attachments=["photo.jpg"],   # ← reaches the vision model
     ):
         print(chunk, end="", flush=True)
     ```
@@ -425,9 +423,68 @@ The full attachment router — the raise-vs-warn split, the capability helpers, 
   </Tab>
 </Tabs>
 
+### Images Across Turns
+
+Images of earlier turns are sent again with each request, the newest 10 by default.
+
+<Warning>
+**Behaviour change after PraisonAI 4.13.0 ([PR #8838](https://github.com/MervinPraison/PraisonAI/pull/8838)).** Up to 4.13.0, an image was sent only with its own turn. In later releases, a conversation with images costs more tokens from the second turn on, because the images are sent again.
+</Warning>
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Vision",
+    instructions="Describe what you see.",
+    model="gpt-6-luna",
+)
+
+agent.chat("What is this?", attachments=["photo.jpg"])
+print(agent.chat("And in the left corner?"))  # the picture is sent again
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Model
+
+    User->>Agent: chat("What is this?", attachments=["photo.jpg"])
+    Agent->>Model: text + image
+    Model-->>Agent: answer
+    Agent-->>User: answer
+    User->>Agent: chat("And in the left corner?")
+    Note over Agent: adds the images of<br/>earlier turns (newest 10)
+    Agent->>Model: earlier text + image, new question
+    Model-->>Agent: answer about the left corner
+    Agent-->>User: answer
+```
+
+Set `PRAISONAI_HISTORY_IMAGES` to change how many images are sent again:
+
+```bash
+export PRAISONAI_HISTORY_IMAGES=0   # send each image only once
+```
+
+| Value | Effect |
+|-------|--------|
+| not set, or not a number | The newest 10 images |
+| `20` | The newest 20 images |
+| `0` | None: each image is sent only with its own turn |
+
+The limit counts images, not turns, and the images of the current turn come on top.
+
+| Question | Answer |
+|----------|--------|
+| Which files are sent again? | Images only. Text files, PDFs and audio stay with their own turn. |
+| What if I change the model? | After `agent.switch_model(...)`, an image goes only to the model that first got it, or to one known to read images, also at another provider. Other models get the text. [Fallback models](/features/model-fallback) get the same images as the main model. |
+| When does an image leave? | When newer images push it past the limit, or with its turn: through `clear_history()`, the methods below, context compaction or the end of an `ephemeral()` block. |
+| Are images saved? | Not in sessions, databases or exports. They hold text only, so a session loaded again has no images. [Chat bots](/features/messaging-bots) load their session for each message, so attach the photo again there. [Replay traces](/features/replay) and [hooks](/features/hooks) do get the images. |
+
 ### History Management Methods
 
-Clean up chat history after image analysis sessions:
+Remove messages from the chat history, together with their images:
 
 ```python
 from praisonaiagents import Agent
@@ -437,7 +494,8 @@ agent = Agent(instructions="Image analyst", memory=True)
 # After image analysis, clean up history
 agent.prune_history(keep_last=5)           # Keep only last 5 messages
 agent.delete_history(-1)                    # Delete last message
-agent.delete_history_matching("[IMAGE]")   # Delete all image-related messages
+agent.delete_history_matching("photo")     # Delete messages that contain "photo"
+agent.clear_history()                      # Delete everything
 
 # Check history size
 print(f"History size: {agent.get_history_size()}")
@@ -448,11 +506,12 @@ print(f"History size: {agent.get_history_size()}")
 | `prune_history(keep_last=N)` | Keep only last N messages |
 | `delete_history(index)` | Delete message by index |
 | `delete_history_matching(pattern)` | Delete messages containing pattern |
+| `clear_history()` | Delete all messages |
 | `get_history_size()` | Get current history length |
 | `ephemeral()` | Context manager for temporary conversations |
 
 <Note>
-  Use `attachments=` for one-time image analysis — on `agent.chat()` or `agent.start(stream=True)` — or `ephemeral()` for multi-turn image conversations that shouldn't persist.
+  Use `attachments=` for images you want to ask more about, and `ephemeral()` for image conversations that should not stay in the history or the saved session.
 </Note>
 
 ## Example Use Cases
