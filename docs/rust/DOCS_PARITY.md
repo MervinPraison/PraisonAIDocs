@@ -18,7 +18,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 6 | 1 | 161 |
-| ✅ Agent | 44 | 6 | 292 |
+| ✅ Agent | 44 | 6 | 904 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
 | ✅ Approval | 4 | 1 | 247 |
 | ✅ Audio | 3 | 1 | 168 |
