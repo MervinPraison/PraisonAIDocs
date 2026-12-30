@@ -1,0 +1,317 @@
+---
+title: "Resume After a Reload"
+sidebarTitle: "Resume After a Reload"
+description: "Let a useChat page pick up a running answer after a reload or a lost connection"
+icon: "play"
+---
+
+`ResumableStreams` keeps an agent's answer going on the server while the page reloads.
+
+```mermaid
+sequenceDiagram
+    participant Page
+    participant Server
+    participant Agent
+
+    Page->>Server: Question
+    Server->>Agent: start
+    Agent-->>Page: first words
+    Note over Page: reload
+    Note over Server,Agent: the answer goes on
+    Page->>Server: resume
+    Server-->>Page: everything from the beginning, then live
+```
+
+<Note>
+`ResumableStreams` needs `praisonai` 1.15.0 or later. `npm ls praisonai` shows your version. In the page, use a current `ai`: at least 5.0.233, 6.0.250 or 7.0.61. Older ones can show the beginning of a resumed answer twice.
+</Note>
+
+## Quick Start
+
+This example is for Next.js. Each code block is one file.
+
+<Steps>
+
+<Step title="Install">
+
+```bash
+npm install praisonai ai @ai-sdk/react
+echo "OPENAI_API_KEY=sk-..." >> .env.local
+```
+
+</Step>
+
+<Step title="Make one store for the server">
+
+```typescript no-check
+// lib/streams.ts
+import { ResumableStreams } from 'praisonai';
+
+// Next.js may load a file more than once, so the store is kept in one place.
+const shared = globalThis as { streams?: ResumableStreams };
+export const streams = (shared.streams ??= new ResumableStreams());
+
+/** Replace this with a check of your own: may this visitor use this chat? */
+export async function mayUse(req: Request, chatId: string): Promise<boolean> {
+  return process.env.NODE_ENV === 'development';
+}
+```
+
+</Step>
+
+<Step title="Answer a question">
+
+```typescript
+// app/api/chat/route.ts
+import { Agent } from 'praisonai';
+import { mayUse, streams } from '@/lib/streams';
+
+const textOf = (message: any): string => message.parts.map((part: any) => (part.type === 'text' ? part.text : '')).join('');
+
+export async function POST(req: Request) {
+  const { id, messages } = await req.json();
+  if (!(await mayUse(req, id))) return new Response(null, { status: 403 });
+
+  const agent = new Agent({ instructions: 'You are a helpful assistant.' });
+  const turns = messages
+    .filter((message: any) => message.role === 'user' || message.role === 'assistant')
+    .map((message: any) => ({ role: message.role, content: textOf(message) }))
+    .filter((turn: any) => turn.content);
+  const question = turns.pop();
+  agent.setHistory(turns); // what was said before
+
+  // Not req.signal: it aborts when the page reloads.
+  return streams.start(id, (signal) => agent.streamEvents(question?.content ?? '', { signal }));
+}
+```
+
+</Step>
+
+<Step title="Add the resume route">
+
+`useChat` calls it by itself when the page opens.
+
+```typescript
+// app/api/chat/[id]/stream/route.ts
+import { mayUse, streams } from '@/lib/streams';
+
+export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  if (!(await mayUse(req, id))) return new Response(null, { status: 403 });
+  return streams.resume(id);
+}
+```
+
+</Step>
+
+<Step title="Add the stop route">
+
+```typescript
+// app/api/chat/[id]/route.ts
+import { mayUse, streams } from '@/lib/streams';
+
+export async function DELETE(req: Request, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  if (!(await mayUse(req, id))) return new Response(null, { status: 403 });
+  return Response.json({ stopped: streams.stop(id) });
+}
+```
+
+</Step>
+
+<Step title="Add the page">
+
+The browser keeps the messages, so that the question is still there after a reload.
+
+```tsx
+// app/chat/chat.tsx
+'use client';
+
+import { useEffect, useState } from 'react';
+import { useChat } from '@ai-sdk/react';
+
+export default function Chat({ id }: { id: string }) {
+  const { messages, sendMessage, status, stop } = useChat({
+    id,
+    messages: JSON.parse(localStorage.getItem(id) ?? '[]'),
+    resume: true,
+  });
+  const [input, setInput] = useState('');
+  useEffect(() => localStorage.setItem(id, JSON.stringify(messages)), [id, messages]);
+
+  // stop() alone only leaves: the server cannot tell it from a reload.
+  const onStop = () => { stop(); fetch(`/api/chat/${id}`, { method: 'DELETE' }); };
+
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); sendMessage({ text: input }); setInput(''); }}>
+      {messages.map((message) => (
+        <p key={message.id}>
+          <b>{message.role}: </b>
+          {message.parts.map((part, i) => (part.type === 'text' ? <span key={i}>{part.text}</span> : null))}
+        </p>
+      ))}
+      <input value={input} onChange={(e) => setInput(e.target.value)} />
+      {status === 'streaming' ? <button type="button" onClick={onStop}>Stop</button> : <button>Send</button>}
+    </form>
+  );
+}
+```
+
+```tsx
+// app/chat/page.tsx
+'use client';
+
+import dynamic from 'next/dynamic';
+
+// The messages are in the browser, so the server does not draw this part.
+const Chat = dynamic(() => import('./chat'), { ssr: false });
+
+export default function Page() {
+  return <Chat id="my-chat" />;
+}
+```
+
+</Step>
+
+</Steps>
+
+Ask for a long story and reload in the middle: the story is there again and goes on. The model is called once.
+
+In a real app, give each conversation an id of its own and store whose it is, so that `mayUse` can compare. Being signed in is not enough.
+
+---
+
+## Do I Need This?
+
+```mermaid
+graph TB
+    Q{Must an answer survive a reload?} -->|No| P[Plain streaming: createRouteHandler]
+    Q -->|Yes| S{Does your server keep running between requests?}
+    S -->|Yes| R[ResumableStreams]
+    S -->|No, serverless| O[A store of your own]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef choice fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q,S question
+    class P,O choice
+    class R result
+```
+
+For serverless, the AI SDK has a [guide with a store in Redis](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams). With [plain streaming](/js/nextjs#chat-page-with-usechat) the model stops when the visitor leaves, which costs less.
+
+---
+
+## Before You Go Live
+
+<Warning>
+The chat id comes from the browser. Check that the visitor may use this chat before you call `start`, `resume` or `stop`. Otherwise anyone who knows an id can read or stop the answer. `mayUse` in the example refuses everyone in production until you replace it.
+</Warning>
+
+- **One process:** answers are kept in the memory of this process. With several servers, send each chat to the same one (sticky sessions), or use a store of your own.
+- **No serverless functions that freeze:** the process has to go on after a response has ended.
+- **At most 100 pages read one answer:** the next one ends the oldest.
+
+---
+
+## Configuration Options
+
+Every option is a number, 0 or higher:
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `keepSeconds` | `number` | `60` | How long a finished answer can still be read |
+| `abandonedSeconds` | `number` | `120` | How long an answer goes on when no page reads it. `Infinity`: to its end |
+| `maxBytes` | `number` | `4 * 1024 ** 2` (4 MiB) | Kept for each answer. A longer one goes on for the pages that read it, but cannot be resumed |
+| `maxTotalBytes` | `number` | `256 * 1024 ** 2` (256 MiB) | Kept for all answers together. The oldest go first, finished ones before running ones |
+
+A page that falls behind by more than `maxBytes`, and at least 1 MiB, is cut off.
+
+```typescript no-check
+import { ResumableStreams } from 'praisonai';
+
+const streams = new ResumableStreams({ keepSeconds: 300, abandonedSeconds: 30 });
+```
+
+### Methods
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `start(chatId, source, options?)` | `Response` | Starts an answer. One that still runs in this chat is cancelled |
+| `resume(chatId)` | `Response` | The answer from the beginning, then live. Status 204 when there is nothing to read |
+| `stop(chatId)` | `boolean` | Ends the answer for every page. `false` when nothing runs |
+
+`source` is a function that gets a `signal` and returns the stream of an agent, a team or a flow, or the result of `streamText()`. Hand the `signal` on, or `stop()` does not reach the model.
+
+### Options of `start`
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `messageId` | `string` | a new id | Id of the message in the page |
+| `showTasks` | `boolean` | `false` | [Show which agent of a team is at work](/js/show-tasks) |
+| `onError` | `(error) => string` | "An error occurred." | What the visitor reads when the answer fails. Do not return `error.message`: it can hold private details |
+
+---
+
+## Common Patterns
+
+### Keep the Messages in Your Database
+
+Save the answer under the same `messageId`. A page that has it already then replaces it and does not show it twice.
+
+```typescript no-check
+import { randomUUID } from 'node:crypto';
+import { Agent, ResumableStreams } from 'praisonai';
+
+const streams = new ResumableStreams();
+
+// Check mayUse(req, chatId) before you call this.
+export function answer(chatId: string, question: string, save: (id: string, text: string) => Promise<void>) {
+  const messageId = randomUUID();
+  const agent = new Agent({ instructions: 'You are a helpful assistant.' });
+
+  async function* source(signal: AbortSignal) {
+    for await (const event of agent.streamEvents(question, { signal })) {
+      if (event.type === 'finish') await save(messageId, event.text);
+      yield event;
+    }
+  }
+  return streams.start(chatId, source, { messageId });
+}
+```
+
+`toUIMessageStreamResponse(stream, { messageId })` takes the id too, from version 1.15.0, for a [plain route of your own](/js/nextjs#chat-page-with-usechat).
+
+### Without Next.js
+
+`start` and `resume` return a standard `Response`, so any server can send them. The SDK has a [complete example for plain Node.js](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-ts/examples/ai-sdk/resumable-chat.ts). Its `mayUse` lets everyone in: replace it before you go live.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Make the stop button call both">
+    `stop()` of `useChat` looks like a page that left, so the model goes on for up to `abandonedSeconds`. Call `streams.stop(chatId)` on the server too.
+  </Accordion>
+  <Accordion title="Never pass req.signal">
+    It aborts when the page reloads, and the answer would end there.
+  </Accordion>
+  <Accordion title="Lower abandonedSeconds to save tokens">
+    An answer that nobody reads still costs money. With `30`, a reload has time enough and a closed page stops the model sooner.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Next.js" icon="react" href="/js/nextjs">
+    Routes and a page with useChat
+  </Card>
+  <Card title="Show Team Progress" icon="list-check" href="/js/show-tasks">
+    Show which agent is at work
+  </Card>
+</CardGroup>
