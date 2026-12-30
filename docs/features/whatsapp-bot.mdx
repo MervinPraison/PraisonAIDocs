@@ -355,6 +355,7 @@ sequenceDiagram
     participant Renderer as WhatsAppPresentationRenderer
     participant WA as Cloud API
     participant User
+    participant Command as Command handler
 
     Agent->>Bot: render_presentation(target, presentation)
     Bot->>Renderer: render(presentation)
@@ -363,7 +364,15 @@ sequenceDiagram
     Bot->>WA: POST interactive message
     WA->>User: Tappable buttons / list
     User->>WA: Tap
-    WA-->>Bot: Command callback
+    WA->>Bot: Tapped button or row
+    alt Button for a registered command
+        Bot->>Command: /name arguments
+        Command-->>Bot: Reply
+    else Any other choice
+        Bot->>Agent: Title, or "Title (value)"
+        Agent-->>Bot: Reply
+    end
+    Bot->>User: Reply
 ```
 
 <Tabs>
@@ -436,6 +445,89 @@ asyncio.run(main())
 | Text only | Plain text send |
 
 See [Bot Presentations](/features/bot-presentations) for the portable model shared across Telegram, Slack, Discord, and WhatsApp.
+
+### How a tap reaches the agent
+
+When a user taps a reply button, a list row or a template button, your agent sees the choice.
+
+<Note>
+This needs a `praisonai-bot` release after 0.3.16 ([PR #8746](https://github.com/MervinPraison/PraisonAI/pull/8746)). Up to 0.3.16, the agent gets `[interactive message received]`, or `[button message received]` for a template button, and command buttons do not run.
+</Note>
+
+```python
+import asyncio
+from praisonaiagents import Agent
+from praisonaiagents.bots import MessagePresentation
+from praisonai_bot.bots import WhatsAppBot
+
+agent = Agent(name="shop", instructions="Help customers order a T-shirt.")
+bot = WhatsAppBot(agent=agent)  # reads the WHATSAPP_* variables, including WHATSAPP_APP_SECRET
+
+@bot.on_command("order")
+async def order(message):
+    question = MessagePresentation.question("Pick a size?", ["Small", "Medium", "Large"])
+    await bot.render_presentation(message.sender.user_id, question)
+
+asyncio.run(bot.start())
+```
+
+The user sends `/order` and taps **Medium**. The agent gets `Medium` and replies.
+
+| The user taps | What happens |
+|---|---|
+| Quick reply **Medium** | The agent gets `Medium` |
+| List row **Production** with the value `prod` | The agent gets `Production (prod)` |
+| Template button **Confirm** with the payload `Confirm`, or none | The agent gets `Confirm` |
+| Quick reply with a value over 58 bytes | The agent gets the title only |
+| Button for a command you registered, or a built-in one such as `/status` | The command runs, and the agent gets nothing |
+| Button for a command that this user may not run | The user is told so, and the agent gets nothing |
+| Button for a command that nobody registered | The agent gets the title |
+
+Write the slash in a command button: `command="/status"`. Without it, the command does not run and the agent gets `Title (cmd:status)`.
+
+If the bot still remembers the message with the buttons, the agent also sees [that message quoted](/features/bot-quoted-reply-context) above the choice.
+
+Other interactive answers, such as a submitted WhatsApp Flow, still arrive as `[interactive message received]`.
+
+<Note>
+**For your own `on_message` handler:** a tap has the type `MessageType.CALLBACK`, and its `metadata` holds the id and the title. The handler also runs for command buttons, even when the user may not run the command, so do not act on approvals there.
+
+```python
+from praisonaiagents.bots import MessageType
+
+@bot.on_message
+async def log_tap(message):
+    if message.message_type == MessageType.CALLBACK:
+        print(message.metadata["callback_id"], message.metadata["callback_title"])
+```
+
+For a quick reply, `callback_id` starts with `reply:`, as in `reply:Medium`.
+</Note>
+
+### Approval buttons
+
+The buttons of `MessagePresentation.approval(...)` run your `/approve` command, as if the user had typed it.
+
+<Warning>
+WhatsApp has no built-in `/approve` command. Until you register one, a tap on **Allow Once** only sends that text to the agent, which may take it as a yes. The buttons alone [do not hold back a tool](/features/bot-presentations#approval-prompts).
+</Warning>
+
+Check who tapped, and which request it answers, before you act:
+
+```python
+APPROVERS = {"15551234567"}
+PENDING = {"appr-1"}  # add each approval_id when you send its buttons; use random ids
+
+@bot.on_command("approve")
+async def approve(message):
+    if message.sender.user_id not in APPROVERS:
+        return "You may not approve this."
+    approval_id, _, decision = " ".join(message.command_args).partition(" ")
+    if approval_id not in PENDING or decision not in ("allow-once", "deny"):
+        return "Nothing to approve."
+    PENDING.remove(approval_id)
+    return f"{approval_id}: {decision}"  # act on the decision here
+```
 
 ---
 
