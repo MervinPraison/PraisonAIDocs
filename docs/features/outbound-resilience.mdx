@@ -1,56 +1,42 @@
 ---
 title: "Outbound Resilience"
 sidebarTitle: "Outbound Resilience"
-description: "Retry transient send failures on every bot channel and park permanently-failed replies in a per-platform durable DLQ — safe by default, no config needed."
+description: "Store a chat reply before it is sent, retry failed sends, and send it again after a gateway restart — on by default."
 icon: "shield"
 ---
 
-Outbound Resilience makes sure your agent's reply actually reaches the user on every channel — retrying transient send errors with bounded backoff, and **parking permanently-failed replies in a durable per-platform DLQ by default** so they can be replayed instead of silently lost. No configuration is required.
+Outbound Resilience stores your agent's reply **before the first send attempt**, retries a failed send, and keeps the reply until the platform accepts it. A gateway that is killed during a send, or during a retry wait, sends the reply after its restart.
 
-<Note>
-**Safe by default (as of PraisonAI #3447 / PR #3446).** The outbound reply is a durable delivery obligation by default — symmetric with the inbound journal. A permanent or exhausted send failure is **automatically parked** at `~/.praisonai/state/<platform>/outbound_dlq.sqlite` so it can be replayed, without any configuration. To disable durable parking entirely, set `outbound_resilience.enabled = false`.
-</Note>
+```yaml
+# gateway.yaml
+agents:
+  support:
+    instructions: Answer customer questions politely.
 
-<Tip>
-For **end-to-end** exactly-once delivery — inbound + outbound — pair Outbound Resilience with `BotSessionManager(defer_journal_completion=True)` so the inbound journal is only settled once the outbound send is durable. See [Inbound Journal → Defer completion until reply is delivered](/features/inbound-journal#defer-completion-until-reply-is-delivered-opt-in).
-</Tip>
-
-```python
-from praisonaiagents import Agent
-from praisonai.bots import SlackBot
-
-agent = Agent(
-    name="Support Bot",
-    instructions="Answer customer questions politely.",
-)
-bot = SlackBot(token="xoxb-...", agent=agent)
-bot.start()
-
-# If the gateway crashes mid-send, the reply is parked in the outbound DLQ.
-# On the next boot, it is automatically redelivered. Most redeliveries get a
-# duplicate-warning prefix:
-#
-#   ♻️ Recovered after restart — this reply may be a duplicate.
-#
-#   <original reply text>
-#
-# For a reply already at its channel's size limit (e.g. a full-length Telegram
-# reply), the prefix is dropped on that one reply so delivery is preserved.
-#
-# No operator step, no code change — symmetric with the inbound journal.
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    allowed_users: ["12345"]
+    routes:
+      default: support
 ```
 
-The user sends a message on Slack; transient send failures retry with backoff until the reply is delivered or parked in the DLQ — and a parked reply is automatically redelivered on the next gateway boot.
+The user asks a question on Telegram. The gateway is killed while it sends the answer. After the restart, the user gets the answer with a short note:
+
+> ♻️ Recovered after restart — this reply may be a duplicate.
+>
+> Your ticket is open since Tuesday.
 
 ```mermaid
 graph LR
     subgraph "Outbound Resilience"
-        Agent[🤖 Agent] --> Send[📤 Send Reply]
-        Send -->|transient 429/503| Backoff[⏳ Backoff Retry]
-        Backoff --> Send
-        Send -->|success| Success[✅ Delivered]
-        Backoff -->|max attempts| DLQ["💾 DLQ Park\n(~/.praisonai/state/&lt;platform&gt;/)"]
-        DLQ --> Replay[🔁 Replay Later]
+        Agent[🤖 Agent] --> Store[💾 Store reply]
+        Store --> Send[📤 Send]
+        Send -->|accepted| Done[✅ Delete from store]
+        Send -->|temporary error| Wait[⏳ Wait and retry]
+        Wait --> Send
+        Send -->|final failure, stop or kill| Keep[💾 Keep in store]
+        Keep --> Replay[🔁 Send at next gateway start]
     end
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
@@ -60,62 +46,53 @@ graph LR
     classDef storage fill:#6366F1,stroke:#7C90A0,color:#fff
 
     class Agent agent
-    class Send process
-    class Backoff retry
-    class Success success
-    class DLQ,Replay storage
+    class Send,Replay process
+    class Wait retry
+    class Done success
+    class Store,Keep storage
 ```
+
+<Note>
+Storing a reply before its first send, the default store for Telegram, and `outbound_resilience` in `gateway.yaml` need a `praisonai-bot` release after 0.3.15. Up to 0.3.15, the gateway ignores that block, Telegram replies are not stored, and the other channels store a reply only after its last failed attempt or a planned stop.
+
+Some replies are still sent without the store: see [Which replies are stored](#which-replies-are-stored).
+</Note>
 
 ## Quick Start
 
 <Steps>
-<Step title="Retry and durable parking are both on by default">
-Every bot adapter retries transient failures with backoff **and** parks a permanent / exhausted failure at a canonical per-platform DLQ so nothing is silently lost — with no config on your side.
+<Step title="Start the gateway">
+Storing, retrying and sending again after a restart are on by default.
 
-```python
-from praisonaiagents import Agent
-from praisonai.bots import SlackBot
-
-agent = Agent(
-    name="Support Bot",
-    instructions="Answer customer questions politely.",
-)
-bot = SlackBot(token="xoxb-...", agent=agent)
-bot.start()
-# Transient Slack 5xx / rate-limit responses are retried.
-# A permanently-failed reply (bad channel, revoked bot, etc.) is parked at
-#   ~/.praisonai/state/slack/outbound_dlq.sqlite
-# for later replay — with no config on your side.
+```bash
+praisonai gateway start --config gateway.yaml
 ```
 </Step>
 
-<Step title="Override the defaults only when you need to">
-Set `outbound_resilience` in `praisonai.yml` only to override defaults — e.g. more attempts, a longer cap, or a custom DLQ path.
+<Step title="Change the retry settings">
+Add `outbound_resilience` to a channel in `gateway.yaml`.
 
 ```yaml
-bots:
-  slack:
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
     outbound_resilience:
-      initial_ms: 1000
-      max_ms: 30000
-      factor: 2.0
       max_attempts: 5
-      jitter: 0.25
-      # dlq_path: /var/lib/praisonai/slack-dlq.sqlite  # optional override
 ```
-
-The default DLQ path is `~/.praisonai/state/<platform>/outbound_dlq.sqlite` — only set `dlq_path` if you need it elsewhere (e.g. a shared volume in Docker).
 </Step>
 
-<Step title="Opt out with a single flag">
-`enabled: false` disables **both** retry and durable parking on that channel — a permanently-failed reply on that channel is lost, matching the pre-safe-by-default behaviour.
+<Step title="Opt out">
+`enabled: false` turns the store off, so a reply that fails or is interrupted is lost.
 
 ```yaml
-bots:
-  email:
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
     outbound_resilience:
       enabled: false
 ```
+
+Telegram still makes up to 3 attempts with this setting. The other channels make one.
 </Step>
 </Steps>
 
@@ -125,47 +102,59 @@ bots:
 
 ```mermaid
 sequenceDiagram
+    participant User as 👤 User
     participant Agent as 🤖 Agent
-    participant Adapter as 📡 Bot Adapter
-    participant Platform as 📱 Platform API
-    participant DLQ as 💾 DLQ
+    participant Bot as 📡 Bot
+    participant Store as 💾 Store
+    participant Platform as 📱 Platform
 
-    Agent->>Adapter: deliver_outbound(reply)
-    Adapter->>Platform: send (attempt 1)
-    Platform-->>Adapter: 429 Too Many Requests (Retry-After: 2s)
-    Note over Adapter: Honour Retry-After, wait 2s
-    Adapter->>Platform: send (attempt 2)
-    Platform-->>Adapter: 503 Service Unavailable
-    Note over Adapter: Exponential backoff
-    Adapter->>Platform: send (attempt 3)
-    Platform-->>Adapter: 200 OK
-    Adapter-->>Agent: ✅ success
+    User->>Agent: How is my ticket?
+    Agent->>Bot: Open since Tuesday
+    Bot->>Store: Store the reply
+    Bot->>Platform: Send (attempt 1)
 
-    alt Max attempts exhausted
-        Adapter->>DLQ: park(channel_id, reply_text, thread_id)
-        Adapter-->>Agent: ❌ exception re-raised
+    alt Accepted
+        Platform-->>User: Open since Tuesday
+        Bot->>Store: Delete the reply
+    else Temporary error
+        Platform-->>Bot: 429, Retry-After 2s
+        Note over Bot: Wait, then try again
+    else Gateway killed
+        Note over Bot,Store: The reply stays in the store
+        Note over Bot: The gateway starts again
+        Store->>Bot: Stored reply
+        Bot->>Platform: Send with the ♻️ note
+        Platform-->>User: ♻️ Open since Tuesday
     end
 ```
 
-When a send fails, the adapter classifies the error:
+| State | What happens to the reply |
+|---|---|
+| **Before the first attempt** | Stored (`begin_outbound`) |
+| **Sent** | Deleted from the store (`finish_outbound`) |
+| **Temporary error** (429, 503, network) | Stays stored during the wait (`extend_outbound`), then the next attempt. A `Retry-After` from the platform sets the wait |
+| **Final failure** (attempts used up, or an error that a retry cannot fix) | Kept with its error (`release_outbound`) for the next gateway start |
+| **Bot stops during a send or a wait** | Kept (`release_outbound`) for the next gateway start |
+| **Process killed** | Still stored, for the next gateway start |
+| **Store cannot be written** | Sent anyway, with an error in the log |
 
-| State | What happened | What happens next |
-|---|---|---|
-| **Success** | Platform returned 2xx | Done — no further action |
-| **Transient retry** | 429 / 503 / network error | Wait (honouring `Retry-After`) and retry |
-| **Exhausted → DLQ** | Max attempts reached on transient error | Parked in the default DLQ (`~/.praisonai/state/<platform>/outbound_dlq.sqlite`), or the custom `dlq_path`; exception re-raised |
-| **Bot stops during a retry wait** | The gateway stops or the channel restarts | Parked, then sent at the next start |
-| **Permanent error → DLQ** | 4xx (not 429) | Parked immediately; exception re-raised |
-| **Storage transiently unavailable** | DLQ init failed on this send | Degrades to retry-only for **this** send; state does not latch — the next send re-attempts DLQ init and parks the reply once storage recovers |
-| **`enabled: false`** | Operator opted out | One attempt, no retry, no parking; original exception re-raised |
+<Note>
+**Order.** Replies that start at the same moment in one chat are stored and first sent in that order. A reply that needs a retry can arrive later than the next one.
+</Note>
+
+<Note>
+**Two gateways on one store.** A gateway does not send a reply that another running gateway on the same machine is sending or holding for a retry, even with a long `Retry-After`. It can take the reply when the other process is gone, or 600 seconds after the reply was stored or its last retry wait ended.
+</Note>
 
 ---
 
 ## Automatic crash-recovery on start
 
-Every gateway-managed channel redelivers any reply parked on a previous run, by a crash or because the bot stopped while the reply waited for a retry — no operator step, symmetric with the inbound journal's `replay()` sweep.
+About 5 seconds after a channel starts, the gateway sends the replies that are still in its store, up to 100 per start, oldest first.
 
-The gateway schedules `WebSocketGateway._replay_outbound_dlq(bot)` about 5 seconds after each channel task starts (a grace period for the transport to connect), then calls `OutboundDLQ.redeliver(send)` — draining parked replies oldest-first through the adapter's own `send_message`, so the platform's normal retry/backoff still applies. A redelivery that fails again is kept for the next boot, bounded by the DLQ's existing TTL / `max_size` / `attempts` invariants. Failure never blocks channel start — the behaviour degrades to today's "parked until manual replay".
+The store holds each reply from before its first send, so this also finds the replies of a killed process. Replies that a running process is sending are skipped. A resend that fails stays in the store for the next start.
+
+The store keeps up to 10,000 replies. Replies older than 7 days are removed when a new one is stored.
 
 Most redelivered replies carry a **visible duplicate marker** so an ambiguous redelivery is never silent:
 
@@ -188,42 +177,12 @@ Reply-to and thread routing are preserved either way. When something is recovere
 Outbound crash-recovery: redelivered N parked repl(y/ies) on start (marked as possible duplicates)
 ```
 
-```mermaid
-sequenceDiagram
-    participant Boot as 🛠️ Gateway boot
-    participant Bot as 📡 Adapter
-    participant DLQ as 💾 OutboundDLQ
-    participant Platform as 📱 Platform API
-    participant User as 👤 User
-
-    Boot->>Bot: start_channels()
-    Note over Boot,Bot: 5s grace for transport connect
-    Boot->>DLQ: _replay_outbound_dlq(bot)
-    DLQ->>DLQ: redeliver(send) — oldest first
-    loop each parked reply
-        alt labelled fits under max_message_length
-            DLQ->>Bot: send_message(♻️ marker + text)
-        else labelled exceeds limit
-            DLQ->>Bot: send_message(original text, no marker)
-        end
-        Bot->>Platform: send
-        alt success
-            Platform-->>Bot: 200 OK
-            Bot-->>User: recovered reply
-            DLQ->>DLQ: delete entry
-        else re-fails
-            Platform-->>Bot: transient error
-            DLQ->>DLQ: keep entry, attempts++
-        end
-    end
-```
-
 <Note>
 **Telegram example.** Telegram counts `length_unit="utf16"` with a 4096 cap. A parked reply of 2048 emoji (4096 UTF-16 units — exactly at the cap) now replays successfully: the marker is dropped on that one reply because marker + text would exceed 4096, and the original text is sent unchanged. A shorter reply still gets the marker.
 </Note>
 
 <Note>
-Only the exact reply the drainer is currently redelivering is suppressed from re-parking. A genuinely-new reply that fails **concurrently** during the boot drain is still parked — the durable-outbound contract holds even mid-recovery.
+**Linear.** A resend that Linear does not accept now stays in the store. Before, it was deleted as if it had been delivered.
 </Note>
 
 Automatic crash-recovery introduced in [PraisonAI #3862](https://github.com/MervinPraison/PraisonAI/issues/3862). Limit-aware marker introduced in [PraisonAI #7386](https://github.com/MervinPraison/PraisonAI/pull/7386) (refs [#7081](https://github.com/MervinPraison/PraisonAI/issues/7081)).
@@ -232,36 +191,38 @@ Separate from this boot-time DLQ drainer, `ChannelSupervisor` also re-drains the
 
 ---
 
-## Which Channels Does This Apply To?
+## Which replies are stored
 
-Both retry/backoff **and** durable DLQ parking are on by default for every adapter — no `dlq_path` opt-in required.
+The store is on by default for every channel, but some replies are sent directly to the platform. The store and the `outbound_resilience` settings do not apply to those.
 
-| Channel | Retry/backoff | DLQ on exhaust |
+| Channel | Agent's chat reply | Message sent with `send_message()` |
 |---|---|---|
-| Telegram | ✅ default-on | ✅ default-on¹ |
-| Slack | ✅ default-on | ✅ default-on¹ |
-| Discord | ✅ default-on | ✅ default-on¹ |
-| WhatsApp | ✅ default-on | ✅ default-on¹ |
-| Email | ✅ default-on | ✅ default-on¹ |
-| Linear | ✅ default-on | ✅ default-on¹ |
-| AgentMail | ✅ default-on | ✅ default-on¹ |
+| Telegram¹ | ✅ Stored | ✅ Stored |
+| WhatsApp | ✅ Stored | ✅ Stored |
+| Signal | ✅ Stored | ✅ Stored |
+| Email | ✅ Stored | ✅ Stored |
+| AgentMail | ✅ Stored | ✅ Stored |
+| Slack | ❌ Sent directly | ✅ Stored |
+| Discord | ❌ Sent directly | ✅ Stored |
+| Linear | ❌ Sent directly | ✅ Stored |
 
-¹ Default DLQ location: `~/.praisonai/state/<platform>/outbound_dlq.sqlite`. Override with `outbound_resilience.dlq_path`; disable with `outbound_resilience.enabled = false`.
+¹ Each Telegram bot account has its own store: `~/.praisonai/state/telegram/<sha256 of the bot ID>/outbound_dlq.sqlite`. The bot ID is the part of the token before the `:`. The other channels use `~/.praisonai/state/<platform>/outbound_dlq.sqlite`.
+
+Also not stored:
+
+- **Streamed replies** (off by default): the final text is an edit of the live message.
+- **Later parts of a split reply**: each part is stored just before its own send, so a kill during part 1 loses the parts after it.
+
+Only the gateway reads `outbound_resilience` from YAML and sends stored replies at start:
+
+| You run | Stores replies | Reads the YAML block | Sends stored replies at start |
+|---|---|---|---|
+| `praisonai gateway start` | ✅ | ✅ | ✅ |
+| `praisonai bot start`, `BotOS` or a bot in Python | ✅ | ❌ | ❌ They wait for a gateway that uses the same store |
 
 <Note>
 **AgentMail additionally deduplicates at the provider.** `AgentMailBot` forwards a stable `Idempotency-Key` header on every attempt of a logical send. When retry crosses the AgentMail boundary after a timeout-after-send, the provider dedupes — no duplicate email is delivered. See [Duplicate protection on retries](/features/email-bot#duplicate-protection-on-retries).
 </Note>
-
-<Note>
-**Safe by default ([PR #3447](https://github.com/MervinPraison/PraisonAI/pull/3447)).** The outbound DLQ is now enabled on every adapter without any configuration — mirroring the inbound journal, which has been durable-by-default since PraisonAI #1915. A permanent send failure is parked at `~/.praisonai/state/<platform>/outbound_dlq.sqlite` for replay instead of silently dropped. The operator escape hatch is `outbound_resilience.enabled = false`.
-</Note>
-
-Both **text and media** now inherit the same policy:
-
-| Send path | Retry/backoff | Honours `Retry-After` |
-|---|---|---|
-| Text reply (`send_message`) | ✅ via `OutboundResilienceMixin` | ✅ |
-| Media upload (`DeliveryRouter.send_media`) | ✅ via `deliver_with_retry` | ✅ |
 
 ---
 
@@ -276,157 +237,99 @@ an image or file attachment is retried with the same bounded backoff and
 - The adapter's configured `_outbound_backoff` `BackoffPolicy` is reused;
   if the adapter has no policy, a default of `initial_ms=1000`,
   `max_ms=10000`, `factor=1.5`, `max_attempts=3` applies.
+- A media upload is retried, but not stored.
 - Adapters with no upload primitive still return `False` immediately —
   no wasted retries.
 - Permanent errors surface as before after the attempt budget is spent.
 
-See [Outbound Media Delivery → Retry & backoff on transient failures](/features/outbound-media-delivery#retry--backoff-on-transient-failures)
+See [Outbound Media Delivery](/features/outbound-media-delivery)
 for the media-specific sequence diagram and behaviour matrix.
 
 ---
 
 ## Configuration Options
 
-All settings live under `outbound_resilience` in your channel config (in `praisonai.yml` or via `BotConfig`).
+All settings go under `channels.<name>.outbound_resilience` in `gateway.yaml`. A `bots:` block in `praisonai.yml` does not reach the bots.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `bool` | `True` | Set to `False` to opt this channel out entirely — one attempt, no retry, no DLQ. |
-| `initial_ms` | `int` | `1000` | First backoff delay in milliseconds. |
-| `max_ms` | `int` | `10000` | Maximum backoff delay (caps exponential growth). |
-| `factor` | `float` | `1.5` | Multiplicative growth factor per retry. |
-| `max_attempts` | `int` | `3` | Total attempts before parking (1 = no retry). |
-| `jitter` | `float` | `0.25` | Random jitter fraction (0.0–1.0) applied to each delay. |
-| `dlq_path` | `str \| None` | `~/.praisonai/state/<platform>/outbound_dlq.sqlite` | Where permanent / exhausted failures are parked. Defaults to the canonical per-platform store (mirrors the inbound journal). Set to override for a shared volume, a custom filesystem, or a distinct file per instance. |
+| `enabled` | `bool` | `True` | `False` turns the store off. Telegram still makes up to 3 attempts; the other channels make one. |
+| `initial_ms` | `float` | `1000.0` | First retry delay in milliseconds. At least 100. |
+| `max_ms` | `float` | `10000.0` | Longest retry delay in milliseconds, before `jitter`. A `Retry-After` from the platform can be longer. |
+| `factor` | `float` | `1.5` | How much the delay grows with each retry. |
+| `max_attempts` | `int` | `3` | Attempts in total, 1 to 10. 1 means no retry. |
+| `jitter` | `float` | `0.25` | Random share (0.0–1.0) of each delay. |
+| `dlq_path` | `str \| None` | `None` | File for the store. `None` uses the [default path](#which-replies-are-stored). |
 
-The canonical default path is resolved via `resolve_durable_store_dir(<platform>)`. Set the `PRAISONAI_HOME` environment variable to relocate the whole `~/.praisonai/` root (useful in tests or containers).
-
-<Note>
-Before PraisonAI #3447 you had to set `dlq_path` to opt into a DLQ park. On #3447+ that step is unnecessary — the default path is already applied. Existing configs that set `dlq_path` continue to work unchanged (an explicit path always wins over the default).
-</Note>
-
-Full YAML example:
-
-```yaml
-bots:
-  slack:
-    outbound_resilience:
-      # dlq_path is optional — defaults to ~/.praisonai/state/slack/outbound_dlq.sqlite
-      max_attempts: 5
-      max_ms: 30000
-      factor: 2.0
-  discord:
-    outbound_resilience:
-      # Custom DLQ path for a shared volume
-      dlq_path: /var/lib/praisonai/state/discord/outbound_dlq.sqlite
-      max_attempts: 3
-```
+Set the `PRAISONAI_HOME` environment variable to move the default store, for example to a volume in a container. Some gateway files, such as pairing approvals, stay in `~/.praisonai/`.
 
 ---
 
 ## Transient DLQ Init Recovery
 
-If the default DLQ path is briefly unwritable when the adapter tries to initialise it (SQLite lock, disk permission race, transient FS error), Outbound Resilience does **not** latch itself into a permanently-degraded state. The failed send this turn is retried at the transport level and the DLQ init is re-attempted on the **next** send — so a first-turn storage blip does not silently disable durable parking for the life of the process.
+If the store cannot be opened, for example because of a SQLite lock, the reply is still sent and retried, but not stored. The next send tries to open the store again.
 
-```mermaid
-sequenceDiagram
-    participant Send as 📤 send #1
-    participant Init as 🔧 DLQ init
-    participant Storage as 💾 Storage
-    participant Send2 as 📤 send #2
-
-    Send->>Init: build OutboundDLQ(path)
-    Init->>Storage: open sqlite
-    Storage-->>Init: OSError (transient)
-    Note over Init: log warning<br/>degrade THIS send<br/>do NOT latch _ready
-    Init-->>Send: retry-only path (no park)
-    Send-->>Send: exception re-raised
-
-    Note over Storage: storage recovers
-
-    Send2->>Init: build OutboundDLQ(path) (retry)
-    Init->>Storage: open sqlite
-    Storage-->>Init: ok
-    Init-->>Send2: DLQ ready, park permanent failures
-```
-
-You will see a `Failed to initialize outbound DLQ (will retry on next send): <error>` warning in the log the first time this happens; a subsequent send will silently succeed if storage has recovered.
+The log then shows `Failed to initialize outbound DLQ (will retry on next send): <error>`.
 
 ---
 
 ## Common Patterns
 
-**Opt one channel out entirely:**
+**Keep the store on a Docker volume:**
 
 ```yaml
-bots:
-  email:
-    outbound_resilience:
-      enabled: false   # one attempt, no retry, no DLQ park
-```
-
-**Use a shared DLQ path (e.g. a Docker volume):**
-
-```yaml
-bots:
-  slack:
-    outbound_resilience:
-      dlq_path: /var/lib/praisonai/state/slack/outbound_dlq.sqlite
-```
-
-**Aggressive retry for a flaky upstream (defaults handle 99% of cases):**
-
-```yaml
-bots:
+channels:
   whatsapp:
+    token: ${WHATSAPP_ACCESS_TOKEN}
+    phone_number_id: ${WHATSAPP_PHONE_NUMBER_ID}
+    verify_token: ${WHATSAPP_VERIFY_TOKEN}
     outbound_resilience:
-      max_attempts: 5
+      dlq_path: /var/lib/praisonai/whatsapp/outbound_dlq.sqlite
+```
+
+**Retry longer on a platform that often fails:**
+
+```yaml
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    outbound_resilience:
+      max_attempts: 8
       max_ms: 30000
       factor: 2.0
 ```
 
-**DLQ replay** — failed replies parked in the SQLite DLQ can be replayed with the same tooling as the inbound DLQ. See [Inbound DLQ](/features/inbound-dlq) for the analogous replay command.
+**Send the stored replies now:** restart the gateway. The `praisonai bot dlq` commands work on [inbound messages](/features/inbound-dlq) only.
 
 ---
 
 ## Best Practices
 
 <AccordionGroup>
-<Accordion title="Keep the default ~/.praisonai/state/ writable">
-  The default DLQ path is `~/.praisonai/state/<platform>/outbound_dlq.sqlite`. If your process runs as a user with no home directory, or `~/.praisonai/` is on a container tmpfs, parked failures are still logged but lost on restart — set `PRAISONAI_HOME` to a persistent path or override `dlq_path` explicitly.
+<Accordion title="Keep ~/.praisonai/state/ on a disk that survives a restart">
+  In a container, a store on a temporary filesystem is lost together with its replies. Set `PRAISONAI_HOME` to a persistent path, or set `dlq_path`.
 </Accordion>
 
-<Accordion title="Default values are sane — only tune when you see real DLQ growth">
-  The defaults (`initial_ms=1000`, `max_ms=10000`, `max_attempts=3`) handle the vast majority of transient failures. Only adjust them after observing DLQ entries accumulating in your SQLite file — that signals the defaults are too aggressive or too conservative for your traffic.
+<Accordion title="Two Telegram bots on one host keep separate stores">
+  Each Telegram bot account has its own subfolder, so one bot never sends the reply of another. Do not give two bots the same `dlq_path`. Two bots of another platform on one host share the default store, so give each its own `dlq_path`.
 </Accordion>
 
-<Accordion title="Override dlq_path only for shared or per-instance filesystems">
-  The default `~/.praisonai/state/<platform>/outbound_dlq.sqlite` is already persistent on any conventional deployment. Set `dlq_path` when you need a shared filesystem (multi-replica) or a distinct file per instance.
-
-  ```yaml
-  # ✅ Default — durable, per-platform, isolated
-  # (omit dlq_path)
-
-  # ✅ Shared volume — multi-replica setup
-  dlq_path: /var/lib/praisonai/state/slack/outbound_dlq.sqlite
-
-  # ❌ Bad — lost on container restart
-  dlq_path: /tmp/slack-dlq.sqlite
-  ```
+<Accordion title="Give each machine or container its own store file">
+  A gateway can only check for other senders on the same machine. Two containers on one store file can send the same reply twice.
 </Accordion>
 
-<Accordion title="Don't disable resilience just because retries are slow — increase factor or max_ms instead">
-  Slow retries usually mean the platform backoff is long (e.g., `Retry-After: 60`). The mixin already honours `Retry-After` headers automatically. Increase `max_ms` to allow longer waits rather than disabling resilience entirely — `enabled: false` also throws away durable parking, which is almost never what you want.
+<Accordion title="Keep the store private">
+  The store holds reply text and chat IDs without encryption, and its file permissions follow your system defaults. On a shared machine, run `chmod 700 ~/.praisonai/state`, or do the same for the folder of your `dlq_path`.
 </Accordion>
 
-<Accordion title="Durable park is the default — no separate mode to opt into">
-  Outbound Resilience now parks permanent and exhausted failures automatically. You don't need to set `dlq_path` or opt in to a separate "durable delivery" mode — the mixin uses the same canonical `~/.praisonai/state/<platform>/outbound_dlq.sqlite` store as the inbound journal. Set `outbound_resilience.enabled = false` only if you genuinely want the pre-#3447 retry-without-park behaviour (fire-and-forget channels, ephemeral test bots).
+<Accordion title="Keep the defaults until replies pile up in the store">
+  The defaults wait about 2.5 seconds in total, unless the platform sends a `Retry-After`. If many replies stay in the store after temporary errors, raise `max_attempts` and `factor`. `max_ms` only matters once a delay reaches it. Do not use `enabled: false` because retries are slow: it also removes the store.
 </Accordion>
 
-<Accordion title="A parked reply now survives a restart on its own — Durable Delivery covers a crash during a retry">
-  Once a reply is parked in the DLQ, the gateway automatically redelivers it on the next boot (labelled `♻️ Recovered after restart — this reply may be a duplicate.`). See [Automatic crash-recovery on start](#automatic-crash-recovery-on-start). A planned stop during a retry wait parks the reply too. The only remaining loss window is a crash that hits **after** the send failed but **before** the entry was persisted — the same narrow window covered by Durable Delivery's SQLite outbox. Reach for [Durable Delivery](/features/durable-delivery) when you need that pre-park guarantee; for the typical exhausted-retry case, Outbound Resilience alone is now crash-safe.
+<Accordion title="A reply survives a crash during its send">
+  A stored reply survives a kill during the send and during a retry wait. It can still be lost if the process dies before the reply is stored, or if the store could not be written, which is logged. In your own adapter you can close that gap: see [Defer completion until reply is delivered](/features/inbound-journal#defer-completion-until-reply-is-delivered-opt-in). A kill just after the platform accepted the reply can send it twice, which is why it carries the ♻️ note.
 
-  Retries here still resend the whole reply. When sends run under the gateway outbox, a reply split across multiple platform messages instead resumes at the first unsent chunk — see [Resumable chunk delivery](/features/durable-delivery#resumable-chunk-delivery-multi-part-replies).
+  [Durable Delivery](/features/durable-delivery) is for sends you queue yourself with `send_durable()`. It can also resume a long reply at the first unsent part: see [Resumable chunk delivery](/features/durable-delivery#resumable-chunk-delivery-multi-part-replies).
 </Accordion>
 </AccordionGroup>
 
