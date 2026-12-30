@@ -1,7 +1,7 @@
 ---
 title: "Gateway Error Handling"
 sidebarTitle: "Error Handling" 
-description: "Unicode-safe error handling for Gateway bot replies with root-cause extraction"
+description: "What users see when a gateway bot turn fails, and what stays in the logs"
 icon: "shield-check"
 ---
 
@@ -10,7 +10,7 @@ The gateway now ships in the `praisonai-bot` package. `praisonai serve gateway` 
 </Note>
 
 
-Gateway error handling automatically sanitises exception text to prevent encoding crashes while preserving meaningful error information for users.
+When a turn fails, the gateway sends the user a clear reply and keeps the error detail in the logs.
 
 ```python
 from praisonaiagents import Agent
@@ -20,19 +20,18 @@ agent = Agent(
     instructions="Help the user",
     model="gpt-6-luna",
 )
-# Gateway bots receive clean ASCII-safe errors — not raw stack traces
+# If this turn fails, the user gets a clear reply, not the raw error
 agent.start("What's the weather?")
 ```
 
 
-The user sends a message that triggers an internal error; the gateway sanitises the exception to ASCII-safe text in the reply while logging full detail.
+The user sends a message that triggers an internal error; the gateway replies with a [failure text](/features/failure-reply) and logs the full detail.
 
 ```mermaid
 graph LR
     subgraph "Error Handling Flow"
-        Exception[⚠️ Exception] --> Extract[🔍 Extract Root Cause]
-        Extract --> Sanitize[🔧 Sanitize to ASCII]
-        Sanitize --> Reply[💬 User Reply]
+        Exception[⚠️ Exception] --> Classify[🔍 Find Failure Class]
+        Classify --> Reply[💬 Failure Reply]
         Exception --> Log[📝 Full Unicode Log]
     end
     
@@ -42,7 +41,7 @@ graph LR
     classDef log fill:#6366F1,stroke:#7C90A0,color:#fff
     
     class Exception error
-    class Extract,Sanitize process
+    class Classify process
     class Reply output
     class Log log
 
@@ -52,7 +51,7 @@ graph LR
 
 <Steps>
 <Step title="Simple Usage">
-Error handling is automatic — no configuration needed. When agents throw exceptions containing Unicode characters, the gateway safely converts them for bot replies.
+Error handling is automatic — no configuration needed.
 
 ```python
 from praisonaiagents import Agent
@@ -63,19 +62,20 @@ agent = Agent(
     model="gpt-6-luna"
 )
 # When the agent hits an API error (quota, rate limit, auth, timeout),
-# the gateway sends the user a clean message — not a stack trace.
+# the gateway sends the user a clear message — not a stack trace.
 agent.start("What's the weather?")
 ```
 </Step>
 
 <Step title="Test Error Handling">
-Verify your version includes Unicode-safe error handling:
+Print the reply for an error:
 
-```bash
-python -c "from praisonai_bot.gateway.unicode_utils import safe_error_message; print('OK')"
+```python
+from praisonaiagents.bots import render_failure_reply
+
+print(render_failure_reply(Exception("provider error")).text)
+# I couldn't complete that due to an unexpected error. Please resend.
 ```
-
-If this runs without error, your install includes the ASCII-safe error sanitizer (originally PraisonAI PR #1754; extended in PR #3430 to strip box-drawing frame characters).
 </Step>
 </Steps>
 
@@ -93,17 +93,14 @@ sequenceDiagram
     User->>Bot: Send message
     Bot->>Gateway: Forward to agent
     Gateway->>Agent: Process request
-    Agent-->>Gateway: Exception with Unicode (⚠️ quota exceeded)
-    Gateway->>Gateway: Extract root cause
-    Gateway->>Gateway: Sanitize to ASCII-safe text
-    Gateway-->>Bot: "API quota exceeded. Check billing."
-    Bot-->>User: Clean error message
+    Agent-->>Gateway: Exception
+    Gateway->>Gateway: Log the error
+    Gateway->>Gateway: Pick the text for the failure class
+    Gateway-->>Bot: "I couldn't complete that due to an unexpected error. Please resend."
+    Bot-->>User: Failure reply
 ```
 
-The gateway processes exceptions in three stages:
-1. **Root-cause extraction** — identifies the underlying API error
-2. **Unicode sanitization** — converts symbols to ASCII-safe equivalents  
-3. **Safe reply** — sends clean message to user via bot
+See [Failure Reply → Reason codes](/features/failure-reply#reason-codes) for every failure class. Telegram bots on the gateway use these texts since [PraisonAI PR #8494](https://github.com/MervinPraison/PraisonAI/pull/8494), and the "working" reaction is removed when a turn fails. Older releases sent `Error: ...` with text from the exception.
 
 ### Related Helpers
 
@@ -112,7 +109,7 @@ The `unicode_utils` module exports two sibling helpers alongside `safe_error_mes
 | Helper | Purpose |
 |--------|---------|
 | `safe_log_message(exc)` | Preserves Unicode for UTF-8-capable log handlers, replacing lone surrogates (U+D800–U+DFFF) with U+FFFD. Use it for logs instead of user-facing replies. |
-| `extract_root_cause_from_error(text)` | Pulls the underlying API error out of chained exceptions before sanitising — this powers the Recognized Error Types table below. |
+| `extract_root_cause_from_error(text)` | Pulls the underlying API error out of an error text. Bot replies no longer use it. |
 
 ---
 
@@ -138,7 +135,7 @@ See [Gateway Handshake Protocol](/features/gateway-handshake-protocol) for the f
 
 ## Structured turn-failure error (wire)
 
-The Unicode sanitiser protects chat-reply text; the typed `outcome.error` on the final response frame protects programmatic clients (operator UIs, OpenAI-compat consumers, custom bots).
+The failure reply covers chat users; the typed `outcome.error` on the final response frame protects programmatic clients (operator UIs, OpenAI-compat consumers, custom bots).
 
 The end-user text comes from a fixed per-code table (`_TURN_ERROR_MESSAGES`), never `str(e)`. See [Gateway Turn Error Codes](/features/gateway-turn-error-codes) for the full code vocabulary.
 
@@ -161,23 +158,9 @@ Queued messages are processed in FIFO order. See [Gateway Session Continuity](/f
 
 ## Common Patterns
 
-### Recognized Error Types
-
-The gateway automatically recognizes and formats these error patterns:
-
-| Pattern matched in exception | User-facing reply |
-|------------------------------|-------------------|
-| `Error code: <N> - <msg>` (OpenAI format) | `Error <N>: <msg>` |
-| `HTTP <N>: <msg>` | `Error <N>: <msg>` |
-| Contains `quota` (exceeded / insufficient) | `API quota exceeded. Check billing.` |
-| Contains `rate limit` (exceeded) | `Rate limit exceeded. Try again later.` |
-| Contains `authentication` (failed) | `Authentication failed. Check API key.` |
-| Contains `timeout` | `Request timeout. Try again.` |
-| (anything else) | Original error text, sanitized to ASCII |
-
 ### Symbol Replacements
 
-Unicode symbols are replaced with ASCII equivalents:
+`safe_error_message(exc)` replaces Unicode symbols with ASCII equivalents:
 
 | Unicode | ASCII | Description |
 |---------|-------|-------------|
@@ -200,15 +183,7 @@ Accented letters (á, é, ñ, etc.) are converted to their base forms (a, e, n).
 
 ### Before vs After
 
-**Before PR #1754 (broken on Windows):**
-```
-User sees: 'charmap' codec can't encode character '⚠' in position 27: character maps to <undefined>
-```
-
-**After PR #1754 (safe on all platforms):**
-```
-User sees: API quota exceeded. Check billing.
-```
+These show console output through `safe_print`, which uses `safe_error_message` when the console cannot show a character.
 
 **Before PR #3430 (cluttered `?` placeholders around the frame on Windows cp1252):**
 ```
@@ -226,7 +201,7 @@ User sees: Please run: playwright install
 
 <AccordionGroup>
 <Accordion title="Monitor Gateway Logs">
-Full Unicode exception details are preserved in gateway logs for debugging while users see clean ASCII-safe messages.
+Full Unicode exception details are preserved in gateway logs for debugging while users see the failure reply.
 
 ```bash
 praisonai gateway logs
@@ -237,7 +212,7 @@ praisonai gateway logs
 Set up billing alerts and monitor usage to prevent quota exceeded errors:
 
 ```bash
-# Users see: "API quota exceeded. Check billing."
+# The gateway log shows the provider's quota error
 # Solution: Add credits at platform.openai.com
 ```
 </Accordion>
