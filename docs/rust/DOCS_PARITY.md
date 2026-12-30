@@ -48,7 +48,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Guardrails | 11 | 1 | 327 |
 | ✅ Handoffs | 14 | 1 | 376 |
 | ✅ Hooks | 14 | 1 | 388 |
-| ✅ Image | 4 | 1 | 108 |
+| ✅ Image | 5 | 1 | 108 |
 | ✅ Jobs | 11 | 1 | 235 |
 | ✅ Knowledge | 12 | 1 | 175 |
 | ✅ LLM | 16 | 1 | 461 |
