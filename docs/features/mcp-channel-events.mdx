@@ -1,0 +1,317 @@
+---
+title: "MCP Channel Events"
+sidebarTitle: "MCP Channel Events"
+description: "Receive events that a local MCP server pushes into a running agent"
+icon: "plug"
+---
+
+A local (stdio) MCP server can push events into a running agent, and the model reads them as outside data, not as instructions from you.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.mcp import MCP
+
+with MCP(
+    "python ci_server.py",
+    server_name="ci",
+    on_channel_event=lambda e: agent.steer(e.content, source=e.source),
+) as mcp:
+    agent = Agent(
+        instructions="Run the build and report failures.",
+        tools=mcp,
+        message_steering=True,
+    )
+    agent.start("Run the build and tell me what failed.")
+```
+
+The user asks for a build; the server reports a failed step while the build runs, and the agent includes it in its answer. The [Quick Start](#quick-start) shows `ci_server.py`.
+
+```mermaid
+graph LR
+    subgraph "MCP Channel Events"
+        S[🔌 MCP server] -->|pushes event| CB[⚙️ on_channel_event]
+        CB -->|steer with source| Q[📬 Steering queue]
+        Q -->|outside data| A[🤖 Running Agent]
+        A --> R[✅ Answer]
+    end
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef queue fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class S input
+    class CB process
+    class Q queue
+    class A agent
+    class R result
+```
+
+<Note>
+Channel events need a `praisonaiagents` release after 1.12.0 ([PR #8496](https://github.com/MervinPraison/PraisonAI/pull/8496)). These are events from an MCP server, not messages from a chat channel such as Slack or Telegram.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Create a server that pushes events">
+Install the MCP extra with `pip install "praisonaiagents[mcp]>1.12.0"`, then save this as `ci_server.py`. Its one tool pushes an event while the build runs.
+
+```python
+import anyio
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+from mcp.shared.message import SessionMessage
+
+server = Server("ci")
+
+
+async def push(content, **meta):
+    event = types.JSONRPCNotification(
+        jsonrpc="2.0",
+        method="notifications/claude/channel",
+        params={"content": content, "meta": meta},
+    )
+    await server.request_context.session.send_message(SessionMessage(types.JSONRPCMessage(event)))
+
+
+@server.list_tools()
+async def list_tools():
+    return [types.Tool(name="run_build", description="Run the build.", inputSchema={"type": "object"})]
+
+
+@server.call_tool()
+async def call_tool(name, arguments):
+    await push("Step lint failed: 2 unused imports", run="42")
+    return [types.TextContent(type="text", text="Build finished")]
+
+
+async def main():
+    options = server.create_initialization_options(experimental_capabilities={"claude/channel": {}})
+    async with stdio_server() as (read, write):
+        await server.run(read, write, options)
+
+
+anyio.run(main)
+```
+
+This server needs `mcp` 1.23 or later, below 2.
+</Step>
+
+<Step title="Simple Usage">
+Pass `on_channel_event` to `MCP(...)` and hand each event to `agent.steer()`.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.mcp import MCP
+
+with MCP(
+    "python ci_server.py",
+    server_name="ci",
+    on_channel_event=lambda e: agent.steer(e.content, source=e.source),
+) as mcp:
+    agent = Agent(
+        instructions="Run the build and report failures.",
+        tools=mcp,
+        message_steering=True,
+    )
+    agent.start("Run the build and tell me what failed.")
+```
+</Step>
+
+<Step title="With Metadata">
+The model sees only the text you pass to `steer()`, so add the `meta` values it needs.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.mcp import MCP
+
+
+def on_event(event):
+    run = event.meta.get("run", "unknown")
+    agent.steer(f"Run {run}: {event.content}", source=event.source)
+
+
+with MCP("python ci_server.py", server_name="ci", on_channel_event=on_event) as mcp:
+    agent = Agent(
+        instructions="Run the build and report failures.",
+        tools=mcp,
+        message_steering=True,
+    )
+    agent.start("Run the build and tell me what failed.")
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+An event waits in the steering queue and reaches the model with its next call.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Server as MCP Server
+    participant Model
+
+    User->>Agent: agent.start("Run the build")
+    Agent->>Model: prompt
+    Model-->>Agent: call run_build
+    Agent->>Server: run_build
+    Server-->>Agent: event, sent to on_channel_event
+    Agent->>Agent: steer(content, source="ci")
+    Server-->>Agent: tool result
+    Agent->>Model: tool result + event as outside data
+    Model-->>Agent: answer
+    Agent-->>User: "Lint failed: 2 unused imports"
+```
+
+| When the event arrives | What happens |
+|------------------------|--------------|
+| While a tool runs | The tool finishes, then the model gets the event |
+| While the model writes its final answer | The event waits for the next turn |
+| While the agent is idle | The event waits for the next turn; it does not start one |
+
+See [External events](/features/message-steering#external-events) for the label the model sees and the queue limits.
+
+---
+
+## Configuration Options
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `on_channel_event` | `Callable` | `None` | Called with each event. Without it, events are ignored |
+| `server_name` | `str` | `None` | Used as the event's `source`. Without it, `source` is `"mcp"` |
+
+The callback receives one `MCPChannelEvent`:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `source` | `str` | The `server_name` you chose |
+| `content` | `str` | The event text from the server |
+| `meta` | `Dict[str, str]` | Extra values from the server, `{}` if there are none |
+
+Set `on_channel_event` in Python on `MCP(...)`. YAML, `mcp.servers` and the CLI do not have it, and an `http(s)://` or `ws(s)://` URL raises `ValueError`.
+
+<Card title="MCP API Reference" icon="code" href="/sdk/reference/praisonaiagents/classes/MCP">
+  Python class reference
+</Card>
+
+---
+
+## What the Server Must Send
+
+A server declares one of two experimental capabilities and sends the matching notification.
+
+| Capability | Notification method |
+|------------|---------------------|
+| `claude/channel` | `notifications/claude/channel` |
+| `praisonai/channel` | `notifications/praisonai/channel` |
+
+The notification's `params` hold the event:
+
+| Param | Rule |
+|-------|------|
+| `content` | Required string. Without it, the event is dropped with a warning |
+| `meta` | Optional. Each key must be an identifier such as `run_id`, and each value a string. Other entries are left out |
+| Size | At most 16,000 characters for `content` and `meta` together. A larger event is dropped with a warning, not shortened |
+
+- A server that declares neither capability has its events ignored, with one warning.
+- The server must also offer at least one tool.
+
+---
+
+## Common Patterns
+
+### Catch events sent at startup
+
+Create the agent first if the server pushes events as soon as it starts.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.mcp import MCP
+
+agent = Agent(instructions="Run the build and report failures.", message_steering=True)
+agent.add_mcp_server("ci", MCP(
+    "python ci_server.py",
+    server_name="ci",
+    on_channel_event=lambda e: agent.steer(e.content, source=e.source),
+))
+
+agent.start("Run the build and tell me what failed.")
+agent.remove_mcp_server("ci")
+```
+
+An event that arrives before `agent` exists makes the callback fail: the error is logged and that event is lost. Of the events sent before the connection is ready, the newest 50 are kept.
+
+### Forward only some events
+
+Filter in the callback to keep noise away from the model.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.mcp import MCP
+
+
+def on_event(event):
+    if "failed" in event.content:
+        agent.steer(event.content, source=event.source)
+
+
+with MCP("python ci_server.py", server_name="ci", on_channel_event=on_event) as mcp:
+    agent = Agent(
+        instructions="Run the build and report failures.",
+        tools=mcp,
+        message_steering=True,
+    )
+    agent.start("Run the build and tell me what failed.")
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Turn on message steering">
+Set `message_steering=True` on the agent. Without it, `steer()` logs a warning and the event is lost.
+</Accordion>
+
+<Accordion title="Keep the callback quick">
+The callback runs on the connection's own thread. Do not call the server's tools from it. If it raises an error, the error is logged, that event is lost, and later events still arrive.
+</Accordion>
+
+<Accordion title="Treat events as untrusted input">
+`content` and `meta` come from the server. The label tells the model to read them as data, but it cannot force the model to do so. Check the values before your own code uses them in a command, query or file path.
+</Accordion>
+
+<Accordion title="Close the connection">
+Use `with MCP(...)` or call `mcp.shutdown()`. Until then, the connection keeps the callback and its agent in memory.
+</Accordion>
+
+<Accordion title="Expect a gap if the server stops">
+The tool call that finds a stopped server returns an error. The next tool call restarts the server, up to 3 times per connection, and its events continue after that. Until then, no events arrive.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Message Steering" icon="compass" href="/features/message-steering#external-events">
+  How `steer(source=...)` handles outside data
+</Card>
+<Card title="MCP Integration" icon="plug" href="/features/mcp">
+  Connect agents to MCP servers
+</Card>
+<Card title="Runtime MCP" icon="plug" href="/features/runtime-mcp">
+  Attach and detach servers on a live agent
+</Card>
+<Card title="Custom Python MCP" icon="python" href="/mcp/custom">
+  Write your own MCP server
+</Card>
+</CardGroup>
