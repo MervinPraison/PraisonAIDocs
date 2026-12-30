@@ -61,7 +61,6 @@ agent = Agent(
 )
 
 agent.start("Rename getUserName to getUserEmail in src/user.js")
-agent.diff()   # see what changed
 agent.undo()   # restore pre-run state
 ```
 
@@ -143,7 +142,7 @@ graph LR
 | Field | Default | What it does |
 |---|---|---|
 | `track_changes` | `True` for `full_auto`, else `False` | Keeps a shadow-git repo for the agent's workspace |
-| `snapshot` | `False` | Records one **pre-run** snapshot in `run_autonomous()`. `undo()` restores it; `diff()` with no argument compares against it |
+| `snapshot` | `False` | Records one **pre-run** snapshot in `run_autonomous()`. `undo()` restores it; `agent.diff()` compares the oldest one with the [latest snapshot](#diff-guarantees) |
 
 ---
 
@@ -235,6 +234,8 @@ sequenceDiagram
     FS->>Git: commit workspace state
     Git-->>FS: commit_hash
     Agent->>Agent: edits files via tools
+    Agent->>FS: track(message)
+    FS->>Git: commit edited state
     Agent->>FS: diff(from_hash)
     FS->>Git: git diff
     Git-->>Agent: FileDiff list
@@ -246,7 +247,7 @@ sequenceDiagram
 |-----------|------|
 | **Shadow git** | Hidden repo under `~/.praisonai/snapshots/` (honours `PRAISONAI_HOME`) — never affects your project git |
 | **`track()`** | Commits current file state; returns `SnapshotInfo` with hash |
-| **`diff()`** | Compares two snapshots or snapshot vs working tree |
+| **`diff()`** | Compares two snapshots (the second defaults to the latest). Paths come back exactly as stored; non-UTF-8 content never causes an error (after 1.12.0). See [Diff Guarantees](#diff-guarantees) |
 | **`restore()`** | Checks out files from a snapshot; optional file list for partial restore |
 | **Agent helpers** | `agent.undo()`, `agent.redo()`, `agent.diff()` when `track_changes=True` and `snapshot=True` |
 
@@ -322,7 +323,7 @@ graph TB
 | File ignored by the **current** `.gitignore` (`.env`, `venv`, `node_modules`, or a rule added *after* the snapshot) | **Preserved untouched** |
 | File ignored by the **restored snapshot's** `.gitignore` | **Preserved untouched** — even if the current project no longer ignores it |
 | File in the snapshot **and** tracked by the project's own git, but matching a `.gitignore` rule | **Restored** — ignore rules only apply to untracked files, so a committed baseline still comes back |
-| File with a non-ASCII name (`café.md`) or a literal `$VAR` in its name | **Round-trips exactly** — paths are never quoted or expanded |
+| File with a non-ASCII name (`café.md`) or a literal `$VAR` in its name | **Round-trips exactly** — paths are never quoted or expanded (also true for [`diff()`](#diff-guarantees) after 1.12.0) |
 | `files=[...]` selective restore | Only the listed files are touched; the ignore-aware prune step is skipped |
 
 ```python
@@ -341,6 +342,87 @@ agent.undo()   # edits rolled back, build/ left untouched
 
 <Note>
 `restore()` asks git itself (`git check-ignore`) whether each file is ignored, against both the current project's `.gitignore` and the snapshot's stored `.gitignore`. That keeps `agent.undo()` safe for `.env` secrets and for files you started ignoring after the snapshot was taken. Added in [PraisonAI PR #7340](https://github.com/MervinPraison/PraisonAI/pull/7340).
+</Note>
+
+---
+
+## Diff Guarantees
+
+`diff()` returns the real file path and that file's own line counts, even for awkward names, renames, and non-UTF-8 files.
+
+<Note>
+Needs a `praisonaiagents` release newer than 1.12.0 ([PraisonAI PR #8428](https://github.com/MervinPraison/PraisonAI/pull/8428)). Up to 1.12.0, a rename shows as one `modified` entry for the old path, and non-UTF-8 text makes `diff()` raise an error.
+</Note>
+
+```python
+from pathlib import Path
+
+from praisonaiagents import Agent
+from praisonaiagents.snapshot import FileSnapshot
+from praisonaiagents.tools import move_file
+
+demo = Path("rename-demo")
+demo.mkdir()
+(demo / "old.md").write_text("Hello\n")
+
+agent = Agent(
+    name="Renamer",
+    instructions="Rename files carefully.",
+    tools=[move_file],
+    approval=True,  # auto-approves every tool this agent has
+)
+
+snapshot = FileSnapshot(project_path="rename-demo")
+before = snapshot.track(message="Before rename")
+agent.start("Rename rename-demo/old.md to rename-demo/café.md")
+after = snapshot.track(message="After rename")
+
+for d in snapshot.diff(before.commit_hash, after.commit_hash):
+    print(d.status, d.path, d.additions, d.deletions)
+# added café.md 1 0
+# deleted old.md 0 1
+```
+
+```mermaid
+graph LR
+    B[📸 Snapshot before] --> D["🔍 diff()"]
+    A[📸 Snapshot after] --> D
+    D --> F[📋 One FileDiff per path]
+
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class B,A store
+    class D process
+    class F result
+```
+
+<Note>
+**A rename is two entries, not one**: the old path as `deleted` and the new path as `added`. Update any code that expects a single entry for a rename.
+</Note>
+
+| Case | What `diff()` returns |
+|------|-----------------------|
+| Non-ASCII name (`café.md`) | The real path, with correct counts |
+| Renamed file | Two entries: old path `deleted`, new path `added` |
+| Brackets in the name (`a[1].txt`) | Only that file's lines, never those of `a1.txt` |
+| Non-UTF-8 text (Latin-1) | Lines are counted; bytes that can't be decoded show as `�` |
+| Binary file | Listed with 0 additions and 0 deletions |
+| Windows line endings | `\r\n` is kept in `diff_content`, unless git is set to convert line endings (`core.autocrlf`, `.gitattributes`) |
+| File replaced by a directory of the same name | The file's entry covers only the file; files in the directory get their own entries |
+| File named like a git revision (`HEAD`) | Reported like any other file |
+
+<Warning>
+`diff()` compares snapshots, so it never sees edits made after the latest one. With `snapshot=True`, an autonomous agent takes a snapshot **before** each run, not after, so `agent.diff()` returns `[]` after the first run. Call `track()` before and after a run to see what it changed; each call copies the project's files to `~/.praisonai/snapshots/`, which is slow on large repos.
+</Warning>
+
+<Note>
+**Limits**
+- Removed lines whose own text starts with `--`, and added lines whose own text starts with `++`, are not counted.
+- Setting `GIT_LITERAL_PATHSPECS=1` in the environment leaves `diff_content` empty and counts at 0, and stops the agent's pre-run snapshot.
+- `restore(files=[...])` and `revert()` read paths as git patterns, so pass plain file paths, not wildcards.
+- With a standalone `FileSnapshot`, `track()` fails if a file was replaced by a directory since the last snapshot, and misses the new file if a directory was replaced by a file.
 </Note>
 
 ---
