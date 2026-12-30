@@ -53,7 +53,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Knowledge | 12 | 1 | 175 |
 | ✅ LLM | 16 | 1 | 453 |
 | ✅ Loops | 7 | 1 | 134 |
-| ✅ MCP | 12 | 1 | 222 |
+| ✅ MCP | 12 | 1 | 289 |
 | ✅ Memory | 11 | 1 | 273 |
 | ✅ OCR | 5 | 1 | 96 |
 | ✅ Optimizer | 1 | 1 | 317 |
