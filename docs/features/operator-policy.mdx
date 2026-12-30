@@ -1,0 +1,336 @@
+---
+title: "Operator Policy"
+sidebarTitle: "Operator Policy"
+description: "Deny rules for a whole machine that no rule, approval mode or saved answer lifts"
+icon: "shield-halved"
+---
+
+An operator policy is a file of `deny` rules, written by the administrator of the machine, that the [Python agents on it](#where-it-applies) obey.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.tools import execute_command
+
+agent = Agent(
+    name="Assistant",
+    instructions="Help the user with shell tasks.",
+    tools=[execute_command],
+)
+agent.start("Delete old-notes.txt")  # refused when the policy denies "bash:rm *"
+```
+
+The user asks for a deletion. The agent tries `rm`, the policy refuses it without asking anyone, and the agent tells the user that it may not do that.
+
+```mermaid
+graph LR
+    subgraph "Operator Policy"
+        Call[🤖 Tool call] --> Op{🛡️ Operator policy}
+        Op -->|denies it| Block[🚫 Refused]
+        Op -->|no rule for it| Rules{🔒 Your rules and<br/>approval mode}
+        Rules -->|deny| Block
+        Rules -->|allow| Run[✅ Runs]
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Call,Block agent
+    class Op,Rules check
+    class Run ok
+```
+
+<Note>
+This needs a release after PraisonAI 4.12.0 (`praisonaiagents` 1.12.0). Earlier versions ignore the file and the variable without a warning. See [PR #8498](https://github.com/MervinPraison/PraisonAI/pull/8498).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Write the policy">
+
+```yaml
+# policy.yml
+permissions:
+  "bash:rm *": deny
+  "read:*.env": deny
+```
+
+</Step>
+
+<Step title="Try it">
+
+Name the file in `PRAISONAI_SYSTEM_POLICY`. This check makes a tool call without a model, so it needs no API key:
+
+```python
+# check_policy.py
+from praisonaiagents import Agent
+from praisonaiagents.tools import execute_command
+
+agent = Agent(name="Check", instructions="Check the policy", tools=[execute_command], approval="bypass")
+
+print(agent.execute_tool("execute_command", {"command": "rm no-such-file"}))
+print(agent.execute_tool("execute_command", {"command": "echo hello"}))
+```
+
+```bash
+PRAISONAI_SYSTEM_POLICY=./policy.yml python check_policy.py
+```
+
+The first call returns the error `Tool 'execute_command' blocked by permission policy`. The second one runs, because the script allows everything else with `approval="bypass"`.
+
+</Step>
+
+<Step title="Install it for the whole machine">
+
+```bash
+sudo install -d -m 755 /etc/praisonai
+sudo install -m 644 policy.yml /etc/praisonai/policy.yml
+```
+
+Every program that you start from now on follows it. Agent code, YAML files and commands stay as they are.
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+The policy is read once, when the program builds its first agent, and checked before every tool call.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Policy as Operator policy
+    participant Tool
+
+    Agent->>Policy: Read the files (once)
+    User->>Agent: Delete old-notes.txt
+    Agent->>Policy: May I run "rm old-notes.txt"?
+    Policy-->>Agent: Denied
+    Agent-->>User: I am not allowed to do that
+    User->>Agent: List the files
+    Agent->>Policy: May I run "ls"?
+    Policy-->>Agent: No rule for it
+    Agent->>Tool: ls (your rules and approval mode apply)
+    Tool-->>Agent: Files
+    Agent-->>User: Here are the files
+```
+
+After you change the policy, restart gateways, bots and servers.
+
+### What cannot lift a denial
+
+| Someone tries | Result |
+|---|---|
+| `approval="bypass"`, `approval=True` or `--approval bypass` | Still denied |
+| An `allow` rule in `Agent(approval={"permissions": ...})`, with any priority | Still denied |
+| An `allow` rule in a config file or with `--allow`, also a narrower one | Still denied |
+| `permissions:` in a YAML file | Still denied |
+| An "always" answer that was saved earlier | Still denied |
+
+### Where it applies
+
+| Tool call | Covered |
+|---|---|
+| Agents in Python, including [handoff](/features/handoffs) targets and subagents | ✅ Yes |
+| `praisonai run`, `chat`, `code` and `workflow run`, bots and the gateway | ✅ Yes |
+| Tools that an external coding program such as Claude Code or Codex runs by itself | ❌ No |
+| `run:`, `python:` and `script:` steps of [job workflows](/features/job-workflows) | ❌ No |
+| Agents of `framework: crewai` or `autogen` | ❌ No |
+| Agents that run elsewhere with [`run_on=`](/features/placement), at a provider or in a container | ❌ No, unless the policy is installed there too |
+| Tools that `praisonai mcp serve` offers without an agent | ❌ No |
+| [`LiteAgent`](/features/lite-package), and Python code that calls a tool function itself | ❌ No |
+| The TypeScript and Rust SDKs | ❌ No |
+
+<Warning>
+The policy checks the tool calls of agents. It is not a sandbox: Python code in the same process can go around it. To contain code that you do not trust, use file permissions, a separate user or a container. See [Threat Model](/features/threat-model).
+</Warning>
+
+---
+
+## Choose a Location
+
+Both files are read if you use both, and every `deny` in either one counts.
+
+```mermaid
+graph TB
+    Q{Who may switch<br/>the policy off?}
+    Q -->|Only the administrator| Etc[🛡️ /etc/praisonai/policy.yml]
+    Q -->|Whoever starts the program| Env[⚙️ PRAISONAI_SYSTEM_POLICY]
+    Etc --> All[✅ Every deny rule counts]
+    Env --> All
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef place fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class Etc,Env place
+    class All ok
+```
+
+| Location | Read when | If the file is missing |
+|---|---|---|
+| `/etc/praisonai/policy.yml` | Always | No rules from it, and nothing changes |
+| The path in `PRAISONAI_SYSTEM_POLICY`. `~` works | The variable is set and not empty | Agents are not built |
+
+<Warning>
+Whoever starts the program can also unset `PRAISONAI_SYSTEM_POLICY`, and `sudo`, services and cron jobs may not inherit it. For rules that must hold, use `/etc/praisonai/policy.yml`.
+
+Do not run agents as root or as a user who may write the policy file: an agent could change it for the next start.
+</Warning>
+
+PraisonAI does not take the variable from a [project's `.env`](/features/env-file-loading). A script that calls `load_dotenv()` itself does.
+
+---
+
+## Configuration Options
+
+The file holds one block, `permissions:`, that maps patterns to `deny`:
+
+```yaml
+permissions:
+  "bash:rm *": deny
+  "bash:dd *":
+    action: deny
+    description: Overwrites disks
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `action` | `str` | required | Only `deny` |
+| `description` | `str` | `""` | A note for people who read the file |
+| `is_regex` | `bool` | `false` | Read the pattern as a regular expression |
+| `agent_name` | `str` | none | Limit the rule to agents with exactly this name, and agents without a name. Renaming the agent lifts it |
+| `enabled` | `bool` | `true` | `false` turns the rule off |
+| `priority` | number | `50` | Accepted, but changes nothing here: every `deny` counts |
+
+Patterns work as in [Declarative Permissions](/features/declarative-permissions#pattern-syntax).
+
+### When the policy has a mistake
+
+No agent is built until you fix it, and the `ValueError` names the file:
+
+```text
+The operator policy /etc/praisonai/policy.yml, pattern 'bash:rm *' is not valid: only 'deny' is accepted here, got 'allow'
+```
+
+This happens when:
+
+- a file exists but cannot be read, or `PRAISONAI_SYSTEM_POLICY` names a file that does not exist
+- a file is empty, is not valid YAML, or holds anything next to `permissions:`
+- a rule has another action, an unknown option, a value of the wrong type or an empty pattern
+- the same key is written twice
+
+<Warning>
+Every user who runs PraisonAI must be able to open `/etc/praisonai` and read the policy. If not, their agents are not built, because an unreadable policy could hold rules.
+</Warning>
+
+### What else changes with a policy
+
+A policy turns on permission checks for every agent, also for calls that it does not name:
+
+- A question on standard input that nobody answers is refused after about one second, when there is no terminal. An approval backend that you set yourself, or an `ask` rule in Python, still waits.
+- Within a minute, an agent may make 3 identical calls, 25 calls to one tool and 50 calls in total. [Further calls are blocked](/features/permissions#doom-loop-protection), except in `bypass` mode.
+- With a `read:` rule, other [secret files](/features/secret-read-gate) also need an approval. `approval=True` and `bypass` give it without asking.
+
+---
+
+## Common Patterns
+
+**Baseline for a shared machine:**
+
+```yaml
+permissions:
+  "bash:rm *": deny
+  "bash:dd *": deny
+  "read:*.env": deny
+  "read:*.env.*": deny
+  "write:/etc/*": deny
+  "edit:/etc/*": deny
+  "delete:/etc/*": deny
+```
+
+This stops common mistakes, not a determined agent. `mv`, `find . -delete` and `cat .env` in a shell still run, and `copy_file` and `move_file` are checked by their source only.
+
+**A family of commands**, as a regular expression in single quotes:
+
+```yaml
+permissions:
+  '^bash:(mkfs|shutdown|reboot)\b':
+    action: deny
+    is_regex: true
+```
+
+**No shell and no code.** The model does not see tools that you deny by name:
+
+```yaml
+permissions:
+  "*execute_command": deny   # also acp_execute_command and code_execute_command
+  "execute_code*": deny
+```
+
+**One agent only:**
+
+```yaml
+permissions:
+  "write_file":
+    action: deny
+    agent_name: "Web Researcher"
+```
+
+**A container image**, where the file is part of the image:
+
+```dockerfile
+COPY policy.yml /etc/praisonai/policy.yml
+RUN chmod 644 /etc/praisonai/policy.yml
+USER 1000
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Deny the whole tool when it matters">
+A `bash:` rule matches the text of a command. `bash:rm *` also catches `sudo rm` and `ls && rm x`, but a command can be worded in other ways. If no agent needs the shell, deny the shell and code tools by name, as shown above.
+</Accordion>
+
+<Accordion title="Name other tools that run commands">
+`bash:` rules cover `execute_command` and `acp_execute_command`. Deny any other tool that runs commands, such as `code_execute_command`, an MCP tool or your own `run_shell`, by its name.
+</Accordion>
+
+<Accordion title="Test with approval set to bypass">
+Without a terminal, risky tools are refused even when there is no policy, and with the same message. Use the script from the Quick Start: it shows that a call is refused because of the policy, and that others still run.
+</Accordion>
+
+<Accordion title="Keep the file in version control">
+Treat it like `/etc/sudoers`: review changes, and install it with your configuration management or in the image.
+</Accordion>
+
+<Accordion title="Use a managed config for allow and ask rules">
+A [managed config](/features/managed-config) can hold `allow` and `ask` rules and other settings, and covers agents that the `praisonai` commands start. If it cannot be loaded, the last good copy of a URL is used, or it is skipped. An operator policy holds only `deny` rules, also covers your own Python scripts, and stops agents if it cannot be read.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Declarative Permissions" icon="file-code" href="/features/declarative-permissions">
+  Your own rules in YAML, on the command line or in Python
+</Card>
+<Card title="Permissions" icon="shield-halved" href="/features/permissions">
+  How rules are matched, and the Python API
+</Card>
+<Card title="Permission Modes" icon="shield-check" href="/features/permission-modes">
+  From read-only to bypass
+</Card>
+<Card title="Managed Config" icon="building" href="/features/managed-config">
+  Settings and rules for a whole organisation
+</Card>
+</CardGroup>
