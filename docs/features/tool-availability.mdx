@@ -1,11 +1,11 @@
 ---
 title: "Tool Availability Gating"
 sidebarTitle: "Tool Availability"
-description: "Hide tools from the LLM when environment dependencies are missing"
+description: "Hide tools that cannot run from the LLM, and refuse calls to them"
 icon: "toggle-on"
 ---
 
-A tool with an availability check is offered to the model only while the check passes, so the model cannot call a tool that cannot run.
+A tool with an availability check is offered to the model only while the check passes. If the model calls the tool anyway, the agent refuses the call and gives the reason.
 
 ```python
 import os
@@ -24,14 +24,14 @@ agent.start("Research quantum computing")
 
 
 
-The user requests work that needs a gated tool; unavailable tools are hidden from the schema so the model cannot call them.
+The user requests work that needs a gated tool; unavailable tools are hidden from the schema, and [a call to one is refused](#when-the-model-calls-an-unavailable-tool).
 
-**An agent runs the check before every request to the model.** The tool appears as soon as the check passes, also in the middle of a conversation. This includes tools passed by name. The check returns `(bool, reason)`. An agent also accepts a plain bool, but `list_available_tools()` hides such a tool. If the check raises, the tool is hidden for that request. The reason is logged at `INFO` level.
+**An agent runs the check at the start of every message.** The tool appears from the next message after the check passes, also in the middle of a conversation. This includes tools passed by name. The check returns `(bool, reason)`. An agent also accepts a plain bool, but `list_available_tools()` hides such a tool. If the check raises, the tool is hidden for that message. The reason is logged at `INFO` level.
 
 If `tool_choice` names a tool that is not offered, `"auto"` is sent and a warning is logged. If no tool is left, `tool_choice` is not sent.
 
 <Note>
-Up to PraisonAI 4.10.0, an agent did not run the checks of the tools in `tools=[...]`. Only `list_available_tools()` did.
+Up to PraisonAI 4.10.0, an agent did not run the checks of the tools in `tools=[...]`. Only `list_available_tools()` did. Up to 4.12.0, a tool that was hidden still ran if the model called it.
 </Note>
 
 `list_available_tools()` lists the registered tools that can run now. It remembers each result for 30 seconds:
@@ -164,16 +164,108 @@ sequenceDiagram
     Tool-->>Agent: (is_available, reason)
     alt Available
         Agent->>LLM: Request with the tool
-        LLM->>Tool: Call tool
     else Unavailable
         Agent->>LLM: Request without the tool
+    end
+
+    Note over Agent,LLM: The model calls the tool
+    LLM-->>Agent: Tool call
+    Agent->>Tool: check_availability()
+    Tool-->>Agent: (is_available, reason)
+    alt Available
+        Agent->>Tool: Run the tool
+        Tool-->>Agent: Result
+        Agent->>LLM: Result
+    else Unavailable
+        Agent->>LLM: Error with the reason (the tool does not run)
     end
 ```
 
 | Who checks | When | Cached |
 |------------|------|--------|
-| An agent, for the tools in `tools=[...]` | Before every request to the model | No |
+| An agent, for the tools in `tools=[...]` | At the start of every message (`chat()`, `start()`) | No |
+| An agent, for the tool that is called | Just before the tool runs, on every call and retry | No |
 | `list_available_tools()`, for registered tools | When you call it | 30 seconds per tool |
+
+---
+
+## When the Model Calls an Unavailable Tool
+
+If the model calls a tool it remembers from an earlier message, or one that has just become unavailable, the agent refuses the call and the tool does not run.
+
+<Note>
+This needs a release after PraisonAI 4.12.0. Up to 4.12.0, the tool still ran, or an MCP tool with the same name ran instead.
+</Note>
+
+<Tabs>
+<Tab title="Missing Key">
+
+```python
+import os
+from praisonaiagents import Agent, tool
+
+@tool(availability=lambda: (bool(os.getenv("PAY_API_KEY")), "PAY_API_KEY missing"))
+def charge_card(amount: int) -> str:
+    """Charge the user's card."""
+    return f"charged {amount}"
+
+agent = Agent(name="Checkout", instructions="Help with payment.", tools=[charge_card])
+
+print(agent.execute_tool("charge_card", {"amount": 1}))
+# {'error': "Tool 'charge_card' is not available: PAY_API_KEY missing"}
+
+os.environ["PAY_API_KEY"] = "demo"
+print(agent.execute_tool("charge_card", {"amount": 2}))
+# charged 2
+```
+
+</Tab>
+<Tab title="Check That Raises">
+
+```python
+from praisonaiagents import Agent, tool
+
+def check_service():
+    raise RuntimeError("no service")
+
+@tool(availability=check_service)
+def lookup(query: str) -> str:
+    """Look something up."""
+    return query
+
+agent = Agent(name="Helper", instructions="Answer questions.", tools=[lookup])
+
+print(agent.execute_tool("lookup", {"query": "tea"}))
+# {'error': "Tool 'lookup' is not available: Availability check failed: no service"}
+```
+
+</Tab>
+</Tabs>
+
+| Case | What happens |
+|------|--------------|
+| The check gives no reason, such as `availability=lambda: False` | The error is `Tool '<name>' is not available` |
+| `chat()`, `achat()`, `start()`, `astart()` | The model gets the error text, with the reason, as the tool result |
+| `execute_tool_async()` | Returns the same error as `execute_tool()` |
+| [Code mode](/features/code-execution-with-tools) | The call raises a `PermissionError` that contains the reason |
+| [Retries](/features/tool-retry-policy) | A refused call is not retried, even if the reason reads like a network error |
+| [Approval](/features/approval) | Approval is asked first, so a call you approve can still be refused. In code mode, a tool that always needs approval is checked before you are asked |
+| An `MCP(...)` server in `tools=[...]` has a tool with the same name as an unavailable tool | The call is refused, and the MCP tool does not run |
+| A tool found only in the global registry, with [`allow_global_tools=True`](/features/tool-config) | Not checked: the sync methods run the tool. The async methods do not find it |
+
+The refusal is logged at `INFO` level.
+
+<Warning>
+The model sees the reason, including the text of an exception the check raises. Keep passwords, tokens and connection strings out of it.
+</Warning>
+
+Availability is not access control: calling the function yourself or using it as a `Workflow` step skips the check. To stop an agent from using a tool, use a [policy](/features/policy-engine).
+
+<Note>
+Sync calls also pass the refusal through output guardrails and [external-content markers](/features/prompt-injection-protection). Async calls do not.
+</Note>
+
+The release that adds this also stops sync retries of [caller errors](/features/tool-retry-policy) that read like network errors: a tool that raises `ValueError("timeout must be positive")` runs once, as on the async path.
 
 ---
 
@@ -346,7 +438,7 @@ register_tool(simple_function)
 
 ## Availability Caching
 
-`list_available_tools()` caches each check for **30 seconds**. An agent does not cache: it runs the checks of its tools before every request.
+`list_available_tools()` caches each check for **30 seconds**. An agent does not cache: it runs the checks of its tools at the start of every message, and the check of a tool again before each call to it.
 
 | State | TTL | Behaviour |
 |---|---|---|
@@ -363,7 +455,7 @@ The TTL and grace window are internal defaults (both 30 s) on `ToolRegistry` and
 - `registry.clear()` — wipes everything.
 
 <Tip>
-If a check needs the network or starts a program, keep its result for a while in the check itself, because an agent runs it before every request.
+If a check needs the network or starts a program, keep its result for a while in the check itself, because an agent runs it at the start of every message and before every call.
 </Tip>
 
 ---
@@ -450,7 +542,7 @@ agent = Agent(
 
 <AccordionGroup>
 <Accordion title="Keep Checks Fast" icon="clock">
-An agent runs the checks of its tools before every request to the model, so each one must be fast (< 100ms recommended).
+An agent runs the checks of its tools at the start of every message, and again before each call, so each one must be fast (< 100ms recommended).
 
 **Good**: Environment variable checks, import tests, quick pings
 **Bad**: Full API calls, heavy file operations, long network requests
