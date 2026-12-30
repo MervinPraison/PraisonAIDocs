@@ -209,7 +209,7 @@ Nine per-channel fields control shell execution and approval routing.
 | `auto_approve_shell` | `bool` | `True` | Runs every shell call immediately (`AutoApproveBackend`) **only on a loopback-bound gateway + non-group channel**. On externally-bound gateways or any channel with a `group_policy`, the gateway downgrades this to the approval backend (see [Exposure-aware auto-approval](#exposure-aware-auto-approval) and `auto_approve_shell_acknowledge_exposed`). If `False`, always wires a human-in-the-loop backend via the routing ladder below. |
 | `auto_approve_shell_acknowledge_exposed` | `bool` | `False` | Explicit acknowledgement that blanket auto-approval is safe on this externally-exposed or multi-user channel. Set to `true` (with `auto_approve_shell: true`) to keep blanket auto-approve on `0.0.0.0` binds or group channels. Off by default — the gateway fails closed to approval. |
 | `approval_channel` | `str` | `None` | Where the approval prompt is delivered. Slack: user/channel ID. Telegram: chat ID. Discord: channel ID (falls back to `home_channel`). |
-| `approval_users` | `str \| list[str]` | `None` | Approver allowlist. Comma-separated string or list. Falls back to `SLACK_APPROVERS` / `TELEGRAM_APPROVERS` / `DISCORD_APPROVERS` env var. |
+| `approval_users` | `int \| str \| list[int \| str]` | `None` | User IDs that may approve: a number, a comma-separated string or a list. If it names nobody, the next setting decides. See [Who may approve](#who-may-approve). |
 | `approval_mode` | `str` | `None` (= `"channel"`) | Backend selector: `"channel"` (default per-platform), `"gateway"`, `"http"`, `"webhook"`. **Validated at load time — typos throw `ValueError`.** |
 | `approval_webhook_url` | `str` | `None` | HTTPS URL for `approval_mode=webhook`. Falls back to `APPROVAL_WEBHOOK_URL` env var. If missing, warns and falls through to `GatewayApprovalBackend`. |
 | `approval_http_host` | `str` | `"127.0.0.1"` | HTTP dashboard host for `approval_mode=http`. Set to `"0.0.0.0"` to expose. |
@@ -258,6 +258,8 @@ approval_mode == "webhook" OR
 channel_type == "slack"    + resolved id  → SlackApproval(...)
 channel_type == "telegram" + resolved id  → PresentationApprovalBackend(target=chat_id)
 channel_type == "discord"  + resolved id  → DiscordApproval(...)
+                                             ↳ nobody may approve: CallbackBackend
+                                               (refuse every approval) + warning log
 GatewayApprovalBackend importable         → GatewayApprovalBackend()  (fallback)
 otherwise                                 → CallbackBackend (deny shell tools)
                                             + warning log
@@ -295,7 +297,8 @@ If the gateway cannot determine its bind interface (host unresolvable), the [exp
 |-----------|---------|
 | A backend resolves from the routing ladder | Shell approval routed to that backend. |
 | No backend resolves, existing `AutoApproveBackend` or `None` | Shell tools denied by a `CallbackBackend`; startup logs a warning. |
-| Non-shell tools | Still auto-approved — the deny fence is scoped to `execute_command`, `shell_command`, and `acp_execute_command`. |
+| An approval chat is known, but [nobody may approve](#who-may-approve) | Every tool that needs an approval is refused; startup logs a warning (after PraisonAI 4.12.0). |
+| Non-shell tools when no backend resolves | Still auto-approved — the deny fence is scoped to `execute_command`, `shell_command`, and `acp_execute_command`. |
 
 The warning line to watch for at startup:
 
@@ -398,7 +401,89 @@ Each platform resolves the approval target from a fallback chain, then builds it
 | Discord | `approval_channel` → `home_channel` → `DISCORD_APPROVAL_CHANNEL` | `DiscordApproval(token, channel_id, allowed_approvers)` |
 | WhatsApp / email / other | — | `GatewayApprovalBackend()` (fallback) |
 
-`approval_users` accepts a comma-separated string or a list. An empty allowlist passes `allowed_approvers=None` to the platform backend, whose native default lets anyone in the channel approve.
+---
+
+## Who may approve
+
+When the question is asked in a Telegram, Slack or Discord chat, the first of these settings that names somebody decides who may answer.
+
+<Warning>
+This section needs a release after PraisonAI 4.12.0 ([PR #8415](https://github.com/MervinPraison/PraisonAI/pull/8415)). Up to 4.12.0, only `approval_users` and the `*_APPROVERS` variables are read, and when they name nobody, **anyone in the approval chat can approve**. On those releases, always set `approval_users`, with each ID in quotes.
+
+After you upgrade, run `praisonai gateway test`: a channel where nobody is named now refuses approvals. This also affects `auto_approve_shell: true` when it is downgraded: the gateway sets `group_policy: mention_only` on a channel that has none, which is enough for a downgrade.
+</Warning>
+
+```mermaid
+graph LR
+    Ask[🔔 Approval in a chat] --> First{🔍 First setting that<br/>names somebody}
+    First -->|found| Drop[🧹 Drop blocked users<br/>and invalid ids]
+    Drop -->|somebody left| Answer[✅ These users may answer]
+    Drop -->|nobody left| Refuse[⛔ Refused at once]
+    First -->|none| Refuse
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef deny fill:#8B0000,stroke:#7C90A0,color:#fff
+    class Ask input
+    class First,Drop gate
+    class Answer ok
+    class Refuse deny
+```
+
+| Order | Setting | Notes |
+|---|---------|-------|
+| 1 | `approval_users` | Set it on the channel. |
+| 2 | `TELEGRAM_APPROVERS` / `SLACK_APPROVERS` / `DISCORD_APPROVERS` | Comma-separated environment variable. |
+| 3 | The approval chat | Only when it is one person's own chat: a private Telegram chat (`123456789`) or a Slack user ID (`U...` or `W...`). That person may answer. |
+| 4 | `owner_user_id` | From the channel's [access settings](/features/bot-channel-access#settings). |
+| 5 | `admin_users` | From the channel's access settings. |
+| 6 | `allowed_users` and `allowlist` | Both lists together. Everyone on them may then approve, also their own commands. Set `approval_users` to avoid this. |
+
+On Discord, the approval chat is always a channel, so name the approver:
+
+```yaml
+channels:
+  discord:
+    token: "${DISCORD_BOT_TOKEN}"
+    allow_shell: true
+    auto_approve_shell: false
+    approval_channel: "9876543210"
+    approval_users: "123456789"
+```
+
+Write `approval_users` in one of these forms, with or without the channel name in front (`discord:123456789`):
+
+```yaml
+approval_users: 123456789                     # one number
+approval_users: "123456789,987654321"         # comma-separated
+approval_users: ["123456789", "987654321"]    # list
+```
+
+- **One setting decides alone.** If everyone in it is on the `blocklist` or is not a valid user ID, approvals are refused. The next setting is not tried.
+- **An empty setting is skipped.** With `approval_users: "${UNSET}"` or `""`, a warning is logged and the next setting decides. `[]` is skipped without a warning.
+- **Nobody left means refused.** Every tool that needs an approval is refused at once, not only shell commands, and no question is sent.
+- **On Telegram, approvers must also be allowed to use the bot.** Add them to `allowed_users`, or their taps are ignored. The owner does not need this.
+- **Other approval modes ignore this list.** With `approval_mode: gateway` or `http`, with a webhook URL, or when no approval chat is known, `approval_users` is not used and a warning is logged.
+
+### Check who may approve
+
+`praisonai gateway test` exits with code `1` when nobody may answer on a channel, and `praisonai doctor` reports the same issue:
+
+```text
+discord: nobody may answer approvals, so commands are refused; set approval_users
+```
+
+The test passes as soon as somebody may answer. To see whether it is the right setting, read the gateway log:
+
+| Level | Log line | What it means |
+|-------|----------|------------|
+| INFO | `Approvals on the slack channel are answered by: admin_users.` | This setting decided. |
+| WARNING | `Tools that need an approval are refused: nobody may answer approvals on the slack channel; set approval_users (or SLACK_APPROVERS, owner_user_id, admin_users, allowed_users) to a user who is not on the blocklist` | Nobody is left. Add an approver. |
+| WARNING | `approval_users of the slack channel is set but names nobody (is an environment variable unset?), so the next access setting decides who may answer approvals.` | Set the variable, or remove the key. |
+| WARNING | `approval_users of the slack channel has entries that cannot match anyone: @maria. Write each user as their slack user id.` | Replace names with user IDs. |
+| WARNING | `Approvals on the slack channel are asked in the own chat of user U0ABC, who may not answer them. Add that user to approval_users.` | The person who sees the question cannot answer it. |
+| WARNING | `approval_users of the slack channel is not used, because its approvals are not asked in a chat (see approval_mode, approval_webhook_url and approval_channel).` | The approval goes somewhere else. |
 
 ---
 
@@ -411,9 +496,9 @@ Every fallback the feature reads, in one place.
 | `SLACK_APPROVAL_CHANNEL` | Slack user/channel ID for approval prompts (fallback for `approval_channel`) |
 | `TELEGRAM_CHAT_ID` | Telegram chat ID for approval prompts (fallback for `approval_channel`) |
 | `DISCORD_APPROVAL_CHANNEL` | Discord channel ID for approval prompts (fallback for `approval_channel`) |
-| `SLACK_APPROVERS` | Comma-separated Slack user IDs (fallback for `approval_users`) |
-| `TELEGRAM_APPROVERS` | Comma-separated Telegram user IDs (fallback for `approval_users`) |
-| `DISCORD_APPROVERS` | Comma-separated Discord user IDs (fallback for `approval_users`) |
+| `SLACK_APPROVERS` | Comma-separated Slack user IDs that may approve when `approval_users` names nobody. See [Who may approve](#who-may-approve) |
+| `TELEGRAM_APPROVERS` | Comma-separated Telegram user IDs that may approve when `approval_users` names nobody. See [Who may approve](#who-may-approve) |
+| `DISCORD_APPROVERS` | Comma-separated Discord user IDs that may approve when `approval_users` names nobody. See [Who may approve](#who-may-approve) |
 | `APPROVAL_WEBHOOK_URL` | HTTPS URL (fallback for `approval_webhook_url`) |
 
 <Note>
@@ -525,6 +610,8 @@ channels:
     approval_http_host: "0.0.0.0"     # default "127.0.0.1"
     approval_http_port: 9000          # default 8899
 ```
+
+To open the page to other computers, as above, set the `HTTP_APPROVERS` environment variable; `approval_users` is not used here. Without it, the page does not start and approvals fail. Do this only on a network you trust. See [Public address](/features/approval-protocol#public-address).
 
 ---
 
