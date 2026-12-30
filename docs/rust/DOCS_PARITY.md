@@ -18,7 +18,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 6 | 1 | 161 |
-| ✅ Agent | 44 | 6 | 903 |
+| ✅ Agent | 44 | 6 | 904 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
 | ✅ Approval | 4 | 1 | 247 |
 | ✅ Audio | 3 | 1 | 168 |
@@ -83,7 +83,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
 | ✅ Video | 5 | 1 | 64 |
-| ✅ Vision | 3 | 1 | 141 |
+| ✅ Vision | 3 | 1 | 178 |
 | ✅ Web | 5 | 2 | 182 |
 | ✅ Workflows | 6 | 1 | 105 |
 
@@ -91,7 +91,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ CLI (1 docs, 260 lines)
+- ℹ️ CLI (1 docs, 282 lines)
 
 ---
 
