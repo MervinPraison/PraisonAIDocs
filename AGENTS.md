@@ -606,6 +606,8 @@ Before submitting any documentation page, verify:
 - [ ] All imports included
 - [ ] Examples are minimal (shortest way)
 - [ ] No placeholder values like "your-key-here"
+- [ ] `python -I scripts/check_samples.py docs --only features/foo.mdx --source ../PraisonAI --baseline scripts/samples_baseline.json` finds nothing new (page without `docs/`; needs Python 3.12 or newer, `pip install praisonai praisonai-tools` and a checkout of PraisonAI at the tag of that release). After you correct, move or delete a page with known problems, add `--update-baseline` and name the old and the new page after `--only`
+- [ ] A block that shows a wrong call on purpose has `{/* check-samples: ignore */}` on the line above it
 
 ### 9.4 Diagrams
 - [ ] Color scheme matches standard
