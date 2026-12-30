@@ -1,12 +1,12 @@
 ---
 title: "Reliability"
 sidebarTitle: "Reliability"
-description: "Make agents resilient: retry jitter, workflow timeouts, and task failure policies"
+description: "Make agents resilient: retry jitter, time limits, and task failure policies"
 icon: "shield-check"
 ---
 
 <Note>
-This page covers **task/workflow-level** reliability (retry jitter, `workflow_timeout`, `fail_on_callback_error`). If you are looking for the **gateway-level** reliability preset (`reliability="production"` on `BotOS` / gateway YAML / CLI), see [Gateway Reliability Preset](/features/gateway-reliability) — it is a separate feature that composes drain and admission control.
+This page covers **task/workflow-level** reliability (retry jitter, `max_execution_time`, `fail_on_callback_error`). If you are looking for the **gateway-level** reliability preset (`reliability="production"` on `BotOS` / gateway YAML / CLI), see [Gateway Reliability Preset](/features/gateway-reliability) — it is a separate feature that composes drain and admission control.
 </Note>
 
 Make agents survive flaky LLMs, hung workflows, and broken callbacks with built-in retry jitter and configurable failure policies.
@@ -14,19 +14,22 @@ Make agents survive flaky LLMs, hung workflows, and broken callbacks with built-
 <Note>This page covers **task/workflow reliability** (retry, timeouts, failure policies). For **gateway reliability** (graceful drain + inbound admission control presets), see [Gateway Reliability](/features/gateway-reliability).</Note>
 
 ```python
-from praisonaiagents import Agent, Task, PraisonAIAgents
+from praisonaiagents import Agent, ExecutionConfig, Task, PraisonAIAgents
+
+writer = Agent(
+    name="Writer",
+    instructions="Summarise clearly",
+    execution=ExecutionConfig(max_execution_time=120),  # seconds per turn
+)
 
 task = Task(
     description="Summarise the article",
+    agent=writer,
     fail_on_callback_error=True,
     fail_on_memory_error=False,
 )
 
-workflow = PraisonAIAgents(
-    agents=[Agent(name="Writer", instructions="Summarise clearly")],
-    tasks=[task],
-    workflow_timeout=120,
-)
+workflow = PraisonAIAgents(agents=[writer], tasks=[task])
 workflow.start()
 ```
 
@@ -59,19 +62,22 @@ graph LR
 <Step title="Simple Usage">
 
 ```python
-from praisonaiagents import Agent, Task, PraisonAIAgents
+from praisonaiagents import Agent, ExecutionConfig, Task, PraisonAIAgents
+
+writer = Agent(
+    name="Writer",
+    instructions="Summarise clearly",
+    execution=ExecutionConfig(max_execution_time=120),  # seconds per turn
+)
 
 task = Task(
     description="Summarise the article",
+    agent=writer,
     fail_on_callback_error=True,
     fail_on_memory_error=False,
 )
 
-workflow = PraisonAIAgents(
-    agents=[Agent(name="Writer", instructions="Summarise clearly")],
-    tasks=[task],
-    workflow_timeout=120,
-)
+workflow = PraisonAIAgents(agents=[writer], tasks=[task])
 workflow.start()
 ```
 
@@ -82,29 +88,37 @@ workflow.start()
 Strict mode for CI; lenient mode for production with non-fatal error inspection:
 
 ```python
-from praisonaiagents import Agent, Task, PraisonAIAgents
+import logging
+
+from praisonaiagents import Agent, ExecutionConfig, Task, PraisonAIAgents
+
+logger = logging.getLogger(__name__)
+
+validator = Agent(
+    name="Validator",
+    instructions="Check quality",
+    execution=ExecutionConfig(max_execution_time=300),
+)
 
 strict_task = Task(
     description="Validate the output",
+    agent=validator,
     fail_on_callback_error=True,
     fail_on_memory_error=True,
 )
 
 lenient_task = Task(
     description="Generate content",
+    agent=validator,
     fail_on_callback_error=False,
     fail_on_memory_error=False,
 )
 
-workflow = PraisonAIAgents(
-    agents=[Agent(name="Validator", instructions="Check quality")],
-    tasks=[strict_task, lenient_task],
-    workflow_timeout=300,
-)
+workflow = PraisonAIAgents(agents=[validator], tasks=[strict_task, lenient_task])
 
-result = workflow.start()
-if result.non_fatal_errors:
-    logger.warning(f"Non-fatal errors: {result.non_fatal_errors}")
+workflow.start()
+if lenient_task.non_fatal_errors:
+    logger.warning(f"Non-fatal errors: {lenient_task.non_fatal_errors}")
 ```
 
 </Step>
@@ -128,14 +142,13 @@ sequenceDiagram
     Agent->>LLM: Retry after delay
     LLM-->>Agent: Success
     Agent->>Workflow: Task Complete
-    Note over Workflow: Check timeout
-    Workflow-->>User: Response or Timeout
+    Workflow-->>User: Response
 ```
 
 | Component | Purpose |
 |-----------|---------|
 | Retry jitter | Desynchronises multi-agent retries on rate limits |
-| Workflow timeout | Hard kill after specified seconds (sync and async) |
+| Time limit | Ends one turn of an agent after `max_execution_time` seconds (sync and async) |
 | Failure policies | Surface or swallow callback and memory exceptions |
 
 ---
@@ -146,7 +159,8 @@ sequenceDiagram
 |-------|------|---------|-------------------|
 | `fail_on_callback_error` | `bool` | `False` | Re-raises exceptions inside `task.callback` |
 | `fail_on_memory_error` | `bool` | `False` | Re-raises memory-store failures |
-| `workflow_timeout` | `int` | `None` | Seconds before workflow cancellation |
+
+The time limit is a setting of the agent: `execution=ExecutionConfig(max_execution_time=120)`. The default is no limit. It counts for every turn of this agent, so a team with three tasks can take three times as long. A team as a whole has no time limit.
 
 <Note>
 `fail_on_callback_error` and `fail_on_memory_error` now behave identically on both `PraisonAIAgents(...).start()` (sync) and `.astart()` (async). Before PraisonAI 4.x (upstream fix [PraisonAI#3339](https://github.com/MervinPraison/PraisonAI/pull/3339), 2026-07-24) the sync path silently swallowed the exception after marking the task `"completed"`; the async path always re-raised. If you were relying on the buggy sync behaviour, be aware that `start()` will now abort the workflow when either flag is set.
@@ -170,20 +184,29 @@ Jitter is automatic — there is no flag to turn it off.
 ### Strict CI mode
 
 ```python
+from praisonaiagents import Agent, ExecutionConfig, Task, PraisonAIAgents
+
+validator = Agent(
+    name="Validator",
+    instructions="Check the output",
+    execution=ExecutionConfig(max_execution_time=60),
+)
 task = Task(
     description="Validate output",
+    agent=validator,
     fail_on_callback_error=True,
     fail_on_memory_error=True,
 )
-workflow = PraisonAIAgents(tasks=[task], workflow_timeout=60)
+workflow = PraisonAIAgents(agents=[validator], tasks=[task])
 ```
 
 ### Lenient production mode
 
 ```python
-result = workflow.start()
-for error in result.non_fatal_errors:
-    metrics.increment("task.non_fatal_error", tags={"error_type": type(error).__name__})
+workflow.start()
+for task in workflow.tasks.values():
+    for error in task.non_fatal_errors:  # a list of texts
+        metrics.increment("task.non_fatal_error", tags={"task": task.name})
 ```
 
 ### Multi-agent fan-out
@@ -229,9 +252,9 @@ Up to PraisonAI 4.12.0 (before [PR #8497](https://github.com/MervinPraison/Prais
 
 <AccordionGroup>
 
-<Accordion title="Set workflow_timeout for external API calls">
+<Accordion title="Set max_execution_time for external API calls">
 
-Network calls can hang indefinitely. Use 60s for quick tasks, 300s for multi-step workflows.
+Network calls can hang for a long time. Use 60 seconds for quick agents and 300 seconds for agents that use many tools.
 
 </Accordion>
 
