@@ -405,20 +405,20 @@ Before [PR #5809](https://github.com/MervinPraison/PraisonAI/pull/5809), a `Canc
 When you declare `tool_timeout` on agents or roles in YAML, PraisonAI now honours each agent's declared budget independently.
 
 <Note>
-Resolution is unchanged — only who ultimately enforces the resolved value changed. On `framework: praisonai` with plain callables, the resolved budget is forwarded to core; see **Native tools now delegate `tool_timeout` to core (PR #5652)** above.
+PR #5652 did not change the resolution, only who enforces the resolved value. On `framework: praisonai` with plain callables, the resolved budget is forwarded to core; see **Native tools now delegate `tool_timeout` to core (PR #5652)** above.
 </Note>
 
 Precedence (per agent):
 
-1. **CLI `tool_timeout` wins for every agent** — an explicit `--tool-timeout` value overrides YAML for all agents.
-2. **Per-agent YAML value wins over the CLI absence.** Each agent's declared value is applied to its own tool calls.
-3. **Uniform declared values** (**every** agent declares `tool_timeout` **and** every value is identical) take a shared-wrap fast path. If any agent omits `tool_timeout`, the shared wrap is skipped entirely — even if the remaining declarations agree.
+1. **A typed `--tool-timeout` wins for every agent** — also when you type `60`, the default.
+2. **The agent's own YAML value** comes next. It wins over the CLI's default of 60 s (after PraisonAI 4.13.0), and `0` means no limit.
+3. **Uniform values** (every agent ends up with the same limit) take a shared-wrap fast path. Where the CLI's default applies, an omitted value counts as 60. Elsewhere, one omitted value skips the shared wrap, even if the other declarations agree.
 4. **Heterogeneous per-agent values** (different agents declare different values) are honoured per-agent — the tightest value no longer collapses onto every agent.
-5. **Agents without a declared `tool_timeout`** fall through to the CLI value if set, otherwise their tools run with **no imposed timeout** — they do **not** inherit another agent's declared value via the shared dict.
-6. **Booleans are ignored** — only `int`/`float` values count.
+5. **Agents without a declared `tool_timeout`** get the CLI's default of 60 s with `praisonai agents.yaml` and `praisonai run`. From Python, with `praisonai serve`, and in a [`process: workflow`](/features/yaml-workflows#tool_timeout-on-workflow-yaml) file, they have no limit. They do **not** inherit another agent's value.
+6. **Booleans are ignored** — only numbers count. A quoted number such as `"300"` counts too (after PraisonAI 4.13.0), but not in a `process: workflow` file.
 
 <Warning>
-**Correction (PR #4468).** A previous version of the wrapper treated a **single** declared `tool_timeout` (e.g. one agent sets it, others omit it) as "uniform" and wrapped every shared tool with that value — so the undeclared agents silently inherited it and their long-running calls failed with `ToolTimeoutError`. That behaviour is removed: if any agent omits `tool_timeout`, the shared wrap is skipped and undeclared agents run **without** an imposed timeout. If you want a common budget across a mixed config, declare it on every agent (or pass `--tool-timeout` at the CLI).
+**Correction (PR #4468).** A previous version of the wrapper treated a **single** declared `tool_timeout` (e.g. one agent sets it, others omit it) as "uniform" and wrapped every shared tool with that value — so the undeclared agents silently inherited it and their long-running calls failed with `ToolTimeoutError`. That behaviour is removed: undeclared agents no longer inherit the value. If you want a common budget across a mixed config, declare it on every agent (or pass `--tool-timeout` at the CLI).
 </Warning>
 
 <Tabs>
@@ -429,12 +429,11 @@ Precedence (per agent):
         tool_timeout: 5          # declared
         tools: [internet_search]
       scraper:
-        # omitted — no imposed timeout
+        # omitted
         tools: [scrape_page]
     ```
 
-    Result: `strict_router` tools wrap at 5 s; `scraper` tools run **unwrapped**.
-    No shared-dict wrap is installed.
+    Result: `strict_router` tools stop at 5 s. `scraper` tools stop at 60 s with `praisonai agents.yaml`, and have no limit from Python.
   </Tab>
 
   <Tab title="Uniform — every agent declares the same value">
@@ -456,41 +455,58 @@ Precedence (per agent):
     praisonai agents.yaml --tool-timeout 5
     ```
 
-    `praisonai run` does not have this option. The short form above does.
+    `praisonai run` does not have this option. The short form above does. Both use the default of 60 s.
 
-    Result: CLI wins for every agent regardless of what they declared.
+    Result: the typed value wins for every agent regardless of what they declared.
   </Tab>
 </Tabs>
 
 ```mermaid
 graph TB
-    Q{Does every agent<br/>declare tool_timeout?}
-    Q -->|No agents in config| N[No wrap applied]
-    Q -->|No — some omit it| P[Per-agent resolver:<br/>declared agents get their value;<br/>undeclared agents get no wrap]
-    Q -->|Yes — every agent declares| U{All declared<br/>values identical?}
-    U -->|Yes| S[Uniform wrap:<br/>single guard on shared tools_dict]
-    U -->|No| H[Per-agent resolver:<br/>each agent's tools get its own guard]
+    Q{Did you type<br/>--tool-timeout?}
+    Q -->|Yes, any value, also 60| T[Typed value applies<br/>to every agent]
+    Q -->|No| D{Does the agent declare<br/>tool_timeout in YAML?}
+    D -->|Yes| F[The agent's own value applies]
+    D -->|No| C{How do you run the file?}
+    C -->|praisonai agents.yaml<br/>or praisonai run| G[Default of 60 s applies]
+    C -->|From Python, praisonai serve,<br/>or process: workflow| N[No limit]
 
     classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef path fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class Q,U question
-    class N,P,S,H path
+    class Q,D,C question
+    class T,F,G,N path
 ```
 
-A heterogeneous config where both budgets are honoured — `fast_router` aborts cheap tools at 5s, `slow_analyst` keeps its 120s window:
+Each agent keeps its own limit — `fast_router` aborts cheap tools at 5 s, `slow_analyst` keeps its 300 s window:
 
 ```yaml
+framework: praisonai
+topic: AI news
 roles:
   fast_router:
     role: Router
+    goal: Find pages about {topic}
+    backstory: You search fast
     tool_timeout: 5      # quick-abort on cheap tools
     tools: [internet_search]
   slow_analyst:
     role: Analyst
-    tool_timeout: 120    # long window for large-doc scraping
-    tools: [scrape_page]
+    goal: Read long pages about {topic}
+    backstory: You read carefully
+    tool_timeout: 300    # kept, although the CLI default is 60
+    tools: [web_crawl]
 ```
+
+```bash
+pip install ddgs                          # for internet_search
+praisonai agents.yaml                     # fast_router 5 s, slow_analyst 300 s
+praisonai agents.yaml --tool-timeout 60   # typed: 60 s for both
+```
+
+<Warning>
+**Up to PraisonAI 4.13.0**, the CLI's default of 60 s replaced the value in the file: `praisonai agents.yaml` stopped the tools of `slow_analyst` at 60 s, while `praisonai.run("agents.yaml")` in Python kept the 300 s. Fixed after that release ([PR #8854](https://github.com/MervinPraison/PraisonAI/pull/8854)). On 4.13.0 or earlier, type a `--tool-timeout` that is long enough for the slowest agent; it applies to every agent.
+</Warning>
 
 <Warning>
 **What changed (PR #4477).** Before this fix, heterogeneous per-agent `tool_timeout` values silently collapsed to the **tightest** value across the whole run — the slow analyst inherited the fast router's 5s budget and never completed. That silent downgrade is now removed. If a CI config passed only because a slow agent quietly inherited a fast agent's tighter budget (masking a real timeout), the slow agent may now run longer than before. Uniform configs (all-equal declared values) are unaffected.
