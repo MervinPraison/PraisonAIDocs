@@ -111,6 +111,42 @@ print([s.value for s in OperatorScope.all()])
 When **no** `auth_scopes` policy is configured, every successfully authenticated client is granted **all** scopes on **every** agent — identical to today's binary auth behaviour. A token mapped to a plain scope list also reaches every agent; to limit it to specific agents, see [Confining operators to specific agents](#confining-operators-to-specific-agents-issue-6253). Single-operator setups need no changes.
 </Note>
 
+### Listed tokens sign in
+
+Every token in `gateway.auth.tokens` or `gateway.auth_scopes` signs in on its own, over HTTP and `/ws`, with exactly the scopes and agents of its entry. The exception is a local HTTP request that [skips auth on a loopback bind](/features/gateway-bind-aware-auth#auth-bypass-on-loopback): it still gets every scope and agent. Listed tokens need a `praisonai-bot` release after 0.3.16; older versions accept only the shared `auth_token`.
+
+```mermaid
+graph LR
+    subgraph Tokens["Who can sign in"]
+        S[🔑 Shared auth_token]
+        L1[🔑 Listed viewer<br/>read]
+        L2[🔑 Listed ops<br/>read + write, agent support]
+        X[🔑 Listed token<br/>no scopes]
+    end
+    S --> GW[🌐 Gateway]
+    L1 --> GW
+    L2 --> GW
+    X -.->|403| GW
+
+    classDef shared fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef listed fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef denied fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef gateway fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class S shared
+    class L1,L2 listed
+    class X denied
+    class GW gateway
+```
+
+An entry without a valid scope cannot sign in. An operator's token that you remove stops working when the [config reload](/features/gateway-credential-rotation#changing-operator-scopes) applies, and its `/ws` sessions end.
+
+<Warning>
+- **Review your list before you upgrade.** Tokens that already stand in it become working logins, and [short ones](#length-rule-for-listed-tokens) can stop the gateway from starting.
+- **Give the shared `auth_token` its own entry** with the scopes it needs. Once a list exists, a shared token that is not in it still signs in and can trigger hooks, but has no scopes, so `/info` and the API routes answer `403`.
+- **When you rotate the shared `auth_token`, change its entry too.** Otherwise the old token still signs in with the scopes of that entry.
+</Warning>
+
 ---
 
 ## How It Works
@@ -234,6 +270,10 @@ curl -X POST -H "Authorization: Bearer $OPS_TOKEN" \
 
 When the request comes from that proxy, the gateway records it as `operator:alice`. See [Approval Attribution](/features/gateway-approval-attribution#how-resolver-identity-is-captured) for the full identity derivation order.
 
+### Per-token rate budget
+
+With [`gateway.per_user_per_minute`](/features/gateway-rate-limit#stable-identity) set, the HTTP API counts agent turns per token: the shared `auth_token` and, after `praisonai-bot` 0.3.16, each listed token have their own budget. Callers without a valid `Authorization: Bearer` token count by IP address.
+
 ---
 
 ## Configuration
@@ -267,21 +307,22 @@ Edit either form while the gateway runs and save the file. A [config reload](/fe
 ### Python
 
 ```python
+import os
 from praisonaiagents.gateway import GatewayConfig, OperatorScope
 
 config = GatewayConfig(
     host="0.0.0.0",
     port=8765,
-    auth_token="${ADMIN_TOKEN}",
+    auth_token=os.environ["ADMIN_TOKEN"],
     auth_scopes={
-        "${VIEWER_TOKEN}": [OperatorScope.READ.value],
-        "${OPS_TOKEN}": [OperatorScope.READ.value, OperatorScope.WRITE.value],
-        "${ADMIN_TOKEN}": [OperatorScope.ADMIN.value],
+        os.environ["VIEWER_TOKEN"]: [OperatorScope.READ.value],
+        os.environ["OPS_TOKEN"]: [OperatorScope.READ.value, OperatorScope.WRITE.value],
+        os.environ["ADMIN_TOKEN"]: [OperatorScope.ADMIN.value],
     },
 )
 
 print(config.has_scope_policy)  # True when auth_scopes is non-empty
-print(config.resolve_scopes("${VIEWER_TOKEN}"))  # ['read']
+print(config.resolve_scopes(os.environ["VIEWER_TOKEN"]))  # ['read']
 ```
 
 ---
@@ -382,7 +423,7 @@ A confined operator is refused wherever a session would bind to, resume, join, o
 - **`attach()`** (shared sessions) — raises `PermissionError` for a session whose agent is outside the grant.
 - **`broadcast()`** — events whose `source` is an out-of-grant agent are withheld. System (non-agent) events are unaffected.
 
-The HTTP routes follow the same grant since PraisonAI PR [#8329](https://github.com/MervinPraison/PraisonAI/pull/8329). They accept only the gateway's own `auth_token`, so the table applies when the grant is on that token. Any other token in the list gets `403 Invalid authentication token`.
+The HTTP routes follow the same grant since PraisonAI PR [#8329](https://github.com/MervinPraison/PraisonAI/pull/8329). The table applies to the shared `auth_token` when its entry has `agents:` and, after `praisonai-bot` 0.3.16, to every [listed token](#listed-tokens-sign-in) with `agents:`.
 
 | Route | With a confined token |
 |---|---|
@@ -390,12 +431,12 @@ The HTTP routes follow the same grant since PraisonAI PR [#8329](https://github.
 | `POST /v1/chat/completions`, `POST /v1/responses` | `403` for any other agent name. Without a `model`, the first granted agent answers |
 | `GET /v1/responses/{id}` and its `/cancel` | `404` for a run of another agent |
 | MCP `tools/call` | `Unknown agent/tool` error for another agent |
-| [Inbound hooks](/features/gateway-hooks#security) that use the gateway's own token | `403` if the hook runs another agent |
+| [Inbound hooks](/features/gateway-hooks#security) without their own `auth` | `403` if the hook runs another agent |
 
 Two kinds of HTTP request are not confined:
 
 - Local requests that [skip auth on a loopback bind](/features/gateway-bind-aware-auth).
-- Browser sessions from a magic link. They see every agent in `/info` and can trigger any hook without its own `auth`.
+- Browser sessions from a magic link. They can trigger any hook without its own `auth`. When a list exists they have no scopes, so `/info` answers `403` after `praisonai-bot` 0.3.16; older versions show every agent.
 
 ```mermaid
 sequenceDiagram
@@ -422,6 +463,19 @@ sequenceDiagram
 | Scalar `agents: support` | `ValueError` at load — must be a list |
 | `${VAR}` token key resolves to empty | That entry is dropped; if every entry is empty the gateway refuses to start |
 | Installed `praisonaiagents` too old to parse grants | A declared policy refuses the start; with no policy declared, behaviour is unchanged (every token unconfined) |
+
+### Length rule for listed tokens
+
+On an external bind or with a tunnel, a listed token with scopes needs at least 16 characters and must not be a known placeholder (after `praisonai-bot` 0.3.16). Create one with `openssl rand -hex 16`. See [the full rule](/features/gateway-bind-aware-auth#listed-operator-tokens).
+
+### Startup log
+
+At start, and when a reload changes the list, the gateway logs how many tokens are listed and their scopes, never a token (after `praisonai-bot` 0.3.16):
+
+```text
+Operator tokens: 3 listed (read; read, write; admin)
+Operator tokens: 1 listed (no scopes, cannot sign in)
+```
 
 ### Python API
 
@@ -452,6 +506,8 @@ For programmatic (WebSocket / RPC) methods, see [Method → Scope Registry](#met
 
 | Route | Method | Required scope |
 |---|---|---|
+| `/info` (after `praisonai-bot` 0.3.16) | GET | `read` |
+| `/metrics` | GET | `read` |
 | `/api/channels/{name}/pause` | POST | `admin` |
 | `/api/channels/{name}/resume` | POST | `admin` |
 | `/api/channels/{name}/reconnect` | POST | `admin` |
