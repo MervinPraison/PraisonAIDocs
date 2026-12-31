@@ -173,6 +173,8 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "checkpoint": (".commands.checkpoint", "app", "File-level checkpoint management (save/restore/diff)"),
     "profile": ("praisonai.cli.commands.profile", "app", "Performance profiling and diagnostics"),
     "benchmark": (".commands.benchmark", "app", "Comprehensive performance benchmarking"),
+    "perf": (".commands.perf", "app", "Check import time and memory of praisonaiagents"),
+    "lite": (".commands.lite", "app", "Small agent without heavy dependencies"),
     "paths": (".commands.paths", "app", "Storage path inspection and migration"),
     
     # Terminal-native commands
@@ -259,7 +261,7 @@ _SKIP_PERMISSION_RULES = frozenset({
 # Commands that call a model and read the ``.env`` of the working directory before
 # they look for a key (``None``: plain ``praisonai``). Commands left out read it
 # themselves (``run``, after its own flags) or must not: ``gateway`` lets ``~/.praisonai/.env`` win over it.
-_PROJECT_ENV_COMMANDS = frozenset({None, "chat", "code", "loop", "tracker", "eval"})
+_PROJECT_ENV_COMMANDS = frozenset({None, "chat", "code", "loop", "tracker", "eval", "research", "schedule"})
 
 # C9: Bot/channel commands implemented in ``praisonai_bot.cli.commands.*``.
 # Their ``_LAZY_COMMANDS`` entries point there; ``get_command()`` serves them only
@@ -975,8 +977,9 @@ def main_callback(
             if hint:
                 typer.echo(hint, err=True)
             # Warm the cache in a detached child for the next invocation. Never
-            # performs network I/O here and never blocks or raises.
-            maybe_schedule_update_check()
+            # performs network I/O here and never blocks or raises. At the end,
+            # because a command may load a .env that sets the opt-out.
+            ctx.call_on_close(maybe_schedule_update_check)
         except Exception:
             pass
 

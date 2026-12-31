@@ -280,7 +280,7 @@ To fix the first error, save the code in a script file and run that file. To fix
 If a `python` or `node` option comes right before the script, put `--` between them. `node --enable-source-maps server.js -p 3000` is refused because `server.js` could be the option's value; `node --enable-source-maps -- server.js -p 3000` works.
 </Tip>
 
-Local servers under `mcp.servers` in `config.yaml` get the same check when `praisonai run "prompt"` or `praisonai code` starts them. A project's local server also needs [your trust](/features/project-file-trust#blocked-keys-and-their-alternatives).
+Saved servers and local servers under `mcp.servers` in `config.yaml` get the same check when `praisonai run "prompt"`, `praisonai chat` or `praisonai code` starts them. A project's local server also needs [your trust](/features/project-file-trust#blocked-keys-and-their-alternatives).
 
 <Warning>
 The check catches mistakes in your own commands; it is not a sandbox. It matches only the exact options in the table, so other forms, such as `node --eval=...` or `uv run python -c ...`, are not refused. Run only commands you trust.
@@ -330,6 +330,50 @@ Test MCP servers independently before using them with agents to ensure they're w
 ## MCP Configuration Management
 
 In addition to the `--mcp` flag, you can manage MCP server configurations using the `praisonai mcp` command.
+
+### Saved servers are used by run, chat and code
+
+Save a server once, and `praisonai run`, `praisonai chat` and `praisonai code` start it and offer its tools to the agent.
+
+```mermaid
+graph TB
+    T[💾 config.toml<br/>saved by mcp add] --> Merge[🔀 Servers to start]
+    U[📝 Your config.yaml<br/>same name wins] --> Merge
+    P[📁 Project config<br/>trust rules apply] --> Merge
+    Merge --> Run[✅ run / chat / code]
+
+    classDef yaml fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef toml fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef merge fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef out fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class U,P yaml
+    class T toml
+    class Merge merge
+    class Run out
+```
+
+- A server in `~/.praisonai/config.yaml` with the same name replaces the saved one.
+- To switch a saved server off and keep it, give its name only `enabled` in `~/.praisonai/config.yaml`:
+
+```yaml
+mcp:
+  servers:
+    filesystem:
+      enabled: false
+```
+
+- A project config can switch it back on with `enabled: true`. To make sure it never starts, delete it with `praisonai mcp remove filesystem`.
+- `PRAISON_TOOLS_DISABLE=mcp` stops them in `chat` and `code`, not in `run` or `praisonai "prompt"`.
+- A project `config.toml` is not read.
+- Saved servers are skipped when `PRAISONAI_CONFIG` or `PRAISONAI_CONFIG_CONTENT` is set, and with `--profile`, `run --agent`, a YAML file, or `chat --tools` / `--toolset`.
+- `praisonai config sources` lists `config.toml` as "MCP servers only" when it has saved servers.
+- `praisonai tools list` also starts saved servers, to list their tools.
+- A server that fails to start prints `Failed to connect to MCP server`, and the command continues without its tools. Each server has 30 seconds to start; for a slow one, set `timeout` (milliseconds) under its entry in `config.toml`.
+
+<Note>
+This needs a release after 4.13.0 ([PR #8863](https://github.com/MervinPraison/PraisonAI/pull/8863)). A Python `Agent` does not read saved servers; give it `tools=MCP("<command>")` instead. See [MCP](/features/mcp).
+</Note>
 
 ### List Configurations
 
@@ -480,6 +524,42 @@ praisonai mcp import --file ./.cursor/mcp.json --overwrite
 
 See the full guide: [Import MCP from Editors](/features/mcp-import-from-editors).
 
+## Tool name collisions
+
+An MCP tool whose name is already taken is offered to the model as `<server>_<tool>`, so both tools stay usable. The exception is `praisonai code -p --tools`: a function with the same name as an MCP tool stops the run with `Duplicate tool name`, so rename your function.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as praisonai
+    participant Server as MCP server
+    participant Agent
+
+    User->>CLI: prompt with --mcp
+    CLI->>Server: List tools
+    Server-->>CLI: read_file
+    Note over CLI: read_file is a built-in tool
+    CLI->>Agent: Offer mcp_read_file
+    Agent->>Server: Call read_file
+    Server-->>Agent: Result
+    Agent-->>User: Answer
+```
+
+The name can be taken by a built-in tool, another MCP server, or a `--tools` / `--toolset` tool. The server is still asked for the tool's original name, and approval rules for that name still apply.
+
+A message like this usually reports the rename:
+
+```text
+MCP tool read_file of server mcp is offered as mcp_read_file, because the name is in use
+```
+
+| Server | Prefix |
+|--------|--------|
+| From `--mcp` | `mcp` |
+| Saved or in `config.yaml` | The server's name, with unsupported characters replaced |
+
+If the new name is taken too, `_2`, `_3` and so on are added to the end. Up to 4.13.0 a clashing tool is skipped or stops the run with `Duplicate tool name`.
+
 ## Sync & Run Safety Rules
 
 `praisonai mcp sync` and `praisonai mcp run --transport sse` build each client with the same [`MCP.from_config`](/features/mcp-from-config) builder the Python API uses, so the same safety rules apply. Servers come from `~/.praisonai/config.toml` and the project `.praison/config.toml`. A project file cannot start a program: a server with a `command` there is skipped, unless your user config lists its exact command line under `mcp.trusted_servers`. See [Project-File Trust](/features/project-file-trust).
@@ -513,12 +593,8 @@ praisonai mcp sync
 | Remote `oauth` forwarded | `client_id` and `scopes` are passed on; the builder logs a warning that OAuth is not yet used by the client |
 | `url` must be a URL | Anything other than `http(s)://` or `ws(s)://` is refused and never run as a command |
 | Disabled servers skipped | `sync` prints `Skipping disabled server: <name>`; `run --transport sse` exits with code `1` |
-| Legacy `/sse` URLs | An `Authorization` header is refused; other headers are dropped with a warning |
+| Legacy `/sse` URLs | Get your `headers`, including `Authorization`, in `praisonaiagents` releases after 1.13.0 ([PR #8836](https://github.com/MervinPraison/PraisonAI/pull/8836)). Up to 1.13.0, an `Authorization` header is refused and other headers are dropped with a warning; use the server's Streamable HTTP endpoint, such as `/mcp` |
 | `${VAR}` not expanded | Placeholders in `args`, `env`, `url`, and `headers` are passed through literally |
-
-<Tip>
-Need headers on an authenticated server? Point `url` at its streamable-HTTP endpoint (for example `/mcp`) instead of a legacy `/sse` path.
-</Tip>
 
 ## Verify MCP Setup
 

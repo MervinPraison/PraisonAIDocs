@@ -8,6 +8,7 @@ import contextvars
 import inspect
 import json
 import logging
+import re
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -32,6 +33,53 @@ _active_durable_run: contextvars.ContextVar[Optional["DurableRunContext"]] = (
 _active_idempotency_key: contextvars.ContextVar[Optional[str]] = (
     contextvars.ContextVar("praisonai_idempotency_key", default=None)
 )
+# The keys of the running task and how often its running attempt has used each of them.
+_active_repeat_keys: contextvars.ContextVar[Optional[tuple]] = (
+    contextvars.ContextVar("praisonai_repeat_keys", default=None)
+)
+
+
+class RepeatKeys:
+    """The idempotency keys of one task's tool calls, kept over all attempts of the task.
+
+    The n-th call of a tool with the same arguments gets the same key in every
+    attempt. A further call, or one with other arguments, gets a new key.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._keys: Dict[str, List[str]] = {}
+
+    @contextlib.contextmanager
+    def attempt(self):
+        """Run one attempt of the task. It has its own count, as an earlier one may still run a tool."""
+        token = _active_repeat_keys.set((self, {}))
+        try:
+            yield
+        finally:
+            _active_repeat_keys.reset(token)
+
+    def key(self, used: Dict[str, int], function_name: str, arguments: Any, new_key: Callable[[], str]) -> str:
+        try:
+            call = json.dumps([function_name, arguments], sort_keys=True, default=repr)
+        except (TypeError, ValueError):
+            return new_key()  # arguments that cannot be compared
+        with self._lock:
+            count = used.get(call, 0)
+            used[call] = count + 1
+            keys = self._keys.setdefault(call, [])
+            if count == len(keys):
+                keys.append(new_key())
+            return keys[count]
+
+
+def repeat_key(function_name: str, arguments: Any, new_key: Callable[[], str]) -> str:
+    """The key of this call in an earlier attempt of the running task, else ``new_key()``."""
+    active = _active_repeat_keys.get()
+    if active is None:
+        return new_key()
+    keys, used = active
+    return keys.key(used, function_name, arguments, new_key)
 
 
 def _json_safe(value: Any) -> Any:
@@ -39,6 +87,19 @@ def _json_safe(value: Any) -> Any:
         return json.loads(json.dumps(value))
     except (TypeError, ValueError):
         return json.loads(json.dumps(value, default=str))
+
+
+def _restore_cached_tool_result(payload: Dict[str, Any]) -> Any:
+    """Restore runtime failure metadata independently of the model-facing result."""
+    result = payload.get("result")
+    error_type = payload.get("truncated_error_type")
+    if isinstance(error_type, str) and isinstance(result, dict):
+        preview = result.get("error")
+        if isinstance(preview, str) and preview:
+            from .tool_execution import _TruncatedToolError
+
+            return _TruncatedToolError(result, preview, error_type)
+    return result
 
 
 def _accepts_idempotency_key(execute_tool_fn: Callable, *, allow_kwargs: bool = True) -> bool:
@@ -119,13 +180,48 @@ def _declared_restart_safe(
     return _normalize_restart_safe(declared)
 
 
+_READING_VERBS = frozenset({
+    "get", "list", "search", "read", "find", "fetch", "show", "view", "lookup", "describe", "count", "grep", "glob",
+})
+# ``find_and_pay`` and ``search_replace`` do more than their first word says.
+_SECOND_STEP_WORDS = frozenset({"and", "or", "then", "replace"})
+# Tools shipped with PraisonAI that only read, though their names do not start with it.
+_BUILTIN_READERS = frozenset({
+    "code_read_file", "code_list_files", "todo_list", "schedule_list", "smtp_read_inbox", "gateway_status",
+    "analyze_code", "lint_code", "disassemble_code", "ast_grep_scan", "duckduckgo", "tavily", "exa", "searxng", "ydc",
+    "crawl_web", "web_crawl", "crawl4ai", "scrape_page", "extract_text", "extract_links",
+    "tavily_extract", "tavily_map", "exa_search_contents", "exa_find_similar", "exa_answer", "ydc_contents", "ydc_news",
+    "jira_get_issue_info", "jira_search_issues", "lsp_definition", "lsp_references", "lsp_hover",
+    "lsp_document_symbols", "lsp_workspace_symbols", "lsp_implementations", "lsp_incoming_calls", "lsp_outgoing_calls",
+})
+
+
+def _name_only_reads(function_name: str, agent: Any = None) -> bool:
+    """Whether the name says that the tool only reads: ``get_order``, ``listFiles``, ``web_search``.
+
+    Any other name counts as one that may act, also a word nobody listed: ``charge_card``, ``pay``.
+    """
+    from .tool_execution import ToolExecutionMixin, _server_names
+
+    # An MCP server's prefix says nothing about what its tool does.
+    name = next(iter(_server_names(agent, function_name)), function_name)
+    if name in _BUILTIN_READERS:
+        return True
+    words = [w.lower() for w in re.split(r"[\W_]+|(?<=[a-z0-9])(?=[A-Z])", name) if w]
+    return (
+        bool(words)
+        and (words[0] in _READING_VERBS or words[-1] == "search")
+        and _SECOND_STEP_WORDS.isdisjoint(words)
+        and ToolExecutionMixin._is_read_only_tool(name)
+    )
+
+
 def _is_restart_safe(function_name: str, executor: Optional[Callable] = None) -> bool:
     """Resolve whether a tool is safe to re-run for an in-flight durable resume.
 
-    An explicit ``restart_safe`` declaration on the tool contract wins. When the
-    tool is undeclared (or cannot be resolved), fall back to the read-only name
-    heuristic and, ultimately, fail closed — an effectful/unknown tool is *not*
-    replayed so a missing declaration never causes a duplicated side effect.
+    An explicit ``restart_safe`` declaration on the tool contract wins. An
+    undeclared (or unresolved) tool is re-run only when its name clearly reads,
+    so a missing declaration never causes a duplicated side effect.
     """
     if not function_name:
         return False
@@ -133,9 +229,7 @@ def _is_restart_safe(function_name: str, executor: Optional[Callable] = None) ->
     if declared is not None:
         return declared
     try:
-        from .tool_execution import ToolExecutionMixin
-
-        return bool(ToolExecutionMixin._is_read_only_tool(function_name))
+        return _name_only_reads(function_name, getattr(executor, "__self__", None))
     except Exception:  # pragma: no cover - heuristic import is best-effort
         return False
 
@@ -159,7 +253,11 @@ class DurableRunContext:
         self._next_seq = max((event.seq for event in events), default=-1) + 1
         self._restored = False
         self._closed = False
-        self._results_by_tool_call_id: Dict[str, Any] = {}
+        # Results of an earlier process: tool call id -> (call fingerprint, result).
+        # Results of this process are not kept, because some servers give the
+        # calls of every reply the same ids ("call_0"), so an id names no call.
+        self._journalled_results: Dict[str, Tuple[str, Any]] = {}
+        self._used_call_ids = set()
         self._pending_by_call_id: Dict[str, Tuple[int, str, Dict[str, Any], str]] = {}
         self._pending_by_fingerprint: Dict[str, Tuple[int, str, Dict[str, Any], str]] = {}
         # Names of in-flight tool calls (journalled tool_call with no tool_result
@@ -171,8 +269,10 @@ class DurableRunContext:
             if event.kind == KIND_TOOL_RESULT:
                 tool_call_id = event.payload.get("tool_call_id")
                 if tool_call_id:
-                    self._results_by_tool_call_id[str(tool_call_id)] = event.payload.get(
-                        "result"
+                    call = self._replay.get((event.seq, KIND_TOOL_CALL)) or {}
+                    self._journalled_results[str(tool_call_id)] = (
+                        self._fingerprint(str(call.get("name") or ""), call.get("args") or {}),
+                        _restore_cached_tool_result(event.payload),
                     )
             elif event.kind == KIND_ITERATION:
                 self._recorded_iterations.add(
@@ -185,10 +285,12 @@ class DurableRunContext:
             call_id = str(event.payload.get("tool_call_id") or "")
             if not call_id:
                 continue
+            self._used_call_ids.add(call_id)
             name = str(event.payload.get("name") or "")
             args = event.payload.get("args") or {}
-            if call_id in self._results_by_tool_call_id:
-                result = self._results_by_tool_call_id[call_id]
+            entry = self._journalled_results.get(call_id)
+            if entry is not None and entry[0] == self._fingerprint(name, args):
+                result = entry[1]
                 if isinstance(result, dict) and result.get("not_safely_resumable"):
                     # An earlier resume could not confirm it either: keep the gate.
                     self._inflight_names_by_fingerprint[
@@ -216,6 +318,34 @@ class DurableRunContext:
     def _fingerprint(function_name: str, arguments: Dict[str, Any]) -> str:
         return f"{function_name}:{json.dumps(_json_safe(arguments), sort_keys=True)}"
 
+    def _journalled_result(
+        self,
+        function_name: str,
+        arguments: Dict[str, Any],
+        tool_call_id: Optional[str],
+    ) -> Optional[Tuple[str, Any]]:
+        """The entry of this same call from before a restart, or None if it must run.
+
+        Handed out once: a server that reuses ids sends the same id again for a new
+        call, and a polling tool must then run.
+        """
+        if not tool_call_id:
+            return None
+        sent_id = str(tool_call_id)
+        fingerprint = self._fingerprint(function_name, arguments)
+        with self._lock:
+            # A later call under a reused id was journalled as "<id>-<seq>";
+            # an entry under the id itself comes first.
+            reused = [
+                key for key in self._journalled_results
+                if key.startswith(f"{sent_id}-") and key[len(sent_id) + 1:].isdigit()
+            ]
+            for key in (sent_id, *reused):
+                entry = self._journalled_results.get(key)
+                if entry is not None and entry[0] == fingerprint:
+                    return self._journalled_results.pop(key)
+        return None
+
     def _is_inflight_call(
         self,
         function_name: str,
@@ -232,7 +362,7 @@ class DurableRunContext:
         if not self.replaying:
             return False
         call_id = str(tool_call_id) if tool_call_id is not None else None
-        if call_id and call_id in self._inflight_names_by_call_id:
+        if call_id and self._inflight_names_by_call_id.get(call_id) == function_name:
             return True
         return self._fingerprint(function_name, arguments) in (
             self._inflight_names_by_fingerprint
@@ -280,7 +410,7 @@ class DurableRunContext:
                 self.journal.append(
                     JournalEvent(self.run_id, seq, KIND_TOOL_RESULT, payload)
                 )
-                self._results_by_tool_call_id[call_id] = result
+                self._journalled_results[call_id] = (self._fingerprint(name, args), result)
                 self._replay[(seq, KIND_TOOL_RESULT)] = payload
                 del self._pending_by_call_id[call_id]
                 self._pending_by_fingerprint.pop(self._fingerprint(name, args), None)
@@ -345,11 +475,9 @@ class DurableRunContext:
     ) -> Tuple[int, str, str]:
         with self._lock:
             requested_call_id = str(tool_call_id) if tool_call_id is not None else None
-            pending = (
-                self._pending_by_call_id.pop(requested_call_id, None)
-                if requested_call_id
-                else None
-            )
+            pending = None
+            if self._inflight_names_by_call_id.get(requested_call_id) == function_name:
+                pending = self._pending_by_call_id.pop(requested_call_id, None)
             fingerprint = self._fingerprint(function_name, arguments)
             if pending is None and self.replaying:
                 pending = self._pending_by_fingerprint.pop(fingerprint, None)
@@ -362,7 +490,11 @@ class DurableRunContext:
             seq = self._next_seq
             self._next_seq += 1
             call_id = str(tool_call_id or f"{self.run_id}-tool-{seq}")
-            idempotency_key = f"{self.run_id}:{seq}:{function_name}"
+            if call_id in self._used_call_ids:  # one id for each call, or a resume mixes them up
+                call_id = f"{call_id}-{seq}"
+            self._used_call_ids.add(call_id)
+            idempotency_key = repeat_key(
+                function_name, arguments, lambda: f"{self.run_id}:{seq}:{function_name}")
             safe_arguments = _json_safe(arguments)
             message = {
                 "role": "assistant",
@@ -414,15 +546,14 @@ class DurableRunContext:
         # Journal what the model reads: a resumed run then sends the same content.
         from ..tools.result_encoding import serialize_tool_result
         safe_result = None if result is None else json.loads(serialize_tool_result(result))
+        payload = {"tool_call_id": tool_call_id, "result": safe_result}
+        if isinstance(result, dict):
+            from .tool_execution import _TruncatedToolError
+
+            if isinstance(result, _TruncatedToolError) and result.get("error") == result.error_preview:
+                payload["truncated_error_type"] = result.original_error_type
         with self._lock:
-            self.journal.append(
-                JournalEvent(
-                    self.run_id,
-                    seq,
-                    KIND_TOOL_RESULT,
-                    {"tool_call_id": tool_call_id, "result": safe_result},
-                )
-            )
+            self.journal.append(JournalEvent(self.run_id, seq, KIND_TOOL_RESULT, payload))
             if iteration_index is None:
                 global_iteration = max(self._recorded_iterations, default=-1) + 1
             else:
@@ -432,11 +563,7 @@ class DurableRunContext:
             # differently from the journal: a value that can be read once, or one written as null.
             if serialize_tool_result(result) != serialize_tool_result(safe_result):
                 result = safe_result
-            self._results_by_tool_call_id[tool_call_id] = result
-            self._replay[(seq, KIND_TOOL_RESULT)] = {
-                "tool_call_id": tool_call_id,
-                "result": safe_result,
-            }
+            self._replay[(seq, KIND_TOOL_RESULT)] = payload
         return result
 
     def _record_terminal_failure(
@@ -489,9 +616,9 @@ class DurableRunContext:
 
         def execute(function_name, arguments, tool_call_id=None, **kwargs):
             iteration_index = kwargs.pop("_durable_iteration_index", None)
-            call_id = str(tool_call_id) if tool_call_id is not None else None
-            if call_id and call_id in self._results_by_tool_call_id:
-                return self._results_by_tool_call_id[call_id]
+            journalled = self._journalled_result(function_name, arguments, tool_call_id)
+            if journalled is not None:
+                return journalled[1]
             gate_inflight = self._is_inflight_call(
                 function_name, arguments, tool_call_id
             ) and not _is_restart_safe(function_name, execute_tool_fn)
@@ -532,9 +659,9 @@ class DurableRunContext:
 
         async def execute(function_name, arguments, tool_call_id=None, **kwargs):
             iteration_index = kwargs.pop("_durable_iteration_index", None)
-            call_id = str(tool_call_id) if tool_call_id is not None else None
-            if call_id and call_id in self._results_by_tool_call_id:
-                return self._results_by_tool_call_id[call_id]
+            journalled = self._journalled_result(function_name, arguments, tool_call_id)
+            if journalled is not None:
+                return journalled[1]
             gate_inflight = self._is_inflight_call(
                 function_name, arguments, tool_call_id
             ) and not _is_restart_safe(function_name, execute_tool_fn)
