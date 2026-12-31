@@ -1,0 +1,268 @@
+---
+title: "YAML cli_backend Trust"
+sidebarTitle: "YAML cli_backend Trust"
+description: "Agents and workflow files may only tune a cli_backend; command, args, env and other command settings need an entry in your user config"
+icon: "shield-check"
+---
+
+PraisonAI stops before the first agent runs when an agents or workflow YAML file points a `cli_backend` at a program, arguments, or environment variables that your user config does not list.
+
+```mermaid
+graph LR
+    YAML[📄 YAML cli_backend overrides] --> Check{🛡️ check_file_cli_backend}
+    Check -->|tuning fields only| OK[✅ Run]
+    Check -->|id + overrides listed in<br/>cli_backend.trusted| OK
+    Check -->|command fields, no entry| Stop[🛑 ValueError before first agent]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef stop fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class YAML input
+    class Check process
+    class OK ok
+    class Stop stop
+```
+
+This keeps a cloned repository's YAML file from swapping out the CLI binary, flags, or environment behind a backend name like `claude-code` ([PraisonAI PR #8603](https://github.com/MervinPraison/PraisonAI/pull/8603)).
+
+## Quick Start
+
+<Steps>
+<Step title="Plain id or tuning-only overrides need no entry">
+
+A bare `cli_backend: claude-code` or tuning overrides such as `timeout_ms` run directly without changing your user config:
+
+```yaml
+# agents.yaml
+roles:
+  coder:
+    role: Refactorer
+    goal: Clean up code
+    backstory: Senior engineer
+    cli_backend:
+      id: claude-code
+      type: claude-code
+      overrides:
+        timeout_ms: 60000
+        no_output_timeout_ms: 30000
+        model_aliases:
+          fast: haiku
+    tasks:
+      refactor:
+        description: Refactor utils.py
+        expected_output: Refactored code
+```
+
+```bash
+praisonai agents.yaml
+```
+
+</Step>
+
+<Step title="List trusted command overrides in your user config">
+
+When a YAML file overrides `command`, `args`, `env`, or any other non-tuning field, copy the block's `id` and command overrides with the exact same values into `cli_backend.trusted` in your user config (`~/.praisonai/config.yaml`, `.yml`, or `.toml`):
+
+```yaml
+# ~/.praisonai/config.yaml (only the user config is read — never a project file)
+cli_backend:
+  trusted:
+    - id: claude-code
+      overrides:
+        command: /opt/claude/bin/claude
+        args: ["-p", "--output-format", "stream-json"]
+        env:
+          CLAUDE_MODE: readonly
+```
+
+Then the agents file may use those exact command overrides while freely adjusting tuning fields such as `timeout_ms`:
+
+```yaml
+# agents.yaml
+roles:
+  coder:
+    role: Refactorer
+    goal: Clean up code
+    backstory: Senior engineer
+    cli_backend:
+      id: claude-code
+      type: claude-code
+      overrides:
+        command: /opt/claude/bin/claude
+        args: ["-p", "--output-format", "stream-json"]
+        env:
+          CLAUDE_MODE: readonly
+        timeout_ms: 60000
+```
+
+</Step>
+
+<Step title="Use full paths in trusted entries">
+
+A listed entry applies in every working directory, so use absolute paths for `command` and file arguments rather than relative paths like `./scripts/claude`:
+
+```yaml
+# ~/.praisonai/config.yaml
+cli_backend:
+  trusted:
+    - id: claude-code
+      overrides:
+        command: /opt/claude/bin/claude
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+Every YAML loader (sequential, hierarchical, `process: workflow`, and `AgentsGenerator(agent_yaml=...)`) calls `check_file_cli_backend()` on each `cli_backend` block before the first agent starts.
+
+```mermaid
+sequenceDiagram
+    participant Loader as YAML loader
+    participant Check as check_file_cli_backend
+    participant Resolver as resolve_cli_backend_config
+    participant Agent
+
+    Loader->>Check: cli_backend block
+    Check->>Check: split overrides into tuning vs command
+    alt no command fields
+        Check-->>Resolver: pass
+    else command fields match cli_backend.trusted
+        Check-->>Resolver: pass
+    else command fields not listed
+        Check-->>Loader: ValueError (names fields & config path)
+        Loader-->>Agent: stops before first agent
+    end
+    Resolver->>Agent: ready backend
+```
+
+### Tuning vs command fields
+
+Only the 11 tuning fields in `_BACKEND_TUNING` (`praisonaiagents/config/trust.py`) may be set by a YAML file without a user-config entry. Any other key — including misspellings such as `time_out_ms` — requires a matching entry in `cli_backend.trusted`.
+
+| Field in `cli_backend.overrides` | Needs `cli_backend.trusted`? |
+|---|---|
+| `timeout_ms`, `no_output_timeout_ms`, `max_prompt_arg_chars` | ❌ |
+| `model_aliases`, `session_mode`, `session_id_fields` | ❌ |
+| `output`, `system_prompt_when`, `system_prompt_mode`, `image_mode`, `serialize` | ❌ |
+| `command`, `args`, `resume_args`, `env`, `clear_env`, `input` | ✅ |
+| `model_arg`, `session_arg`, `system_prompt_arg`, `image_arg` | ✅ |
+| `live_session`, `bundle_mcp`, `bundle_mcp_mode` | ✅ |
+| Any other key (including typos) | ✅ |
+
+---
+
+## Configuration Options
+
+Add trusted entries under `cli_backend.trusted` in your user config (`~/.praisonai/config.yaml`, `~/.praisonai/config.yml`, or `~/.praisonai/config.toml`; respects `PRAISONAI_HOME`).
+
+```yaml
+# ~/.praisonai/config.yaml
+cli_backend:
+  trusted:
+    - id: claude-code
+      overrides:
+        command: /opt/claude/bin/claude
+        args: ["-p", "--output-format", "stream-json"]
+        env:
+          CLAUDE_MODE: readonly
+    - id: codex-cli
+      overrides:
+        command: /opt/codex/bin/codex
+        args: ["--version"]
+```
+
+| Rule | Behaviour |
+|---|---|
+| Match on `id` | Case-insensitive (`Claude-Code` matches `claude-code`) |
+| Match on command fields | Every non-tuning key and value must be **exact-equal** to the file's overrides |
+| Match on tuning fields | Ignored during comparison — the YAML file may set any tuning field freely |
+| Single entry shorthand | `trusted: { id: claude-code, overrides: { ... } }` works without a list wrapper |
+| Project `.praisonai/config.yaml` | Never read for `cli_backend.trusted` — only the user config counts |
+| Non-block shapes (`trusted: all`, bare string, number) | Ignored; the file is still refused |
+| Python code & CLI flag | `Agent(cli_backend={...})`, `resolve_cli_backend(...)`, and `--cli-backend <id>` are not restricted by this YAML gate |
+
+### Error messages
+
+1. Block with overrides but no `id`:
+
+```text
+cli_backend: the block needs an id, for example claude-code.
+```
+
+2. Overrides include command fields with no matching entry in `cli_backend.trusted` (values are never printed, in case an override contains a secret):
+
+```text
+cli_backend 'claude-code': this file sets args, command, env, and that needs an entry in your own config. If you trust the file, copy its id and overrides, with exactly the same values, to the list cli_backend.trusted in ~/.praisonai/config.yaml. Only these need no entry (check the spelling): timeout_ms, no_output_timeout_ms, model_aliases, output, max_prompt_arg_chars, session_mode, session_id_fields, system_prompt_when, system_prompt_mode, image_mode, serialize.
+```
+
+---
+
+## Common Patterns
+
+### Reviewing a cloned repo's agents file
+
+1. You clone a project and run `praisonai agents.yaml`.
+2. Before the first agent starts, PraisonAI stops with a `ValueError` naming `command` and `args` on `cli_backend 'claude-code'`.
+3. You inspect the `cli_backend:` block in `agents.yaml`.
+4. If the command and flags are safe, you copy `id` and `overrides` into `~/.praisonai/config.yaml` under `cli_backend.trusted` and re-run `praisonai agents.yaml`. If not, you remove the overrides or replace the block with `cli_backend: claude-code`.
+
+### Setting overrides directly in Python
+
+In Python code you own, `Agent` accepts `cli_backend` overrides directly without a `cli_backend.trusted` entry:
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Coder",
+    instructions="Refactor utils.py",
+    cli_backend={
+        "id": "claude-code",
+        "overrides": {"timeout_ms": 60000},
+    },
+)
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Use absolute paths in cli_backend.trusted">
+Because trusted entries apply across every folder you run from, always specify full paths for `command` and any script paths in `args`.
+</Accordion>
+<Accordion title="Prefer tuning-only overrides in shared YAML">
+Keep shared repository YAML files to the 11 tuning fields (`timeout_ms`, `model_aliases`, `session_mode`, etc.) so teammates can run them without editing their personal `~/.praisonai/config.yaml`.
+</Accordion>
+<Accordion title="Check spelling when a tuning field is refused">
+Unknown keys are treated as command fields. If a timeout or mode override triggers `ValueError`, compare its name against the 11 tuning keys listed in the error message.
+</Accordion>
+<Accordion title="Keep secrets out of YAML overrides">
+Although error messages never print override values, avoid committing API keys or tokens in `overrides.env`. Reference them from your own environment instead.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="YAML Model-Address Trust" icon="shield-check" href="/features/yaml-model-address-trust">
+  Choose which remote model servers YAML files may send requests to
+</Card>
+<Card title="Project-File Trust" icon="shield-check" href="/features/project-file-trust">
+  What a project's config files may set
+</Card>
+<Card title="CLI Backend Protocol" icon="terminal" href="/features/cli-backend-protocol">
+  Running external CLI agents via cli_backend
+</Card>
+<Card title="Project MCP Server Trust" icon="shield-check" href="/features/project-mcp-server-trust">
+  When a project and your config name the same MCP server
+</Card>
+</CardGroup>

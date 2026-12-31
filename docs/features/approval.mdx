@@ -1546,6 +1546,100 @@ reg.is_already_approved("write_file", {}, agent_name="strict")      # False
 
 After a handoff, if the target has no backend of its own, the agent whose `ask` rule matches decides who answers. See [Who answers an ask?](/features/handoff-tool-policy#who-answers-an-ask).
 
+### Parent answers for a handed-over child
+
+When a parent hands over to a child that has no approver of its own, the nearest parent in the handoff chain with an approver is asked for the child's tool calls, with the child's name on the request ([PraisonAI PR #8441](https://github.com/MervinPraison/PraisonAI/pull/8441)).
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Parent as Parent (approval=Backend)
+    participant Child as Child (no approver)
+    participant Backend as Parent's approver
+
+    User->>Parent: Request
+    Parent->>Child: Handoff
+    Child->>Child: write_file(...)
+    Child->>Backend: Ask (agent_name="Child")
+    Backend-->>Child: Allow / Deny
+    Child-->>Parent: Result
+    Parent-->>User: Response
+```
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.approval import ApprovalDecision
+
+class TeamApprover:
+    async def request_approval(self, request):
+        print(f"Approving {request.tool_name} for {request.agent_name}")
+        return ApprovalDecision(approved=True)
+
+writer = Agent(
+    name="Writer",
+    instructions="Write short reports to files",
+)  # no approval= here
+
+reviewer = Agent(
+    name="Reviewer",
+    instructions="Delegate writing to Writer",
+    approval=TeamApprover(),
+    handoffs=[writer],
+)
+
+reviewer.start("Save the summary to report.md")
+# Writer's write_file request goes to Reviewer's approver with request.agent_name == "Writer".
+```
+
+The first matching rule decides who answers for the child's call:
+
+| Priority | Who answers for the child's call |
+|----------|----------------------------------|
+| 1 | The child's deny list (blocks before anyone is asked) |
+| 2 | `PRAISONAI_AUTO_APPROVE=true` (environment) |
+| 3 | The child's own `approval=` backend |
+| 4 | A backend set in the registry for the child, or for all agents |
+| 5 | The nearest parent in the handoff chain with a configured approver (skipping `AutoApproveBackend` and default-attached console backends) |
+| 6 | Otherwise the call is refused (or allowed if it does not require approval) |
+
+```mermaid
+graph LR
+    subgraph "Nearest configured parent wins"
+        G[👤 Grandparent<br/>approval=Backend A]
+        P[🤖 Parent<br/>approval=None]
+        C[🤖 Child<br/>approval=None]
+        G -- handoff --> P
+        P -- handoff --> C
+        C -. asks .-> G
+    end
+
+    classDef gp fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef mid fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef child fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class G gp
+    class P mid
+    class C child
+```
+
+<Note>
+The request keeps the child's name: `request.agent_name` is `"Writer"`, not `"Reviewer"`. The wait uses the child's approval timeout (counting toward the handoff's `timeout_seconds`), and works across sync, async, streaming, typed, tool, and parallel handoffs.
+</Note>
+
+<Warning>
+A parent in `accept_edits` mode, or with an `allow` rule for the call, approves the child's file edit without prompting a person — unless an `ask` rule of the child covers the call.
+</Warning>
+
+**What crosses a handoff and scoping limits:**
+
+- `"this session"` and `"all uses"` grants already given to the child itself cross a handoff; `"once"` answers do not.
+- An answer given by parent A's approver belongs to that parent/child handoff pair — it does not apply when parent B hands over to the same child or when the child is called directly afterward, and is dropped when either agent closes.
+- Background work that outlives the handoff (`leave_turn()`) does not ask the parent.
+- Only the built-in `AutoApproveBackend` is skipped up the chain; a custom backend that approves everything still answers.
+- Loop-detection prompts use only the child's own approver.
+- `"always"` grants from a parent's approver are not persisted under the child's name in the durable registry store (the terminal approver still saves its own project rules).
+- An `AgentApproval` on the parent also answers an `ask` rule of the child; `request.context["ask_rule"]` is set to `True` so backends (such as the terminal approver) can keep a human in the loop.
+
 ### Path-scoped shell approvals
 
 Shell tool approvals are keyed on the **actual path being touched** — particularly out-of-workspace paths — not on the shell tool name alone. This is the same argument-scoping idea applied to shell targets: approving `rm /tmp/build-cache` no longer unlocks `rm /etc/hosts`; the second path re-prompts.
