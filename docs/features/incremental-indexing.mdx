@@ -93,13 +93,14 @@ sequenceDiagram
     participant FileTracker
 
     User->>Knowledge: index("./docs", user_id="alice")
-    Knowledge->>FileTracker: load state from ./docs/.praisonai/.index_state.json
+    Knowledge->>FileTracker: load the record for this scope
+    Knowledge->>Knowledge: remove chunks of deleted or ignored files (whole folder only)
     loop For each file
         Knowledge->>FileTracker: has_changed(filepath)?
         alt File changed or new
             FileTracker-->>Knowledge: True
-            Knowledge->>Knowledge: delete stale chunks (from previous memory_ids)
             Knowledge->>Knowledge: index file
+            Knowledge->>Knowledge: delete stale chunks (from previous memory_ids)
             Knowledge->>FileTracker: mark_indexed(filepath, memory_ids=[...])
         else File unchanged
             FileTracker-->>Knowledge: False
@@ -109,6 +110,8 @@ sequenceDiagram
     Knowledge->>FileTracker: save state
     Knowledge-->>User: IndexResult
 ```
+
+The removal step and a separate record for each store need a PraisonAI release after 4.13.0 ([PR #8873](https://github.com/MervinPraison/PraisonAI/pull/8873)). With mem0, stale chunks are deleted before the file is indexed.
 
 `Agent(knowledge=["./docs"])` also skips unchanged files, but keeps track of them in the knowledge store instead of a state file.
 
@@ -132,6 +135,27 @@ sequenceDiagram
 | Last run stopped or failed part-way through a file | That file is indexed again |
 | Cloud source (`s3://`, `gs://`, …) | Downloaded again, and its old entries are replaced |
 | Agent renamed or source list changed | Everything is indexed again, unless you [set an `agent_id`](/features/rag-scoping#share-knowledge-between-agents) |
+
+### What `index()` does on the next run
+
+`Knowledge.index()` keeps a record in `./docs/.praisonai/` for each scope (`user_id`, `agent_id`, `run_id`). The table below, and a separate record for each store, need a PraisonAI release after 4.13.0 ([PR #8873](https://github.com/MervinPraison/PraisonAI/pull/8873)); records from earlier releases carry over for chunks the store still holds.
+
+| Situation | What happens |
+|-----------|--------------|
+| File edited | Its new chunks replace the old ones |
+| File deleted, or now named by `.praisonignore` / `.gitignore` | A run over the whole folder removes the chunks recorded for it. A run over one file, or with `include_glob` / `exclude_glob`, keeps them |
+| File cannot be read right now, for example `PermissionError` | Its chunks are kept, except with mem0, which removes them first; the next successful run restores them |
+| File has lost all its text | Its chunks are removed and the file is listed in `result.errors`. Chunks the store refuses to delete stay, with a logged warning |
+| Chunks are gone from the store, for example after `delete_all()` | The files are indexed again. To check, each run lists the scope's entries, so the store must support listing; mem0 notices only when nothing is left |
+| Different store, as set by `vector_store` | It gets its own record. Files are indexed unless the store already holds their chunks |
+| Folder moved, or written as `./docs/` or an absolute path | The same record is used. After a move, files are skipped if the store still holds their chunks and their modified times are unchanged |
+| Run stopped with Ctrl+C or killed | Run it again to continue. The unfinished file may be stored twice; a hard kill can also lose the last files recorded |
+
+<Warning>
+A whole-folder run treats every missing file as deleted, also one on an unmounted drive or another git branch. The first run after you upgrade can remove chunks of files that you deleted or ignored earlier.
+
+Removal covers only chunks recorded for this folder, scope and store. Copies left by an interrupted run stay. To erase for certain, clear the store and index again without the file.
+</Warning>
 
 ---
 
@@ -191,22 +215,14 @@ Minimal passing call: `knowledge.index("./docs", user_id="alice")`.
 |--------|-----------|-------------|
 | `mark_indexed` | `mark_indexed(filepath, info, memory_ids=None)` | Record a file as indexed. `memory_ids` are the vector-store IDs produced for that file, so the next re-index knows which chunks to delete. |
 | `get_memory_ids` | `get_memory_ids(filepath) -> list[str]` | Return the memory IDs previously stored for a file (empty list if none). |
+| `FileTracker` | `FileTracker(state_file=None, root=None)` | `root` is the folder that file paths are recorded relative to. Without it, paths are kept as given. |
+| `has_changed` | `has_changed(filepath) -> bool` | `True` when the file is new or changed. |
+| `files` | `files() -> list[str]` | Every file that has a record. |
+| `forget` | `forget(filepath) -> None` | Drop the record of a file. It does not delete chunks. |
 
-**Why this matters:** editing a file and re-indexing no longer leaves the old chunks behind, so search results reflect only the current content. IDs that fail to delete are retried on the next re-index — they are never orphaned.
+`root`, `files()` and `forget()` each need a PraisonAI release after 4.13.0 ([PR #8873](https://github.com/MervinPraison/PraisonAI/pull/8873)).
 
-<Note>
-**What gets deleted** — inspect the chunks that will be removed when a file changes:
-
-```python
-from praisonaiagents import FileTracker
-
-tracker = FileTracker(state_file="./docs/.praisonai/.index_state.json")
-tracker.load()
-
-print(tracker.get_memory_ids("./docs/readme.md"))
-# ['mem_abc123', 'mem_def456', ...]  — chunks deleted on the next re-index if the file changes
-```
-</Note>
+**Why this matters:** editing a file and re-indexing no longer leaves the old chunks behind, so search results reflect only the current content. IDs whose delete raises an error are kept and tried again. [Low-level file tracking](#low-level-file-tracking) lists the chunks recorded for a file.
 
 <Note>
 **Corrupt state is logged** as of PR [#6111](https://github.com/MervinPraison/PraisonAI/pull/6111). If the state file is unreadable (truncated, invalid JSON, permissions), `FileTracker.load()` logs a `WARNING` naming the file and the error, then resets to an empty state. The next `knowledge.index(...)` re-indexes everything — the warning shows the full re-embed came from state loss, not a corpus change.
@@ -298,14 +314,18 @@ print(f"Recommended strategy: {stats.strategy_recommendation}")
 
 ### Low-level file tracking
 
+List the chunks recorded for a file in each `index()` record of a folder. On 4.13.0, search for `.index_state-*.json` and leave out `root=` and `tracker.files()`.
+
+{/* check-samples: ignore (needs a release after 4.13.0) */}
 ```python
+from glob import glob
 from praisonaiagents import FileTracker
 
-tracker = FileTracker(state_file="./docs/.praisonai/.index_state.json")
-tracker.load()
-
-if tracker.has_changed("./docs/readme.md"):
-    print("File needs re-indexing")
+for state_file in glob("./docs/.praisonai/.index_state-*-*.json"):
+    tracker = FileTracker(state_file=state_file, root="./docs")
+    tracker.load()
+    print(tracker.files())
+    print(tracker.get_memory_ids("./docs/readme.md"))
 ```
 
 ---
@@ -362,7 +382,9 @@ To ignore a nested folder, name its path: `src/build` or `/src/build`. With a sl
 `Agent(knowledge=["./docs"])` and `Knowledge.add("./docs")` follow the same rules. A file that you name directly is always stored. Only the ignore files at the top of the folder you pass are read, not those in its subfolders.
 
 <Info>
-New rules do not remove what is already stored. If ignored files are still in the store from an earlier run, the agent logs `files that its ignore files name are still in the knowledge store`. Clear the store to drop them.
+For `Agent(knowledge=[...])` and `add()`, new rules do not remove what is already stored. If ignored files are still in the store from an earlier run, the agent logs `files that its ignore files name are still in the knowledge store`. Clear the store to drop them.
+
+`index()` over the whole folder, without `include_glob` or `exclude_glob`, removes the chunks that `index()` recorded for ignored files. It does not remove chunks stored by `add()` or an agent, or recorded by indexing a subfolder or a file inside one. This needs a PraisonAI release after 4.13.0 ([PR #8873](https://github.com/MervinPraison/PraisonAI/pull/8873)).
 </Info>
 
 <Note>
@@ -396,7 +418,7 @@ Pass `user_id` or `agent_id` to isolate indexes per tenant, and give each tenant
 result = knowledge.index(f"./tenants/{user_id}", user_id=user_id)
 ```
 
-The record of indexed files belongs to the folder, not to the user. If you index one folder for a second user, its files count as unchanged and are skipped.
+Each `user_id` / `agent_id` / `run_id` combination has its own record, so indexing one folder for a second user stores the files again for that user.
 </Accordion>
 
 <Accordion title="Inspect strategy_recommendation for large corpora">
@@ -413,7 +435,9 @@ The record of indexed files belongs to the folder, not to the user. If you index
 </Accordion>
 
 <Accordion title="Rebuild only when settings change">
-A changed file's old chunks are deleted before its new ones are added, so edits do not need a full re-index. With `Knowledge.index()`, do one after you change the embedder or the chunker, and [clear the old chunks first](#force-full-re-index). `Agent(knowledge=[...])` does this by itself.
+A changed file's new chunks replace its old ones, so edits do not need a full re-index. With `Knowledge.index()`, do one after you change the embedder or the chunker, and [clear the old chunks first](#force-full-re-index). `Agent(knowledge=[...])` does this by itself.
+
+A different store gets its own record, so you do not clear anything to fill it; a changed password or API key in `vector_store` does not count as a different store. This needs a PraisonAI release after 4.13.0 ([PR #8873](https://github.com/MervinPraison/PraisonAI/pull/8873)).
 </Accordion>
 </AccordionGroup>
 
