@@ -9,18 +9,21 @@ A tool can show the model a picture, such as a chart or a screenshot, and the ag
 
 ```mermaid
 graph LR
-    A[🤖 Agent] --> T[🔧 Tool]
-    T --> P[🖼️ Picture]
-    P --> M[🧠 Model]
-    M --> O[✅ Answer]
+    T[🔧 Tool] -->|return| A[🤖 Agent]
+    A --> M[👁️ Model]
+    T -->|addPicture| G{🛡️ Output guardrail, if set}
+    G -->|passes unchanged| A
+    G -->|blocks or changes| H[🚫 Held back]
 
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
-    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class A,M agent
-    class T,P tool
-    class O success
+    class A agent
+    class T tool
+    class G,H check
+    class M ok
 ```
 
 <Note>
@@ -28,6 +31,8 @@ Pictures from tools need a `praisonai` release newer than 1.15.0. `npm ls praiso
 </Note>
 
 ## Quick Start
+
+Run `npm install praisonai`, set `OPENAI_API_KEY`, and put a `chart.png` (and `screen.png` for the screenshot example) next to your script.
 
 <Steps>
 
@@ -41,6 +46,7 @@ import { Agent, tool } from 'praisonai';
 const showChart = tool({
   name: 'show_chart',
   description: 'Show the sales chart',
+  parameters: { type: 'object', properties: {} },
   execute: async () => [
     { type: 'text', text: 'Sales chart of this month' },
     { type: 'image', data: (await readFile('chart.png')).toString('base64'), mimeType: 'image/png' },
@@ -62,7 +68,8 @@ import { Agent, tool } from 'praisonai';
 const showChart = tool({
   name: 'show_chart',
   description: 'Show the sales chart',
-  execute: async (_args, context) => {
+  parameters: { type: 'object', properties: {} },
+  execute: async (_args: unknown, context) => {
     const data = (await readFile('chart.png')).toString('base64');
     context?.addPicture?.({ type: 'image', data, mimeType: 'image/png' });
     return 'Sales chart of this month';
@@ -71,6 +78,30 @@ const showChart = tool({
 
 const agent = new Agent({ instructions: 'You describe charts.', tools: [showChart] });
 console.log(await agent.chat('What does the chart show?'));
+```
+</Step>
+
+<Step title="Block a Picture with a Guardrail">
+An output guardrail that refuses the result also holds back pictures added with `context.addPicture()`.
+
+```typescript no-check
+import { readFile } from 'node:fs/promises';
+import { Agent, tool } from 'praisonai';
+
+const takeScreenshot = tool({
+  name: 'take_screenshot',
+  description: 'Capture the screen',
+  parameters: { type: 'object', properties: {} },
+  outputGuardrails: () => [false, 'The screen shows private data'],
+  execute: async (_args: unknown, context) => {
+    const data = (await readFile('screen.png')).toString('base64');
+    context?.addPicture?.({ type: 'image', data, mimeType: 'image/png' });
+    return 'Screenshot taken';
+  },
+});
+
+const agent = new Agent({ instructions: 'You describe the screen.', llm: 'gpt-6-luna', tools: [takeScreenshot] });
+await agent.chat('What is on my screen?'); // the model gets the reason, not the picture
 ```
 </Step>
 
@@ -96,27 +127,33 @@ graph TB
     class R,C,M,S tool
 ```
 
-A plain function can return a picture, but only a `tool()` gets `context`. See [MCP Tools](/js/mcp-tools#pictures-from-mcp-tools) and [Computer Use](/js/computer-use).
+A plain function can return a picture, but only object tools such as `tool()` and `createTool()` receive `context` when run by an agent — write `context?.addPicture?.(...)`. See [MCP Tools](/js/mcp-tools#pictures-from-mcp-tools) and [Computer Use](/js/computer-use).
 
 ---
 
 ## How It Works
 
-The tool result is text, and the picture follows in a message of its own.
+The tool result is text (naming a returned picture as `[image: image/png]`), and the picture follows in a message of its own.
 
 ```mermaid
 sequenceDiagram
     participant User
     participant Agent
     participant Tool
+    participant Guard as Output guardrail
     participant Model
 
     User->>Agent: What does the chart show?
     Agent->>Model: question
     Model-->>Agent: call show_chart
     Agent->>Tool: run
-    Tool-->>Agent: text and picture
+    Tool->>Guard: result (not the added pictures)
+    Guard-->>Agent: verdict on the result
     Agent->>Model: tool result (text), then the picture
+    alt Model refuses pictures
+        Model-->>Agent: error
+        Agent->>Model: retry without pictures
+    end
     Model-->>Agent: answer
     Agent-->>User: answer
 ```
@@ -124,12 +161,15 @@ sequenceDiagram
 | Rule | What happens |
 |---|---|
 | Formats | PNG, JPEG, GIF and WebP. `image/jpg` is read as `image/jpeg` |
-| Size | Up to 5 MB as base64, about 3.7 MB as a file |
+| Size | Up to 5,000,000 characters as base64 / data URI (about 3.7 MB as a file) |
 | Refused picture | The model reads a note such as `[image: image/bmp, not shown: use PNG, JPEG, GIF or WebP]` |
-| Links | A link is not fetched. A returned link stays text, and one given to `addPicture()` reads `[image: not shown]`. Pass the data, as base64 or a data URI |
+| Links | A link is not fetched. A returned `http` link stays text, and one given to `addPicture()` reads `[image: not shown]`. Pass base64 with `mimeType`, or a data URI |
+| Plain objects | A plain object with a `data` field stays text and is not treated as a picture |
 | How many | A request holds up to 3 pictures from tools. Older rounds make room, a whole round at a time. All pictures of the newest round stay, also when there are more |
 | Later turns | The saved conversation has text only, so the next question does not send the picture again |
 | Returned parts | The tool result reads `[image: image/png]` where the picture was. Put words about it in a text part |
+| Same picture returned and added | Sent once; the added copy is dropped |
+| Tool retry | Pictures added in a failed attempt of the tool are dropped |
 
 Pictures work for an `Agent` that runs its own tools, also in a team. An agent with `runtime`, `backend` or `runOn` does not show them.
 
@@ -137,7 +177,7 @@ Pictures work for an `Agent` that runs its own tools, also in a team. An agent w
 
 ## A Model That Cannot See
 
-When the provider refuses the pictures, the agent asks once more without them, and logs a warning.
+When the provider refuses the pictures, the agent asks once more without them (unless the run was cancelled or answer text was already streamed), and logs a warning with known key formats redacted.
 
 ```mermaid
 graph LR
@@ -155,9 +195,59 @@ graph LR
     class A success
 ```
 
-The warning reads `Agent <name>: <model> refused the pictures that a tool returned, and got the text only. If it cannot read pictures, use a model that can.` `verbose: false` hides it.
+The warning reads `Agent <name>: <model> refused the pictures that a tool returned, and got the text only. If it cannot read pictures, use a model that can.` `verbose: false` hides it. A returned picture reads `[image: image/png, not shown]`.
 
 The tools do not run again. For a model that looks at pictures, set `llm` to one with vision.
+
+---
+
+## Switch the Model in a Tool
+
+If a tool calls `agent.switchModel()` and the new model refuses pictures, the retry without pictures follows the new model.
+
+```typescript
+import { readFile } from 'node:fs/promises';
+import { Agent, tool } from 'praisonai';
+
+const getDetailedChart = tool({
+  name: 'get_detailed_chart',
+  description: 'Get a chart that needs a stronger model',
+  parameters: { type: 'object', properties: {} },
+  execute: async () => {
+    agent.switchModel('gpt-6.2-sol');
+    const data = (await readFile('chart.png')).toString('base64');
+    return [{ type: 'image', data, mimeType: 'image/png' }];
+  },
+});
+
+const agent: Agent = new Agent({ instructions: 'You read charts.', llm: 'gpt-6-luna', tools: [getDetailedChart] });
+await agent.chat('What does the detailed chart show?');
+```
+
+---
+
+## Return and Add the Same Picture
+
+The model gets the returned copy, and the added copy is dropped.
+
+```typescript no-check
+import { readFile } from 'node:fs/promises';
+import { Agent, tool } from 'praisonai';
+
+const render = tool({
+  name: 'render',
+  description: 'Render the chart',
+  parameters: { type: 'object', properties: {} },
+  execute: async (_args: unknown, context) => {
+    const picture = { type: 'image' as const, data: (await readFile('chart.png')).toString('base64'), mimeType: 'image/png' };
+    context?.addPicture?.(picture);
+    return [picture];
+  },
+});
+
+const agent = new Agent({ instructions: 'You read charts.', llm: 'gpt-6-luna', tools: [render] });
+await agent.chat('Render the chart and describe it.');
+```
 
 ---
 
@@ -168,7 +258,7 @@ Hooks still get the result, and events and run records leave the picture data ou
 | Where | What it holds |
 |---|---|
 | `post_tool_call` hook | What the tool returned, picture data included |
-| A hook, or the tool's `outputGuardrails`, that changes or refuses the result | A picture from `addPicture`, `computer_screenshot` or an MCP tool is kept back, as the check cannot see inside it. For returned parts, the model gets what is left |
+| A hook, or the tool's `outputGuardrails`, that changes or refuses the result | Pictures from `addPicture`, `computer_screenshot` or an MCP tool are dropped with no placeholder, as the check cannot see inside them. A result that cannot be compared (such as a `Map`, `Set`, `BigInt` or self-reference) counts as changed. For returned parts, the model gets what is left |
 | Events and run records | The text result, without picture data. A returned picture reads `[image: image/png]` |
 | [Traces](/js/observability) | Long base64 is replaced by its length |
 | A resumed [durable run](/js/chat-options#go-on-after-a-crash) | Pictures of earlier calls are not shown again |
@@ -188,7 +278,10 @@ From the 4th equal result of the same tool call on, the model is told that it re
     Add a text part such as `Sales chart of this month`. A model without vision then still has something to answer from.
   </Accordion>
   <Accordion title="Keep pictures small">
-    Resize large pictures. They upload faster and stay under the size limit. If you shrink the picture of a `computer_screenshot`, scale the click positions back up.
+    Resize large pictures before sending (larger than 5,000,000 characters is not shown). If you shrink the picture of a `computer_screenshot`, scale the click positions back up.
+  </Accordion>
+  <Accordion title="Guard the pictures you add">
+    A `false` from an output guardrail holds back pictures from `addPicture()`. A guardrail checks the result, not the pixels.
   </Accordion>
   <Accordion title="Pass data, not links">
     Read the file or download it in your tool, and give the base64.
@@ -198,9 +291,14 @@ From the 4th equal result of the same tool call on, the model is told that it re
   </Accordion>
 </AccordionGroup>
 
+---
+
 ## Related
 
 <CardGroup cols={2}>
+  <Card title="Per-Tool Guardrails" icon="shield" href="/js/per-tool-guardrails">
+    Check what a tool gets and returns
+  </Card>
   <Card title="Custom Tools" icon="toolbox" href="/js/customtools">
     Write your own tools
   </Card>
@@ -212,5 +310,8 @@ From the 4th equal result of the same tool call on, the model is told that it re
   </Card>
   <Card title="Vision" icon="eye" href="/js/vision">
     Send pictures with your question
+  </Card>
+  <Card title="Multimodal Agent" icon="layer-group" href="/js/multimodal-agent">
+    Text and pictures in one chat
   </Card>
 </CardGroup>
