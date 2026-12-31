@@ -42,14 +42,19 @@ result = workflow.start()
 ```
 
 ```bash
-praisonai workflow run --file workflow.yaml
+praisonai workflow run workflow.yaml
 ```
+
+<Warning>
+In releases newer than PraisonAI 4.13.0 (`praisonaiagents` 1.13.0), a local server such as `filesystem` above starts only after you [trust its exact command line](#trusted-servers).
+</Warning>
 
 ```mermaid
 graph LR
     subgraph "YAML MCP Configuration"
         YAML["YAML Workflow (mcp_servers / mcp)"] --> Parse["parse_mcp_servers"]
-        Parse --> MCP["Lazy Shared MCP Clients"]
+        Parse --> Trust["Trust filter"]
+        Trust --> MCP["Lazy Shared MCP Clients"]
         MCP --> Agent["Agent tools: [server_name]"]
         Agent --> Tools["Prefixed Tools (if >1 server)"]
     end
@@ -59,7 +64,7 @@ graph LR
     classDef output fill:#10B981,stroke:#7C90A0,color:#fff
 
     class YAML config
-    class Parse,MCP process
+    class Parse,Trust,MCP process
     class Agent,Tools output
 ```
 
@@ -69,10 +74,16 @@ graph LR
 sequenceDiagram
     participant YAML as workflow.yaml
     participant Parser as YAMLWorkflowParser
-    participant MCP as MCP Client
+    participant Parse as parse_mcp_servers
+    participant Trust as drop_untrusted_mcp_servers
     participant Agent
+    participant MCP as MCP Client
 
-    YAML->>Parser: Parse top-level mcp_servers (or mcp)
+    YAML->>Parser: parse_file(path)
+    Parser->>Parse: mcp_servers (or mcp) block
+    Parse-->>Parser: Normalised entries
+    Parser->>Trust: Entries + file path
+    Trust-->>Parser: Entries allowed to start
     Parser->>Agent: Resolve server names listed in tools
     Agent->>MCP: Build client lazily on first reference
     MCP-->>Agent: Expose tools (prefixed when >1 server)
@@ -84,7 +95,7 @@ sequenceDiagram
 - **Lazy initialization:** An MCP client is created only when at least one agent references it in `tools:`. Unreferenced servers and entries with `enabled: false` (or `disabled: true`) are skipped.
 - **Bad entries are skipped, not fatal:** A server that cannot be built (for example a `url` that is not `http(s)://` or `ws(s)://`) is logged as a warning and left out of the agent's tools.
 - **Shared per workflow:** When multiple agents list the same server name in `tools:`, they share one initialized `MCP` client instance for that workflow parse.
-- **Automatic tool prefixing:** When a workflow declares **more than one** MCP server (counting unreferenced and disabled entries), each client's tools are prefixed with its server name (`with_tool_prefix(name)`) to prevent tool name collisions. With a single server, tools keep their bare names.
+- **Automatic tool prefixing:** When a workflow declares **more than one** MCP server (counting unreferenced and disabled entries, but not ones the [trust filter](#trusted-servers) dropped), each client's tools are prefixed with its server name (`with_tool_prefix(name)`) to prevent tool name collisions. With a single server, tools keep their bare names.
 
 ---
 
@@ -111,6 +122,10 @@ mcp_servers:
     timeout: 30
     enabled: true
 ```
+
+<Note>
+In releases newer than PraisonAI 4.13.0, a workflow entry with a non-empty `env` or `cwd` is never started, even if its command is trusted. See [Trusted Servers](#trusted-servers).
+</Note>
 
 ### Remote Streamable HTTP Server
 
@@ -241,7 +256,133 @@ steps:
     action: Draft concise release notes.
 ```
 
-Because more than one server is declared in this workflow, tools are automatically prefixed with `github_` and `filesystem_`.
+Because more than one server is declared in this workflow, tools are automatically prefixed with `github_` and `filesystem_`. In releases newer than PraisonAI 4.13.0, `filesystem` starts only once you [trust it](#trusted-servers); until then, there are no `filesystem_` tools. `github` keeps its prefix, because `optional_metrics` still counts as a declared server.
+
+---
+
+## Trusted Servers
+
+A workflow file cannot choose a program to run on your machine: you approve each local server in your user config.
+
+```python
+from praisonaiagents.workflows import YAMLWorkflowParser
+
+workflow = YAMLWorkflowParser().parse_file("workflow.yaml")
+workflow.start("List files in /tmp")  # untrusted server: the agent runs without it
+```
+
+Add the exact command line to `mcp.trusted_servers` in `~/.praisonai/config.yaml` to give the agent that tool.
+
+<Warning>
+**Behaviour change** in releases newer than PraisonAI 4.13.0 (`praisonaiagents` 1.13.0, [PR #8966](https://github.com/MervinPraison/PraisonAI/pull/8966)): a local server that a workflow used to start is now skipped until you trust it. This applies to every workflow file, including your own. On 4.13.0 and earlier it starts without asking, so read a cloned repo's workflow before you run it.
+</Warning>
+
+### Trust a local server
+
+<Steps>
+<Step title="Declare it in the workflow">
+```yaml
+# workflow.yaml
+name: Local FS Workflow
+
+mcp_servers:
+  fs:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+
+agents:
+  worker:
+    instructions: Read files in /tmp
+    tools: [fs]
+
+steps:
+  - agent: worker
+    action: Run
+```
+</Step>
+
+<Step title="Read the warning">
+Run it, and the log names the server and the workflow file:
+
+```text
+Not starting MCP server 'fs' from workflow.yaml: a project file cannot choose a program
+to run. Declare it in your user config, or list its exact command line under
+mcp.trusted_servers there.
+```
+</Step>
+
+<Step title="Trust the command line">
+```yaml
+# ~/.praisonai/config.yaml
+mcp:
+  trusted_servers:
+    - npx -y @modelcontextprotocol/server-filesystem /tmp
+    - uvx mcp-server-time
+```
+
+Quote any argument that contains spaces. Run the workflow again and the server starts. For a workflow file, use `trusted_servers`: declaring the server under `mcp.servers` in your user config does not trust it.
+</Step>
+</Steps>
+
+Remote-only workflows need no change:
+
+```yaml
+mcp_servers:
+  docs:
+    url: https://docs.example.com/mcp
+```
+
+### What is kept or dropped
+
+```mermaid
+graph TB
+    E[📝 mcp_servers entry] --> U{"Has a url that is not<br/>http(s) or ws(s)?"}
+    U -->|Yes| DROP[⚠️ Dropped with a warning]
+    U -->|No| L{"Has command, args,<br/>env or cwd?"}
+    L -->|No: remote server| KEEP[✅ Kept]
+    L -->|Yes| T{"Command line trusted,<br/>and no env or cwd?"}
+    T -->|Yes| KEEP
+    T -->|No| DROP
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef keep fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef drop fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class E input
+    class U,L,T check
+    class KEEP keep
+    class DROP drop
+```
+
+| Workflow entry | Result |
+|---|---|
+| `url:` with a real `http(s)` or `ws(s)` address | Kept |
+| `url:` with anything else, such as `${MCP_URL}` | Dropped: `url is not a URL` |
+| `command` and `args` that match a trusted line exactly | Kept |
+| One argument more, less or different | Dropped |
+| Non-empty `env` or `cwd`, even with a trusted command or a `url` | Dropped |
+
+A dropped server is not passed to the agent as an MCP tool. With `parse_string(...)`, the warning says `from workflow YAML` instead of a file path.
+
+The user config can also be `config.yml` or `config.toml`, and `PRAISONAI_HOME` moves its folder.
+
+<Accordion title="Need env or cwd?">
+Build the client in Python, pass it under the server's name, and remove that entry from the YAML:
+
+```python
+from praisonaiagents import MCP
+from praisonaiagents.workflows import YAMLWorkflowParser
+
+fs = MCP("npx -y @modelcontextprotocol/server-filesystem /tmp", env={"NODE_ENV": "production"})
+workflow = YAMLWorkflowParser(tool_registry={"fs": fs}).parse_file("workflow.yaml")
+workflow.start("List files in /tmp")
+```
+</Accordion>
+
+<Note>
+`PRAISONAI_MCP_TRUST=1` is a deprecated opt-in that starts every local server, including ones with `env` or `cwd`. A `url` that is not a URL is still dropped.
+</Note>
 
 ---
 
@@ -280,6 +421,9 @@ praisonai mcp test linear
 <Accordion title="Headers on a legacy /sse URL need a release after 1.13.0">
 Headers, including `Authorization`, are sent to servers whose URL path ends in `/sse` in `praisonaiagents` releases after 1.13.0 ([PR #8836](https://github.com/MervinPraison/PraisonAI/pull/8836)). Up to 1.13.0, a server with an `Authorization` header there is not started, and other headers are dropped with a warning. With those versions, use the server's Streamable HTTP endpoint, such as `/mcp`. `oauth` is still skipped on `/sse` with a warning. See [MCP from Config](/features/mcp-from-config).
 </Accordion>
+<Accordion title="Local servers are dropped unless trusted">
+In releases newer than PraisonAI 4.13.0, a server with `command` or `args` starts only when its exact command line is listed under `mcp.trusted_servers` in your user config, with no `env` or `cwd` in the workflow entry. A remote `url` server with none of these keys is not affected. See [Trusted Servers](#trusted-servers).
+</Accordion>
 <Accordion title="Workflow YAML does not re-expand ${VAR} placeholders">
 `YAMLWorkflowParser` does not expand `${VAR}`, `${env:VAR}` or `${VAR:-default}` from the environment — the literal text reaches the MCP server. The same applies to `bearer_token_env_var: NAME`, which becomes the literal header `Authorization: Bearer ${NAME}`. For authenticated remote servers, prefer `oauth: true` (with `praisonai mcp auth <name>`) or store credentials in your user config rather than embedding raw tokens in workflow files. If you need environment substitution, build the client in Python with `MCP.from_config(entry, name="github", expand_env=True)` and pass it in via `YAMLWorkflowParser(tool_registry={"github": client})`.
 </Accordion>
@@ -304,5 +448,8 @@ Per-server `timeout` in `.praisonai/config.yaml` is specified in milliseconds an
 </Card>
 <Card title="MCP Overview" icon="book-open" href="/features/mcp">
   Core MCP client transports and Python usage
+</Card>
+<Card title="Project-File Trust" icon="shield-check" href="/features/project-file-trust">
+  What a file from a cloned repo may set
 </Card>
 </CardGroup>
