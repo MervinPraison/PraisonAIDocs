@@ -104,7 +104,7 @@ praisonai gateway start --config gateway.yaml --drain-timeout 30
 
 ## How It Works
 
-**BotOS.** `bots.stop()` waits until no chat reply or scheduled job is running, or until the time is up. Then it stops the bots. A reply that is still being sent counts as running.
+**BotOS.** `bots.stop()` waits until no chat reply or scheduled job is running, or until the time is up. Then it stops the bots. A reply that is still being sent counts as running. On Telegram, the bot [asks the sender of a cut message to send it again](#when-a-telegram-reply-is-cut-off).
 
 **Gateway, chat channels.** On SIGTERM or Ctrl+C all channels wait at the same time, up to `drain_timeout` seconds in total. A reply that takes longer is cut off. On Telegram, the gateway [asks the sender to send the message again](#when-a-telegram-reply-is-cut-off).
 
@@ -112,9 +112,15 @@ praisonai gateway start --config gateway.yaml --drain-timeout 30
 
 | Channel | What the sender sees |
 |---------|----------------------|
-| Telegram under `praisonai gateway start` | Nothing yet. Telegram keeps the message, and the bot answers it after the restart |
-| Other chat channels, and all chat channels under `BotOS` | "🔄 I'm restarting. Please send your message again in a minute." |
+| Telegram | Nothing yet. Telegram keeps the message, and the bot answers it after the restart |
+| Other chat channels | "🔄 I'm restarting. Please send your message again in a minute." |
 | [Webhook channel](/features/webhook-channel) | Status `500`, so that the sending service tries again |
+
+**Slow message hooks.** A [message hook](/features/inbound-message-gate#when-a-hook-is-slow) that is still running counts as running work. If a `MESSAGE_RECEIVED` hook ends in time, Telegram under `praisonai gateway start` still answers the message. Telegram under `BotOS` and other chat channels send the "I'm restarting" text instead of an answer. If the hook takes longer than the wait, only [some Telegram senders](#when-a-telegram-reply-is-cut-off) are told.
+
+<Note>
+Up to `praisonai-bot` 0.3.16, `BotOS` also sends the "I'm restarting" text on Telegram.
+</Note>
 
 **Gateway, WebSocket clients.** On SIGTERM or Ctrl+C the gateway tells its WebSocket clients that it is stopping, then closes their connections with code `1012`, which means "service restart". Turns already running for those clients get what is left of `drain_timeout` to finish. The session is kept, so a client can reconnect to it later and read the answer. See [Gateway Client](/features/gateway-client).
 
@@ -124,7 +130,7 @@ A config reload is different: it can also stop the runs of people you removed. S
 
 ## When a Telegram Reply Is Cut Off
 
-If a reply takes longer than the wait, the gateway asks the sender to send the message again:
+If a reply takes longer than the wait, the bot asks the sender to send the message again:
 
 ```text
 🔄 I'm restarting. Please send your message again in a minute.
@@ -134,23 +140,24 @@ If a reply takes longer than the wait, the gateway asks the sender to send the m
 sequenceDiagram
     participant User
     participant Telegram
-    participant Gateway
+    participant Bot
 
     User->>Telegram: Message
-    Telegram->>Gateway: Message
-    Note over Gateway: Stop or reload, the wait is over
-    Gateway->>Telegram: "Please send your message again"
+    Telegram->>Bot: Message
+    Note over Bot: Stop or reload, the wait is over
+    Bot->>Telegram: "Please send your message again"
     Telegram->>User: "Please send your message again"
 ```
 
-- Messages that wait behind the cut reply are not answered either, so their senders are told too.
+- Messages that wait behind the cut reply are not answered either, so their senders are told too. This does not cover waiting commands such as `/new`, or bots under `BotOS` with their own `on_message` handler.
+- If a `MESSAGE_RECEIVED` hook takes longer than the wait, only people your access settings allow, who wrote in a direct message, are told, even if the hook would have dropped the message. In a group, nobody is told.
 - Each chat or forum topic gets one notice, also when several people in a group are waiting.
-- Sending the notices can take up to 2 seconds on top of the wait. If one cannot be sent, the gateway logs it and still stops.
-- Only Telegram under `praisonai gateway start` with a config file does this, and only if the wait is above `0`. The wait is `drain_timeout`, or on a config reload [`reload_drain_timeout`](/features/gateway-config-reload#replies-in-progress) if you set it. `BotOS` and other channels do not tell the sender of a cut reply.
+- Sending the notices can take up to 2 seconds on top of the wait. If one cannot be sent, the bot logs it and still stops.
+- Only Telegram does this, under `praisonai gateway start` with a config file or under `BotOS`, and only if the wait is above `0`. The wait is `drain_timeout`, or on a config reload [`reload_drain_timeout`](/features/gateway-config-reload#replies-in-progress) if you set it. Other channels do not tell the sender of a cut reply.
 
-This notice comes from the gateway that is stopping. For notices after the next start, see [Gateway Restart Continuation](/features/gateway-restart-continuation).
+This notice comes from the bot that is stopping. For notices after the next start, see [Gateway Restart Continuation](/features/gateway-restart-continuation).
 
-Up to `praisonai-bot` 0.3.13, `praisonai gateway start` does not wait for replies on chat channels, and the sender of a cut reply is not told.
+Up to `praisonai-bot` 0.3.13, `praisonai gateway start` does not wait for replies on chat channels, and the sender of a cut reply is not told. Under `BotOS`, and for a slow hook, the notice needs a `praisonai-bot` release after 0.3.16.
 
 ---
 
@@ -209,14 +216,16 @@ asyncio.run(main())
 If work is still running when the time is up, `BotOS` logs one warning:
 
 ```text
-BotOS: drain timeout — 3 turn(s) abandoned (agent_turns=2, scheduled_runs=1): <reason>
+BotOS: drain timeout — 3 turn(s) abandoned (agent_turns=2, scheduled_runs=1)
 ```
 
 | Field | Meaning |
 |-------|---------|
 | `3 turn(s) abandoned` | All work that did not finish |
-| `agent_turns` | Chat replies that did not finish. These users got no answer |
+| `agent_turns` | Chat replies and slow message hooks that did not finish. Messages waiting behind them may not be counted |
 | `scheduled_runs` | Scheduled jobs that did not finish |
+
+Up to `praisonai-bot` 0.3.16, the line ends with `: <reason>`, and `agent_turns` does not count slow message hooks.
 
 `praisonai gateway start` logs one line for each channel instead:
 

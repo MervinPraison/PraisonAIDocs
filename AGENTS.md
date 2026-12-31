@@ -460,7 +460,7 @@ Always document ALL options from the SDK:
 |-----------|-----|-------|
 | **Concise** | "Planning breaks tasks into steps" | "Planning is a feature that allows agents to break down complex tasks into smaller, more manageable steps" |
 | **Active voice** | "Enable planning with `planning=True`" | "Planning can be enabled by setting the planning parameter to True" |
-| **Direct** | "Use `gpt-4o` for planning" | "It is recommended that you consider using gpt-4o for planning" |
+| **Direct** | "Use `gpt-6.2-sol` for planning" | "It is recommended that you consider using gpt-6.2-sol for planning" |
 | **Specific** | "Set `timeout=60` for slow servers" | "Increase the timeout if needed" |
 Additional style rules:
 - All documents should focus on **non-developers**.
