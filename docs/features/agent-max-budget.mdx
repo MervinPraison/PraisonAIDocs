@@ -128,6 +128,8 @@ asyncio.run(main())
 
 `astart()` and `achat()` raise `BudgetExceededError` with every model, the same way `start()` and `chat()` do. Before [PraisonAI PR #8726](https://github.com/MervinPraison/PraisonAI/pull/8726) they returned `None` with OpenAI models when the budget was spent. Catch the error for that case, and keep any `None` check for [failed model calls](/features/error-handling#observing-a-terminal-llm-failure).
 
+A stream that raises `BudgetExceededError` leaves `agent.last_stop_reason` as `"error"`. After PraisonAI 4.13.0 ([PR #8901](https://github.com/MervinPraison/PraisonAI/pull/8901)), `chat()` and `achat()` do the same, even if no model request was sent.
+
 </Step>
 
 <Step title="Warn instead of stopping">
@@ -191,13 +193,52 @@ A streamed reply counts only when the provider reports its usage; otherwise the 
 In PraisonAI 4.12.0 and older, `chat()` with tools on these models could record no cost in `output="verbose"`, `"stream"` or `"editor"`, so `max_budget` might not stop the run. Use `output="silent"` there ([PR #8491](https://github.com/MervinPraison/PraisonAI/pull/8491)).
 </Note>
 
-What counts toward the cap:
+### What counts toward the cap
 
-- Every model call, including the calls between tools and [reflection](/features/reflection) calls.
+```mermaid
+graph LR
+    T[🔧 Tool loop] --> C[💰 Agent total]
+    H[🧠 Judge, panel, planning] --> C
+    C --> B{🛑 max_budget spent?}
+    B -->|No| N[✅ Next request]
+    B -->|Yes| S[⚠️ Run stops]
+
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef total fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef stop fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class T,H tool
+    class C,B total
+    class N ok
+    class S stop
+```
+
+- Every model call of the agent's own turns, including the calls between tools and [reflection](/features/reflection) calls.
+- After PraisonAI 4.13.0, the requests of the agent's helpers ([PR #8862](https://github.com/MervinPraison/PraisonAI/pull/8862)): [text guardrails](/features/guardrails#validator-model) and `LLMGuardrail` (with a model name or an `LLM` object) on an agent or its task, [planning](/features/planning) and [learning](/features/learn). Each is priced at the model that was asked.
 - Cached input tokens count at the provider's lower cached price.
 - If the provider reports a higher cost than the local estimate, the reported cost is used.
 
+After PraisonAI 4.13.0, these count in full too ([PR #8905](https://github.com/MervinPraison/PraisonAI/pull/8905)):
+
+| Reply | When |
+|---|---|
+| Tool loop | Every paid reply counts once, including the last one of a turn that failed after a tool ran. No extra request is sent after the cap is reached |
+| [Goal judge](/features/goal-loop#the-independent-judge) | `run_goal()`, `run_goal_async()`, `run_until(goal=...)` |
+| [Panel references](/features/multi-model-panel#cost-and-budget) | Each at the price of the model that wrote it |
+| [Planning](/features/planning#hooks-and-budget-during-planning) | The plan request and the research agent of `PlanningConfig(tools=...)`, also with a separate `PlanningConfig(llm=...)`. Planning stops at your cap |
+
+Not counted, for example: the plan request of an `AgentTeam`, and model calls that your own code makes, such as a guardrail function or your own object in `LLMGuardrail(llm=...)`.
+
+<Warning>
+An agent with a text guardrail, an `LLMGuardrail`, planning, a goal judge, panel references or learning reaches `max_budget` earlier after PraisonAI 4.13.0, because most of these requests were missing from the total. Raise the cap if such an agent now stops too soon.
+</Warning>
+
 In a hierarchical team, the error stops the whole run. See [Terminal Errors](/features/hierarchical-process#terminal-errors).
+
+<Warning>
+The chat history does not keep the tool results of a turn that `max_budget` stops. If a tool sends, books or pays for something, record it in the tool. See [What a stopped turn keeps](/features/error-handling#what-a-stopped-turn-keeps).
+</Warning>
 
 The cap is checked after each LLM call, so it can stop a turn partway through its tool loop:
 
@@ -227,6 +268,38 @@ Budget tracking adds zero overhead when `max_budget` is `None` (the default).
 Schedulers use the same brake — see [Async Scheduler → Budget-aware Scheduling](/features/async-agent-scheduler#budget-aware-scheduling). A scheduler's `max_cost` counts what the agent spends after the scheduler is created. Scheduled wakes count against the source agent's budget whether the reply is visible or silent — see [Shared-Session Wakes](/features/scheduler-shared-session-wakes). Setting `max_cost=0` is a real (zero) budget on both schedulers: the agent never runs, and `execute_once()` returns `None`. With `run_immediately=True`, `start()` on `AsyncAgentScheduler` then returns `False` and starts no background task.
 
 After PraisonAI 4.13.0, runs of `execute_once()` count toward `max_cost` too, on both schedulers. Up to 4.13.0, a program that only called `execute_once()` never reached a limit above 0. See [Manual one-shot runs](/features/async-agent-scheduler#manual-one-shot-runs).
+
+## When the budget stops a run
+
+After PraisonAI 4.13.0, a budget stop looks the same on every path ([PR #8905](https://github.com/MervinPraison/PraisonAI/pull/8905)), with `on_budget_exceeded="stop"`:
+
+- `agent.last_stop_reason` is `"error"`, also for `iter_stream()`, a guardrail retry and planning.
+- A [guardrail retry](/features/guardrails#retry-preserves-the-conversation) that runs out of budget raises `BudgetExceededError`, not the guardrail's blocked message.
+- `iter_stream()` and `start(stream=True)` on OpenAI models refuse before the first request, before a [steering note](/features/message-steering) is taken and before the prompt is stored.
+- If the budget is already spent, queued steering notes stay in the queue.
+- The unanswered prompt is removed from `chat_history`. A copy already saved to your `db=` store is kept.
+- `run_goal()` does not raise when the judge spends the budget: see [Goal Loop](/features/goal-loop#the-independent-judge).
+- With OpenAI models, if a turn fails after a tool ran and counting its last reply also spends the budget, you get the first error, with `BudgetExceededError` as its `__cause__` (unless it already has one).
+
+<Note>
+The total can end above `max_budget`: a reply is paid for before it is counted. Turns of one agent run one at a time inside one event loop, but callers on different event loops, or overlapping `chat()` and `achat()`, can each have one request in flight. A [panel](/features/multi-model-panel#cost-and-budget) in `achat()` has all its references in flight at once, and cancelled ones may be billed without being counted.
+
+With OpenAI models, `iter_stream()` and `achat()` check the budget before your `before_llm` hooks run; `chat()` checks after them.
+</Note>
+
+<AccordionGroup>
+<Accordion title="Known gaps">
+
+- LiteLLM routes (such as `provider/model`, `llm={...}` and panels) refuse a turn's request only once the budget is already spent, not by its estimated cost.
+- With OpenAI models, a self-reflection reply that is not valid JSON is not counted.
+- A steering note already added to a request is lost if that request is refused because its estimated cost passes the budget.
+- With OpenAI models, a budget stop does not keep the record of tools that already ran in the turn.
+- A [panel](/features/multi-model-panel#cost-and-budget) stream asks no reference models.
+
+</Accordion>
+</AccordionGroup>
+
+---
 
 ## Configuration Options
 
@@ -275,10 +348,12 @@ Set `max_budget` on any agent that runs unattended or loops over tools. $0.25–
 `on_budget_exceeded="warn"` lets you see full output while still logging when you'd have been stopped in production.
 </Accordion>
 
-<Accordion title="Retrying chat() after the cap sends no model request">
-With `on_budget_exceeded="stop"`, once an agent has crossed `max_budget`, every later `chat()` / `achat()` raises `BudgetExceededError` again before it sends a model request, whichever model it uses. To continue, create a new agent (or one with a higher cap).
+<Accordion title="Do not retry after the cap">
+With `on_budget_exceeded="stop"`, once an agent has crossed `max_budget`, every later `chat()` / `achat()` raises `BudgetExceededError` again before it asks for an answer, whichever model it uses. To continue, create a new agent (or one with a higher cap).
 
-Do not retry a streamed `start()` or `iter_stream()`: with OpenAI models, each retry pays for one more request before it raises.
+After PraisonAI 4.13.0, `iter_stream()` and `start(stream=True)` do the same ([PR #8862](https://github.com/MervinPraison/PraisonAI/pull/8862), [PR #8905](https://github.com/MervinPraison/PraisonAI/pull/8905)). Up to 4.13.0, each new stream of a plain OpenAI model paid for one more request before it raised.
+
+An `LLMGuardrail` object that checks the prompt first can still send a paid request on a retry before the error.
 </Accordion>
 
 <Accordion title="Combine with rate limiting">
@@ -308,6 +383,9 @@ For autonomous runs, prefer the `AutonomyConfig` cap — it pauses recoverably i
   </Card>
   <Card title="Execution Config" icon="settings" href="/features/agent-centric-api">
     All execution options in one place
+  </Card>
+  <Card title="Guardrails" icon="shield-check" href="/features/guardrails">
+    Check answers; checks made by a model count toward the cap
   </Card>
   <Card title="Gateway Spend Budget" icon="dollar-sign" href="/features/gateway-spend-budget">
     Cap cumulative per-identity spend across runs on a shared-Agent gateway

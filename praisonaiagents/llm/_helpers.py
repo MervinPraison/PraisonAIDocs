@@ -46,6 +46,26 @@ def _tool_turns_for_response(captured, response):
     return next((turns for result, turns in reversed(captured) if result is response), [])
 
 
+def _answer_open_calls(error, messages, skipped=()):
+    """Give every call of the last tool round a result after ``error`` ended the turn.
+
+    Providers refuse a call without a result. Returns the position of the round in
+    ``messages``, or None when each of its calls has a result already.
+    """
+    start = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("tool_calls")), None)
+    if start is None:
+        return None
+    answered = {m.get("tool_call_id") for m in messages[start + 1:] if m.get("role") == "tool"}
+    ids = [call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+           for call in messages[start]["tool_calls"]]
+    missing = [call_id for call_id in ids if call_id and call_id not in answered and call_id not in skipped]
+    if not missing:
+        return None
+    text = json.dumps({"error": f"The turn was stopped, so the result of this call is unknown. {error}"})
+    messages.extend({"role": "tool", "tool_call_id": call_id, "content": text} for call_id in missing)
+    return start
+
+
 def _rebind_tool_turns(original, replacement):
     """Associate a converted answer with the provider response's tool turns."""
     captured = _captured_tool_turns.get()
@@ -53,6 +73,23 @@ def _rebind_tool_turns(original, replacement):
         turns = _tool_turns_for_response(captured, original)
         if turns:
             captured.append((replacement, turns))
+
+
+def _put_deferred_result(messages, message, note):
+    """Replace the ``note`` that answered a deferred call by its result; False when ``messages`` holds no such note.
+
+    Some servers use a call id again, so a reply with this id counts only when it is the note.
+    A model API takes one reply per call, directly after the call. The message is changed in
+    place, so a turn that takes its messages back takes the result with it.
+    """
+    from ..tools.result_encoding import serialize_tool_result
+    known = [form for text in (note, message["content"]) for form in (text, serialize_tool_result(text))]
+    for reply in reversed(list(messages)):
+        if reply.get("role") == "tool" and reply.get("tool_call_id") == message["tool_call_id"]:
+            if reply.get("content") in known:
+                reply["content"] = message["content"]
+                return True
+    return False
 
 
 class _DeferredResults:
@@ -66,12 +103,12 @@ class _DeferredResults:
         self._append, self._held, self._lock = append, None, threading.Lock()
         self._calls = None
 
-    def __call__(self, message):
+    def __call__(self, message, note):
         with self._lock:
             if self._held is None or (self._calls is not None and message["tool_call_id"] not in self._calls):
-                self._append(message)
+                self._append(message, note)
             else:
-                self._held.append(message)
+                self._held.append((message, note))
 
     def hold(self, calls=None):
         """Hold results until ``release``: those of the call ids in ``calls``, or all of them."""
@@ -85,8 +122,8 @@ class _DeferredResults:
             if store is not None:
                 store(held)
             else:
-                for message in held:
-                    self._append(message)
+                for message, note in held:
+                    self._append(message, note)
 
 
 class _StreamToolCalls:

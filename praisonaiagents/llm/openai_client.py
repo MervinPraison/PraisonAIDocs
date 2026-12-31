@@ -12,7 +12,7 @@ import mimetypes
 import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
-    _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
+    _RequestLimitCancelled, _StreamToolCalls, _answer_open_calls, _captured_tool_turns,
     chat_tool_choice, inject_steering, release_tool_choice, responses_tool_choice, split_at_tool_limit, tool_limit_message,
     usage_detail, usage_value,
 )
@@ -20,13 +20,13 @@ import time
 import json
 import asyncio
 import threading
-from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, TYPE_CHECKING
 from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 import inspect
 import weakref
 from contextlib import suppress
-from functools import partial
+from functools import partial, wraps
 from urllib.parse import urlsplit
 from pathlib import Path
 
@@ -110,7 +110,7 @@ def _handle_native_deferred_result(
     messages: List[Dict],
     tool_call_id: Optional[str],
     function_name: str,
-    history_sink: Optional[Union[List[Dict], Callable[[Dict], None]]] = None,
+    history_sink: Optional[Union[List[Dict], Callable[[Dict, str], None]]] = None,
 ) -> Any:
     """Register a directly-returned ``DeferredToolResult`` on the native path.
 
@@ -119,36 +119,54 @@ def _handle_native_deferred_result(
     On the native OpenAI-SDK loop the value was previously stringified and the
     handle lost, so the eventual background result was never re-injected. Here
     we register the handle on the shared resolver so a later
-    ``resolve_deferred(handle_id, value)`` appends a follow-up tool message that
-    a subsequent turn will replay, and surface the ``note`` to the model now.
+    ``resolve_deferred(handle_id, value)`` delivers the result, and surface the
+    ``note`` to the model now.
 
-    The history sink can append to the caller's transcript or stage a result
-    until the caller commits the turn. When unset, the loop's messages list
-    receives the result if the handle resolves before that list is discarded.
+    The result takes the place of the note in the loop's ``messages``, so later
+    requests of this turn carry it. The history sink also gets it, for the
+    caller's transcript. Without a sink, ``messages`` gets a tool message when
+    it holds no note for the call.
 
     Returns the value to record for this turn (the deferred ``note`` string when
-    deferred, otherwise the unchanged ``tool_result``). Never raises.
+    deferred, or the result if it is there already, otherwise the unchanged
+    ``tool_result``). Never raises.
     """
     from ..tools.call_executor import DeferredToolResult
     if not isinstance(tool_result, DeferredToolResult):
         return tool_result
+    # The result is found by its note, so a tool that gives None gets the default text.
+    note = DeferredToolResult.note if tool_result.note is None else tool_result.note
     try:
         from ..tools.call_executor import get_deferred_resolver
+        from ._helpers import _put_deferred_result
         resolver = get_deferred_resolver()
-        sink = history_sink if history_sink is not None else messages
-        append = sink if callable(sink) else sink.append
+        early, registered, lock = [], False, threading.Lock()
 
         def _reinject(handle_id: str, value: Any, session_id: Optional[str]) -> None:
-            append({
+            message = {
                 "role": "tool",
                 "tool_call_id": tool_call_id,
                 "content": tool_result.late_message(function_name, value),
-            })
+            }
+            if callable(history_sink):
+                history_sink(message, note)
+            elif history_sink is not None:
+                history_sink.append(message)
+            with lock:
+                if not registered:
+                    early.append(message["content"])
+                    return
+            if not _put_deferred_result(messages, message, note) and history_sink is None:
+                messages.append(message)
 
         resolver.register_if_absent(tool_result.handle_id, _reinject)
+        with lock:
+            registered = True
+        if early:
+            return early[0]
     except Exception as e:  # noqa: BLE001 — registration must never break the turn
         logger.debug("Native deferred registration skipped (non-fatal): %s", e)
-    return tool_result.note
+    return note
 
 _BOTH_BASE_URLS_WARNED = False
 
@@ -729,6 +747,41 @@ def _tool_call_message(message, tool_calls):
 _NATIVE_PARALLEL_TOOL_WORKERS = 5
 
 
+class _PaidReplies:
+    """Reports each paid reply of a tool loop once, except the one the loop returns.
+
+    The caller accounts for the reply it gets back (F-07), so a reply is held
+    until the loop asks for another one or fails.
+    """
+
+    def __init__(self, report: Optional[Callable]):
+        self.report, self._held = report, None
+
+    def hold(self, reply: Any) -> None:
+        self._held = reply
+
+    def settle(self) -> None:
+        reply, self._held = self._held, None
+        if reply is not None and self.report is not None:
+            self.report(reply)
+
+
+def _settles_paid_replies(loop):
+    """Pass ``usage_callback`` to a tool loop as ``_paid`` and settle it when the loop fails."""
+    @wraps(loop)
+    async def run(self, *args, usage_callback=None, **kwargs):
+        paid = _PaidReplies(usage_callback)
+        try:
+            return await loop(self, *args, _paid=paid, **kwargs)
+        except BaseException as error:  # a cancelled task too: the reply is paid for
+            try:
+                paid.settle()
+            except Exception as usage_error:  # e.g. the budget is spent; the failure stays the outcome
+                raise error from (error.__cause__ or usage_error)
+            raise
+    return run
+
+
 def _native_batch_parallel_ok(parallel: bool, specs) -> bool:
     """Whether a batch of parsed ``(name, args, tool_call_id)`` may run concurrently.
 
@@ -790,8 +843,8 @@ def _end_retries_with_turn(client: Any) -> None:
     client._prepare_options = prepare_in_turn
 
 
-def _create_once(client: Any, responses: bool) -> Callable:
-    """The ``create`` of ``client`` without the client's own quick retries.
+def _create_once(client: Any, responses: bool, once: bool = True) -> Callable:
+    """The ``create`` of ``client`` without the client's own quick retries, unless ``once`` is false.
 
     A client of another class, or one whose ``create`` was replaced (by a
     tracer), is used as it is: a copy would lose the replacement.
@@ -800,7 +853,7 @@ def _create_once(client: Any, responses: bool) -> Callable:
         return (owner.responses if responses else owner.chat.completions).create
 
     create = create_of(client)
-    if getattr(client, "max_retries", 0) == 0:
+    if not once or getattr(client, "max_retries", 0) == 0:
         return create
     if hasattr(type(client), "without_retries"):  # the fast client
         single = client.without_retries()
@@ -1417,6 +1470,9 @@ class OpenAIClient:
         for prefix in _non_openai:
             if model_lower.startswith(prefix):
                 return False
+        # Search models answer only on Chat Completions.
+        if "-search-" in model_lower:
+            return False
 
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
@@ -1579,10 +1635,7 @@ class OpenAIClient:
             params["store"] = store
 
         if temperature is not None:
-            from .model_capabilities import is_reasoning_model
-            # Reasoning models reject sampling params (#6128).
-            if not is_reasoning_model(model):
-                params["temperature"] = temperature
+            params["temperature"] = temperature
 
         max_output_tokens = kwargs.get("max_output_tokens")
         if max_output_tokens is None:
@@ -1601,6 +1654,11 @@ class OpenAIClient:
             reasoning_effort = _normalize_gpt6_reasoning_effort(reasoning_effort, model)
         if reasoning_effort:
             params["reasoning"] = {"effort": reasoning_effort}
+
+        # Reasoning models reject sampling params (#6128), but for Luna with its reasoning off.
+        from .model_capabilities import is_reasoning_model, luna_responses_sampling
+        if is_reasoning_model(model) and "temperature" not in luna_responses_sampling(params):
+            params.pop("temperature", None)
 
         # Chat Completions takes ``response_format``; the Responses API takes it
         # as ``text: {"format": ...}`` with the json_schema fields one level up.
@@ -2272,6 +2330,7 @@ class OpenAIClient:
         before_request = kwargs.pop("_before_request", None)
         in_turn = kwargs.pop("_in_turn", lambda create: create)
         wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
+        create_of = partial(_create_once, self.async_client, once=kwargs.pop("_single_try", False))
         raw = resp_params = responses_failure = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
@@ -2305,7 +2364,7 @@ class OpenAIClient:
                         messages, model, temperature, tools, **kwargs
                     )
                     raw = await self._astream_or_fallback(
-                        in_turn(self.async_client.responses.create),
+                        in_turn(create_of(True)),
                         resp_params,
                         model,
                         wrap=False,
@@ -2361,7 +2420,7 @@ class OpenAIClient:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
             response_stream = await self._astream_or_fallback(
-                wrap_create(self.async_client.chat.completions.create, responses_failure),
+                wrap_create(create_of(False), responses_failure),
                 _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
@@ -2697,6 +2756,7 @@ class OpenAIClient:
         before_request = kwargs.pop("_before_request", None)
         in_turn = kwargs.pop("_in_turn", lambda create: create)
         wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
+        create_of = partial(_create_once, self.async_client, once=kwargs.pop("_single_try", False))
         raw = resp_params = responses_failure = None
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
@@ -2707,7 +2767,7 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await in_turn(self.async_client.responses.create)(**resp_params)
+                raw = await in_turn(create_of(True))(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
@@ -2745,7 +2805,7 @@ class OpenAIClient:
         try:
             if before_request is not None:
                 await before_request()
-            return await wrap_create(self.async_client.chat.completions.create, responses_failure)(**_normalize_chat_params(params))
+            return await wrap_create(create_of(False), responses_failure)(**_normalize_chat_params(params))
         except InterruptedError:
             raise
         except Exception as e:
@@ -2791,6 +2851,7 @@ class OpenAIClient:
             kwargs.get("_model_middleware"),
         )
     
+    @_settles_paid_replies
     async def achat_completion_with_tools(
         self,
         messages: List[Dict[str, Any]],
@@ -2852,8 +2913,7 @@ class OpenAIClient:
         # None keeps the previous unbounded behaviour for direct callers.
         max_tool_calls_per_turn = kwargs.pop("max_tool_calls_per_turn", None)
         tool_call_count = 0
-        # Agent hook: report each billed call except the final one (F-07).
-        usage_callback = kwargs.pop("usage_callback", None)
+        paid = kwargs.pop("_paid")
         # Display name and id: keeps the usage of same-named agents apart.
         usage_agent = kwargs.pop("_usage_agent", None) or (agent_name, None)
         rate_limiter = kwargs.pop("rate_limiter", None)
@@ -2907,48 +2967,32 @@ class OpenAIClient:
                 return _async_single_chunk(result) if stream else result
             return send
 
+        if followup_backoff and stream:
+            # A stream that cannot be opened ends the turn here, so the agent's retries belong here too.
+            kwargs["_wrap_create"] = _wrap_followup
+
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
         if not stream:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
-        _unreported_usage = None
-
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
-
-        def _raise_with_pending_usage(error: BaseException) -> NoReturn:
-            # The agent accounts for the final response. When cancellation or a
-            # failed stream prevents returning one, report the last billed response here.
-            # A usage callback can raise (for example on a budget breach).
-            # Keep the error as the turn outcome and retain the cause.
-            if usage_callback is not None and _unreported_usage is not None:
-                try:
-                    usage_callback(_unreported_usage)
-                except Exception as usage_error:
-                    raise error from usage_error
-            raise error
-
-        async def _await_tool_result(awaitable):
-            try:
-                return await awaitable
-            except asyncio.CancelledError as cancelled:
-                _raise_with_pending_usage(cancelled)
 
         def _raise_if_cancelled() -> None:
             if _is_cancelled():
                 _set_stop_reason("cancelled")
                 reason = getattr(cancel_token, "reason", None) or "cancelled"
-                _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                raise InterruptedError(f"OpenAI request cancelled: {reason}")
 
         def _stop_waiting() -> None:
-            # For another thread: only the loop reports the usage, and only once.
+            # For another thread: only the loop sets the stop reason.
             if _is_cancelled():
                 raise InterruptedError("cancelled")
 
         def _count_late_reply(reply):
             self._track_token_usage(reply, model, agent_name)
-            if usage_callback is not None:
-                usage_callback(reply)
+            if paid.report is not None:
+                paid.report(reply)
 
         def _in_turn(create):
             # End the request, and each read of its stream, with the turn.
@@ -2984,7 +3028,7 @@ class OpenAIClient:
                             await acall(_raise_if_cancelled, acquire_async() if acquire_async else
                                         asyncio.to_thread(call, _stop_waiting, rate_limiter.acquire))
                     except asyncio.CancelledError as cancelled:
-                        _raise_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
+                        raise _RequestLimitCancelled(*cancelled.args)
                 _raise_if_cancelled()
 
             kwargs["_before_request"] = _before_request
@@ -3003,6 +3047,20 @@ class OpenAIClient:
         captured = _captured_tool_turns.get()
         _steering_notes = [] if captured is None else captured.steering.setdefault(steering_drain, [])
         messages.extend(_steering_notes)
+
+        def _turn_messages():
+            return [
+                message for message in messages[initial_len:]
+                if message.get("tool_calls") or message.get("role") == "tool"
+                or any(message is note for note in _steering_notes)
+            ]
+
+        def _with_tool_turns(error):
+            """Hand the tool rounds of this turn to the agent with the error that ends it."""
+            if captured is not None:
+                _answer_open_calls(error, messages)
+                error._praisonai_tool_turns = _turn_messages()
+            return error
         
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
@@ -3030,11 +3088,9 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
-            # Charge the previous round before paying for the next one. Do this
-            # outside the transport fallback so a budget stop ends the turn.
-            if usage_callback is not None and _unreported_usage is not None:
-                preceding, _unreported_usage = _unreported_usage, None
-                usage_callback(preceding)
+            # Charge the previous round before the next request: a spent budget
+            # ends the turn here, and a limiter counts its tokens first.
+            paid.settle()
 
             # G2: Mid-run steering - inject pending steering notes before next call.
             _steering_notes += inject_steering(messages, steering_drain)
@@ -3057,24 +3113,19 @@ class OpenAIClient:
 
             if stream:
                 # Process as streaming response with formatted tools
-                try:
-                    final_response = await stream_request(
-                        messages=messages,
-                        model=model,
-                        temperature=temperature,
-                        tools=formatted_tools,
-                        start_time=start_time,
-                        console=console,
-                        display_fn=display_fn,
-                        reasoning_steps=reasoning_steps,
-                        stream_callback=stream_callback,
-                        emit_events=emit_events,
-                        **kwargs
-                    )
-                except InterruptedError:
-                    raise
-                except Exception as error:
-                    _raise_with_pending_usage(error)
+                final_response = await stream_request(
+                    messages=messages,
+                    model=model,
+                    temperature=temperature,
+                    tools=formatted_tools,
+                    start_time=start_time,
+                    console=console,
+                    display_fn=display_fn,
+                    reasoning_steps=reasoning_steps,
+                    stream_callback=stream_callback,
+                    emit_events=emit_events,
+                    **kwargs
+                )
             else:
                 # Process as regular non-streaming response
                 if display_fn and console:
@@ -3158,7 +3209,7 @@ class OpenAIClient:
             # not once after the loop — or intermediate completions are dropped
             # from session totals and by_model/by_agent rollups (Issue #3933).
             self._track_token_usage(final_response, model, *usage_agent)
-            _unreported_usage = final_response
+            paid.hold(final_response)
 
             # Trigger llm_end callback with cost/latency metrics — mirrors the
             # sync tool-loop so async agents also emit LLM spans and cost figures
@@ -3284,7 +3335,7 @@ class OpenAIClient:
                                 return exc
 
                     from ..agent.turn_lock import awaited
-                    _results = iter(await _await_tool_result(
+                    _results = iter(await (
                         asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs))
                     ))
                 else:
@@ -3305,10 +3356,13 @@ class OpenAIClient:
                     
                     # Always trigger callback for tool call tracking (even when verbose=False)
                     display_tool_call_fn = _get_display_tool_call()
-                    _raw_outcome = (
-                        next(_results) if _results is not None
-                        else await _await_tool_result(_arun_tool(function_name, arguments, _tool_call_id))
-                    )
+                    try:
+                        _raw_outcome = (
+                            next(_results) if _results is not None
+                            else await (_arun_tool(function_name, arguments, _tool_call_id))
+                        )
+                    except ToolExecutionError as exc:
+                        raise _with_tool_turns(exc)
                     if isinstance(_raw_outcome, ToolExecutionError):
                         _batch_error = _batch_error or _raw_outcome
                         continue
@@ -3370,7 +3424,7 @@ class OpenAIClient:
                     if not _try_append_multimodal_tool_result(
                         messages, _tool_result_for_mm, _tc_id,
                         function_name=function_name,
-                        deferred_followups=_deferred_media_followups,
+                        deferred_followups=_deferred_media_followups, model=model,
                     ):
                         messages.append({
                             "role": "tool",
@@ -3382,7 +3436,7 @@ class OpenAIClient:
                     messages.append(tool_limit_message(_skipped_name, _skipped_id, max_tool_calls_per_turn))
 
                 if _batch_error is not None:
-                    raise _batch_error
+                    raise _with_tool_turns(_batch_error)
                 if _deferred_media_followups:
                     messages.extend(_deferred_media_followups)
 
@@ -3394,8 +3448,10 @@ class OpenAIClient:
                     kwargs["tool_choice"] = "none"
 
                 # The SDK gives up after about 1.5 s, so the agent waits on after it.
+                kwargs.pop("_single_try", None)
                 if followup_backoff:
                     kwargs["_wrap_create"] = _wrap_followup
+                _set_stop_reason(stop_reason)  # not that of a turn a tool ran meanwhile
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     _set_stop_reason("max_steps")
@@ -3428,11 +3484,7 @@ class OpenAIClient:
         # completion (including intermediate tool-call rounds) is accounted for.
         captured = _captured_tool_turns.get()
         if captured is not None and final_response is not None:
-            captured.append((final_response, [
-                message for message in messages[initial_len:]
-                if message.get("tool_calls") or message.get("role") == "tool"
-                or any(message is note for note in _steering_notes)
-            ]))
+            captured.append((final_response, _turn_messages()))
         return final_response
         
     def chat_completion_with_tools_stream(
@@ -3673,7 +3725,7 @@ class OpenAIClient:
                         if not _try_append_multimodal_tool_result(
                             messages, _tool_result_for_mm, _tc_id,
                             function_name=function_name,
-                            deferred_followups=_deferred_media_followups,
+                            deferred_followups=_deferred_media_followups, model=model,
                         ):
                             messages.append({
                                 "role": "tool",

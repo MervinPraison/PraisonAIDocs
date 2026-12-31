@@ -5,7 +5,7 @@ description: "Encrypt session transcripts at rest — wrap any store to keep mes
 icon: "lock"
 ---
 
-`EncryptedSessionStore` wraps any session store so message content and metadata are encrypted before they reach disk — keys stay in `PRAISONAI_SESSION_KEY`, plaintext never lands on the filesystem.
+`EncryptedSessionStore` wraps any session store so message content and metadata are encrypted before they reach disk — keys stay in `PRAISONAI_SESSION_KEY`.
 
 <Note>
 **Streamed partial turns are encrypted at rest, same as any other message.** The encrypted store forwards `upsert_partial_assistant_message` / `discard_partial_assistant_message` explicitly (not via `__getattr__`) so partial content is run through `Fernet.encrypt` before it reaches the inner store, and the capability is only advertised when the wrapped store really supports it (PraisonAI PR [#5413](https://github.com/MervinPraison/PraisonAI/pull/5413)). See [Incremental Session Store Protocol](/features/session-protocol#incremental-session-store-protocol).
@@ -37,15 +37,18 @@ graph LR
 
 ```python
 import os
-from praisonaiagents import Agent
+from praisonaiagents import Agent, MemoryConfig
 from praisonaiagents.session import SqliteSessionStore, EncryptedSessionStore
 
 store = EncryptedSessionStore(
-    SqliteSessionStore(path="~/.praisonai/sessions.db"),
+    SqliteSessionStore(db_path="~/.praisonai/sessions.db"),
     key=os.environ["PRAISONAI_SESSION_KEY"],
 )
 
-agent = Agent(name="Assistant", session_store=store)
+agent = Agent(
+    name="Assistant",
+    memory=MemoryConfig(session_store=store, session_id="user-42-chat"),
+)
 agent.start("My card is 4111 1111 1111 1111")   # persisted as ciphertext
 ```
 
@@ -71,6 +74,41 @@ export PRAISONAI_SESSION_KEY="<paste-the-key>"
 
 <Note>
 Encrypting sessions needs the `cryptography` package (not a hard dependency of PraisonAI). Install it with `pip install cryptography`. If it is missing when the wrapper is instantiated, a `SessionEncryptionError` is raised with the exact install command.
+</Note>
+
+<Note>
+`MemoryConfig(session_store=...)` replaces `Agent(session_store=...)`, which raises `TypeError`. Needs a `praisonaiagents` release after 1.13.0 ([PR #8837](https://github.com/MervinPraison/PraisonAI/pull/8837)).
+</Note>
+
+```mermaid
+graph TB
+    subgraph "Session Setup"
+        A[🤖 Agent] -->|memory=| M[⚙️ MemoryConfig]
+        M -->|session_store=| S[💾 Session store]
+        M -->|session_id=| I[🔑 Session id]
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef cfg fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef store fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class M,I cfg
+    class S store
+```
+
+| `MemoryConfig` option | Type | Default | Description |
+|---|---|---|---|
+| `session_store` | session store | `None` (default store) | Where the session messages are kept. Needs `session_id`, `history` or `auto_save`; without one of them the store is not used. Not used together with `db`: if `db` is also set, this store is ignored and messages go to the database **unencrypted**. |
+
+A store needs both `add_message` and `get_chat_history`. Any other object fails when the config is built:
+
+```
+TypeError: MemoryConfig.session_store must be a session store such as SqliteSessionStore(), not str.
+```
+
+<Note>
+The check runs early so that a wrong object cannot fail quietly during the first turn.
 </Note>
 
 ---
@@ -102,6 +140,27 @@ sequenceDiagram
     Enc-->>Agent: rows with plaintext
     Agent-->>User: continues conversation
 ```
+
+### What gets encrypted
+
+<Warning>
+`praisonaiagents` 1.13.0 and earlier write `set_chat_history` and `append_compaction_checkpoint` (including gateway idle-compaction recaps) **in plaintext**. Upgrade to a later release ([PR #8837](https://github.com/MervinPraison/PraisonAI/pull/8837)) before relying on encryption with compaction or history rewrites.
+</Warning>
+
+| Call | Encrypted at rest |
+|---|---|
+| `add_message`, `add_user_message`, `add_assistant_message` | `content`, `metadata`, `tool_calls` |
+| `upsert_partial_assistant_message` | `content` (empty text is passed through unchanged) |
+| `append_compaction_checkpoint` | `summary`, `metadata` (an empty summary returns `False`) |
+| `set_chat_history` | `content`, `metadata`, `tool_calls` |
+
+Reading a session decrypts a copy, so no plaintext is left in the inner store's cache.
+
+Not encrypted: transcripts written with `import_sessions`, and session-level fields set with `update_session_metadata`, `set_agent_info` or `set_gateway_info`.
+
+<Note>
+**The wrapper matches the inner store.** `upsert_partial_assistant_message`, `discard_partial_assistant_message`, `append_compaction_checkpoint`, `set_chat_history` and `get_working_history` exist on the wrapper only when the inner store has them, so a `hasattr(...)` check gives the same answer for both. This `hasattr(...)` behaviour needs a `praisonaiagents` release after 1.13.0 ([PR #8837](https://github.com/MervinPraison/PraisonAI/pull/8837)).
+</Note>
 
 ### What is encrypted / not encrypted
 
@@ -189,7 +248,7 @@ Leaving `PRAISONAI_SESSION_KEY` unset yields the plain store, so existing deploy
 
 ```python
 import os
-from praisonaiagents import Agent
+from praisonaiagents import Agent, MemoryConfig
 from praisonaiagents.session import SqliteSessionStore, EncryptedSessionStore
 
 def build_store():
@@ -197,7 +256,10 @@ def build_store():
     key = os.environ.get("PRAISONAI_SESSION_KEY")
     return EncryptedSessionStore(inner, key=key) if key else inner
 
-agent = Agent(name="Support", session_store=build_store())
+agent = Agent(
+    name="Support",
+    memory=MemoryConfig(session_store=build_store(), session_id="support-42"),
+)
 ```
 
 ### Filter in memory instead of `search()`

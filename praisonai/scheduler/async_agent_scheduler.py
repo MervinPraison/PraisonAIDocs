@@ -61,7 +61,8 @@ class AsyncBlueprintAgent(_BlueprintCost):
         from praisonaiagents import Agent
         from praisonai._async_bridge import run_sync
         agent = self._watch(Agent(instructions=self.prompt_text))
-        return run_sync(adispatch_agent(agent, self.prompt_text))
+        # The scheduler's limit, so that a run it gave up on does not go on for ever.
+        return run_sync(adispatch_agent(agent, self.prompt_text), timeout=self.run_limit)
 
 
 class AsyncAgentExecutorInterface(ABC):
@@ -158,6 +159,8 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
         self.on_success = on_success
         self.on_failure = on_failure
         self.timeout = timeout
+        if isinstance(agent, _BlueprintCost):
+            agent.run_limit = timeout or None
         self.max_cost = max_cost
         self.deliver = deliver or (self.config.get("deliver", "") if self.config else "")
         self._delivery = None
@@ -370,15 +373,14 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             Dictionary with execution stats
         """
         if self._stats_lock is None:
-            # Not yet started: stats are all zero, no lock needed
-            execs, success, failed, total_cost = 0, 0, 0, 0.0
-        else:
-            # Take atomic snapshot of all counters
-            async with self._stats_lock:
-                execs = self._execution_count
-                success = self._success_count
-                failed = self._failure_count
-                total_cost = self._total_cost
+            # Never started: only execute_once() can have counted something
+            return self.get_stats_sync()
+        # Take atomic snapshot of all counters
+        async with self._stats_lock:
+            execs = self._execution_count
+            success = self._success_count
+            failed = self._failure_count
+            total_cost = self._total_cost
         
         return self._build_stats(
             execs=execs, success=success, failed=failed, total_cost=total_cost
@@ -552,13 +554,16 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             logger.warning(f"Budget limit reached: ${self._total_cost:.4f} >= ${self.max_cost}; skipping run")
             return None
         try:
-            result = await self._executor.execute(self.task)
+            result = await asyncio.wait_for(
+                self._executor.execute(self.task), timeout=self.timeout or None
+            )
             logger.info(f"One-time async execution successful: {result}")
 
             # Deliver to the configured chat target (if any) off the event loop,
             # since the shared delivery helper uses the sync bridge. Mirrors the
             # scheduled-loop success path so a one-time async run is not silently
             # undelivered.
+            self._total_cost += self._run_cost(result)[0]
             delivered_ok = True
             if self.deliver:
                 delivered_ok = await asyncio.to_thread(self._finalize_delivery, result)
@@ -574,6 +579,7 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
 
             return result
         except Exception as e:
+            self._total_cost += self._run_cost()[0]  # Failed calls are billed too
             logger.error(f"One-time async execution failed: {e}")
             raise
 

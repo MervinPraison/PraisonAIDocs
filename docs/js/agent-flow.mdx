@@ -94,6 +94,7 @@ sequenceDiagram
 | `output` | The output of the last step that ran. A skipped step does not change it. |
 | `results` | One entry for every step that ran: `stepName`, `status`, `output`, `error`, `duration` |
 | `context` | What the steps shared. `context.get('name')` reads the output of a step, or a variable |
+| `paused` | Only when the flow waits at a [`pause()`](/js/pause): `step`, `message`, `id`. `output` is `undefined` then. Go on with `flow.answer(data, input)`. From 1.15.0. |
 
 <Warning>
 `run()` does not throw when a step fails. The flow stops there, `output` is `undefined`, and the last entry in `results` has the status `'failed'` and the `error`.
@@ -219,7 +220,7 @@ Put these between the steps to branch, repeat, or work on several things at once
 | `loop(step, { over: 'items' })` | Once for every item | [Loops](/js/loops#loop-inside-a-flow) |
 | `repeat(step, { until, maxIterations })` | Again until it is good, each time with the last output | [Loops](/js/loops#repeat-until-it-is-good) |
 | `include(null, otherFlow)` | Another flow as one step | [Workflows](/js/workflows#a-flow-inside-a-flow) |
-| `pause({ name, message })` | From version 1.15.0: ends the run until a person answers | [Wait for a Person](#wait-for-a-person) |
+| `pause({ name, message, output })` | Wait for a person or another system. From 1.15.0. | [Pause and Resume](/js/pause) |
 
 ```typescript
 import { Agent, AgentFlow, parallel, repeat } from 'praisonai';
@@ -260,9 +261,9 @@ for await (const event of flow.streamEvents('Lisbon')) {
 | `step_start` | | A step starts |
 | `text`, `tool_call`, `tool_result` | as in [`agent.streamEvents()`](/js/stream-events) | The agent of the step works |
 | `step_retry` | `attempt`, `reason` | The step is tried again |
-| `step_finish` | `status`, `text`, `output`, `error` | A step ended |
+| `step_finish` | `status`, `text`, `output`, `error`, and from version 1.15.0 `cached` | A step ended |
 | `finish` or `error` | `text` or `error`, and `result` | The last event |
-| `paused` | `message`, `id`, `result` | From version 1.15.0: the last event of a flow that [waits for a person](#wait-for-a-person) |
+| `paused` | `message`, `id`, `result` | From version 1.15.0: the last event of a flow that [waits at a `pause()`](/js/pause#watch-a-flow-that-pauses) |
 
 ---
 
@@ -286,7 +287,7 @@ sequenceDiagram
 
 This sample needs `npm install zod`.
 
-```typescript no-check
+```typescript
 import { Agent, AgentFlow, FileStepCache, pause } from 'praisonai';
 import { z } from 'zod';
 
@@ -324,7 +325,7 @@ console.log(output); // sent
 - **The file** holds outputs, questions and answers as plain text, so keep it out of git. `answer()` does not check who answers.
 - **When several people use one cache**, put the user id in `variables`. Otherwise the same input gives one person the question and the answer of another.
 
-In a file, write a [`pause:` step](/js/workflow-files#patterns). On the command line, use [`--answer`](/js/workflows-cli#answer-a-pause).
+In a file, write a [`pause:` step](/js/workflow-files#patterns). On the command line, use [`--answer`](/js/workflows-cli#answer-a-pause). For forms, loops, caches and errors, see [Pause and Resume](/js/pause).
 
 ---
 
@@ -344,6 +345,67 @@ try {
   console.log('Stopped:', (error as Error).message);
 }
 ```
+
+---
+
+## Keep Finished Steps
+
+From version 1.15.0, `cache` keeps what each step returned, so a flow that stopped at step 3 does not pay for steps 1 and 2 again.
+
+```mermaid
+graph LR
+    S1[🤖 Step 1] --> S2[🤖 Step 2]
+    S2 --> X[⚠️ Step 3 fails]
+    X -->|Run again| C[💾 Steps 1 and 2 from the cache]
+    C --> D[✅ Step 3 runs]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef wait fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class S1,S2 agent
+    class X wait
+    class C tool
+    class D result
+```
+
+```typescript no-check
+import { Agent, AgentFlow, FileStepCache } from 'praisonai';
+
+const flow = new AgentFlow({
+  name: 'report',
+  steps: [
+    new Agent({ name: 'Researcher', instructions: 'Research the topic' }),
+    new Agent({ name: 'Writer', instructions: 'Write a short article' })
+  ],
+  cache: new FileStepCache('run.json')
+});
+
+const { results } = await flow.run('tea');
+for (const step of results) console.log(step.stepName, step.cached ? 'from the cache' : 'ran');
+```
+
+| `cache` | Where the steps are kept |
+|---|---|
+| `true` | In memory, for this flow object, at most 128 entries. Lost when the program ends |
+| `new InMemoryStepCache(1000)` | In memory, for the flows that you give it to, with at most this many entries |
+| `new FileStepCache('run.json')` | In a file, so that a new start of the program goes on. Node.js only |
+| An object with `get(key)` and `set(key, value)` | Wherever you want |
+
+- **A step runs again** when its input, a variable, an earlier output, its text or its agent has changed.
+- **A step that did not finish** runs again as a whole, also what it had already sent, booked or paid.
+- **A finished flow is kept too.** The same input gives the same answer without a model call. Call `clear()` on the cache, or delete the file, to start over.
+- **Only plain data is kept.** A step that returns something like a `Date` or a class instance gives a warning, and runs again each time.
+- **Not noticed:** a value that a function takes from outside the flow. Put it in `variables`.
+- **`cached: true`** is on such a step in `results`, and in its `step_finish` event.
+- **Several processes** may use one file, but two that start together may both run a step.
+
+<Warning>
+The file holds answers, variables and conversations as plain text. Keep it out of git.
+</Warning>
+
+On the command line, use [`praisonai-ts workflow --cache`](/js/workflows-cli#go-on-after-a-failure).
 
 ---
 
@@ -367,6 +429,29 @@ console.log(await flow.toMermaid());
 
 ---
 
+## Save and Resume a Run
+
+From version 1.15.0, `resume()` continues a flow that ran with a `db` and a `runId`, also in another process.
+
+```typescript
+import { Agent, AgentFlow, db } from 'praisonai';
+
+const flow = new AgentFlow('article')
+  .agent(new Agent({ name: 'Researcher', instructions: 'You collect facts' }), 'Collect facts about {{input}}')
+  .agent(new Agent({ name: 'Writer', instructions: 'You write short articles' }), 'Write an article from these facts');
+
+const store = db('sqlite:./runs.db');
+const { results } = await flow.run('electric bikes', { db: store, runId: 'article-1' });
+
+if (results.at(-1)?.status === 'failed') {
+  await flow.resume('article-1', { db: store }); // finished steps do not run again
+}
+```
+
+See [Save & Resume Flows](/js/flow-resume) for approvals, limits and errors.
+
+---
+
 ## Flow Options
 
 | Option | Type | Default | Description |
@@ -378,6 +463,7 @@ console.log(await flow.toMermaid());
 | `defaultInput` | any | – | The input when `run()` gets none |
 | `hooks` | `WorkflowHooksConfig` | – | Your functions for the start and end of steps. See [Workflow Hooks](/js/workflow-hooks). |
 | `history` | `boolean` | `false` | Keep the steps of the last run for `getHistory()` |
+| `cache` | `boolean \| StepCacheProtocol` | `false` | From version 1.15.0: [keep finished steps](#keep-finished-steps). A flow with `pause()` needs one, see [Choose a Cache](/js/pause#choose-a-cache). |
 
 ---
 
@@ -394,6 +480,10 @@ console.log(await flow.toMermaid());
 
   <Accordion title="Use functions for exact work">
     Sums, lookups and formats belong in `.step()`. They are exact and cost nothing.
+  </Accordion>
+
+  <Accordion title="Keep the finished steps of a long flow">
+    From version 1.15.0, pass `cache: new FileStepCache('run.json')` to the flow. When a step fails, correct it and run the flow again with the same input: the steps that finished come from the file. A step that returns a `Date`, a `Map` or a class instance is not kept, so return plain data. A finished flow is kept too: delete the file to start over. Keep the file out of git, because it holds answers, variables and conversations as plain text.
   </Accordion>
 </AccordionGroup>
 

@@ -50,7 +50,7 @@ graph LR
 praisonai run --output stream-json "Find the weather in London"
 ```
 
-Each line of stdout is one JSON event object. The stream ends when the run completes.
+Each line of stdout is one JSON event object. `--output jsonl` does the same (after PraisonAI 4.13.0). The stream ends when the run completes.
 </Step>
 
 <Step title="Filter events with jq">
@@ -74,10 +74,33 @@ proc = subprocess.Popen(
 )
 for line in proc.stdout:
     event = json.loads(line)
-    print(event["event"], event["data"])
+    print(event["event"], event.get("data"))
 ```
 </Step>
 </Steps>
+
+---
+
+## Only events on stdout
+
+`--output jsonl` is another name for `--output stream-json`, and with both, stdout holds one JSON event per line and nothing else.
+
+```bash
+praisonai run --output jsonl "Find the weather in London" > events.jsonl 2> run.log
+```
+
+- **Everything else goes to stderr:** warnings, error messages and what your tools `print()`. This is also true when the run fails.
+- **Check the exit code to see if a run failed.** It is `0` on success, `1` on failure and `2` when a prompt [stopped early](/features/max-steps). A YAML run exits with `0` even when an agent stopped early.
+- **Named agents send events too.** With `--agent`, the answer is in `run.result`, not printed as text.
+- **Ignore events you do not know.** `start`, `result` and `error` lines stand next to the `run.*` events. Their fields can differ: `result` and `error` have no `schema_version`, and `error` can come without `data`.
+
+<Warning>
+`--profile` or `--profile-deep` with a plain prompt prints the answer and the timings as text on stdout. With `--agent`, `--command` or a YAML file, stdout still holds only events.
+</Warning>
+
+<Note>
+This needs a release after PraisonAI 4.13.0 ([PR #8773](https://github.com/MervinPraison/PraisonAI/pull/8773)). In 4.13.0, only YAML runs with `stream-json` keep other text off stdout, `--output jsonl` prints plain text, and a named agent prints its answer as text.
+</Note>
 
 ---
 
@@ -238,7 +261,7 @@ for agent_id, chunks in buffers.items():
 
 ## Event Schema (schema_version = 1)
 
-Every NDJSON line is a JSON object with `event` and `data` keys. Every `data` object contains `schema_version: 1`.
+Each of these events is a JSON object with `event` and `data` keys. Its `data` object contains `schema_version: 1`.
 
 | Event | When | Key fields in `data` |
 |-------|------|----------------------|
@@ -247,11 +270,11 @@ Every NDJSON line is a JSON object with `event` and `data` keys. Every `data` ob
 | `tool.start` | Each tool call | `schema_version`, `tool`, `args` |
 | `tool.result` | Each tool return | `schema_version`, `tool`, `result`, `ok` |
 | `tool.error` | Tool-scoped failure | `schema_version`, `tool`, `error` |
-| `text.delta` | Streaming text chunk | `schema_version`, `text` |
+| `text.delta` | Streaming text chunk, including the first one (left out in PraisonAI 4.13.0 and earlier) | `schema_version`, `text` |
 | `reasoning.delta` | Streaming reasoning chunk | `schema_version`, `text` |
 | `approval.request` | A tool call needs approval — only with `--approval stream` | `schema_version`, `request_id`, `tool`, `args`, `risk_level`, `pattern`, `preview` |
 | `run.retry` | Before a retry wait, on rate-limit / transient-error backoff | `schema_version`, `attempt`, `max_attempts`, `delay`, `reason` |
-| `run.result` | Successful run end | `schema_version`, `ok: true`, `result` |
+| `run.result` | Run end. `ok` is `false` when a prompt failed or did not finish | `schema_version`, `ok`, `result` (can be missing when `ok` is `false`) |
 | `run.error` | Run or transport failure | `schema_version`, `ok: false`, `error` |
 
 ### Optional fields
@@ -409,7 +432,7 @@ See [Stream Approval Channel](/features/stream-approval-channel) for the reply f
 </Accordion>
 
 <Accordion title="run.result">
-Emitted once when the run completes successfully. `result` is the agent's final output.
+Emitted once when the run ends. `result` is the agent's final output. When a prompt failed or did not finish, `ok` is `false`.
 
 ```json
 {
@@ -446,7 +469,7 @@ On YAML / AgentTeam runs, `run.error` is now emitted when `team.astart()` raises
 
 ## Stability and Versioning
 
-Every event's `data` object includes `schema_version: 1`. This version is bumped only on backward-incompatible schema changes.
+The `data` object of every event in the Event Schema table includes `schema_version: 1`. This version is bumped only on backward-incompatible schema changes.
 
 ```python
 import json
@@ -458,7 +481,7 @@ proc = subprocess.Popen(
 )
 for line in proc.stdout:
     event = json.loads(line)
-    version = event["data"].get("schema_version", 0)
+    version = event.get("data", {}).get("schema_version", 1)
     if version != 1:
         raise RuntimeError(f"Unexpected schema_version: {version}")
 ```
@@ -507,13 +530,12 @@ praisonai run --output stream-json "Research quantum computing" \
   | jq -c 'select(.event | test("^tool\\.|^run\\.result$"))'
 ```
 
-### Detect run.error in CI
+### Detect a failed run in CI
 
 Exit with a non-zero code if the run fails:
 
 ```bash
-OUTPUT=$(praisonai run --output stream-json "Run tests")
-if echo "$OUTPUT" | jq -e 'select(.event == "run.error")' > /dev/null; then
+if ! praisonai run --output stream-json "Run tests" > events.jsonl; then
   echo "Run failed"
   exit 1
 fi
@@ -550,20 +572,20 @@ for line in proc.stdout:
 <AccordionGroup>
 
 <Accordion title="Always check schema_version">
-Before processing events, verify `data.schema_version == 1`. This guards your consumer against future breaking changes.
+Before processing an event that has a `schema_version`, verify that it is `1`. This guards your consumer against future breaking changes.
 
 ```python
 event = json.loads(line)
-assert event["data"]["schema_version"] == 1, "Unsupported schema version"
+assert event.get("data", {}).get("schema_version", 1) == 1, "Unsupported schema version"
 ```
 </Accordion>
 
-<Accordion title="Handle run.error explicitly">
-A `run.error` event means the run failed. Check `ok == false` and surface the `error` field to your observability system.
+<Accordion title="Handle failed runs explicitly">
+A failed run sends `run.error`, or `run.result` with `ok` set to `false`. Check both, and surface the `error` field to your observability system when it is there.
 
 ```python
-if event["event"] == "run.error":
-    logger.error("Agent run failed: %s", event["data"]["error"])
+if event["event"] in ("run.error", "run.result") and not event["data"]["ok"]:
+    logger.error("Agent run failed: %s", event["data"].get("error"))
     sys.exit(1)
 ```
 </Accordion>

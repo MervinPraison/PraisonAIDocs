@@ -29,10 +29,16 @@ The user runs an agent; transient LLM failures retry automatically with jittered
 </Note>
 
 <Note>
+**PR [#8872](https://github.com/MervinPraison/PraisonAI/pull/8872) (2026-12-30, in the release after `praisonaiagents` 1.13.0):** A failing request's retries now **add** across the agent's policy, the SDK and the stream fallback. They used to multiply, so one failing request could be sent up to 36 times. With `retry=` set to a dict or `RetryBackoffConfig`, the policy's waits (`base_delay`, `max_delay`) and the `ON_RETRY` hook now also work on LiteLLM. A server's `Retry-After` is read only where LiteLLM passes the response headers on: for example an `openai/` model on Chat Completions, but not the Responses route or `hosted_vllm/`. See [Number of requests](#number-of-requests).
+</Note>
+
+<Note>
 **Upgrading from a version before this fix**
 - If you never set `retry=`, your Agent now retries transient errors 3 times by default. In most cases this is transparent and desired.
 - If you relied on the old default (no retry) — a strict fail-fast pipeline or a local LLM endpoint — set `retry=False` on every affected Agent to restore the previous behaviour.
 - Existing `retry=True`, `retry=dict`, and `retry=RetryBackoffConfig(...)` uses are unchanged.
+- Since [PR #8872](https://github.com/MervinPraison/PraisonAI/pull/8872), `achat(stream=True)` on the OpenAI client retries a failed first request of a turn. Expect it to take **longer to fail** when the server stays down.
+- Also since PR #8872, on LiteLLM with `retry=` set to a dict or `RetryBackoffConfig`, a one-off rate limit or server error waits `base_delay` (5 s plus jitter by default) before the retry. The SDK used to repeat it after about half a second.
 </Note>
 
 <Note>
@@ -40,7 +46,7 @@ The user runs an agent; transient LLM failures retry automatically with jittered
 </Note>
 
 <Note>
-Only errors classified as retryable by `LLMError.is_retryable` are retried — non-retryable errors (authentication failures, invalid-request errors) are not retried: the call returns `None` (a 404 raises). The `ON_RETRY` hook fires once per retry attempt, on **both** the native and LiteLLM paths.
+Only errors classified as retryable by `LLMError.is_retryable` are retried — non-retryable errors (authentication failures, invalid-request errors) are not retried: the call returns `None` (a 404 raises). The `ON_RETRY` hook fires once per retry the agent's policy makes, on **both** the native and LiteLLM paths. On LiteLLM this needs `retry=` set to a dict or `RetryBackoffConfig` (`retry=True` counts as unset).
 </Note>
 
 <Note>
@@ -80,7 +86,7 @@ agent.start("Find recent papers on diffusion models")
 
 An `Agent()` with no `retry=` argument retries transient LLM failures automatically — on both the native and LiteLLM paths.
 
-The default policy: 3 retries, 5 s → 10 s → 20 s exponential schedule, capped at 120 s, with 50% additive jitter. `retry=True` is equivalent and explicit.
+The default policy: 3 retries, 5 s → 10 s → 20 s exponential schedule, capped at 120 s, with 50% additive jitter. `retry=True` is equivalent and explicit. On LiteLLM these waits apply only when you pass a dict or `RetryBackoffConfig`.
 </Step>
 
 <Step title="Disable with retry=False">
@@ -161,10 +167,10 @@ sequenceDiagram
 |--------|--------|
 | **What gets retried** | Only `LLMError` where `is_retryable=True` (rate limits, overloads) |
 | **What does NOT get retried** | Auth errors, invalid requests, non-retryable `LLMError`, any other exception |
-| **Total attempts** | `max_retries + 1` (default: 4 total) |
+| **Agent attempts** | `max_retries + 1` (default: 4 total). The requests sent can differ, see [Number of requests](#number-of-requests) |
 | **Backoff schedule** | `min(base_delay × 2^attempt, max_delay) + uniform(0, jitter_ratio × delay)` |
 | **Interruption** | A cancel or the turn's [time limit](/features/execution-time-caps#what-you-get-back) ends the wait at once. Plain OpenAI models raise `InterruptedError`, `provider/model` agents return a text |
-| **Default when `retry=` is unset** | Applies `RetryBackoffConfig()` (max_retries=3, base_delay=5.0, max_delay=120.0, jitter_ratio=0.5) — same as the LiteLLM path |
+| **Default when `retry=` is unset** | Applies `RetryBackoffConfig()` (max_retries=3, base_delay=5.0, max_delay=120.0, jitter_ratio=0.5). LiteLLM makes the same number of retries but keeps its own waits |
 
 ### Which turn shapes retry?
 
@@ -193,7 +199,7 @@ Since [PR #8210](https://github.com/MervinPraison/PraisonAI/pull/8210), `chat(st
 </Note>
 
 <Note>
-**Behavioural change (PR [#7565](https://github.com/MervinPraison/PraisonAI/pull/7565)):** `retry=False` now also sets `max_retries=0` on the OpenAI SDK clients on the default and `OPENAI_BASE_URL` routes (the explicit `base_url=` route already did). Before #7565 a 500 stub received 3 requests on these routes; now it receives 1. `retry=False` means one attempt, everywhere — streaming and non-streaming. Agents without `retry=` or with a retry budget keep the SDK's own default — see [OpenAI Client Retries](/features/openai-client-retries).
+**Behavioural change (PR [#7565](https://github.com/MervinPraison/PraisonAI/pull/7565)):** `retry=False` now also sets `max_retries=0` on the OpenAI SDK clients on the default and `OPENAI_BASE_URL` routes (the explicit `base_url=` route already did). Before #7565 a 500 stub received 3 requests on these routes; now it receives 1 per endpoint. `retry=False` means no retries, streaming and non-streaming. The default OpenAI route can still send a request twice (Responses, then Chat Completions). Agents without `retry=` or with a retry budget keep the SDK's own default — see [OpenAI Client Retries](/features/openai-client-retries).
 
 ```python
 from praisonaiagents import Agent
@@ -203,13 +209,55 @@ agent = Agent(
     model="gpt-6-luna",  # default OpenAI route — previously the SDK still retried twice
     retry=False,
 )
-agent.start("hi")  # exactly one request on the wire
+agent.start("hi")  # no retries
 ```
 </Note>
 
 <Warning>
 **Behavioural change:** `RetryBackoffConfig.max_retries` now also bounds the internal recursive retry loop. If you set `max_retries=5`, the compression / transient-backoff paths will now retry up to 5 times instead of the previous fixed 2.
 </Warning>
+
+---
+
+## Number of requests
+
+Requests a local server received when it answered every request with `503`. An arrow shows the number before and after PR #8872.
+
+| Route | How you get it |
+|---|---|
+| OpenAI client, default | An OpenAI model name, with no base URL set |
+| OpenAI client, Chat Completions only | An OpenAI model name with `OPENAI_BASE_URL` set |
+| LiteLLM Chat Completions | A non-OpenAI model on LiteLLM, such as `hosted_vllm/...` |
+| LiteLLM Responses | An OpenAI model on LiteLLM, such as `openai/gpt-4o-mini`, or `gpt-4o-mini` with `base_url=` |
+
+The first request of a turn, without tools:
+
+| Route | Call | Nothing set | `max_retries=2` | `retry=False` |
+|---|---|---|---|---|
+| OpenAI client, default (Responses, then Chat Completions) | `chat()`, `achat()` | 24 → **12** | 18 → **10** | 2 |
+| OpenAI client, default (Responses, then Chat Completions) | `chat(stream=True)` | 30 → **12** | 24 → **10** | 4 → **2** |
+| OpenAI client, default (Responses, then Chat Completions) | `achat(stream=True)` | 6 → **9** | 6 → **8** | 2 |
+| OpenAI client, default (Responses, then Chat Completions) | `iter_stream()` | 27 → **15** | 21 → **13** | 1 |
+| OpenAI client, Chat Completions only | `chat()`, `achat()` | 12 → **6** | 9 → **5** | 1 |
+| OpenAI client, Chat Completions only | `chat(stream=True)` | 15 → **6** | 12 → **5** | 2 → **1** |
+| OpenAI client, Chat Completions only | `achat(stream=True)` | 3 → **6** | 3 → **5** | 1 |
+| OpenAI client, Chat Completions only | `iter_stream()` | 15 → **9** | 12 → **8** | 1 |
+| LiteLLM Chat Completions | `chat()`, `achat()`, `chat(stream=True)`, `achat(stream=True)` | 12 → **6** | 9 → **3** | 1 |
+| LiteLLM Chat Completions | `iter_stream()` | 36 → **7** | 27 → **4** | 3 → **1** |
+| LiteLLM Responses | `chat()`, `achat()`, `chat(stream=True)`, `achat(stream=True)` | 4 | 3 | 1 |
+| LiteLLM Responses | `iter_stream()` | 20 → **5** | 15 → **4** | 3 → **1** |
+
+The request after a tool has run. On the OpenAI client it does not change:
+
+| Route | Call | Nothing set | `max_retries=2` | `retry=False` |
+|---|---|---|---|---|
+| LiteLLM Chat Completions | `chat()`, `achat()`, `chat(stream=True)`, `achat(stream=True)`, `iter_stream()` | 12 → **6** | 9 → **3** | 1 |
+| LiteLLM Responses | `chat()`, `achat()`, `chat(stream=True)`, `achat(stream=True)` | 4 | 3 | 1 |
+| LiteLLM Responses | `iter_stream()` | 12 → **6** | 9 → **3** | 1 |
+
+The OpenAI SDK's two quick repeats still happen, but only on the agent's first try. So for `chat()` and `achat()`, `max_retries=2` sends **5** requests on Chat Completions only (1 try + 2 quick repeats + 2 retries), **10** on the default route, and **3** on LiteLLM Chat Completions. With `base_url=` plus `retry=` on the OpenAI client there are no quick repeats.
+
+The LiteLLM numbers are for an OpenAI-compatible server. Some providers, such as `groq/` or `mistral/`, send fewer with nothing set.
 
 ---
 
@@ -271,7 +319,7 @@ new RetryBackoffConfig({ baseDelay: 0 }); // RangeError: base_delay must be > 0
 | You pass | What happens |
 |----------|--------------|
 | Nothing (omit `retry=`) or `retry=None` | **`RetryBackoffConfig()` with `max_retries=3`** — retries transient errors on both native and LiteLLM paths |
-| `retry=False` | **Off** — no retry loop on either path (fast fail). On the built-in OpenAI client the SDK-level `max_retries` is also `0` on every route, so exactly one attempt is made (since PR #7565; see [OpenAI Client Retries](/features/openai-client-retries)) |
+| `retry=False` | **Off** — no retry loop on either path (fast fail). On the built-in OpenAI client the SDK-level `max_retries` is also `0` on every route, so no request is retried (since PR #7565; see [OpenAI Client Retries](/features/openai-client-retries)) |
 | `retry=True` | Same as default (`RetryBackoffConfig()`, `max_retries=3`) |
 | `retry=RetryBackoffConfig(...)` | Fully custom |
 | `retry={"max_retries": N, ...}` (dict) | Converted to `RetryBackoffConfig(**dict)` |
@@ -488,7 +536,7 @@ The `OnRetry` hook receives:
 | `max_retries` | `int` | Configured max retries |
 | `delay_seconds` | `float` | Seconds the agent will sleep before the next attempt |
 | `error_message` | `str` | String representation of the failing `LLMError` |
-| `operation` | `str` | `"llm_request"` (sync) or `"async_llm_request"` (async) |
+| `operation` | `str` | `"llm_request"` (sync) or `"async_llm_request"` (async). LiteLLM retries report `"llm_request"` for both |
 
 <Note>
 **Follow-up retries fire `ON_RETRY` too (PR [#7997](https://github.com/MervinPraison/PraisonAI/pull/7997)).** When the agent owns the follow-up budget (the SDK client's `max_retries` is `0`), each retry of a non-streaming post-tool request fires `ON_RETRY` and emits a `RETRY` stream event. Token-streaming follow-ups (`start(stream=True)`, `iter_stream()`) are retried without either. SDK-owned retries do **not** fire `ON_RETRY`, even when `retry=` is set. See [who retries the follow-up](#follow-up-retries-after-a-tool-all-routes).
@@ -544,6 +592,10 @@ Setting `jitter_ratio=0.0` creates a deterministic schedule that is useful for t
 
 <Accordion title="Cap max_delay for user-facing flows">
 A 120-second wait is acceptable for background batch jobs but not when a human is waiting for a response. For interactive agents, set `max_delay` to something like `20.0` or `30.0`, and keep `max_retries` low (`1`–`2`).
+</Accordion>
+
+<Accordion title="What changed in retry counts in Dec 2026">
+If your dashboards or budget alerts are set to the request counts from before [PR #8872](https://github.com/MervinPraison/PraisonAI/pull/8872), lower them. A failing `iter_stream()` on LiteLLM Chat Completions that cost 36 requests now costs 7.
 </Accordion>
 
 <Accordion title="Use the OnRetry hook for observability, not control flow">

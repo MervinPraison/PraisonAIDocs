@@ -5,7 +5,7 @@ description: "Edit gateway.yaml while the gateway runs: what reloads, what resta
 icon: "arrows-rotate"
 ---
 
-Edit `gateway.yaml` while the gateway is running and the change applies by itself. You do not need to restart the process.
+Edit `gateway.yaml` while the gateway is running and the change applies by itself. You do not need to restart the process. Using the npm package? See [TypeScript](#typescript).
 
 ```yaml
 # gateway.yaml
@@ -92,15 +92,16 @@ Files pulled in with `$include` are watched too. See [Layered Config](/features/
 
 | Config change | What happens |
 |---------------|--------|
-| `agents`, `provider`, `guardrails` | Agents are created again. Channels keep running. |
+| `agents`, `provider`, `guardrails` | Agents are created again. Webhook channels restart, after PraisonAI 4.13.0, to pick up their new agent. Other channels keep running. |
 | One channel's settings | Only that channel restarts. |
 | `gateway.logging.level`, `gateway.drain_timeout`, `gateway.reload_drain_timeout` | Applied in place if `gateway:` already has that part. Nothing restarts. |
 | `gateway.auth.tokens`, `gateway.auth_scopes` | All channels restart. Clients whose entry was removed or changed are disconnected and sign in again with their new rights. |
 | Other `gateway:` settings that are read at start, such as `turn_lock`, `liveness` or `allowed_origins` | All channels restart, but the new value applies only after a restart of the gateway process. |
 | `gateway.tunnel` (since PraisonAI 4.13.0) | All channels restart. If you remove the key, the public address closes at the end of a successful reload. It stays open if the reload fails or if you started with `--tunnel`; stop the gateway to close it for certain. Any other change to the key applies only after a restart of the gateway process. |
+| `gateway.host`, `gateway.port`, `gateway.ssl_cert`, `gateway.ssl_key` | All channels restart, but the gateway keeps its old address and certificate. After PraisonAI 4.13.0, a `WARNING` names the changed keys, for example `gateway.ssl_cert, gateway.ssl_key changed; restart the gateway to apply it`. |
 | Anything else, such as `identity`, `access_groups` or `schedules` | All channels restart. |
 
-The web server keeps running, so connected clients stay connected. For the same reason, a new `gateway.host` or `gateway.port` needs a restart of the gateway process.
+The web server keeps running, so connected clients stay connected. For the same reason, a new `gateway.host`, `gateway.port`, `gateway.ssl_cert` or `gateway.ssl_key` needs a restart of the gateway process.
 
 To check a path before you save, see [Programmatic reload-scope classification](/features/gateway-hot-reload#programmatic-reload-scope-classification).
 
@@ -193,11 +194,96 @@ Clients need the new secret to reconnect. See [Credential Rotation](/features/ga
 
 ## When a Reload Is Rejected
 
-The gateway keeps the last working config when the new file has a YAML error, a missing section, a route to an agent that does not exist, or a placeholder `auth_token` on an external bind. The gateway log has the reason.
+The gateway keeps the last working config when the new file has a YAML error, a missing section, a route to an agent that does not exist, or a placeholder `auth_token` or [weak operator token](/features/gateway-bind-aware-auth#listed-operator-tokens) on an external bind or with a tunnel. The gateway log has the reason.
 
 In releases after PraisonAI 4.13.0, an agent with an invalid [`tool_retry_policy`](/features/tool-retry-policy#workflow-recipe-and-gateway-files) also rejects the reload, so the running agents stay.
 
 If all channels had to restart and none of them starts, the previous config is restored. See [Full-restart safety](/features/gateway-hot-reload#full-restart-safety-validated-cutover--rollback).
+
+---
+
+## TypeScript
+
+From version 1.15.0 of the `praisonai` npm package, `praisonai-ts gateway start` also uses `gateway.yaml` again when you save it.
+
+```bash
+npm install praisonai ws
+export OPENAI_API_KEY=sk-...
+npx praisonai-ts gateway start --config gateway.yaml
+# Edit gateway.yaml and save. The change applies within seconds.
+```
+
+The gateway prints what changed:
+
+```text
+Reloaded gateway.yaml: agents.assistant
+```
+
+```mermaid
+graph LR
+    Edit[📝 Save gateway.yaml] --> Check{🔍 Valid?}
+    Check -->|No| Keep[🛟 Old config keeps running]
+    Check -->|Yes| Compare[⚙️ Compare with what runs]
+    Compare -->|agents, channels, hooks| Out[✅ In use now]
+    Compare -->|other gateway settings| Restart[🔄 Needs a restart]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Edit input
+    class Check,Restart check
+    class Compare process
+    class Keep,Out output
+```
+
+| Trigger | How |
+|---------|-----|
+| Saving the file, or one it pulls in with `$include` | On by default. `--no-watch` turns it off. |
+| A signal | `kill -HUP <gateway-pid>` reloads now, also with `--no-watch`. `npx praisonai-ts gateway status` shows the PID; the one of `npx` is another. Not available on Windows. |
+
+<Warning>
+In TypeScript, a new `gateway.auth_token` or `gateway.auth_scopes` counts only after a restart. Until then the old tokens stay valid, so restart at once after a leak.
+</Warning>
+
+| Situation | What happens |
+|-----------|--------------|
+| A reply is being written | The agent that began it finishes it. If you changed the settings of its channel, it has 30 seconds. The next reply uses the new config. |
+| A client is connected | It stays connected. |
+| An agent did not change | It keeps its conversations. |
+| A channel's own settings change, such as `allowed_users` | A new bot takes over and starts new conversations. |
+| The file has an error | Nothing changes. The gateway runs on and prints the reason. |
+| A platform refuses a channel's new token | The old bot keeps running. The other changes apply. |
+| A person is taken out of `allowed_users` | They get no more answers, and a reply being written for them is cancelled. This does not hold for the owner, a [paired](/features/bot-unknown-user-pairing) person, or with `unknown_user_policy: allow`. On WhatsApp, an empty list lets everybody in unless `unknown_user_policy` is `deny` or `pair`. |
+| A channel is removed | Its bot goes offline, and its running replies are cancelled. |
+| Another `gateway:` setting that TypeScript uses changes, such as `host`, `port`, `auth_token` or `auth_scopes` | It needs a restart, and the gateway names the setting. `gateway.hooks` applies without one. |
+
+### In your own program
+
+`watchGatewayConfig` calls your function after a file was saved, and `gateway.reload()` applies the change:
+
+```typescript
+import { gatewayFromConfig, readGatewayConfig } from 'praisonai/gateway/config';
+import { watchGatewayConfig } from 'praisonai/gateway/watch';
+
+const files = new Set<string>(); // gateway.yaml and the files it includes
+const options = { onFile: (file: string) => void files.add(file) };
+
+const gateway = await gatewayFromConfig('gateway.yaml', options);
+
+const watch = watchGatewayConfig([...files], async () => {
+  const { changed_paths, error } = await gateway.reload(() => readGatewayConfig('gateway.yaml', options));
+  watch.watch([...files]); // it may include a new file now
+  console.log('Changed:', changed_paths);
+  if (error) console.error(error);
+});
+
+await gateway.start();
+// To end it: watch.close() and await gateway.stop()
+```
+
+Save the code as `app.mts` and run it with `npx tsx app.mts`. Settings of your own, such as `tools` or `port`, belong in `options` too, so that a reload uses them. The result of a reload is explained in [TypeScript API](/features/gateway-hot-reload#typescript-api).
 
 ---
 
@@ -225,7 +311,7 @@ Run `praisonai gateway status` after each edit. It shows whether the last reload
 
 <CardGroup cols={2}>
 <Card title="Gateway Hot-Reload" icon="rotate" href="/features/gateway-hot-reload">
-  Reload status, rollback and the Python API
+  Reload status, rollback and the Python and TypeScript API
 </Card>
 <Card title="Channel Access" icon="shield-check" href="/features/bot-channel-access">
   Who may message your bot
@@ -235,5 +321,8 @@ Run `praisonai gateway status` after each edit. It shows whether the last reload
 </Card>
 <Card title="Credential Rotation" icon="key" href="/features/gateway-credential-rotation">
   Disconnect clients when the shared secret changes
+</Card>
+<Card title="TypeScript Gateway" icon="js" href="/js/advanced/gateway">
+  The gateway of the npm package
 </Card>
 </CardGroup>

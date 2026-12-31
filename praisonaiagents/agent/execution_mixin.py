@@ -14,17 +14,17 @@ import os
 import asyncio
 import contextvars
 import threading
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
-from uuid import uuid4
 
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .tool_execution import _answer_scope, approver_edits_scope
-from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn
-from ..utils.turn_limit import tool_limit, wait_for
+from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn, serial_stream_turn
+from ..utils.turn_limit import acall as arun_limited, call as run_limited, tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
+from ..errors import BudgetExceededError
 
 logger = get_logger(__name__)
 _PLANNING_FAILED = "planning_failed"
@@ -301,12 +301,29 @@ class ExecutionMixin:
         kwargs['stream'] = stream_requested
         if (
             getattr(self, '_output_file', None)
-            and not stream_requested
             and getattr(self, 'backend', None) is None
             and getattr(self, '_cli_backend', None) is None
         ):
             return await self._astart_with_output(prompt, **kwargs)
         return await self._aexecute_run_prompt(prompt, **kwargs)
+
+    @serial_stream_turn
+    def _save_after_stream(self, stream):
+        """Yield from *stream*, then save its turn and the output file, as ``start()`` does."""
+        pieces = []
+        before = self.chat_history[-1] if self.chat_history else None
+        with closing(stream):
+            for piece in stream:
+                pieces.append(piece)
+                yield piece
+        self._auto_save_session()
+        if pieces and self._output_file and self._last_stop_reason not in ("error", "cancelled", "timeout"):
+            # The stored answer, as start() saves it: without the text before a tool call.
+            last = self.chat_history[-1] if self.chat_history else {}
+            stored = last.get("content") if last is not before and last.get("role") == "assistant" else None
+            answer = "".join(pieces) if stored is None else str(stored)
+            if answer:
+                self._save_output_to_file(answer)
 
     def _save_answer(self, result, turns):
         """Write ``result`` to the output file, unless a limit or a cancel cut the last of ``turns``."""
@@ -388,18 +405,24 @@ class ExecutionMixin:
     async def _aexecute_prompt(self, prompt, **kwargs):
         if self.planning:
             kwargs.pop("show_progress", None)  # start() takes it; async planning prints no panels
-        # Initial async parity covers planning with the Agent's native model.
+        # Without init params (a model object, a panel) a planner could only rebuild the model by name: answer directly.
         if (
             self.planning
             and getattr(self, 'backend', None) is None
             and getattr(self, '_cli_backend', None) is None
-            and not self._using_custom_llm
-            and getattr(self, "_use_unified_llm_dispatch", True)
-            and not self.planning_tools
-            and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
+            and (not self._using_custom_llm or self._llm_init_params)
         ):
             return await self._astart_with_planning(prompt, **kwargs)
         return await self.achat(prompt, **kwargs)
+
+    def _plans_on_native_client(self):
+        """Whether astart() and arun() send the plan request through the Agent's own async client."""
+        return (
+            not self._using_custom_llm
+            and getattr(self, "_use_unified_llm_dispatch", True)
+            and not self.planning_tools
+            and getattr(self._planning_config, "llm", None) in (None, "", self.llm)
+        )
 
     def _caller_mode_result(self, response, turns, start_time, started_at):
         """AutonomyResult for a caller-mode run; as in iterative mode, only an answer is a success."""
@@ -618,14 +641,15 @@ class ExecutionMixin:
             return RunOutcome.from_exception(exc)
         return self._outcome_for_result(result, _turn_error(turns, self))
 
-    def _delegate_to_backend(self, prompt: str, **kwargs) -> Optional[str]:
+    def _delegate_to_backend(self, prompt: str, context: Optional[str] = None, **kwargs) -> Optional[str]:
         """Delegate execution to external managed backend (e.g., ManagedAgentIntegration).
         
         Also records the prompt and response in the Agent's chat_history so that
         PraisonAI's session management (SessionStore, auto_save) stays consistent
-        with managed-backend conversations.
+        with managed-backend conversations. ``context`` goes to the backend only.
         """
         import asyncio
+        message, prompt = prompt, self._with_context_block(prompt, context)
         
         # Check if backend satisfies ManagedBackendProtocol
         from praisonaiagents.agent.protocols import ManagedBackendProtocol
@@ -646,30 +670,59 @@ class ExecutionMixin:
         else:
             result = self._execute_backend_sync(prompt, **kwargs)
         
-        # ── Chat history & session linkage ──
-        # Record prompt+response in chat_history so SessionStore/auto_save works
+        if inspect.isgenerator(result):
+            return self._record_backend_stream(message, result)
         if result is not None:
-            self._append_to_chat_history({"role": "user", "content": prompt})
-            self._append_to_chat_history({"role": "assistant", "content": str(result)})
-            # Link managed session ID into SessionStore gateway_session_id
-            if hasattr(self.backend, 'managed_session_id'):
-                msid = self.backend.managed_session_id
-                if msid and self._session_store is not None:
-                    try:
-                        sid = getattr(self, 'auto_save', None) or getattr(self, '_session_id', None)
-                        if sid and hasattr(self._session_store, 'set_gateway_info'):
-                            self._session_store.set_gateway_info(sid, gateway_session_id=msid)
-                    except Exception as e:
-                        # Log session linkage failures for debugging
-                        logger.warning(
-                            "Session gateway linkage failed: %s",
-                            e,
-                            extra={"session_id": sid, "managed_session_id": msid},
-                            exc_info=True,
-                        )
-            self._auto_save_session()
-        
+            self._record_backend_turn(message, str(result))
         return result
+
+    def _record_backend_stream(self, prompt: str, chunks):
+        """Pass the pieces of an answer on, and record the turn when it is complete."""
+        parts = []
+        try:
+            for chunk in chunks:
+                parts.append(chunk)
+                yield chunk
+        finally:
+            # Also reached when the caller stops early: close the backend stream.
+            chunks.close()
+        self._record_backend_turn(prompt, "".join(parts))
+
+    def _record_backend_turn(self, prompt: str, answer: str) -> None:
+        """Keep a turn of a managed backend the way chat() keeps its own turns.
+
+        The turn goes to chat_history and to the database or the session store of
+        the agent, and the ID of the managed session is linked to the session.
+        """
+        self._init_db_session()
+        self._init_session_store()
+        turn = [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
+        self._append_to_chat_history(*turn)
+        # An answer is never written without its question.
+        if self._db is None:
+            if self.auto_save and self.auto_save == self._session_id:
+                # Writes earlier turns that the store refused first. The call
+                # at the end tries once more if this one is refused.
+                self._auto_save_session()
+            else:
+                self._persist_messages([{**turn[0], "_staged_at": None}, turn[1]])
+        elif self._persist_message("user", prompt):
+            self._persist_message("assistant", answer)
+        msid = getattr(self.backend, 'managed_session_id', None)
+        if msid and self._session_store is not None:
+            sid = getattr(self, 'auto_save', None) or getattr(self, '_session_id', None)
+            try:
+                if sid and hasattr(self._session_store, 'set_gateway_info'):
+                    self._session_store.set_gateway_info(sid, gateway_session_id=msid)
+            except Exception as e:
+                # Log session linkage failures for debugging
+                logger.warning(
+                    "Session gateway linkage failed: %s",
+                    e,
+                    extra={"session_id": sid, "managed_session_id": msid},
+                    exc_info=True,
+                )
+        self._auto_save_session()
 
     async def _adelegate_to_backend(self, prompt: str, **kwargs) -> Optional[str]:
         """Async delegation to an external managed backend (async parity with
@@ -684,24 +737,8 @@ class ExecutionMixin:
         result = await self.backend.execute(prompt, **kwargs)
 
         if result is not None:
-            self._append_to_chat_history({"role": "user", "content": prompt})
-            self._append_to_chat_history({"role": "assistant", "content": str(result)})
-            if hasattr(self.backend, 'managed_session_id'):
-                msid = self.backend.managed_session_id
-                if msid and self._session_store is not None:
-                    try:
-                        sid = getattr(self, 'auto_save', None) or getattr(self, '_session_id', None)
-                        if sid and hasattr(self._session_store, 'set_gateway_info'):
-                            self._session_store.set_gateway_info(sid, gateway_session_id=msid)
-                    except Exception as e:
-                        logger.warning(
-                            "Session gateway linkage failed: %s",
-                            e,
-                            extra={"session_id": sid, "managed_session_id": msid},
-                            exc_info=True,
-                        )
-            # Offload the blocking session write off the event loop.
-            await asyncio.to_thread(self._auto_save_session)
+            # Offload the blocking session writes off the event loop.
+            await asyncio.to_thread(self._record_backend_turn, prompt, str(result))
 
         return result
 
@@ -842,9 +879,12 @@ class ExecutionMixin:
             self.llm_instance.model if hasattr(self, "llm_instance") else DEFAULT_MODEL
         )
 
-    def _request_plan(self, ask, prompt):
-        """Send the plan request through ``ask`` with the BEFORE_LLM / AFTER_LLM hooks of any turn."""
-        request, model = {"prompt": prompt}, self._planning_model_name()
+    def _request_plan(self, ask, prompt, **options):
+        """Send the plan request through ``ask`` with the BEFORE_LLM / AFTER_LLM hooks of any turn.
+
+        ``options`` reach the planner's own LLM only.
+        """
+        request, model = {"prompt": prompt, **options}, self._planning_model_name()
         data = self._before_llm_input(self._custom_llm_hook_messages(request), None, model)
         if data is not None:
             results = self._hook_runner.execute_sync(data.event_name, data)
@@ -860,26 +900,44 @@ class ExecutionMixin:
     def _ask_planner_agent(self, planner, request):
         """Plan with the planner's own agent, which has the planning tools."""
         messages = self._custom_llm_hook_messages(request)
-        return planner._get_agent().chat("\n\n".join(str(message.get("content") or "") for message in messages))
+        agent = planner._get_agent()
+        agent._charge_to(self)  # each time: the budget may have changed
+
+        def middleware(**options):
+            """This agent's model hooks for a turn of the research agent, whose reply is a plan."""
+            hooks = self._model_middleware(**options)
+            return hooks and hooks.for_helper(options.get("model") or planner.llm_model)
+
+        agent._model_middleware = middleware
+        reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages))
+        if reply is None and agent._last_error is not None:
+            raise agent._last_error  # a failed request or model hook, not a plan
+        return reply
 
     def _planning_text(self, request):
         """Plan through the same native client as a normal turn."""
+        messages = self._custom_llm_hook_messages(request)
+        self._check_budget_before_request(messages)
         completion = self._chat_completion_with_retry(
-            messages=self._custom_llm_hook_messages(request),
+            messages=messages,
             tools=[],
             stream=False,
             emit_events=False,
         )
         if isinstance(completion, str):
             return completion
+        self._reply_counter(self.llm)(completion)
         return self._extract_llm_response_content(completion) or ""
 
     def _ask_planner_model(self, planner, request):
         """Plan with the planner's own LLM, through this agent's model hooks."""
         from ..llm._model_middleware import adopt
         llm = planner._get_llm()
-        with self._bind_model_middleware(), adopt(llm):
-            return llm.get_response(**request)
+        # The request is planning, not the answer: print it only for a verbose agent.
+        options = {"verbose": self.verbose, "markdown": self.markdown, "stream": False, **request}
+        self._check_budget_before_request(self._custom_llm_hook_messages(request), model=planner.llm_model)
+        with self._llm_usage_sink(llm), self._bind_model_middleware(), adopt(llm):
+            return llm.get_response(**options)
 
     def _planning_model_options(self, model):
         options = dict(self._llm_init_params or {})
@@ -912,6 +970,7 @@ class ExecutionMixin:
                 verbose=1 if self.verbose else 0,
             )
             planner._model_options = self._planning_model_options(model)
+            planner._count_usage = self._record_model_llm_usage
             if planner.tools:
                 ask = partial(self._ask_planner_agent, planner)
             elif not self._using_custom_llm and model == self.llm:
@@ -949,6 +1008,9 @@ class ExecutionMixin:
         token = _planned_turn_block.set(state)
         try:
             yield state
+        except BudgetExceededError:
+            self._last_stop_reason = "error"  # the budget ended the planning or a step of the plan
+            raise
         finally:
             _planned_turn_block.reset(token)
 
@@ -1027,26 +1089,56 @@ class ExecutionMixin:
             return failed(None, "The planning input was blocked by a BEFORE_AGENT hook")
         planner = self._get_planning_agent()
         planner_prompt = planner._format_planning_prompt(planning_prompt, [self], None, None)
-        with self._track_planned_turn() as turn:
-            completion = await self._achat_completion_with_retry_dispatch(
-                messages=[{"role": "user", "content": planner_prompt}],
-                tools=[],
-                stream=False,
-                emit_events=False,
-                cancel_token=cancel,
-            )
-        check_cancelled()
-        choices = getattr(completion, "choices", None)
-        if choices:
-            choice = choices[0]
-            reason = classify_finish_reason(
-                getattr(choice, "finish_reason", None),
-                getattr(getattr(choice, "message", None), "refusal", None),
-            )
-            if reason in PROVIDER_BLOCK_REASONS:
-                self._last_stop_reason = reason
-                return None
-        response = self._extract_llm_response_content(completion)
+        if self._plans_on_native_client():
+            with self._track_planned_turn() as turn:
+                completion = await self._achat_completion_with_retry_dispatch(
+                    messages=[{"role": "user", "content": planner_prompt}],
+                    tools=[],
+                    stream=False,
+                    emit_events=False,
+                    cancel_token=cancel,
+                )
+            check_cancelled()
+            choices = getattr(completion, "choices", None)
+            if choices:
+                choice = choices[0]
+                reason = classify_finish_reason(
+                    getattr(choice, "finish_reason", None),
+                    getattr(getattr(choice, "message", None), "refusal", None),
+                )
+                if reason in PROVIDER_BLOCK_REASONS:
+                    self._last_stop_reason = reason
+                    return None
+            response = self._extract_llm_response_content(completion)
+        else:
+            from .chat_mixin import _stop_scope
+
+            def check_needed():
+                if stop.is_set():
+                    raise InterruptedError("Nobody waits for this plan any more")
+
+            failure = None
+            try:
+                # The same request as in start(), off the event loop. Cancelling cannot stop a
+                # thread, so once nobody waits for the plan its worker leaves the request behind.
+                with self._track_planned_turn() as turn, _stop_scope() as stop:
+                    response = await arun_limited(check_cancelled, asyncio.to_thread(
+                        run_limited, check_needed, planner._completer, planner_prompt, verbose=False))
+                if response is None:  # chat() of the agent with the planning tools keeps its error
+                    failure = getattr(planner._agent, "_last_error", None)
+            except ImportError as error:
+                failure = error
+            check_cancelled()
+            if isinstance(failure, ImportError):  # LiteLLM is not installed
+                logger.warning("Agent %s: planning was skipped, answering without a plan: %s", self.name, failure)
+                return await execute_prompt(prompt)
+            self._last_error = failure
+            if not turn.blocked:
+                reason = (planner._agent.last_stop_reason if planner._agent is not None
+                          else getattr(planner._llm, "_last_stop_reason", None))
+                if reason in PROVIDER_BLOCK_REASONS:
+                    self._last_stop_reason = reason
+                    return None
         if turn.blocked or not response:
             return failed(None, "The planning model did not produce a plan")
 
@@ -1188,9 +1280,14 @@ Write the complete compiled report:"""
         Args:
             new_model: The new model name to switch to (e.g., "gpt-4o", "claude-3-sonnet")
         """
+        own_route = getattr(self, "_llm_init_params", None) or {}
+        from ..llm.model_providers import names_own_route, own_provider_model_name
+        if not (self._openai_base_url or names_own_route(own_route)):
+            new_model = own_provider_model_name(new_model)
         # Serialise against an in-flight sync model fallback (which also swaps
         # self.llm / self._unified_dispatcher) so the two can't interleave.
-        with self._get_model_fallback_lock().sync():
+        # A turn with a model of its own keeps it; the switch is for the later ones.
+        with self._get_model_fallback_lock().sync(), self._bind_turn_model(None):
             # Store the new model name
             self.llm = new_model
 
@@ -1419,7 +1516,7 @@ Write the complete compiled report:"""
                         UserWarning, stacklevel=2,
                     )
                 kwargs['stream'] = True
-                result = self._start_stream(prompt, **kwargs)
+                return self._save_after_stream(self._start_stream(prompt, **kwargs))
             else:
                 # Return regular chat response with animated working status
                 kwargs['stream'] = False
@@ -1821,7 +1918,7 @@ Write the complete compiled report:"""
             )
             return await result if inspect.isawaitable(result) else result
         from ..hooks.middleware import work_clock
-        from .tool_execution import _ToolArgumentError
+        from .tool_execution import _ToolArgumentError, _retry_key_for
         if hasattr(self, "_clean_tool_arguments"):
             try:  # hooks and traces see the names the tool will get
                 arguments = self._clean_tool_arguments(function_name, arguments, tools_override)
@@ -1830,7 +1927,7 @@ Write the complete compiled report:"""
         holder = {}
         token = _model_facing_holder.set(holder)
         # Middleware can call its downstream handler more than once per dispatch.
-        key_token = _tool_retry_key.set(uuid4().hex)
+        key_token = _tool_retry_key.set(_retry_key_for(function_name, arguments))
         # A call made by a hook or tool of another call must not touch its clock.
         clock_token = work_clock.set(None)
         try:
@@ -1855,6 +1952,12 @@ Write the complete compiled report:"""
         # the review's own calls are not tracked and cannot recurse. Locked so
         # concurrent turns on the same Agent don't corrupt the buffer (#3307).
         self._record_turn_tool(function_name)
+
+        # A high-priority steering note stops the call and is answered as its result (as on the sync path).
+        if hasattr(self, '_steering_refusal'):
+            refusal = self._steering_refusal(function_name)
+            if refusal is not None:
+                return refusal, None
 
         # Enforce BEFORE_TOOL security hooks for every async caller,
         # mirroring the sync execute_tool path in tool_execution.py. Without
@@ -2458,6 +2561,9 @@ Write the complete compiled report:"""
                     func = tool
                     break
 
+            if func is None and tools_override is None:
+                func = self._find_global_tool(function_name)
+
             # Name self-repair — parity with the sync path. A slightly hallucinated
             # tool name (e.g. 'WebSearch' for 'web_search') is re-matched instead of
             # hard-failing. Only over the agent's own active tools (no override).
@@ -2521,12 +2627,7 @@ Write the complete compiled report:"""
                 elif decision.action == GuardAction.HALT and self._turn_is_over():
                     return self._tool_not_started(function_name)
                 elif decision.action == GuardAction.HALT:
-                    raise ToolExecutionError(
-                        f"[loop-guard] {decision.message}",
-                        tool_name=function_name,
-                        agent_id=self.name,
-                        is_retryable=False,
-                    )
+                    raise self._turn_error(f"[loop-guard] {decision.message}", function_name, False)
                 elif decision.action == GuardAction.WARN:
                     logger.warning(f"Loop guard warning for {function_name}: {decision.message}")
 
@@ -2607,13 +2708,23 @@ Write the complete compiled report:"""
                     _scope_cm = get_approval_registry().active_scope(_approval_scope)
                     if method_name is None and inspect.iscoroutinefunction(call_target):
                         logger.debug(f"Executing async function: {function_name}")
-                        if _inject_state is not None:
-                            with _scope_cm, with_injection_context(_inject_state), tool_progress_channel(_progress_sink):
-                                return await call_target(**call_arguments)
-                        with _scope_cm, tool_progress_channel(_progress_sink):
-                            return await call_target(**call_arguments)
+                        from .chat_mixin import _stop_scope
+                        from .tool_execution import abandoned_stop
+                        abandoned = abandoned_stop()  # for the threads this tool starts
+                        try:
+                            with _stop_scope(abandoned):
+                                if _inject_state is not None:
+                                    with _scope_cm, with_injection_context(_inject_state), tool_progress_channel(_progress_sink):
+                                        return await call_target(**call_arguments)
+                                with _scope_cm, tool_progress_channel(_progress_sink):
+                                    return await call_target(**call_arguments)
+                        except asyncio.CancelledError:  # cancelled, or out of time (wait_for)
+                            abandoned.set()
+                            raise
                     logger.debug(f"Executing sync function in executor: {function_name}")
                     from ..trace.context_events import copy_context_to_callable
+                    from .chat_mixin import _stop_scope
+                    from .tool_execution import abandoned_stop
 
                     def call():
                         nonlocal bind_target
@@ -2623,9 +2734,15 @@ Write the complete compiled report:"""
                         return (bind_target if method_name else call_target)(**call_arguments)
 
                     async def _invoke_sync():
-                        result = await _run_sync(copy_context_to_callable(call))
-                        # Sync wrappers such as FunctionTool.run can return an awaitable.
-                        result = await result if inspect.isawaitable(result) else result
+                        abandoned = abandoned_stop()
+                        try:
+                            with _stop_scope(abandoned):
+                                result = await _run_sync(copy_context_to_callable(call))
+                                # Sync wrappers such as FunctionTool.run can return an awaitable.
+                                result = await result if inspect.isawaitable(result) else result
+                        except asyncio.CancelledError:  # cancelled, or out of time (wait_for)
+                            abandoned.set()
+                            raise
                         # An MCP transport timeout arrives as text: make it an error dict.
                         return result if mcp_tool is None else self._normalize_mcp_result(result)
 
@@ -2719,8 +2836,10 @@ Write the complete compiled report:"""
                     # half-open one. Unwrapped in _invoke_guarded.
                     try:
                         r = await _invoke()
-                    except _CALLER_ERROR_TYPES as e:
-                        raise _NeutralOutcome(e)
+                    except Exception as e:
+                        if _raised_retry_verdict(e) is False:
+                            raise _NeutralOutcome(e)
+                        raise
                     if isinstance(r, dict) and r.get("error") and \
                        r.get("_praison_retryable") is False:
                         raise _NeutralOutcome(r)
@@ -2878,7 +2997,7 @@ Write the complete compiled report:"""
                 # truncation. Zero-cost for trusted tools. Multimodal results
                 # pass through untouched (their text parts are fenced when the
                 # tool message is built).
-                from .tool_execution import _normalize_multimodal_result
+                from .tool_execution import _normalize_multimodal_result, _with_loop_guard_notice
                 _is_multimodal_result = _normalize_multimodal_result(result) is not None
                 _resolve_view = getattr(self, "_resolve_model_facing_result", None)
                 if not _is_multimodal_result and _resolve_view is not None:
@@ -2929,12 +3048,7 @@ Write the complete compiled report:"""
                     loop_guard.record(function_name, arguments, is_success, result=result)
                     decision = loop_guard.check(function_name, arguments, is_pre_execution=False)
                     if decision.action.value in ("warn", "block", "halt"):
-                        if isinstance(result, str):
-                            result = f"{result}\n\n[loop-guard] {decision.message}"
-                        elif isinstance(result, dict):
-                            result["_loop_guard"] = {"message": decision.message, "action": decision.action.value}
-                        else:
-                            result = {"value": result, "_loop_guard": {"message": decision.message, "action": decision.action.value}}
+                        result = _with_loop_guard_notice(result, decision)
                         _model_facing_annotations.append(f"[loop-guard] {decision.message}")
 
                 # Hand the compact view to execute_tool_async, which swaps it in
@@ -2971,15 +3085,7 @@ Write the complete compiled report:"""
                 # the caller only sees an opaque error string, classifies it as
                 # "unknown" (never in RetryPolicy.retry_on) and gives up — while
                 # the sync path, which still has the exception object, retries.
-                # Mirror the sync path exactly: a ToolExecutionError already
-                # carries an explicit is_retryable verdict (e.g. a terminal
-                # non-retryable failure) and must be honoured verbatim; for any
-                # other exception apply the same terminal rule — programming
-                # errors are terminal, everything else may be retried.
-                if isinstance(e, ToolExecutionError):
-                    retryable = e.is_retryable
-                else:
-                    retryable = _raised_retry_verdict(e)
+                # _raised_error() adds the verdict, the same as on the sync path.
                 # Private control-plane key: a tool's own result may legitimately
                 # contain "retryable" (common for HTTP-API wrappers) and must not
                 # collide with the framework's verdict nor leak to the model.
@@ -2988,12 +3094,10 @@ Write the complete compiled report:"""
                 # ``_praison_retryable`` but did not raise), so the retry loop can
                 # surface it as ToolExecutionError exactly like the sync path.
                 error = self._raised_call_error(e, function_name, func, bind_target, call_arguments)
-                error.pop("_praison_retryable")
                 # The retry loop decides on this raw error; what the model gets of
                 # it goes through _raised_error_for_model_async.
                 return {
                     **error,
-                    "_praison_retryable": retryable,
                     "_praison_raised": True,
                 }
 
