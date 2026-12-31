@@ -91,7 +91,7 @@ agent = Agent(
 
 ## Why am I seeing `ImportError: mem0ai is not installed...`?
 
-`Memory` needs the `mem0ai` package for the mem0 provider. The message suggests the `[memory]` extra, but that extra does not contain it. Install the package itself:
+`Memory` needs the `mem0ai` package for the mem0 provider. The `[memory]` extra does not contain it. Install the package itself:
 
 ```bash
 pip install mem0ai
@@ -380,32 +380,52 @@ See also the [Mem0 integration guide](/tools/mem0).
 
 ## Why do mem0 searches fail with mem0ai 2?
 
-`praisonaiagents` up to 1.10.0 passes `user_id` to mem0 as an argument. mem0ai 2.x takes it only in `filters`, so every search and listing for a user fails:
+Upgrade `praisonaiagents` to a release after 1.13.0 ([PR #8850](https://github.com/MervinPraison/PraisonAI/pull/8850)). Storing, searching and automatic recall then work with mem0ai 0.1.x, 1.x and 2.x.
 
-```
-ValueError: Top-level entity parameters frozenset({'user_id'}) are not supported in search(). Use filters={'user_id': '...'} instead.
-```
+| `praisonaiagents` | What goes wrong with mem0 |
+|---|---|
+| Up to 1.10.0 | With mem0ai 2.x, every search for a user fails: `ValueError: Top-level entity parameters ... are not supported in search()` |
+| Up to 1.13.0 | `search_long_term()`, `search_short_term()` and the automatic recall of an agent find nothing or fail |
+| After 1.13.0 | Fixed |
 
-Upgrade `praisonaiagents` to a release after 1.10.0. Your own code stays the same. To stay on an older release, keep mem0ai on 1.x:
+Until then, call `search_user_memory()` yourself and read `row["memory"]` from `found["results"]`. On 1.10.0 or older, also keep mem0ai on 1.x:
 
 ```bash
 pip install "mem0ai>=1,<2"
 ```
 
-Search with the id of the user, and read the memories from `results`:
+Name the user, so the agent finds the same memories in the next run:
+
+```python
+from praisonaiagents import Agent, MemoryConfig
+
+agent = Agent(
+    name="Assistant",
+    instructions="Remember what the user likes.",
+    memory=MemoryConfig(backend="mem0", user_id="ann"),
+)
+agent.store_memory("Ann takes her tea without sugar.")
+agent.start("How do I take my tea?")
+```
+
+<Warning>
+An agent without a `user_id` gets a new id each time you create it, so a new agent finds none of the earlier memories.
+</Warning>
+
+Memories go to the hosted mem0 service, unless you set a `graph_store`.
+
+Every search of `Memory` returns a list of records, as with the other backends:
 
 ```python
 from praisonaiagents import Memory
 
 memory = Memory(config={"provider": "mem0", "config": {"api_key": "your-mem0-api-key"}})
-found = memory.search_user_memory("ann", "favourite colour")
-print([row["memory"] for row in found["results"]])
+found = memory.search_user_memory("ann", "tea")
+print([row["text"] for row in found])
 ```
 
-<Warning>
-`search_long_term()` and `search_short_term()` do not work with mem0. The automatic recall of `Agent(memory="mem0")` uses them, so the agent answers without its memories. Call `search_user_memory()` yourself, or choose another [memory backend](/features/memory).
-</Warning>
-
+- Up to 1.13.0, a search returned mem0's own `{"results": [...]}`. Change `found["results"]` to `found`. Each record has `text` and `metadata` beside mem0's own keys, such as `id` and `score`.
+- A `Memory` that you create without any id stores and searches as the user `"praison"`, which all such callers share. In an app with several users, always pass a `user_id`.
 - `org_id` and `project_id` raise a `TypeError` with the 2.x hosted client. Leave them out.
 - A mem0 that you host yourself drops results that score below `0.1` on 2.x. Pass `threshold=0.0` to `search_user_memory()` to keep them.
 
@@ -427,13 +447,15 @@ kb = Knowledge(config={
 print(type(kb.memory).__name__)   # 'Mem0Adapter' on the fix; 'SQLiteKnowledgeAdapter' means you're on a buggy release.
 ```
 
+If it is `Mem0Adapter` and every search is still empty, upgrade to a release after 1.13.0. See [mem0 Backend](/features/knowledge-backends#mem0-backend).
+
 If it isn't `Mem0Adapter` / `MongoDBKnowledgeAdapter`, upgrade to a release built after commit `69d7ecf`. On the fixed release, an explicit provider that fails to construct emits a `WARNING` naming the provider and the reason:
 
 ```
 Knowledge provider '<name>' failed to initialize (<reason>); falling back to a different backend. Retrieval quality may be reduced.
 ```
 
-See [Knowledge Backends → Troubleshooting: silent SQLite fallback](/features/knowledge-backends#troubleshooting-silent-sqlite-fallback) for the full walkthrough.
+See [Knowledge Backends → Troubleshooting: silent SQLite fallback](/features/knowledge-backends#behaviour-on-unknown-provider) for the full walkthrough.
 
 ---
 
@@ -550,6 +572,42 @@ assert "BLUEHERON" in answer   # recalled on the fix, missing before
 
 ---
 
+## My search in a shared SQLite memory misses records I stored
+
+`asearch_memory()` returns an empty or short list, with no error, although the records are in the file.
+
+**Symptom:** several agents share one SQLite file, and another user has many records that match the query.
+
+**Cause:** Fixed by [PR #8865](https://github.com/MervinPraison/PraisonAI/pull/8865). Up to PraisonAI 4.13.0, the search took the best `limit * 10` matches from all users (50 at the default `limit=5`) and filtered by owner afterwards. This affected short-term search, and long-term search by agents without a `user_id`.
+
+**Fix:** upgrade to a PraisonAI release after 4.13.0. The built-in SQLite store now filters by owner before the limit.
+
+**Verify** with a new `team.db`:
+
+```python
+import asyncio
+from praisonaiagents import Agent, MemoryConfig
+
+db = {"db_path": "team.db"}
+alice = Agent(name="Alice", instructions="Remember project facts",
+              memory=MemoryConfig(backend="sqlite", config=db))
+bob = Agent(name="Bob", instructions="Remember project facts",
+            memory=MemoryConfig(backend="sqlite", config=db, user_id="bob"))
+
+alice.store_memory("codename ALICE", memory_type="short_term")
+for i in range(60):
+    bob.store_memory(f"project codename BOB {i}", memory_type="short_term")
+
+found = asyncio.run(alice.asearch_memory("project codename", memory_type="short_term"))
+print([record["text"] for record in found])  # ['codename ALICE'], empty up to 4.13.0
+```
+
+**Still missing on the fix?** Filters such as `session_id` are still applied after the search, and so is the user filter for custom adapters.
+
+To see which records each agent can read, go to [Sharing one store between unowned agents](/features/multi-agent-memory#sharing-one-store-between-unowned-agents).
+
+---
+
 ## My AutoMemory preview blocked a later store (`store=False` then `store=True` wrote nothing)
 
 A `process_interaction(..., store=False)` preview marked the interaction as processed, so a follow-up `store=True` for the same text returned `[]` and persisted nothing.
@@ -641,7 +699,7 @@ sequenceDiagram
     participant PraisonAI
     participant Mem0
     
-    User->>Agent: Agent(memory="mem0")
+    User->>Agent: Memory(config={"provider": "mem0"})
     Agent->>PraisonAI: Initialize memory
     
     alt Package Missing
@@ -664,8 +722,8 @@ sequenceDiagram
 
 ### Step-by-Step Resolution
 
-1. **User runs** `Agent(memory="mem0")` without extras
-2. **PraisonAI raises** `ImportError: mem0ai is not installed. Run: pip install 'praisonaiagents[memory]'`
+1. **User runs** `Memory(config={"provider": "mem0"})` without the `mem0ai` package
+2. **PraisonAI raises** `ImportError: mem0ai is not installed. Run: pip install mem0ai`
 3. **User runs** the suggested install command
 4. **User re-runs** the agent code — either works or shows next error (missing API key)
 5. **User sets** `MEM0_API_KEY` environment variable

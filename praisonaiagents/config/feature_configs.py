@@ -31,6 +31,7 @@ Usage:
     )
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import math
 from typing import Dict, List, Any, Optional, Callable, Tuple, Union, FrozenSet, TYPE_CHECKING
@@ -295,9 +296,21 @@ class MemoryConfig:
     # When set, automatically saves session to memory with this name
     auto_save: Optional[str] = None
 
+    # Store for the messages of the session, for example SqliteSessionStore or
+    # EncryptedSessionStore. It needs a session (session_id, history or
+    # auto_save). None = the default store. Not used together with ``db``.
+    session_store: Optional[Any] = None
+
     def __post_init__(self):
         # Reject a backend we cannot provide instead of substituting another.
         self.backend = validate_memory_backend(self.backend)
+        # Agent copies ``config`` with dict(), which also takes a list of pairs.
+        # Config files are checked by key, so only a mapping is accepted.
+        if self.config is not None and not isinstance(self.config, Mapping):
+            raise TypeError(
+                "MemoryConfig.config must be a dict of provider settings, "
+                f"not {type(self.config).__name__}."
+            )
         # Fail fast on a non-adapter ``db``. The memory bridge drives this object
         # through the ``DbAdapter`` lifecycle hooks
         # (``on_agent_start``/``on_user_message``/``on_agent_message``). A bare
@@ -320,6 +333,16 @@ class MemoryConfig:
                 'db(database_url="sqlite:///path/to.db") or '
                 'MemoryConfig(backend="sqlite", config={"short_db": "short.db", '
                 '"long_db": "long.db"}).'
+            )
+        # A wrong object would only fail later, inside a try block that logs it.
+        if self.session_store is not None and not all(
+            callable(getattr(self.session_store, method, None))
+            for method in ("add_message", "get_chat_history")
+        ):
+            raise TypeError(
+                "MemoryConfig.session_store must be a session store such as "
+                "SqliteSessionStore(), not "
+                f"{type(self.session_store).__name__}."
             )
 
     def to_dict(self) -> Dict[str, Any]:

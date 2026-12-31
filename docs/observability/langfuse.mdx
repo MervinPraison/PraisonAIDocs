@@ -31,7 +31,7 @@ graph LR
 |---|---|---|
 | **Usage** | Python script | CLI flag (also `PRAISONAI_OBSERVE=langfuse`) |
 | **Mechanism** | Instruments OpenAI client globally via `langfuse.openai` drop-in | `LangfuseSink` + `ContextTraceEmitter` bridge |
-| **Span Coverage** | Per-LLM-call generations (input/output, tokens, model) | Full lifecycle: `agent_start`, `agent_end`, `tool_call_*`, `llm_*` |
+| **Span Coverage** | Per-LLM-call generations (input/output, tokens, model) | Every agent run, with its [model calls and tool calls inside](#trace-shape) |
 | **Manual flush needed?** | Yes — `provider.flush()` | No — `atexit` registers it |
 | **Best for** | Programmatic agents, any Python flow | YAML / CLI workflows, multi-agent pipelines |
 
@@ -113,6 +113,10 @@ sequenceDiagram
 
 ---
 
+<Note>
+After PraisonAI 4.13.0, the media agents (`AudioAgent`, `EmbeddingAgent`, `ImageAgent`, `OCRAgent`, `VideoAgent`, `VisionAgent`) no longer clear the LiteLLM success callbacks you set.
+</Note>
+
 ## Environment Variables
 
 | Variable | Required | Description |
@@ -158,35 +162,77 @@ praisonai --observe langfuse agents run \
   --task "Research AI trends and write a summary"
 ```
 
-### What Gets Traced
-
-```mermaid
-sequenceDiagram
-    participant CLI
-    participant Agent
-    participant LLM
-    participant Tool
-    participant Langfuse
-    
-    CLI->>Agent: agent_start
-    Agent->>LLM: llm_request
-    LLM-->>Agent: llm_response
-    Agent->>Tool: tool_call_start
-    Tool-->>Agent: tool_call_end
-    Agent->>CLI: agent_end
-    
-    Note over CLI,Langfuse: All events auto-traced to Langfuse
-```
-
-The CLI `--observe langfuse` captures:
-- **Agent lifecycle**: `agent_start` / `agent_end` spans, including streamed turns (`start(..., stream=True)`, since [PR #6087](https://github.com/MervinPraison/PraisonAI/pull/6087)); `agent_end` carries `status` (`completed`, `failed`, `cancelled`)
-- **LLM interactions**: `llm_request` / `llm_response` with readable content, for both sync (`start`/`chat`) and async (`astart`/`achat`) runs
-- **Tool usage**: `tool_call_start` / `tool_call_end` with args and results
-- **Automatic flush**: No manual `provider.flush()` required
-
 <Note>
 As of PR #1461, `atexit` auto-closes the sink — no manual flush required for CLI runs. See [Custom Tracing](/observability/custom-tracing) for the underlying `ContextTraceSinkProtocol`.
 </Note>
+
+### What Gets Traced
+
+Each run you start is one trace, with its model calls, tool calls and the agents it calls inside.
+
+<Note>
+This needs a release after PraisonAI 4.13.0 ([PR #8842](https://github.com/MervinPraison/PraisonAI/pull/8842)). Up to 4.13.0, every step is a trace of its own, runs and tool calls show no output, failed runs are not marked, and model calls are spans named `unknown-tool` without tokens or cost.
+</Note>
+
+```mermaid
+graph TB
+    Run["🤖 agent-run-Assistant"] --> LLM["🧠 llm: gpt-6-luna"]
+    Run --> Tool["🔧 get_weather"]
+    Run --> Nested["🤖 agent-run-Researcher"]
+    Nested --> NestedLLM["🧠 llm: gpt-6-luna"]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef model fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Run,Nested agent
+    class LLM,NestedLLM model
+    class Tool tool
+```
+
+### Trace Shape
+
+A question that calls one tool twice looks like this in Langfuse:
+
+```text
+agent-run-Assistant    input: Weather?      output: It is 21C
+  llm: gpt-6-luna      generation           usage: input 5, output 3
+  get_weather          {"city": "Paris"}    output: 21C in Paris
+  get_weather          {"city": "Rome"}     output: 21C in Rome
+```
+
+| Step | Name in Langfuse | What it shows |
+|------|------------------|---------------|
+| Agent run | `agent-run-<name>` | The user's message as input, the last answer as output |
+| Model call | `llm: <model>`, or `llm` if the model is unknown | A `generation` with the prompt, the answer, tokens and cost |
+| Tool call | The tool's name | The arguments as input, the result as output |
+
+- **Agent as a tool**: an [agent that another agent calls](/features/agent-as-tool) stays in the trace of its caller.
+- **Teams**: each agent run of a team is a trace of its own.
+
+<Warning>
+Prompts, answers, tool arguments and tool results go to your Langfuse server (Langfuse Cloud by default). In tool arguments and results, only values with a secret-like name such as `api_key`, and secrets inside URLs, are masked. A bare key in other text stays visible. Prompts and answers are not masked, so the prompt of a later model call can show a tool result again in full. Earlier versions sent the same content, partly as metadata.
+</Warning>
+
+### Tokens and Cost
+
+Langfuse shows tokens and cost for normal, async and streamed runs (`start(..., stream=True)`), if the provider reports token usage.
+
+<Warning>
+Some runs show too little. With a plain model name such as `gpt-6-luna` and no `base_url`, a run that uses tools shows one model call with the tokens and cost of the last request only, unless you use `start(..., stream=True)`. In Python, [`agent.cost_summary`](/features/cost-tracking) counts every request of that agent. `provider/model` names show every request in Langfuse.
+</Warning>
+
+### Failed and Cancelled Runs
+
+Filter by level in Langfuse to find runs that went wrong:
+
+| Status | Level | Applies to |
+|--------|-------|------------|
+| `failed` or `error` | `ERROR` | Agent runs, model calls, tool calls |
+| `cancelled` | `WARNING` | Agent runs |
+| Anything else | `DEFAULT` | All |
+
+A failed model call shows the error as its status message. When a tool raises an error and the agent carries on, the tool call usually stays at `DEFAULT` and its output holds the error. See [when a run counts as failed or cancelled](/features/streaming#trace-coverage-for-streamed-turns).
 
 ---
 
@@ -300,7 +346,7 @@ praisonai langfuse --host ::1
 ```
 
 <Warning>
-The default admin password is the public `admin12345`, and `--password` applies only to a new server. Before others can reach the server, set your own password and check who can sign in or sign up.
+Before others can reach the server, check who can sign in or sign up. `--password` sets the password of a new login only, and needs a release after PraisonAI 4.13.0. See [First-login password](#first-login-password).
 </Warning>
 
 | Message | Meaning |
@@ -308,6 +354,8 @@ The default admin password is the public `admin12345`, and `--password` applies 
 | `Langfuse is already running` | The address is unchanged. Run `praisonai langfuse stop` first |
 | `--host … is not an address of this machine` | The name was not found. Nothing is started |
 | `No port mapping for the web UI in …` | `docker-compose.yml` was edited, so `--host` and `--port` are not applied. Check its `ports` entry |
+| `--password is not used: …` | The login already exists and keeps its [password](#first-login-password) |
+| `This login was made with the old default password` | The saved password is the public `admin12345`. [Change it](#first-login-password) if you still use it |
 
 `praisonai langfuse status` always checks `127.0.0.1`, so it can report a server on another address as not responding.
 
@@ -319,6 +367,30 @@ Only your user can read the credential files (mode `0600`):
 | `~/.praisonai/langfuse.env` | `praisonai langfuse config --public-key … --secret-key …` |
 
 A file that an earlier version left readable to others is corrected the next time it is written.
+
+### First-login password
+
+After PraisonAI 4.13.0 ([PR #8785](https://github.com/MervinPraison/PraisonAI/pull/8785)), a new server gets a random admin password, shown once and saved in `~/.praisonai/langfuse/langfuse/.env`:
+
+```text
+📄 Initial user: admin@langfuse.com
+🔑 Initial password: <random password> (shown once, saved in /home/you/.praisonai/langfuse/langfuse/.env)
+```
+
+| Start | Password |
+|-------|----------|
+| First, without `--password` | A random one, shown once and saved in `.env` |
+| First, with `--password` | Yours, saved in `.env` and not shown. Use at least 8 characters and no `$` |
+| Later | The saved one, not shown. A different `--password` is not used |
+| With a new `--email` | One more login with its own password: `--password`, or a random one shown once |
+
+The `.env` file holds only the latest login. Keep the password of the first one before you use another `--email`: a password shown for an email that already has a login does not work.
+
+To change a password, use "Forgot password" on the login page. It needs [email set up in Langfuse](https://langfuse.com/self-hosting/security/authentication-and-sso#password-reset), and `.env` keeps the old password.
+
+<Note>
+Up to PraisonAI 4.13.0, Langfuse does not create the login in `.env`, also not with `--password`, because `LANGFUSE_INIT_ORG_ID` is missing. Sign up in the web UI instead. After an upgrade, run `praisonai langfuse stop` and start again: this adds the id and replaces the public `admin12345` with a random password. If you already signed up with that email, your own password still applies. Change it if it is `admin12345`.
+</Note>
 
 ### Reusing the API client
 
@@ -423,11 +495,10 @@ provider = obs.auto()  # Detects Langfuse automatically
 ```
 </Accordion>
 
-<Accordion title="Trace Content Quality (PR #1461)">
-As of PR #1461, `llm_response` spans contain the assistant message text (or `[tool_calls: name1, name2]` summary), not the raw `ChatCompletion(...)` repr. The Langfuse "Output" panel is now human-readable:
+<Accordion title="Update Filters That Use unknown-tool (PR #8842)">
+Dashboards and filters on the span name `unknown-tool` find no new model calls after PraisonAI 4.13.0. Filter on the type `generation` instead, or on names that start with `llm`. The names `agent-run-<name>` and the tool names are unchanged, but tool calls are now inside the trace of their run, not traces of their own.
 
-- **Before**: `ChatCompletion(id='chatcmpl-...', choices=[Choice(...)], ...)`
-- **After**: `"The capital of France is Paris."` or `[tool_calls: search_web, calculator]`
+The mapping is in [`langfuse.py`](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai/praisonai/observability/langfuse.py).
 </Accordion>
 
 <Accordion title="Context Bridge for Full Coverage">
@@ -441,8 +512,8 @@ set_context_emitter(ContextTraceEmitter(sink=sink.context_sink(), enabled=True))
 Without this, only `RouterAgent` and `PlanningAgent` events appear — `Agent.start()` flows are silent.
 </Accordion>
 
-<Accordion title="Parallel tool execution (PR #1624)">
-When an agent runs the same tool concurrently (e.g. two parallel `search_web` calls), each `TOOL_END` event is now correlated to the matching `TOOL_START` via a per-`(agent, tool)` LIFO stack. Earlier versions could attach a `TOOL_END` to the wrong in-flight span. No user-facing API change — the fix is automatic.
+<Accordion title="Parallel Tools and Runs (PR #1624, PR #8842)">
+After PraisonAI 4.13.0, parallel calls of one tool each keep their own result, and two `achat()` runs of one agent at the same time give two separate traces. No code change is needed.
 </Accordion>
 
 <Accordion title="Local Development Setup">

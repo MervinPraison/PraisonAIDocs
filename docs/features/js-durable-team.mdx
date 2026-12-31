@@ -1,0 +1,271 @@
+---
+title: "Durable Teams (TypeScript)"
+sidebarTitle: "Durable Teams (TS)"
+description: "Let a TypeScript AgentTeam go on after a crash, without running finished tasks or tools again"
+icon: "rotate"
+---
+
+With `durable: true`, a TypeScript `AgentTeam` writes each step to a file, so a new process can go on where a killed one stopped.
+
+```mermaid
+graph LR
+    T[🤖 AgentTeam] --> A[✅ Task 1 ends]
+    A --> B[🔧 Task 2 at work]
+    B --> X[💥 Program killed]
+    X --> N[🔄 New process reads the journal]
+    N --> C[🔧 Task 2 goes on]
+    C --> R[✅ Answer]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class T agent
+    class B,N,C tool
+    class X warn
+    class A,R result
+```
+
+<Note>
+This page is for the npm package `praisonai`, version 1.15.0 or later. It needs Node.js 22.13 or later, or the package `better-sqlite3`. For Python, see [Team Checkpoint & Resume](/features/team-checkpoint-resume).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Make the team durable">
+Give the team a `name`, so that a new process can find its runs.
+
+```typescript
+import { Agent, AgentTeam } from 'praisonai';
+
+const researcher = new Agent({ name: 'Researcher', instructions: 'Find three facts.' });
+const writer = new Agent({ name: 'Writer', instructions: 'Write a short paragraph from the facts.' });
+
+const team = new AgentTeam({
+  name: 'daily-brief',
+  agents: [researcher, writer],
+  tasks: ['Collect facts', 'Write the brief'],
+  durable: true,
+});
+
+console.log(await team.start('tea'));
+```
+</Step>
+
+<Step title="Finish interrupted runs at the next start">
+Build the same team, then resume each of its runs that did not end.
+
+```typescript
+import { Agent, AgentTeam, RunJournal } from 'praisonai';
+
+const researcher = new Agent({ name: 'Researcher', instructions: 'Find three facts.' });
+const writer = new Agent({ name: 'Writer', instructions: 'Write a short paragraph from the facts.' });
+const team = new AgentTeam({
+  name: 'daily-brief',
+  agents: [researcher, writer],
+  tasks: ['Collect facts', 'Write the brief'],
+  durable: true,
+});
+
+const journal = new RunJournal();
+for (const id of await journal.interruptedRuns()) {
+  const run = await journal.runMeta(id);
+  // Skip runs of others, and those that another process has resumed meanwhile.
+  if (!run || run.agent !== team.name || !(await journal.interruptedRuns()).includes(id)) continue;
+  if (run.attempts >= 3) {
+    await journal.closeRun(id, 'failed'); // give up: each attempt costs money
+    continue;
+  }
+  try {
+    console.log(await team.start(run.task, { resumeRunId: id }));
+  } catch (error) {
+    console.error(id, error); // go on with the next run
+  }
+}
+await journal.close();
+```
+</Step>
+</Steps>
+
+<Warning>
+The journal keeps prompts, tool arguments, tool results and answers as plain text, also passwords in them.
+</Warning>
+
+---
+
+## How It Works
+
+The whole team is one run in the journal, and the members do not need `durable` themselves.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Team as AgentTeam
+    participant Journal
+
+    App->>Team: start('tea')
+    Team->>Journal: task 1 ended, with its answer
+    Team->>Journal: task 2 began, its tool finished
+    Note over Team: 💥 killed
+    App->>Journal: interruptedRuns()
+    Journal-->>App: run id
+    App->>Team: start('tea', { resumeRunId })
+    Journal-->>Team: saved answers and tool results
+    Team-->>App: the answer
+```
+
+| When the program was killed | After `resumeRunId` |
+|---|---|
+| A task had ended | It does not run again, and its callbacks are not called again. Exception: a task whose handler returned `variables` that JSON cannot hold, such as a `Date`, runs again |
+| An agent was at work on a task | It goes on inside that task. Finished tools do not run again. The callbacks for the start of the task are called again |
+| Callbacks at the end of a task were at work | They are called again, and so is the `handler` of that task |
+| A tool was at work | It runs again with `restartSafe: true`. Without that setting, it runs again only when its name begins with `get`, `read`, `list` or `search` and has no word such as `update`. Otherwise, and always for an agent used as a tool or handoff, the model is told that it may have done its work |
+| A `handler` was at work | It runs again, with `resumed: true` in its context |
+| The manager or the planner had decided | It is not asked again |
+
+This works with every `process`, with `planning`, guardrails, typed answers, routes and loops. Values of `setState()` are restored when JSON can hold them.
+
+---
+
+## Which Way to Resume
+
+Resume a run the same way as you started it.
+
+```mermaid
+graph TB
+    Q{What was interrupted?}
+    Q -->|AgentTeam| T[team.start with resumeRunId]
+    Q -->|One Agent in your code| A[agent.start with resumeRunId]
+    Q -->|praisonai-ts run --durable| C[praisonai-ts run --resume ID]
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef way fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class T,A,C way
+```
+
+The command line lists interrupted teams, but only your own program can resume them. It reads the default journal file, not one that you set with `journalPath`.
+
+```bash
+praisonai-ts run --interrupted     # agents and teams that did not end
+praisonai-ts run --delete-ended    # remove all runs that ended
+```
+
+---
+
+## Configuration Options
+
+| Option | Where | Type | Default | Description |
+|---|---|---|---|---|
+| `durable` | `new AgentTeam()` | `boolean` | `false` | Write each step down before acting on it |
+| `journalPath` | `new AgentTeam()` | `string` | `~/.praisonai/runs/journal.db` | Another file. The `journalPath` of a member is not used. Give `new RunJournal(path)` the same path |
+| `resumeRunId` | `start()`, `chat()`, `streamEvents()` | `string` | None | Go on with this run. Turns `durable` on for this call |
+
+`team.lastDurableRunId` is the id of the latest run. It is set before the model is asked.
+
+---
+
+## What Must Stay the Same
+
+A resume with a different team or input stops with an error, before any model is asked.
+
+| Part | Rule |
+|---|---|
+| Input | The same as before. `runMeta(id)` has it as `task` |
+| Tasks | The same number, order, names, prompts and agent names |
+| `process`, `planning` | The same setting |
+
+You may change tools and models, for example to fix the cause of a crash. You may also change instructions, unless the team has no `tasks`: then the instructions are the prompts.
+
+A run that no longer fits stays in the list. Remove it with `await journal.deleteRun(id)`.
+
+These do not work in a durable team:
+
+- Agents with `backend`, `runOn` or `runtime`
+- Agents with `onApproval: 'suspend'`, because the team cannot wait for a person
+- Agents without a `name`, with `process: 'hierarchical'` or `planning`
+- `durable` in a YAML workflow. It has no effect there, and a warning says so
+
+---
+
+## Common Patterns
+
+### Do the work of a handler once
+
+A `handler` that was cut off runs again. Check what it did before you repeat it.
+
+```typescript
+import { existsSync, writeFileSync } from 'node:fs';
+import { Agent, AgentTeam, Task } from 'praisonai';
+
+const save = new Task({
+  name: 'save',
+  description: 'Save the order',
+  handler: ({ resumed }: any) => {
+    if (!resumed || !existsSync('order-7.txt')) writeFileSync('order-7.txt', '2 boxes of tea');
+    return 'Order 7: 2 boxes of tea';
+  },
+});
+
+const team = new AgentTeam({
+  name: 'orders',
+  agents: [new Agent({ name: 'Writer', instructions: 'Write a short thank-you note.' })],
+  tasks: [save, 'Thank the customer for the order'],
+  durable: true,
+});
+
+console.log(await team.start());
+```
+
+### Read an answer that was not used
+
+The journal keeps the answer, also when the program was killed right after the run ended.
+
+```typescript
+import { RunJournal } from 'praisonai';
+
+const journal = new RunJournal();
+for (const id of await journal.endedRuns()) {
+  const run = await journal.runMeta(id);
+  if (run?.agent === 'daily-brief' && run.status === 'succeeded') console.log(run.answer);
+}
+await journal.close();
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Look for interrupted runs at start-up">
+A killed program cannot run a `catch` block. `interruptedRuns()` finds its runs, and leaves out those that another JavaScript process is working on.
+</Accordion>
+
+<Accordion title="Know which runs can go on">
+A run that was killed, or stopped by an error of the model, can be resumed. A run that was cancelled or ended with a failed task has ended, so start a new one.
+</Accordion>
+
+<Accordion title="Protect the journal file">
+Only your user can read a file that the SDK creates, but its content is not encrypted. Remove ended runs with `deleteEndedRuns()` or `praisonai-ts run --delete-ended`. Both remove the ended runs of all agents and teams in the file.
+</Accordion>
+
+<Accordion title="Plan for the budget">
+The `maxBudget` of a team counts from zero after a resume. Limit the attempts, as in the Quick Start.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="AgentTeam (TypeScript)" icon="users" href="/js/agent-team">
+Tasks, processes and the shared store of a team.
+</Card>
+<Card title="Run State Journal" icon="book-bookmark" href="/features/run-state-journal">
+The journal file and its Python API.
+</Card>
+</CardGroup>

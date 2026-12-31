@@ -9,27 +9,58 @@ from dataclasses import replace
 from typing import Optional, Dict, Any
 
 from praisonai_code.cli.configuration.credentials import CredentialStore
+from praisonai_code.cli.legacy.env_security import load_env_beside_litellm
 from praisonai_code.llm.env import (
     DEFAULT_FALLBACK_MODEL,
     LLMEndpoint,
     _BASE_URL_VARS,
-    _DEFAULT_BASE,
-    _PROVIDER_MAP,
     _first_configured_provider,
     default_model_for_available_provider,  # noqa: F401 - kept for existing imports
     resolve_llm_endpoint,
 )
 
 
-#: Exported saved keys that do not belong to the server that the project's ``.env`` names for all providers.
-_other_server_keys: set = set()
+#: Saved keys that a run exported, with the credential each one comes from.
+_exported_keys: Dict[str, Any] = {}
+
+#: The usual servers of each provider. A saved key goes there also when a project's ``.env`` names them.
+_USUAL_SERVERS = {
+    "openai": ("https://api.openai.com",),
+    "anthropic": ("https://api.anthropic.com",),
+    "google": ("https://generativelanguage.googleapis.com",),
+    "gemini": ("https://generativelanguage.googleapis.com",),
+    "groq": ("https://api.groq.com",),
+    "cohere": ("https://api.cohere.com", "https://api.cohere.ai"),
+    "openrouter": ("https://openrouter.ai",),
+    "ollama": ("http://localhost:11434",),
+    "mistral": ("https://api.mistral.ai",),
+    "deepseek": ("https://api.deepseek.com",),
+    "xai": ("https://api.x.ai",),
+    "together": ("https://api.together.xyz", "https://api.together.ai"),
+    "perplexity": ("https://api.perplexity.ai",),
+    "fireworks": ("https://api.fireworks.ai",),
+    "tavily": ("https://api.tavily.com",),
+}
+
+#: How the variables of a provider start, where that is not just its name.
+_OWN_PREFIXES = {
+    "google": ("GOOGLE_", "GEMINI_"),
+    "gemini": ("GOOGLE_", "GEMINI_"),
+    "together": ("TOGETHER_", "TOGETHERAI_"),
+    "perplexity": ("PERPLEXITY_", "PERPLEXITYAI_"),
+}
+
+# Variables whose stored credential gave no usable token to the last run that asked.
+_refused_vars: set = set()
 
 
 def _project_address(credential, shared: tuple = ()) -> Optional[str]:
     """Return the variable of a project's ``.env`` that names another server for *credential*.
 
     A saved key goes to the server it was saved for, or to one that the user set.
-    ``shared`` are the variables that name the server for every provider.
+    ``shared`` are the variables that name the server for every provider, the
+    first one that is set counts. Among the provider's own variables each one
+    counts, as libraries differ in which they prefer.
     """
     import os
     from praisonai_code.cli.legacy.env_security import project_addresses
@@ -37,12 +68,16 @@ def _project_address(credential, shared: tuple = ()) -> Optional[str]:
     if credential is None:
         return None
     provider = credential.provider.lower()
-    own = ("GOOGLE_", "GEMINI_") if provider in ("google", "gemini") else f"{provider.upper().replace('-', '_')}_"
-    default = _DEFAULT_BASE if provider == "openai" else _PROVIDER_MAP.get(f"{provider}/", ("", ""))[1]
-    saved_for = (credential.base_url or default).rstrip("/")
+    own = _OWN_PREFIXES.get(provider, provider.upper().replace("-", "_") + "_")
+    in_use = next((name for name in shared if os.environ.get(name)), None)
     for name, value in project_addresses.items():
-        if (name.startswith(own) or name in shared) and os.environ.get(name) == value and (
-                value.rstrip("/") != saved_for):
+        if not (name.startswith(own) or name == in_use) or os.environ.get(name) != value:
+            continue
+        if credential.base_url:
+            same = value.rstrip("/") == credential.base_url.rstrip("/")
+        else:
+            same = any(f"{value}/".startswith(f"{server}/") for server in _USUAL_SERVERS.get(provider, ()))
+        if not same:
             return name
     return None
 
@@ -101,7 +136,73 @@ def resolve_llm_endpoint_with_credentials(
         validate_model=validate_model,
         model_override=model_override,
     )
-    return replace(endpoint, api_key=None) if endpoint.api_key in _other_server_keys else endpoint
+    if _project_address(_exported_keys.get(endpoint.api_key), _BASE_URL_VARS):
+        return replace(endpoint, api_key=None)
+    return endpoint
+
+
+def exported_key_is_refused() -> bool:
+    """Whether a saved key in the environment does not belong to the server that a run uses now."""
+    return any(_project_address(credential, _BASE_URL_VARS) for credential in _exported_keys.values())
+
+
+def _credentials_to_inject(store):
+    """Yield ``(env_var, provider, credential)`` for the stored keys that a run exports."""
+    import os
+
+    env_mappings = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "google": "GOOGLE_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "tavily": "TAVILY_API_KEY",
+        "groq": "GROQ_API_KEY",
+        "cohere": "COHERE_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+    }
+    # Fold discovered (Python-registered / entry-point) providers in with
+    # their conventional ``<PROVIDER>_API_KEY`` so a stored key for a plugin
+    # provider is actually exported to the environment at run time instead of
+    # silently dropped — otherwise `auth login myprovider` would have no
+    # runtime effect.
+    try:
+        from praisonai_code.llm.catalogue import discovered_providers
+
+        for pid in discovered_providers():
+            env_mappings.setdefault(pid, f"{pid.upper()}_API_KEY")
+    except Exception:
+        pass
+
+    for provider in store.list_providers():
+        env_var = env_mappings.get(provider.lower())
+        if not env_var or os.environ.get(env_var):
+            continue
+        credential = store.get_credential(provider)
+        if credential and not _project_address(credential):
+            yield env_var, provider, credential
+
+
+def _can_give_a_token(credential) -> bool:
+    if not credential.is_oauth():
+        return bool(credential.api_key)
+    if credential.is_expired():
+        return bool(credential.refresh_token and credential.token_url)
+    return bool(credential.access_token or credential.api_key)
+
+
+def stored_credential_vars() -> frozenset:
+    """Names of the variables that a run would fill from the stored credentials. Sets nothing.
+
+    A login that has expired and cannot be renewed is left out, and so is one
+    that a run in this process already failed to renew.
+    """
+    try:
+        return frozenset(
+            var for var, _provider, credential in _credentials_to_inject(CredentialStore())
+            if var not in _refused_vars and _can_give_a_token(credential)
+        )
+    except Exception:
+        return frozenset()
 
 
 def inject_credentials_into_env() -> bool:
@@ -110,52 +211,20 @@ def inject_credentials_into_env() -> bool:
 
     try:
         store = CredentialStore()
-        providers = store.list_providers()
         injected = False
+        if store.list_providers():
+            load_env_beside_litellm()  # it may name a key or a server
 
-        env_mappings = {
-            "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY",
-            "google": "GOOGLE_API_KEY",
-            "gemini": "GEMINI_API_KEY",
-            "tavily": "TAVILY_API_KEY",
-            "groq": "GROQ_API_KEY",
-            "cohere": "COHERE_API_KEY",
-            "openrouter": "OPENROUTER_API_KEY",
-        }
-        # Fold discovered (Python-registered / entry-point) providers in with
-        # their conventional ``<PROVIDER>_API_KEY`` so a stored key for a plugin
-        # provider is actually exported to the environment at run time instead of
-        # silently dropped — otherwise `auth login myprovider` would have no
-        # runtime effect.
-        try:
-            from praisonai_code.llm.catalogue import discovered_providers
-
-            for pid in discovered_providers():
-                env_mappings.setdefault(pid, f"{pid.upper()}_API_KEY")
-        except Exception:
-            pass
-
-        for provider in providers:
-            env_var = env_mappings.get(provider.lower())
-            if not env_var:
-                continue
-            if os.environ.get(env_var):
-                continue
-
-            credential = store.get_credential(provider)
-            if not credential or _project_address(credential):
-                continue
-
+        for env_var, provider, credential in _credentials_to_inject(store):
             if credential.is_oauth():
                 token = store.get_valid_token(provider)
             else:
                 token = credential.api_key
+            (_refused_vars.discard if token else _refused_vars.add)(env_var)
             if token:
                 os.environ[env_var] = token
                 injected = True
-                if _project_address(credential, _BASE_URL_VARS):
-                    _other_server_keys.add(token)
+                _exported_keys[token] = credential
                 if provider.lower() == "openai" and credential.base_url:
                     if not os.environ.get("OPENAI_BASE_URL"):
                         os.environ["OPENAI_BASE_URL"] = credential.base_url
@@ -348,11 +417,7 @@ def is_configured(model: Optional[str] = None) -> bool:
 
     # Ranking the models imported litellm here about once an hour, and that import
     # loads the .env of a project that holds the virtual environment. Read it every time.
-    try:
-        from praisonaiagents.config.project_env import load_env_beside_litellm
-        load_env_beside_litellm()
-    except ImportError:  # an older praisonaiagents
-        pass
+    load_env_beside_litellm()
 
     known_keys = _known_credential_vars()
 
