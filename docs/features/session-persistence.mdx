@@ -267,8 +267,10 @@ Each turn saves everything a later turn needs, so the agent can refer to the too
 
 Models that run through LiteLLM, such as `anthropic/...`, save their tool calls and results since PraisonAI PR [#8116](https://github.com/MervinPraison/PraisonAI/pull/8116). Before that, only the final text was saved.
 
+A turn that ends with `ToolExecutionError` has no final answer, but its prompt and tool results are saved, with the exceptions below. This needs a release after PraisonAI 4.13.0. See [What a stopped turn keeps](/features/error-handling#what-a-stopped-turn-keeps).
+
 <Warning>
-Tool arguments and results are stored as plain text and sent to the model again on later turns. Use [`EncryptedSessionStore`](/features/encrypted-session-store) to encrypt them on disk, or an `AFTER_TOOL` hook to rewrite a result before it is stored.
+Tool arguments and results are stored as plain text and sent to the model again on later turns. Use [`EncryptedSessionStore`](/features/encrypted-session-store) to encrypt them on disk, or an `AFTER_TOOL` hook to rewrite a result before it is stored. A late [deferred result](/features/deferred-and-progress-tools) does not pass through `AFTER_TOOL`, so remove secrets before you call `resolve_deferred(...)`.
 </Warning>
 
 <AccordionGroup>
@@ -280,7 +282,7 @@ Tool arguments and results are stored as plain text and sent to the model again 
     On models that run through LiteLLM, these are left out too:
 
     - Calls with malformed arguments, and calls that timed out or were cancelled
-    - Calls that returned a deferred result (`defer(...)`)
+    - Calls that returned a deferred result (`defer(...)`). In a release newer than 4.13.0, `auto_save` saves a call whose [result has arrived](/features/session-store#late-deferred-results)
     - Calls in a stream that you stop reading early
     - Calls in a run with `ExecutionConfig(durable=True)`
     - All tool calls of Ollama models
@@ -302,8 +304,8 @@ The following metadata is automatically populated after each assistant turn:
 | Field | Type | Description |
 |-------|------|-------------|
 | `model` | `string` | LLM model used in the session |
-| `total_tokens` | `int` | Cumulative input+output tokens |
-| `cost` | `float` | Estimated USD cost |
+| `total_tokens` | `int` | Input and output tokens of all runs and all agents in this session. With a custom store, or up to PraisonAI 4.13.0, it can be [the last agent's only](#how-metadata-is-populated) |
+| `cost` | `float` | Estimated USD cost, counted in the same way |
 | `agent_id` | `string` | Gateway or registry agent id |
 | `source` | `string` | Origin: `chat`, `gateway`, `cli`, `api` |
 | `agent_name` | `string` | Human-readable agent name |
@@ -313,7 +315,15 @@ These fields enable cost tracking and usage analytics across sessions.
 
 #### How metadata is populated
 
-After every assistant turn, the agent saves these fields together with the reply. A custom store receives them through `update_session_metadata(session_id, model=..., total_tokens=..., cost=..., source=..., agent_id=...)`. You can call the same method to record custom metadata on a session:
+After every assistant turn, the agent saves these fields together with the reply. Built-in stores **add** the new tokens and cost to the saved totals; the other fields replace the saved ones.
+
+<Note>
+**Behaviour change after PraisonAI 4.13.0 ([PR #8758](https://github.com/MervinPraison/PraisonAI/pull/8758)).** Up to 4.13.0, each agent replaced the saved totals with its own, so a second agent or a resumed chat erased the earlier spend; only `praisonai run` prompts added up. Totals that were saved too low are not repaired; new spend is added to them.
+</Note>
+
+A custom store, or a subclass with its own `update_session_metadata()`, still receives the current agent's own totals through `update_session_metadata(session_id, model=..., total_tokens=..., cost=..., source=..., agent_id=...)`.
+
+Call the same method to record custom metadata on a session. To count spend of your own, use [`add_session_usage()`](/features/session-store#add-spend-to-a-session) instead (after 4.13.0), because `update_session_metadata()` replaces the totals.
 
 ```python
 from praisonaiagents.session import get_default_session_store
@@ -323,7 +333,6 @@ store.update_session_metadata(
     "user-123-chat",
     custom_field="my value",
     model="gpt-6-luna",
-    total_tokens=125,
 )
 ```
 
@@ -777,7 +786,7 @@ Configure these settings in your `gateway.yaml` under each channel:
 
 | Setting | YAML key | Type | Default | Description |
 |---|---|---|---|---|
-| Per-channel history limit | `max_history` | `int` | `100` | Highest precedence, but only read when the channel also has a `session:` block. Caps messages kept per conversation. |
+| Per-channel history limit | `max_history` | `int` | `100` | Highest precedence, also without a `session:` block. Caps messages kept per conversation. |
 | Session-scoped history limit | `session.max_history` | `int` | `100` | Used when `max_history` is not set. |
 | Session reset mode | `session.reset.mode` | `string` | `"none"` | `none`, `idle`, `daily`, or `both`. |
 | Idle reset threshold | `session.reset.idle_minutes` | `int` | `60` | Minutes of inactivity before reset (when mode includes `idle`). |
@@ -793,7 +802,7 @@ When compaction is enabled, `max_history` becomes a hard upper bound (`max_histo
 </Note>
 
 <Note>
-`max_history` at the channel level takes precedence over `session.max_history`, but is ignored when the channel has no `session:` block. Use `session.max_history` for new configs — it is the preferred form.
+`max_history` at the channel level takes precedence over `session.max_history`. It works on its own, without a `session:` block, in a `praisonai-bot` release after 0.3.16 ([PraisonAI #8819](https://github.com/MervinPraison/PraisonAI/pull/8819)).
 </Note>
 
 ### Session Reset Policies
@@ -1079,6 +1088,7 @@ When you use `SqliteSessionStore` instead of the default JSON store, `get_by_gat
 | `set_agent_info(session_id, agent_name, user_id)` | Attach agent name / user id (reload-under-lock) |
 | `set_gateway_info(session_id, gateway_session_id, agent_id)` | Link a session to a gateway session id and agent id |
 | `update_session_metadata(session_id, **fields)` | Merge run stats / metadata fields. Safe concurrently across processes. Skips `None` values. |
+| `add_session_usage(session_id, *, total_tokens=0, cost=0.0, **fields)` | Add tokens and cost to the saved totals (after PraisonAI 4.13.0). See [Add spend to a session](/features/session-store#add-spend-to-a-session). |
 | `get_by_gateway_session(gateway_session_id)` | Look up a session by its gateway session id |
 | `list_sessions_by_gateway_agent(agent_id, limit)` | List session ids linked to a gateway agent id |
 | `get_sessions_by_agent(agent_name, limit)` | List sessions belonging to an agent (each loaded disk-fresh) |

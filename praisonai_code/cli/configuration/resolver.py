@@ -374,8 +374,6 @@ class ResolvedConfig:
     
     # Permission policy declared in project config (single source of truth)
     permissions: Dict[str, Any] = field(default_factory=dict)
-    # Whether they are a managed policy, which command-line flags do not replace
-    permissions_enforced: bool = False
     
     # Model allow-list (enforceable policy key; may be set by a managed source)
     model_allowlist: List[str] = field(default_factory=list)
@@ -390,6 +388,10 @@ class ResolvedConfig:
     
     # Extra settings for extensibility
     extra: Dict[str, Any] = field(default_factory=dict)
+    
+    # Whether ``permissions`` is a managed policy, which command-line flags do not replace.
+    # Kept last: callers that pass the older fields by position still work.
+    permissions_enforced: bool = False
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -436,7 +438,7 @@ class ResolvedConfig:
             quiet=output_data.get("quiet", False),
             telemetry=data.get("telemetry", True),
             mcp=mcp_data if isinstance(mcp_data := data.get("mcp"), dict) else {},
-            permissions=perm_data if isinstance(perm_data := data.get("permissions"), dict) else {},
+            permissions={} if (rules := data.get("permissions")) is None else rules,  # any type: a wrong one is reported when the rules are read
             model_allowlist=allow if isinstance(allow := data.get("model_allowlist"), list) else [],
             plugins=plugins_data if isinstance(plugins_data := data.get("plugins"), dict) else {},
             sources=data.get("sources", []),
@@ -453,8 +455,14 @@ def _keep_restrictions(user: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str
     from ..commands.run import _permissions_from_config
 
     strength = {"ask": 1, "deny": 2}
-    rules = _permissions_from_config(ResolvedConfig(permissions=user)) or {}
-    for pattern, action in (_permissions_from_config(ResolvedConfig(permissions=merged)) or {}).items():
+    read = []
+    for permissions in (user, merged):
+        try:
+            read.append(_permissions_from_config(ResolvedConfig(permissions=permissions)) or {})
+        except ValueError:
+            return permissions  # it goes on as written, so whoever needs the rules gets the error
+    rules, added = read
+    for pattern, action in added.items():
         if pattern not in rules or strength.get(action, 0) > strength.get(rules[pattern], 0):
             rules[pattern] = action
     return rules
@@ -497,6 +505,7 @@ class ConfigResolver:
         self._cache: Optional[ResolvedConfig] = None
         self._managed_fetch_failed = False  # the last fetch served no data or the last good copy
         self.unread: Dict[str, str] = {}  # config files left out because they could not be read: why
+        self.opened: List[str] = []  # the config files and variables this resolver looked into
 
     def _validate(self, data: Dict[str, Any], source: Optional[str] = None) -> None:
         """Validate a loaded config dict; warn (or raise in strict mode)."""
@@ -557,6 +566,17 @@ class ConfigResolver:
                 config = self._merge_configs(config, global_config)
                 config.sources.append(f"global:{global_config['_source']}")
 
+            # Servers saved by `praisonai mcp add`. An entry of the same name in
+            # the user's YAML wins; one in the managed defaults does not.
+            declared = (global_config or {}).get("mcp")
+            saved = None if "global" in self._skip else self._load_saved_mcp_servers(
+                declared.get("servers") if isinstance(declared, dict) else None)
+            if saved:
+                servers = config.mcp.get("servers")
+                servers = servers if isinstance(servers, dict) else {}
+                config.mcp = {**config.mcp, "servers": {**servers, **saved["mcp"]["servers"]}}
+                config.sources.append(f"global:{saved['_source']}")
+
             # Layer 4: Project config (with walk-up discovery)
             project_config = None if "project" in self._skip else self._load_project_config()
             if project_config:
@@ -616,6 +636,7 @@ class ConfigResolver:
         so the blob composes with the same conventions as an on-disk file.
         Returns ``None`` when the blob is empty or does not parse to a mapping.
         """
+        self.opened.append(CONFIG_CONTENT_ENV)
         try:
             data = yaml.safe_load(raw)
         except yaml.YAMLError as e:
@@ -722,6 +743,34 @@ class ConfigResolver:
         
         return configs[0] if configs else None
     
+    def _load_saved_mcp_servers(self, declared: Any) -> Optional[Dict[str, Any]]:
+        """Load the servers that ``praisonai mcp add`` / ``mcp import`` saved.
+
+        They live in the user's ``config.toml``. ``declared`` holds the servers
+        of the user's YAML file: an entry of the same name replaces the saved one,
+        and an entry with only ``enabled`` switches the saved one on or off.
+        A project ``config.toml`` is not read here.
+        """
+        from .loader import _load_toml
+        from .paths import get_user_config_path
+
+        path = get_user_config_path()
+        try:
+            saved = _load_toml(path)["mcp"]["servers"] if path.is_file() else {}
+            saved = interpolate(dict(saved), base_dir=path.parent)
+        except (KeyError, TypeError):
+            return None  # no servers saved
+        except (OSError, ValueError) as exc:
+            warnings.warn(f"Ignoring MCP servers in {path}: {exc}", UserWarning, stacklevel=2)
+            return None
+        declared = declared if isinstance(declared, dict) else {}
+        servers = {}
+        for name, entry in saved.items():
+            current = declared.get(name, {})
+            if isinstance(entry, dict) and isinstance(current, dict) and set(current) <= {"enabled"}:
+                servers[name] = {**entry, **current}
+        return {"mcp": {"servers": servers}, "_source": str(path)} if servers else None
+
     def _load_project_config(self) -> Optional[Dict[str, Any]]:
         """Load project configuration with walk-up discovery.
 
@@ -995,7 +1044,9 @@ class ConfigResolver:
         provenance view: for any value a CLI-first developer can see exactly
         which file (and layer) supplied it.
         """
+        from .loader import _separate_mcp_servers
         provenance: Dict[str, Dict[str, Any]] = {}
+        mcp: Any = {}  # the section as merged so far
 
         def _record(layer: str, source: Optional[str], data: Dict[str, Any]) -> None:
             for dotted, value in self._flatten(data).items():
@@ -1004,6 +1055,16 @@ class ConfigResolver:
                     "layer": layer,
                     "source": source,
                 }
+
+        def _record_restricted(layer: str, data: Dict[str, Any]) -> None:
+            """As :meth:`_merge_restricted`: what a project's MCP server replaces is not reported."""
+            nonlocal mcp
+            own, data = _separate_mcp_servers(mcp, data, data["_source"])
+            for dotted in self._flatten({"mcp": mcp}).keys() - self._flatten({"mcp": own}).keys():
+                provenance.pop(dotted, None)
+            _record(layer, data["_source"], data)
+            section = data.get("mcp")
+            mcp = self._deep_merge(own, section) if isinstance(section, dict) else own
 
         managed = self._load_managed_config()
         managed_source = managed.get("_source") if managed else None
@@ -1015,6 +1076,7 @@ class ConfigResolver:
         # Layer 2: managed non-policy defaults (below local).
         if managed_defaults:
             _record(f"managed:{managed_source}", managed_source, managed_defaults)
+            mcp = section if isinstance(section := managed_defaults.get("mcp"), dict) else mcp
 
         # Layers 3-5: user-config layer. An env-supplied config
         # (PRAISONAI_CONFIG_CONTENT / PRAISONAI_CONFIG) stands in for the global,
@@ -1027,22 +1089,28 @@ class ConfigResolver:
                 {k: v for k, v in env_user_config.items() if k != "_source"},
             )
         else:
-            # Layer 3: global user config.
+            # Layer 3: global user config, over the servers of `praisonai mcp add`.
             global_config = self._load_global_config()
+            declared = (global_config or {}).get("mcp")
+            saved = None if "global" in self._skip else self._load_saved_mcp_servers(
+                declared.get("servers") if isinstance(declared, dict) else None)
+            if saved:
+                _record("global", saved["_source"], {"mcp": saved["mcp"]})
             if global_config:
                 source = global_config.get("_source")
                 _record("global", source, {k: v for k, v in global_config.items() if k != "_source"})
+                if isinstance(section := global_config.get("mcp"), dict):
+                    mcp = self._deep_merge(mcp, section)
 
             # Layer 4: project config (walk-up discovery).
             project_config = self._load_project_config()
             if project_config:
-                source = project_config.get("_source")
-                _record("project", source, {k: v for k, v in project_config.items() if k != "_source"})
+                _record_restricted("project", project_config)
 
             # Layer 5: personal config (this user, this repository).
             personal_config = self._load_personal_config()
             if personal_config:
-                _record("personal", personal_config["_source"], personal_config)
+                _record_restricted("personal", personal_config)
 
         # Layer 6: environment variables.
         env_config = self._load_env_config()
@@ -1188,6 +1256,7 @@ class ConfigResolver:
         directory containing this config file. A ``project`` file loses its
         trust keys before interpolation, so it cannot grant itself trust.
         """
+        self.opened.append(str(path))
         try:
             content = path.read_text(encoding="utf-8")
 

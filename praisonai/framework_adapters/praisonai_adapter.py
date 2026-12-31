@@ -16,7 +16,7 @@ import os
 import threading
 from typing import Any, Dict, List, Optional
 
-from .base import BaseFrameworkAdapter
+from .base import BaseFrameworkAdapter, yaml_guardrail
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,23 @@ def _build_agent_llm_spec(
     spec["model"] = model
     spec["max_tokens"] = max_tokens
     return spec
+
+
+def _served_by_builtin_client(raw_llm_spec: Any, model: Any, requested_max_tokens: Any) -> bool:
+    """True for a bare OpenAI model name with no other setting.
+
+    Agent serves such a name with its own OpenAI client, as in Python. A dict
+    always goes to LiteLLM, which takes seconds to import, so it is only for
+    agents that need it. A name of another vendor (``claude-...``) has no slash
+    either; LiteLLM finds its provider.
+    """
+    if requested_max_tokens is not None or not isinstance(model, str) or "/" in model:
+        return False
+    if isinstance(raw_llm_spec, dict) and set(raw_llm_spec) - {"model"}:
+        return False
+    from praisonaiagents.llm.model_providers import resolve_provider
+
+    return resolve_provider(model) == "openai"
 
 
 def _requested_output_budget(
@@ -301,7 +318,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         from praisonaiagents.approval.protocols import ApprovalConfig
         from praisonai.cli.approval_backend import InteractiveCLIApprovalBackend
         
-        from .._approval_spec import permission_rules
+        from .._approval_spec import _strict_mode, permission_rules
         own = {} if chosen_by_user else permission_rules(details.get('permissions'), 'permissions')
 
         # Check for agent-level approval
@@ -362,6 +379,8 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 resolved_backend = self._resolve_approval_backend(backend_name)
                 if resolved_backend is not None:
                     core_kwargs['backend'] = resolved_backend
+                elif _strict_mode(approval_config):  # ``backend: plan``
+                    core_kwargs['permission_mode'] = _strict_mode(approval_config)
                 return ApprovalConfig(**core_kwargs)
             return approval_config
         
@@ -418,37 +437,15 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         """
         retry = details.get('tool_retry_policy')
         if retry is not None:
-            from praisonaiagents.config.feature_configs import ToolConfig
-            from praisonaiagents.tools.retry import RetryPolicy
-            if not isinstance(retry, RetryPolicy):
-                get = retry.get if isinstance(retry, dict) else (
-                    lambda k, d=None: getattr(retry, k, d)
-                )
-                initial_ms = int(float(get('delay', 1.0) or 0) * 1000)
-                max_delay = get('max_delay', None)
-                max_ms = int(float(60.0 if max_delay is None else max_delay) * 1000)
-                attempts = int(get('max_attempts', None) or 0)
-                execution = agent_kwargs.get('execution')
-                if not attempts and execution is not None:
-                    # A policy that does not name the attempts keeps the agent's
-                    # own limit, which counts retries and not runs.
-                    from praisonaiagents.config.feature_configs import ExecutionConfig
-                    from praisonaiagents.config.param_resolver import resolve_execution
-                    execution = resolve_execution(execution, ExecutionConfig)
-                    attempts = getattr(execution, 'max_retry_limit', 2) + 1
-                attempts = attempts or 3
-                extra = {}
-                if get('retry_on', None) is not None:  # an empty list is a choice too
-                    extra['retry_on'] = set(get('retry_on'))
-                retry = RetryPolicy(
-                    max_attempts=attempts,
-                    initial_delay_ms=initial_ms,
-                    backoff_factor=float(get('backoff_factor', 2.0) or 2.0),
-                    # RetryPolicy requires max >= initial; an omitted or
-                    # smaller cap must not reject a schema-valid delay.
-                    max_delay_ms=max(max_ms, initial_ms),
-                    **extra,
-                )
+            from praisonaiagents.config.feature_configs import ExecutionConfig, ToolConfig
+            from praisonaiagents.config.param_resolver import resolve_execution
+            from praisonaiagents.tools.retry import retry_policy_from_yaml
+            if hasattr(retry, 'model_dump'):
+                retry = retry.model_dump(exclude_unset=True)
+            execution = agent_kwargs.get('execution')
+            if execution is not None:
+                execution = resolve_execution(execution, ExecutionConfig)
+            retry = retry_policy_from_yaml(retry, getattr(execution, 'max_retry_limit', None))
             agent_kwargs['tool_config'] = ToolConfig(retry_policy=retry)
 
         planning_tools = details.get('planning_tools')
@@ -677,9 +674,6 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             # ``llm.max_tokens``) and resolve an omitted value from that
             # agent's model ceiling.
             requested_max_tokens = _requested_output_budget(details, cli_config)
-            resolved_max_tokens = _resolve_output_budget(
-                agent_model, requested_max_tokens
-            )
             
             # Resolve per-agent runtime configuration
             agent_runtime = self._resolve_agent_runtime(details, config)
@@ -689,13 +683,17 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 details, config, chosen_by_user=bool(cli_approval(cli_config or {}))
             )
             
-            # Preserve the complete YAML LLM mapping (endpoint, credentials,
-            # sampling, retries, and provider-specific options) while adding
-            # the resolved model/budget fields. Rebuilding from only ``model``
-            # silently discarded those settings.
-            agent_llm = _build_agent_llm_spec(
-                details.get('llm'), agent_model, resolved_max_tokens
-            )
+            if _served_by_builtin_client(details.get('llm'), agent_model, requested_max_tokens):
+                agent_llm = agent_model
+            else:
+                # Preserve the complete YAML LLM mapping (endpoint, credentials,
+                # sampling, retries, and provider-specific options) while adding
+                # the resolved model/budget fields. Rebuilding from only ``model``
+                # silently discarded those settings.
+                agent_llm = _build_agent_llm_spec(
+                    details.get('llm'), agent_model,
+                    _resolve_output_budget(agent_model, requested_max_tokens),
+                )
 
             # Create basic agent (pass both tools and toolsets)
             agent_kwargs = {
@@ -706,7 +704,7 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 'instructions': details.get('instructions'),
                 'llm': agent_llm,
                 'allow_delegation': details.get('allow_delegation', False),
-                'tools': agent_tool_list,
+                'tools': agent_tool_list if agent_tool_list or details.get('tools') is not None else None,
                 'toolsets': agent_toolsets,
                 'runtime': agent_runtime,
             }
@@ -742,13 +740,16 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             forwardable_fields = {
                 'planning': 'planning',
                 'reflection': 'reflection',
-                'guardrails': 'guardrails',
                 'web': 'web',
                 'skills': 'skills',
             }
             for yaml_field, core_kwarg in forwardable_fields.items():
                 if details.get(yaml_field) is not None:
                     agent_kwargs[core_kwarg] = details[yaml_field]
+
+            guardrail = yaml_guardrail(details)
+            if guardrail not in (None, ''):
+                agent_kwargs['guardrails'] = guardrail
 
             # `autonomy` needs translation, not a raw forward: the wrapper YAML
             # schema types it as an int 0-10 (config/schema.py), but core Agent
@@ -853,6 +854,9 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     if output_file:
                         task_kwargs['output_file'] = output_file
                         task_kwargs['create_directory'] = bool(os.path.dirname(output_file))
+                    task_guardrail = yaml_guardrail(task_spec.extras)
+                    if task_guardrail:
+                        task_kwargs['guardrails'] = task_guardrail
                     task = PraisonTask(**task_kwargs)
                     
                     if task_callback:

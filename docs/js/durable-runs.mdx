@@ -1,0 +1,257 @@
+---
+title: "Runs That Survive a Crash"
+sidebarTitle: "Durable Runs"
+description: "Let an agent, a team or a workflow go on after a crash, or wait days for an approval"
+icon: "rotate"
+---
+
+With `durable: true` an agent writes each step to a file before it acts on it. When the program is killed, the next one goes on where it was, and a tool that had finished does not run twice.
+
+```mermaid
+graph LR
+    A[🤖 Agent] --> J[📒 Writes the step down]
+    J --> T[🔧 Runs the tool]
+    T --> X{💥 Killed?}
+    X -->|No| R[✅ Answer]
+    X -->|Yes| N[🔄 Next program reads the file]
+    N --> R
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class J,X config
+    class T,N tool
+    class R result
+```
+
+This needs praisonai 1.15.0 or later. Node 22.13 and later need nothing else. On older versions, install `better-sqlite3`.
+
+## Quick Start
+
+<Steps>
+
+<Step title="Make the agent durable">
+
+```typescript
+import { Agent, tool } from 'praisonai';
+
+const pay = tool({
+  name: 'pay',
+  description: 'Pay an invoice',
+  parameters: { type: 'object', properties: { invoice: { type: 'string' } }, required: ['invoice'] },
+  // The key is the same for every attempt at this call: give it to the payment service.
+  execute: async ({ invoice }: { invoice: string }, context) => `Paid ${invoice} (${context?.idempotencyKey})`,
+});
+
+const agent = new Agent({ name: 'Cashier', instructions: 'You pay invoices.', tools: [pay], durable: true });
+console.log(await agent.start('Pay invoice 7'));
+```
+
+</Step>
+
+<Step title="Go on with what was cut off">
+
+Run this when your program starts. Give the agent the same name and tools as before: without its tools it cannot finish the work.
+
+```typescript
+import { Agent, RunJournal, tool } from 'praisonai';
+
+const pay = tool({
+  name: 'pay',
+  description: 'Pay an invoice',
+  parameters: { type: 'object', properties: { invoice: { type: 'string' } }, required: ['invoice'] },
+  execute: async ({ invoice }: { invoice: string }, context) => `Paid ${invoice} (${context?.idempotencyKey})`,
+});
+
+const agent = new Agent({ name: 'Cashier', instructions: 'You pay invoices.', tools: [pay], durable: true });
+const journal = new RunJournal();
+
+for (const id of await journal.interruptedRuns()) {
+  const run = await journal.runMeta(id);
+  if (run?.agent !== agent.name) continue;
+  if (run.attempts >= 3) {
+    await journal.closeRun(id, 'failed'); // it would cost money at every start
+    continue;
+  }
+  console.log(await agent.start(run.task, { resumeRunId: id }));
+}
+```
+
+</Step>
+
+</Steps>
+
+---
+
+## What Runs Again
+
+| When the program was killed | After `resumeRunId` |
+|-----------------------------|---------------------|
+| The tool had finished | It does not run again. The model gets the saved result |
+| The tool was at work, and says `restartSafe: true` | It runs again, with the same `idempotencyKey` |
+| The tool was at work, says nothing, and its name begins with `get`, `read`, `list` or `search` and has no word such as `update` | It runs again |
+| Any other tool was at work | It does not run. The model is told that it may have done its work |
+| An agent behind a tool or a handoff was at work | It is not asked a second time, unless the tool says `restartSafe: true` |
+| The model had answered | It is not asked again |
+
+---
+
+## Wait for a Person
+
+An agent with `onApproval: 'suspend'` ends its run at the question. The answer can come days later, in another process.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Agent
+    participant Person
+
+    App->>Agent: start(task)
+    Agent-->>App: suspended, with the open question
+    App->>Person: May I pay invoice 7?
+    Note over App,Person: hours or days
+    Person-->>App: Yes
+    App->>Agent: resolveApproval() and start() with resumeRunId
+    Agent-->>App: The answer
+```
+
+```typescript
+import { Agent, tool } from 'praisonai';
+
+const pay = tool({
+  name: 'pay',
+  description: 'Pay an invoice',
+  parameters: { type: 'object', properties: { invoice: { type: 'string' } }, required: ['invoice'] },
+  approval: true,
+  execute: async ({ invoice }: { invoice: string }) => `Paid ${invoice}`,
+});
+const agent = new Agent({
+  instructions: 'You pay invoices.', tools: [pay], durable: true, approval: true, onApproval: 'suspend',
+});
+
+const outcome = await agent.start('Pay invoice 7', { returnOutcome: true });
+if (outcome.reason === 'suspended') {
+  const [question] = outcome.pendingApprovals!;
+  console.log(question.toolName, question.arguments);
+
+  // Later, also in another program with the same agent:
+  await agent.resolveApproval(outcome.runId!, question.id, { approved: true });
+  console.log(await agent.start('Pay invoice 7', { resumeRunId: outcome.runId }));
+}
+```
+
+With `modifiedArgs` the tool runs with other arguments, and after `approved: false` the model reads your `reason`.
+
+---
+
+## Common Patterns
+
+### A Whole Team
+
+Tasks that had ended do not run again, and the one that was at work goes on inside its agent.
+
+```typescript
+import { Agent, AgentTeam } from 'praisonai';
+
+const team = new AgentTeam({
+  name: 'Report',
+  agents: [
+    new Agent({ name: 'Researcher', instructions: 'You collect facts.' }),
+    new Agent({ name: 'Writer', instructions: 'You write the report.' }),
+  ],
+  tasks: ['Collect facts about tea', 'Write the report'],
+  durable: true,
+});
+
+await team.start();
+console.log(team.lastDurableRunId); // give it to start(input, { resumeRunId }) after a crash
+```
+
+### A Workflow
+
+`cache` keeps what each step returned, so a second `run()` does not pay for finished steps. `pause()` waits for a person.
+
+```typescript
+import { AgentFlow, FileStepCache, Task, pause } from 'praisonai';
+
+const flow = new AgentFlow({
+  name: 'newsletter',
+  steps: [
+    new Task({ name: 'draft', execute: async (topic) => `A text about ${topic}` }),
+    pause({ name: 'check', message: 'Send this?' }),
+    new Task({ name: 'send', execute: async (answer) => `Sent: ${JSON.stringify(answer)}` }),
+  ],
+  cache: new FileStepCache('newsletter.json'),
+});
+
+const { paused } = await flow.run('tea');
+console.log(paused?.message);
+
+const done = await flow.answer({ ok: true }, 'tea'); // also in another program
+console.log(done.output);
+```
+
+### On the Command Line
+
+```bash
+praisonai-ts run --durable "Pay the open invoices"
+praisonai-ts run --interrupted        # runs that did not end
+praisonai-ts run --resume <id>
+praisonai-ts run --delete-ended
+
+praisonai-ts workflow flow.yaml --cache
+praisonai-ts workflow flow.yaml --cache --answer '{"ok":true}'
+```
+
+---
+
+## Configuration
+
+| Option | Where | Meaning |
+|--------|-------|---------|
+| `durable` | `Agent`, `AgentTeam` | Write each step down before acting on it. Default `false` |
+| `journalPath` | `Agent`, `AgentTeam` | Another file. Default `~/.praisonai/runs/journal.db`, shared with Python |
+| `onApproval` | `Agent` | `'suspend'` ends the run at a question. Default `'wait'` |
+| `resumeRunId` | `start()`, `run()`, `chat()`, `stream()`, `streamEvents()` | Go on with this run |
+| `restartSafe` | `tool()` | Whether the tool may run again when it was cut off |
+| `cache` | `AgentFlow` | `true`, `new FileStepCache(path)` or your own store |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+
+<Accordion title="Give the key to the other service">
+`context.idempotencyKey` is the same for all attempts at a call. A payment service that gets it twice pays once.
+</Accordion>
+
+<Accordion title="Use a sessionId for conversations">
+The turns before the run are not in the journal. Without a `sessionId`, a second turn that is resumed does not know the first.
+</Accordion>
+
+<Accordion title="Remove what has ended">
+The file keeps prompts, arguments and answers. `journal.deleteEndedRuns()` removes the runs that have ended.
+</Accordion>
+
+<Accordion title="Give up at some point">
+`run.attempts` counts how often a run was tried, and `run.lastError` says what ended it.
+</Accordion>
+
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Approval" icon="shield-check" href="/js/approval">
+Ask before a tool runs
+</Card>
+<Card title="Testing" icon="vial" href="/js/testing">
+Test a crash without one
+</Card>
+</CardGroup>

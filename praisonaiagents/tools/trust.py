@@ -85,7 +85,8 @@ except Exception:  # pragma: no cover
 
 # The flags of the framework's own error dicts. Any other key is external text.
 _ERROR_FLAGS = frozenset({
-    "approval_denied", "approval_error", "circuit_open", "guardrail_denied", "loop_blocked", "mcp_error",
+    "approval_denied", "approval_error", "circuit_open", "guardrail_denied", "interrupted", "loop_blocked",
+    "mcp_error",
     "permission_denied", "policy_denied", "timeout", "tool_pool_exhausted",
     "_praison_raised", "_praison_retryable",
 })
@@ -142,7 +143,7 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
         if hasattr(result, "late_message") and _is_tool_external(tool_name):
             import copy
             result = copy.copy(result)
-            result.note, result.external = fence_text(str(result.note)), True
+            result.note, result.external = _fence(str(result.note)), True  # however short
         return result
     
     # Check if tool is marked as external
