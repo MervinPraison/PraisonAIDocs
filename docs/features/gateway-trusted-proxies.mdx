@@ -140,11 +140,53 @@ The feature adds a single field on the existing `GatewayConfig`.
 
 Entries accept a CIDR (`10.0.0.0/8`, `2001:db8::/32`), a bare IPv4/IPv6 address (`192.168.1.10`, `2001:db8::1`), whitespace is trimmed, and malformed entries are silently skipped (fail-closed for the entry, not the whole config).
 
-The trusted set resolves in this order **every request**, so a config reload takes effect without a restart: CLI `--trusted-proxy` (always wins) → YAML `gateway.trusted_proxies` → Python `GatewayConfig(trusted_proxies=[...])`.
+The trusted set resolves in this order **every request**, so a config reload takes effect without a restart: CLI `--trusted-proxy` (always wins) → YAML `gateway.trusted_proxies` → Python `GatewayConfig(trusted_proxies=[...])`. In releases after 4.13.0, removing the key from a file that had it leaves the list empty, not the Python value.
 
 <Note>
-Adding or removing a proxy in `gateway.yaml` and hot-reloading takes effect on the *next request* — no restart. The CLI `--trusted-proxy` override always wins.
+Adding or removing a proxy in `gateway.yaml` and hot-reloading takes effect on the *next request* — no restart. The CLI `--trusted-proxy` override always wins. For WebSocket clients that are already connected, see below.
 </Note>
+
+### Hot-reload disconnect semantics
+
+A reload that changes only `trusted_proxies` closes just the proxy-signed-in WebSocket connections whose proxy is no longer trusted.
+
+```mermaid
+%%{init: {'theme':'base','themeVariables':{'actorBkg':'#8B0000','actorTextColor':'#fff','actorBorder':'#7C90A0','noteBkgColor':'#189AB4','noteTextColor':'#fff','noteBorderColor':'#7C90A0'}}}%%
+sequenceDiagram
+    participant Client as 👤 Client
+    participant Proxy as 🔀 Proxy 10.0.0.2
+    participant Gateway as 🛡️ Gateway
+
+    Client->>Proxy: WebSocket connect
+    Proxy->>Gateway: Handshake + identity header
+    Gateway->>Gateway: Remember proxy address 10.0.0.2
+    Note over Gateway: 10.0.0.2 removed from trusted_proxies
+    Gateway->>Gateway: Reload and re-check 10.0.0.2
+    Gateway->>Proxy: Close 4001 credentials_rotated
+    Proxy-->>Client: Connection closed
+```
+
+Needs a PraisonAI release after 4.13.0 ([PR #8975](https://github.com/MervinPraison/PraisonAI/pull/8975)). It applies to [Trusted-Proxy Operator Sign-In](/features/gateway-trusted-proxy-auth); a list change does not close clients that signed in with a token.
+
+```yaml
+gateway:
+  trusted_proxies:
+    - 10.0.0.1   # connections through this proxy stay
+    - 10.0.0.2   # delete this line: connections through it close
+```
+
+| Your change | Open proxy sign-ins |
+|---|---|
+| Remove an entry, or narrow a CIDR range | Close if their proxy address no longer matches |
+| Add an entry, or reorder the list | Stay connected |
+| Remove or empty the list, with `auth.trusted_proxy` in the YAML | Stay connected: the reload is rejected and the old config stays |
+| Remove or empty a list the YAML declared, with the sign-in policy set in Python | All close |
+| Change the list while started with `--trusted-proxy` | Stay connected: the CLI list is pinned |
+
+- The check uses the address of the proxy that connected to the gateway, not the client IP in `X-Forwarded-For`. An unknown address is closed.
+- With a [built-in tunnel](/features/gateway-tunnel) (`--tunnel` or `gateway.tunnel`), a loopback address does not count as trusted.
+- With the sign-in policy set in Python, a `trusted_proxies` list in the YAML replaces the Python list, open sign-ins are checked against it, and the Python policy is kept.
+- Closed clients should reconnect, not back off — see [client-side re-authentication](/features/gateway-credential-rotation#client-side-how-to-re-authenticate). The new connection must come from a listed proxy.
 
 ---
 

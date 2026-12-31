@@ -7,6 +7,10 @@ icon: "bolt"
 
 Stream AI responses token-by-token as they're generated, instead of waiting for the complete response.
 
+<Tip>
+In releases after PraisonAI 4.13.0, streaming Chat Completions from OpenAI or an `OPENAI_BASE_URL` endpoint uses the [Native Fast Path](/features/native-fast-path) by default, so a new process shows its first word sooner with no code change.
+</Tip>
+
 ```python
 from praisonaiagents import Agent
 
@@ -890,6 +894,23 @@ Providers that cannot stream with tools run a bounded, non-streamed tool loop un
 
 Any provider whose `_supports_streaming_tools()` returns `False` takes this path — currently **Anthropic** (`anthropic/claude-sonnet-5-5`), **Gemini** (`gemini/gemini-3.8-flash`), and **Ollama** (`ollama/llama3.2`).
 
+```python
+from praisonaiagents import Agent
+
+def get_weather(city: str) -> str:
+    """Get the weather for a city."""
+    return f"Sunny in {city}"
+
+agent = Agent(
+    instructions="Answer using the tools.",
+    llm="ollama/llama3.2",
+    tools=[get_weather],
+)
+
+for chunk in agent.start("What's the weather in Paris?", stream=True):
+    print(chunk, end="", flush=True)
+```
+
 ```mermaid
 sequenceDiagram
     participant U as User
@@ -902,6 +923,10 @@ sequenceDiagram
 
     loop bounded by max_steps and max_tool_calls_per_turn
         S->>M: request (tools=..., stream=False)
+        opt Ollama: first reply has no text and no tool call
+            M-->>S: empty reply
+            S->>M: ask once more (reminder to use the tools)
+        end
         M-->>S: tool_calls (+ optional prose)
         S-->>U: yield prose (if any)
         S->>T: execute each tool_call
@@ -927,10 +952,18 @@ Four ways the loop can stop early:
 
 | Reason | What it means |
 |---|---|
-| `repeated tool call` | The provider re-emitted the identical tool call (same name and arguments) with no prose. Those results are already in `messages`, so calling the tool again cannot add information. |
+| `repeated tool call` | The provider re-emitted the identical tool call (same name and arguments) with no prose, or with the same prose as last time. Those results are already in `messages`, so calling the tool again cannot add information. |
 | `empty final answer` | Tools ran, the provider ended the turn with no `tool_calls` and no `content`. |
 | `iteration limit` | The `max_steps` bound (else `max_iter`) was reached. |
 | `tool call limit` | `max_tool_calls_per_turn` was reached. |
+
+<Note>
+In releases newer than PraisonAI 4.13.0 (`praisonaiagents` 1.13.0), this loop changes in three ways ([PR #8965](https://github.com/MervinPraison/PraisonAI/pull/8965)):
+
+- **Empty first reply:** with Ollama (or `force_tool_usage="always"`), a first reply with no text and no tool call is asked once more, with a reminder to use the tools. The retry counts towards `max_steps`.
+- **Same words, same call:** repeating a tool call with the same prose stops the loop. Before, only a repeat with no prose did.
+- **Steering:** a [steering message](/features/message-steering) added between model requests resets this check, so the model may make the same call again.
+</Note>
 
 After any of these, the loop asks the model once more with `tools=` removed and the wrap-up prompt `"The tools have already been called and their results are above. Do not call any tools. Answer the original question now using those results."` — the same bounded finalisation `get_response` and `get_response_async` already use.
 
@@ -945,7 +978,7 @@ If the finalisation returns empty or the fallback message, the stream raises `LL
 What the fallback does now:
 
 1. Issues a non-streamed request with `tools=` still attached.
-2. If the response has no `tool_calls`, yields whatever prose is there and stops.
+2. If the response has no `tool_calls`, yields whatever prose is there and stops. In releases newer than PraisonAI 4.13.0, an empty first Ollama reply is [asked once more](#stall-detection-and-tools-disabled-finalisation) instead.
 3. If it has `tool_calls`, records the assistant turn (with `tool_calls` for OpenAI-shaped providers, plain content for Ollama), yields any accompanying prose, then executes each tool.
 4. A failing tool is reported to the model as `{"error": "..."}` rather than aborting the run.
 5. Loops back and asks the model again with the tool-result messages appended.

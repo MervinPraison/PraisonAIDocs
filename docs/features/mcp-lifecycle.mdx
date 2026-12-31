@@ -169,6 +169,16 @@ The client sends a cancellation notification with the same id as `requestId`.
 ```json
 { "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 42 } }
 ```
+
+Over HTTP, send it with the same key and `MCP-Session-Id` as the request. Here `SESSION_A` holds the id your client got from `initialize`:
+
+```bash
+curl http://localhost:8080/mcp \
+  -H "Authorization: Bearer agent-def" \
+  -H "MCP-Session-Id: $SESSION_A" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}}'
+```
 </Step>
 
 <Step title="Receive the cancelled response">
@@ -185,9 +195,76 @@ The server cancels the running task and replies with a JSON-RPC error.
 | Response | Cancelled id-bearing requests return `-32603` `"Request cancelled"`; notifications receive nothing |
 | Ordering | A cancel that arrives before the task is registered is stashed and applied immediately after registration |
 | Overflow | Up to 10,000 pending cancel ids are kept in FIFO order — the oldest are evicted first, so a burst never drops the newest cancel |
+| Caller scope | A cancel only affects requests from the same session and caller |
+| Required scope | The caller needs at least one MCP scope, plus the scope of the running method it cancels. Otherwise the cancel is ignored, or returns `-32001 insufficient_scope` if you sent it with an `id` |
+| Session binding (HTTP) | With auth on, a `POST` using another caller's `MCP-Session-Id` returns `404 Session not found` |
 
 <Note>
 Only id-bearing requests can be cancelled. Fire-and-forget notifications have no id to reference and return nothing.
+</Note>
+
+### Cancellation is scoped to the caller
+
+Your agent's requests can't be cancelled from another client's session, even when both use the same request id.
+
+Serve your agents with a [keys file](/features/mcp-scoped-api-keys):
+
+```yaml agents.yaml
+agents:
+  sales:
+    name: Sales
+    instructions: Answer sales questions.
+```
+
+```bash
+praisonai mcp serve --transport http-stream --port 8080 --keys-file ./keys.json --agents agents.yaml
+```
+
+Then connect with one of its keys:
+
+```python
+from praisonaiagents import Agent, MCP
+
+agent = Agent(
+    name="Reporter",
+    instructions="Ask the sales agent.",
+    tools=MCP("http://localhost:8080/mcp", headers={"Authorization": "Bearer agent-def"}),
+)
+agent.start("What can you tell me about sales?")
+```
+
+Each connection opens its own session, but agents that share a key can use each other's session id, so give each untrusted client its own key.
+
+```mermaid
+%%{init: {'theme':'base','themeVariables':{'actorBkg':'#8B0000','actorTextColor':'#fff','actorBorder':'#7C90A0','noteBkgColor':'#189AB4','noteTextColor':'#fff','noteBorderColor':'#7C90A0'}}}%%
+sequenceDiagram
+    participant A as Client A (sess-a, key-a)
+    participant S as MCP Server
+    participant B as Client B (sess-b, key-b)
+
+    A->>S: tools/call id=1
+    S->>S: Register id=1 for (sess-a, key-a)
+    B->>S: notifications/cancelled requestId=1
+    S->>S: Look up id=1 for (sess-b, key-b): none
+    Note over S: Kept as a pre-cancel for sess-b only.<br/>Client A's task keeps running.
+    S-->>A: tools/call result
+```
+
+| Situation | Result |
+|---|---|
+| Same id from two sessions or two keys | Tracked separately |
+| Cancel arrives before its request | Applies only to a later request with that id from the same session and caller |
+| `tools:read`-only key | Cannot cancel a running `tools/call` |
+| Key with `"scopes": []` | Cannot cancel or pre-cancel anything |
+| No `MCP-Session-Id` sent | Requests on the same key share one cancel scope |
+| No auth configured | Scopes are not checked and sessions are not bound. Clients sending no session id share one cancel scope, and anyone who knows a session id can use it |
+
+These rules cover `notifications/cancelled`. Background tasks use `tasks/cancel`, see [Session Binding](/mcp/mcp-tasks-api#session-binding).
+
+See [Sessions are bound to the caller that opened them](/mcp/mcp-auth#sessions-are-bound-to-the-caller-that-opened-them) for what `GET` and `DELETE` do.
+
+<Note>
+Added in [PR #8981](https://github.com/MervinPraison/PraisonAI/pull/8981). `praisonai-mcp` 0.3.16 and earlier match a cancel by `requestId` alone and do not bind sessions to callers.
 </Note>
 
 ## Lifecycle Methods

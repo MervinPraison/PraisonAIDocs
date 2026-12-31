@@ -13,18 +13,18 @@ agent.start("Create a new Linear issue: Fix the login bug in production.")
 ```
 
 
-Connect your AI agent to Linear so it acts on issue mentions and assignments — replying with comments, updating issues, and emitting agent activities.
+Connect your AI agent to Linear so it acts on issue mentions, assignments and follow-up prompts — replying with comments, updating issues, and emitting agent activities.
 
-The user mentions or assigns a Linear issue; the bot webhook runs your agent and posts the reply back to the thread.
+The user mentions or assigns a Linear issue, or sends a follow-up prompt; the bot webhook runs your agent and posts the reply as a comment on the issue.
 
 <Warning>
-The bot answers **everyone** who mentions it or assigns it an issue until you set `allowed_users` or `unknown_user_policy: deny`. Up to PraisonAI 4.13.0, Linear ignores these settings. See [Who May Write](#who-may-write).
+The bot answers **everyone** who mentions it, assigns it an issue or sends it a follow-up prompt until you set `allowed_users` or `unknown_user_policy: deny`. Up to PraisonAI 4.13.0, Linear ignores these settings. See [Who May Write](#who-may-write).
 </Warning>
 
 ```mermaid
 graph LR
     subgraph "Linear Agent Flow"
-        A[📋 Linear Issue] --> B[📧 AgentSession Webhook]
+        A[📋 Linear Issue] --> B[📧 AgentSessionEvent Webhook]
         B --> C[🧠 LinearBot]
         C --> G{🔐 May this user write?}
         G -->|Yes| D[🤖 Agent Processing]
@@ -69,7 +69,7 @@ praisonai bot linear --token $LINEAR_OAUTH_TOKEN --signing-secret $LINEAR_WEBHOO
 </Step>
 
 <Step title="Configure Linear Webhook">
-Configure your Linear webhook to point to `http://your-host:8080/webhook` with `AgentSession`, `Comment`, and `Issue` events enabled.
+Configure your Linear webhook to point to `http://your-host:8080/webhook` with `AgentSessionEvent` (or the legacy `AgentSession`), `Comment`, and `Issue` events enabled. See [Agent Session Actions](#agent-session-actions).
 </Step>
 </Steps>
 </Tab>
@@ -191,7 +191,7 @@ In Linear, go to Settings → API → Create OAuth App or Personal API Key. OAut
 
 <Step title="Configure Webhook">
 Set up a webhook pointing to `https://your-host:8080/webhook` with these events:
-- **AgentSession** (for mentions/assignments)
+- **AgentSessionEvent** (for mentions, assignments and follow-up prompts, with the `created` and `prompted` actions). The legacy **AgentSession** event is still accepted
 - **Comment** (for comment threads) 
 - **Issue** (for issue updates)
 </Step>
@@ -200,6 +200,43 @@ Set up a webhook pointing to `https://your-host:8080/webhook` with these events:
 Save the webhook signing secret for HMAC-SHA256 verification and 60-second replay protection.
 </Step>
 </Steps>
+
+### Agent Session Actions
+
+The bot reads the session from `agentSession` (or the legacy `data`) and a follow-up prompt from `agentActivity`.
+
+<Note>
+After PraisonAI 4.13.0 ([PR #8976](https://github.com/MervinPraison/PraisonAI/pull/8976)), the Linear bot accepts Linear's new `AgentSessionEvent` webhook and the `prompted` action for follow-up prompts, while keeping the legacy `AgentSession` + `create` payload working. Up to 4.13.0, the bot handles only `AgentSession` with `create`.
+</Note>
+
+```mermaid
+graph TD
+    EVENT["📧 AgentSessionEvent"] --> ACTION{"Which action?"}
+    ACTION -->|"created"| CREATOR["👤 Check the session creator"]
+    ACTION -->|"prompted"| PROMPTER["👤 Check the prompter"]
+    CREATOR --> ALLOWED{"🔐 May this user write?"}
+    PROMPTER --> ALLOWED
+    ALLOWED -->|"Yes"| RUN["🤖 Agent Processing"]
+    ALLOWED -->|"No"| STOP["⛔ No answer"]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class EVENT input
+    class ACTION,CREATOR,PROMPTER,ALLOWED process
+    class RUN agent
+    class STOP warn
+```
+
+| Action | When Linear sends it | What the bot does |
+|---|---|---|
+| `created` | A new session starts (mention or assignment, possibly with a seed comment) | Agent gets `Issue: <title>`, then the description and `comment.body` if present. Admission checks the session creator, or the webhook's `actor` if the session names none |
+| `prompted` | A user posts a follow-up prompt into an existing session | Agent gets only the prompt text. Admission checks the **prompter**, not the original creator |
+| `create` (legacy) | The older name of `created` | Same as `created`; kept for backward compatibility |
+
+The prompt text is `agentActivity.content.body` or `.text`, or `content` itself when it is a string. With no `content`, the bot uses `agentActivity.body`, then `promptContext`. A `prompted` event with no prompt text is dropped with a warning.
 
 ---
 
@@ -242,10 +279,14 @@ The hook's `channel_id` is the Linear issue ID. The [secret scrub](/features/out
 
 ## Who May Write
 
-The bot checks the Linear user who mentioned it or assigned the issue.
+The bot checks the Linear user who mentioned it, assigned the issue or sent a follow-up prompt.
 
 <Note>
 This needs a release after PraisonAI 4.13.0 ([PR #8783](https://github.com/MervinPraison/PraisonAI/pull/8783)). Up to 4.13.0, the bot answers everyone, whatever you set, and its log says that these settings `have no effect`.
+</Note>
+
+<Note>
+On `prompted` follow-ups the bot checks the user who sent the prompt (`agentActivity.user` / `userId`), not the user who opened the session. An unauthorized user prompting an allowed creator's session is blocked. If the activity names no user, the bot checks the webhook's `actor`, and the session creator only when neither names one.
 </Note>
 
 ```mermaid
@@ -339,18 +380,18 @@ bot.run()
 | `blocklist` | These users never get an answer. On its own, everyone else does |
 
 - **To find a user id**, set `unknown_user_policy: deny`, let the person mention the bot, and read the log: `Linear: no answer to user <id>: the access settings of this channel do not admit them.`
-- **Sessions that no user opened**, such as those of an automation, get no answer once you set `allowed_users`, `deny` or `pair`. With only `allowed_channels` or `blocklist`, they can still get one.
-- **The check is about the person who calls the bot**, not about who wrote the issue. The agent reads the issue's title and description, so take care with issues from outside your team.
+- **Sessions whose webhook names no user** (no session creator and no `actor`), such as those of an automation, get no answer once you set `allowed_users`, `deny` or `pair`. With only `allowed_channels` or `blocklist`, they can still get one. A follow-up prompt from a user in such a session is checked against that user.
+- **The check is about the person who calls the bot**, not about who wrote the issue. For a follow-up, that person is the prompter. For a new session, the agent reads the issue's title, description and seed comment, so take care with issues from outside your team.
 - **`praisonai bot linear`** has no option for these settings. Write them in a file and run `praisonai bot start --config bot.yaml`.
 
 For the settings on every channel, see [Channel Access](/features/bot-channel-access). For the policies, see [Unknown User Pairing](/features/bot-unknown-user-pairing#policy-options).
 
 ### Conversation History
 
-Each Linear user has their own conversation history, shared by all issues they open with the bot.
+Each Linear user has their own conversation history, shared by all issues they open or prompt the bot on.
 
 <Note>
-Up to PraisonAI 4.13.0, all Linear users shared one history. It is not carried over when you upgrade: each user starts fresh. Only sessions that no user opened keep using it, under the name `linear-system`.
+Up to PraisonAI 4.13.0, all Linear users shared one history. It is not carried over when you upgrade: each user starts fresh. Only events whose webhook names no user keep using it, under the name `linear-system`.
 </Note>
 
 ---
@@ -366,7 +407,7 @@ sequenceDiagram
     participant GitHub
     
     User->>Linear: @bot or assign issue
-    Linear->>LinearBot: AgentSession webhook
+    Linear->>LinearBot: AgentSessionEvent webhook (or legacy AgentSession)
     LinearBot->>LinearBot: Verify HMAC signature
     LinearBot->>LinearBot: Check who may write
     LinearBot->>Agent: Process issue description
@@ -375,14 +416,23 @@ sequenceDiagram
     Agent->>LinearBot: Return response
     LinearBot->>Linear: Post comment
     LinearBot->>Linear: Create agent activity
+    User->>Linear: Follow-up prompt
+    Linear->>LinearBot: AgentSessionEvent action=prompted
+    LinearBot->>LinearBot: Verify HMAC signature
+    LinearBot->>LinearBot: Check the prompter may write
+    LinearBot->>Agent: Process prompt text
+    Agent->>LinearBot: Return response
+    LinearBot->>Linear: Post comment
+    LinearBot->>Linear: Create agent activity
 ```
 
 | Step | Description |
 |------|-------------|
-| **Webhook Reception** | Linear sends AgentSession webhook when bot is mentioned or assigned |
+| **Webhook Reception** | Linear sends `AgentSessionEvent` webhook (or legacy `AgentSession`) when the bot is mentioned, assigned or prompted |
 | **Signature Verification** | HMAC-SHA256 signature check with 60-second timestamp validation |
-| **Access Check** | The user who opened the session is checked against your [access settings](#who-may-write) |
-| **Issue Processing** | Agent analyzes issue title, description, and requirements |
+| **Access Check** | The user who opened the session, or who sent the follow-up prompt, is checked against your [access settings](#who-may-write) |
+| **Follow-up Prompts** | `action=prompted` events use the `agentActivity.content` as the message, and admission is re-checked against the prompter |
+| **Issue Processing** | Agent reads the issue title, description and seed comment, or only the prompt text on a follow-up |
 | **Tool Execution** | Agent uses Linear and GitHub tools to implement solutions |
 | **Response Delivery** | Bot posts comments back to Linear with progress updates |
 
@@ -392,7 +442,7 @@ sequenceDiagram
 
 Alice assigns issue ENG-42 "Add user authentication to API" to the bot. The bot:
 
-1. **Receives webhook** → AgentSession event triggers the bot
+1. **Receives webhook** → `AgentSessionEvent` with `created` triggers the bot
 2. **Checks Alice** → Continues only if your [access settings](#who-may-write) admit them
 3. **Analyzes issue** → Reads title, description, and acceptance criteria  
 4. **Plans implementation** → Breaks down into authentication middleware, tests, docs
@@ -400,6 +450,13 @@ Alice assigns issue ENG-42 "Add user authentication to API" to the bot. The bot:
 6. **Executes solution** → Creates GitHub branch, writes code, adds tests
 7. **Updates Linear** → Comments with PR link and implementation summary
 8. **Creates activity** → Records bot response in Linear's agent activity log
+
+Bob then posts "Also add rate limiting to the login endpoint" in Alice's session. The bot:
+
+1. **Receives webhook** → `AgentSessionEvent` with `prompted` triggers the bot
+2. **Checks Bob** → Continues only if your [access settings](#who-may-write) admit Bob, even though Alice opened the session
+3. **Reads the prompt** → Sends only Bob's text to the agent, with Bob's own conversation history, so include the context the agent needs
+4. **Replies** → Posts the answer as a comment on ENG-42
 
 ---
 
@@ -437,7 +494,7 @@ For complete bot configuration options, see the [messaging bots documentation](/
 
 ## Slash Commands
 
-The Linear bot does not run slash commands. It sends the issue's title and description to the agent as plain text, so `/help`, `/status`, `/new` and commands added with `bot.register_command(...)` have no effect there.
+The Linear bot does not run slash commands. It sends the issue text and follow-up prompts to the agent as plain text, so `/help`, `/status`, `/new` and commands added with `bot.register_command(...)` have no effect there.
 
 For chat commands, use another channel. See [Bot Chat Commands](/features/bot-commands).
 
@@ -453,6 +510,8 @@ The bot implements Linear's recommended security measures via the shared [Webhoo
 - **HMAC-SHA256 signature verification** using webhook secret
 - **60-second replay protection** via timestamp validation  
 - **HTTPS enforcement** recommended for production webhooks
+
+After PraisonAI 4.13.0, if the `Linear-Event` header is missing, the bot takes the event type from `type` in the body, after the same signature check.
 
 The signature proves that a webhook comes from Linear, not that the user may use the bot. For that, set [who may write](#who-may-write).
 
