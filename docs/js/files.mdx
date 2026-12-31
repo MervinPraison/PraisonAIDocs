@@ -66,7 +66,7 @@ console.log(await agent.chat('Which documents are there?'));
 
 | Tool | Description | Asks first |
 |------|-------------|---|
-| `read_file` | Read a text file, up to 2,000 lines at a time | No |
+| `read_file` | Read a text file, up to 2,000 lines at a time | Only for [secret files](#secret-files) |
 | `list_files` | List a folder, up to 1,000 entries | No |
 | `get_file_info` | Size and dates | No |
 | `write_file` | Create or replace a file | Yes |
@@ -76,6 +76,106 @@ console.log(await agent.chat('Which documents are there?'));
 The tools stay inside their folder, which is the current one unless you set `root`. A path outside is refused, and the agent is told why. `write_file` also refuses to replace a file that changed after the agent read it.
 
 For programming tasks, `toolsets: ['coding']` adds tools to search files and to edit a part of a file.
+
+---
+
+## Read Files with a Function
+
+`readFile` and `grepFiles` are plain functions that you can call yourself, or give to an agent.
+
+```mermaid
+graph TB
+    Q{Who reads the files?}
+    Q -->|An agent, in one folder| F["📄 files toolset<br/>read_file"]
+    Q -->|An agent that works on code| C["🔧 coding toolset<br/>read_file, grep"]
+    Q -->|Your own code, or a tool you write| U["⚙️ readFile, grepFiles"]
+    F --> A["Secret file: asks first"]
+    C --> A
+    U --> R["Secret file: refuses,<br/>from version 1.15.0"]
+
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class F,C,U tool
+    class Q config
+    class A,R check
+```
+
+<Warning>
+Neither function stays inside a folder or limits size or time. Apart from [secret files](#secret-files) from version 1.15.0, they read any path that your program can read, and an agent sends the result to the model. For an agent that chooses the files, `toolsets: ['files']` is safer.
+</Warning>
+
+```typescript
+import { Agent } from 'praisonai';
+import { readFile } from 'praisonai/tools/utility-tools';
+
+const agent = new Agent({
+  instructions: 'You answer from the project files.',
+  tools: [readFile],
+});
+
+console.log(await agent.chat('Summarize notes.txt'));
+```
+
+`grepFiles` needs a list of files, but as a plain function it tells the model that `paths` is a string. Put it in a tool that sets the files:
+
+```typescript
+import { Agent, tool } from 'praisonai';
+import { grepFiles } from 'praisonai/tools/utility-tools';
+
+const searchNotes = tool({
+  name: 'search_notes',
+  description: 'Search the notes for a word',
+  parameters: { type: 'object', properties: { word: { type: 'string' } }, required: ['word'] },
+  execute: ({ word }: { word: string }) => grepFiles(word, ['notes.txt', 'todo.txt']),
+});
+
+const agent = new Agent({ instructions: 'You answer from the notes.', tools: [searchNotes] });
+
+console.log(await agent.chat('What do the notes say about invoices?'));
+```
+
+| Function | Result |
+|---|---|
+| `readFile(path)` | `{ success: true, data }` with the text, or `{ success: false, error }` |
+| `grepFiles(pattern, paths, { caseSensitive })` | `{ success: true, data }` with a list of `{ file, line, content }`, and from version 1.15.0 `skipped`, the secret files that were left out, if any. `{ success: false, error }` when the pattern is not valid |
+
+`pattern` is a regular expression, and upper and lower case count as the same unless `caseSensitive` is `true`. A file that is missing or cannot be read is left out without being named. Only secret files are listed in `skipped`.
+
+### Secret Files
+
+**Behaviour change in version 1.15.0:** `builtinTools.readFile` and `builtinTools.grepFiles` no longer read `.env` files, keys and credential files unless your code passes `{ allowSecretFiles: true }`.
+
+Version 1.14.0 and earlier read them. `builtinTools`, from the same module, holds the same two functions.
+
+```typescript no-check
+import { readFile, grepFiles } from 'praisonai/tools/utility-tools';
+
+const env = await readFile('.env');
+console.log(env.error); // .env can hold keys or passwords, so it was not read. ...
+
+const found = await grepFiles('TOKEN', ['.env', 'notes.txt']);
+console.log(found.skipped); // ['.env']
+
+// Your own code can allow it:
+const allowed = await readFile('.env', { allowSecretFiles: true });
+const all = await grepFiles('TOKEN', ['.env', 'notes.txt'], {}, { allowSecretFiles: true });
+```
+
+`SecretFileOptions` is the last value of both functions:
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `allowSecretFiles` | `boolean` | `false` | Read `.env` files, private keys and credential files too. Only your code can set it: a model that calls the function as a tool is not told of it, and what it sends there is not used |
+
+In a [`tool()`](/js/customtools) of your own, pass on only the path, never options that come from the model.
+
+- **Known by name:** for example `.env.local`, `server.pem`, `id_rsa`, `credentials.json`, and what is in `.ssh` or `.aws`. The contents are not checked, so a key in `notes.txt` is read.
+- **Symbolic links** to such a file are refused too.
+- **Samples and public keys**, such as `.env.example` and `id_rsa.pub`, are read.
+- **The same names** make `read_file` and `grep` of the toolsets ask first. In a folder search, `grep` leaves such files out.
+- **Other functions** do not check: `shell('cat .env')` from the same module still shows the file.
 
 ---
 
@@ -99,7 +199,7 @@ const agent = new Agent({
 await agent.chat('Write the key points of the report to summary.txt');
 ```
 
-Once you pass your own `approval`, it is asked about every tool, which is why the example allows reading. See [Approval](/js/approval).
+Once you pass your own `approval`, it is asked about every tool, which is why the example allows reading. That includes [secret files](#secret-files): the agent then reads `.env` without asking. See [Approval](/js/approval).
 
 ---
 
@@ -130,7 +230,7 @@ console.log(await agent.chat('What does the report say about sales?'));
 
 <AccordionGroup>
   <Accordion title="Give it a folder of its own">
-    The agent can read the files in the folder, and what it reads goes to the model. It asks before it reads `.env` files, private keys and credential files, which it knows by their names. Point `root` at the files it needs.
+    The agent can read the files in the folder, and what it reads goes to the model. It asks before it reads `.env` files, private keys and credential files, which it knows by their names. Point `root` at the files it needs. The functions [`readFile` and `grepFiles`](#read-files-with-a-function) do not ask: from version 1.15.0, they refuse such files.
   </Accordion>
 
   <Accordion title="Leave out what it does not need">
