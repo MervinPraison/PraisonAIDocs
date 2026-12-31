@@ -1,0 +1,193 @@
+---
+title: "Uncertain Delivery"
+sidebarTitle: "Uncertain Delivery"
+description: "Stop durable sends from re-sending a message that may already have arrived"
+icon: "shield-question"
+---
+
+When a send times out or the platform returns 5xx, durable delivery treats the message as _maybe delivered_ and stops instead of sending it again.
+
+```mermaid
+graph LR
+    subgraph "Uncertain Delivery"
+        Send[📤 Send] --> Result{🔎 Outcome?}
+        Result -->|never_sent<br/>DNS, 429, refused| Retry[🔁 Retry]
+        Result -->|uncertain<br/>timeout, 5xx, reset| Stop[🛑 Stop]
+        Result -->|failed<br/>401, 403, 404| Dead[⛔ Give up]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef choice fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef retry fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef stop fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef dead fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Send input
+    class Result choice
+    class Retry retry
+    class Stop stop
+    class Dead dead
+```
+
+<Warning>
+**Built-in bots still retry timeouts and 5xx errors.** Built-in bots do not use this rule: Telegram, Slack, Discord and most others retry through [Outbound Resilience](/features/outbound-resilience), so a user can get the same reply twice. Uncertain Delivery covers `DurableDelivery`, `DurableAdapterMixin` and `deliver_with_retry(adapter, channel_id, content)`, with an adapter of your own.
+
+It needs a `praisonai-bot` release newer than 0.3.16 ([PR #8992](https://github.com/MervinPraison/PraisonAI/pull/8992)).
+</Warning>
+
+## Quick Start
+
+<Steps>
+<Step title="Send your agent's reply durably">
+There is nothing to switch on. Let your adapter's `send_message` raise on the first failure, without retrying it.
+
+```python
+import asyncio
+from praisonaiagents import Agent
+from praisonai_bot.bots import DurableAdapterMixin
+
+agent = Agent(name="Support Bot", instructions="Answer customer questions.")
+
+class MyChatAdapter(DurableAdapterMixin):
+    def __init__(self):
+        self.setup_durable_delivery(
+            outbox_path="~/.praisonai/state/my-chat-outbox.sqlite",
+            platform="my-chat",
+        )
+
+    async def send_message(self, channel_id, content, **kwargs):
+        raise TimeoutError("read timed out")  # replace with your platform call
+
+async def main():
+    reply = await agent.astart("Where is my order?")
+    sent = await MyChatAdapter().send_durable("12345", reply)
+    print(sent)  # False: one attempt, no re-send
+
+asyncio.run(main())
+```
+</Step>
+
+<Step title="Check why a send failed">
+`deliver_with_retry` returns the reason as a text prefix.
+
+{/* check-samples: ignore (needs a praisonai-bot release after 0.3.16) */}
+```python
+import asyncio
+from praisonai_bot.bots import deliver_with_retry
+from praisonai_bot.bots._delivery import PERMANENT_ERROR_PREFIX, UNCERTAIN_ERROR_PREFIX
+
+class MyChatAdapter:
+    async def send_message(self, channel_id, content, **kwargs):
+        raise TimeoutError("read timed out")  # replace with your platform call
+
+async def main():
+    ok, error = await deliver_with_retry(MyChatAdapter(), "12345", "Your order shipped.")
+    if ok:
+        print("Delivered")
+    elif error.startswith(UNCERTAIN_ERROR_PREFIX):
+        print("Maybe delivered: check the chat before sending again")
+    elif error.startswith(PERMANENT_ERROR_PREFIX):
+        print("Cannot be delivered: give up")
+    else:
+        print("Not sent after all attempts, or aborted")
+
+asyncio.run(main())
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Delivery as 🚚 DurableDelivery
+    participant Platform
+
+    User->>Agent: Question
+    Agent->>Delivery: send(reply)
+    Delivery->>Platform: Send (attempt 1)
+    Platform-->>Delivery: 503 Service Unavailable
+    Note over Delivery: Outcome is uncertain
+    Delivery->>Delivery: Close the outbox row
+    Delivery-->>Agent: False
+    Note over User: May or may not have the reply
+```
+
+| Outcome | Example triggers | Retried? | Outbox row |
+|---|---|---|---|
+| `never_sent` | DNS failure, connection refused, `429`, `Retry-After` on an error that is not 5xx or 408 | Yes | If all attempts fail: `failed`, sent again on a later drain |
+| `uncertain` | Timeout, `408`, any 5xx, connection reset, broken pipe | No | `permanent_failure`, error starts with `Delivery uncertain:` |
+| `failed` | `400`, `401`, `403`, `404`, bot blocked, revoked token | No | `permanent_failure`, error starts with `Permanent error:` |
+
+An error that matches nothing is `uncertain` if it looks temporary, and `failed` if not.
+
+---
+
+## Common Patterns
+
+**Classify an error yourself:**
+
+{/* check-samples: ignore (needs a praisonai-bot release after 0.3.16) */}
+```python
+from praisonai_bot.bots._resilience import DeliveryOutcome, classify_send_outcome
+
+try:
+    raise ConnectionResetError("connection reset by peer")  # your platform call
+except Exception as error:
+    if classify_send_outcome(error, platform="telegram") is DeliveryOutcome.UNCERTAIN:
+        print("Do not re-send")
+```
+
+**Send an uncertain message again,** after you checked that it did not arrive. Copy the full key from the list, and point `--path` at your outbox:
+
+```bash
+praisonai gateway outbox list --status permanent_failure --path ~/.praisonai/state/my-chat-outbox.sqlite
+praisonai gateway outbox retry my-chat:12345:order-42:7 --path ~/.praisonai/state/my-chat-outbox.sqlite
+```
+
+The next `drain_outbox()` sends it.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Translate your library's errors">
+Libraries differ: an `httpx` connection failure counts as `failed`, so the message is not retried. Raise `ConnectionRefusedError` only when no connection was made, `TimeoutError` or `ConnectionResetError` when the request may have arrived, and an error with a `status_code` for API errors. Do not return a failure value: any return counts as sent.
+</Accordion>
+
+<Accordion title="Watch for uncertain warnings">
+The log line contains `Delivery outcome uncertain to <channel_id>`. Many of them mean the platform or the network is in trouble.
+</Accordion>
+
+<Accordion title="Check the chat before you re-send">
+A row that starts with `Delivery uncertain:` may already be on the user's phone. `outbox retry` sends it again without checking.
+</Accordion>
+
+<Accordion title="A crash or a hung send can still repeat">
+A process killed during a send, or a first durable send that hangs for about 5 minutes, leaves the row `recovered`, and the next drain sends it again. To check the platform first, give your adapter `was_delivered` and `reconciles_unknown_send=True`: see [Effectively-Once Delivery](/features/durable-delivery#effectively-once-delivery).
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Durable Outbound Delivery" icon="shield-check" href="/features/durable-delivery">
+  SQLite outbox for sends you queue yourself
+</Card>
+<Card title="Outbound Resilience" icon="shield" href="/features/outbound-resilience">
+  Retry and replay for built-in bot replies
+</Card>
+<Card title="Send Error Taxonomy" icon="shield-alert" href="/features/send-error-taxonomy">
+  Why a send failed, at the adapter
+</Card>
+<Card title="Outbox Operator CLI" icon="wrench" href="/features/outbox-operator-cli">
+  Inspect, retry, and purge outbox entries
+</Card>
+</CardGroup>

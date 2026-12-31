@@ -11,7 +11,7 @@ from praisonaiagents import Agent
 agent = Agent(name="bot-agent", instructions="Reply on messaging channels.")
 agent.start("Send the user a confirmation once the job completes.")
 ```
-Durable Delivery persists every outbound bot message to a SQLite outbox so retries, restarts, and platform outages never drop a reply. For **permanently** dead targets — bot kicked, chat deleted — see [Dead Target Registry](/features/dead-target-registry), which suppresses doomed sends instead of queuing them.
+Durable Delivery persists every outbound bot message to a SQLite outbox so retries, restarts, and platform outages never drop a reply. The exception is a send that [may already have arrived](/features/uncertain-delivery), which is kept in the outbox and not sent again. For **permanently** dead targets — bot kicked, chat deleted — see [Dead Target Registry](/features/dead-target-registry), which suppresses doomed sends instead of queuing them.
 
 <Note>
 This page covers **outbound** durability (`DurableDelivery` / `OutboundQueue`). For **inbound** durability — which is now on by default for all gateway/bot runs — see [Inbound Journal](/features/inbound-journal) and [Inbound DLQ](/features/inbound-dlq).
@@ -153,13 +153,17 @@ sequenceDiagram
         alt success
             Platform-->>Bot: 200 OK
             Bot->>Queue: mark_sent(key)
-        else transient failure, retry fits in claim
-            Platform-->>Bot: 503
+        else never sent, retry fits in claim
+            Platform-->>Bot: 429
             Note over Bot: inline backoff, then retry
         else retry would outlast the claim
             Platform-->>Bot: 429 (retry_after: 400)
             Bot->>Queue: mark_failed(key, permanent=False)
             Note over Queue: drain_pending() honours the stored wait
+        else may already be delivered
+            Platform-->>Bot: 503
+            Bot->>Queue: mark_failed(key, permanent=True)
+            Note over Queue: error = 'Delivery uncertain: ...'
         else permanent failure
             Platform-->>Bot: 400 Bad Request
             Bot->>Queue: mark_failed(key, permanent=True)
@@ -182,6 +186,8 @@ Each message moves through statuses: `sending` → `sent` (or `failed` / `perman
 ### State Machine
 
 The outbox tracks six statuses: `pending`, `sending`, `recovered`, `sent`, `failed`, and `permanent_failure`.
+
+A timeout or 5xx closes the row as `permanent_failure`, with an error that starts with `Delivery uncertain:`. `drain_pending()` never sends that row again. Check the chat, then use `outbox retry` if the message did not arrive: see [Uncertain Delivery](/features/uncertain-delivery). This needs a `praisonai-bot` release newer than 0.3.16, and an adapter whose `send_message` raises on the first failure. Built-in bots retry inside `send_message`, so wrapping one does not prevent a duplicate.
 
 <Tip>
 To inspect, retry, or drop individual entries by status, use the [Outbox Operator CLI](/features/outbox-operator-cli) — `praisonai gateway outbox list|stats|retry|purge`.
@@ -248,6 +254,8 @@ An entry moves to `permanent_failure` when **either**:
 
 - The error class is **known-permanent** (`"credential"` or `"permanent_target"`) — short-circuits immediately regardless of age.
 - **Both** `attempts >= max_attempts` **and** the entry has been in the queue for `>= dead_letter_min_age` (default 6h).
+
+`DurableDelivery` also closes a send that [may already have arrived](/features/uncertain-delivery) at once.
 
 Otherwise the entry stays retryable and the next `drain()` reschedules it under the normal capped backoff.
 
@@ -498,7 +506,7 @@ graph TB
     Q1 -->|Yes, full control| DD[DurableDelivery]
     Q1 -->|No persistence needed| Q2{Message too\nlong for platform?}
     Q2 -->|Yes| Chunk[deliver_chunked]
-    Q2 -->|No| Q3{Need retry on\ntransient 429/503?}
+    Q2 -->|No| Q3{Need retry on\nrate limits?}
     Q3 -->|Yes, on by default| Resilience[OutboundResilienceMixin]
     Q3 -->|Manual control| Retry[deliver_with_retry]
 
@@ -867,6 +875,8 @@ WhatsApp previously swallowed permanent send errors silently. This was fixed: pe
 
 ## What Gets Retried
 
+This table is for built-in bots. `DurableDelivery` with your own adapter does not retry a 5xx, `408`, timeout or connection reset: see [Uncertain Delivery](/features/uncertain-delivery).
+
 | Error type | Retried? | Notes |
 |-----------|----------|-------|
 | HTTP 5xx | ✅ | Full backoff sequence |
@@ -1036,7 +1046,7 @@ A `False` from `send()` means the row is held by a concurrent sender, waiting fo
 </Accordion>
 
 <Accordion title="Only lower dead_letter_min_age with a specific reason">
-The 6-hour default is calibrated so a routine channel outage (Telegram 429 storm, Discord Cloudflare hiccup, WhatsApp API blip) never permanently loses a deliverable message, while a genuinely poisoned payload still dead-letters within the day. Only lower it when you have a specific need — e.g. `dead_letter_min_age=0` inside a test suite where you want the pre-#3521 attempt-only behaviour, or `dead_letter_min_age=60` in a synthetic burn-in that can't wait 6 hours to observe the terminal state.
+The 6-hour default is calibrated so a routine channel outage (Telegram 429 storm, Discord Cloudflare hiccup, WhatsApp API blip) does not permanently lose a message that is safe to retry, while a genuinely poisoned payload still dead-letters within the day. Only lower it when you have a specific need — e.g. `dead_letter_min_age=0` inside a test suite where you want the pre-#3521 attempt-only behaviour, or `dead_letter_min_age=60` in a synthetic burn-in that can't wait 6 hours to observe the terminal state.
 </Accordion>
 
 <Accordion title="Import AttemptAndAgeDeadLetterPolicy from praisonaiagents.gateway">
