@@ -94,7 +94,33 @@ let agent = Agent::new()
     .build()?;
 ```
 
-The lowest `priority` is asked first, also after you change it with `get_profile_mut`. `rate_limit_rpm`, `rate_limit_tpm` and `metadata` of a profile are for your own use: failover does not enforce or read them. Give each profile its own name: a second profile with the same name replaces the first. A profile for another vendor also needs its own model, for example `.model("claude-sonnet-5-6")`.
+The lowest `priority` is asked first, also after you change it with `get_profile_mut`. `rate_limit_rpm` and `rate_limit_tpm` cap a profile, see [Local Rate Limits](#local-rate-limits); `metadata` is for your own use and failover does not read it. Give each profile its own name: a second profile with the same name replaces the first. A profile for another vendor also needs its own model, for example `.model("claude-sonnet-5-6")`.
+</Step>
+
+<Step title="Cap each key">
+```rust
+use std::sync::Arc;
+use praisonai::{Agent, AuthProfile, FailoverManager, FailoverProvider, LlmConfig};
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let mut manager = FailoverManager::default();
+    manager.add_profile(
+        AuthProfile::new("main", "openai", "sk-main")
+            .priority(0)
+            .rate_limit_rpm(60)      // requests in any 60 seconds
+            .rate_limit_tpm(90_000), // tokens in any 60 seconds
+    );
+    manager.add_profile(AuthProfile::new("spare", "openai", "sk-spare").priority(1));
+
+    let provider = FailoverProvider::from_profiles(manager, LlmConfig::new("gpt-6-luna"))?;
+    let agent = Agent::new().llm_provider(Arc::new(provider)).build()?;
+    println!("{}", agent.chat("Hello!").await?);
+    Ok(())
+}
+```
+
+When `main` reaches either limit, the agent uses `spare`. Needs a release after 0.6.0.
 </Step>
 </Steps>
 
@@ -129,10 +155,123 @@ Build each provider with `.max_retries(0)`: retries inside a provider multiply w
 | Rejected key, missing permission, unknown model, unusable reply | ✅ Yes |
 | Untyped errors (`Error::Llm`, `Error::Http`, `Error::Io`) | ✅ Yes |
 | Invalid request, context length, content filter, refusal | ❌ No, returned at once |
+| Profile at its local RPM or TPM limit | ✅ Yes, skipped before sending. See [Local Rate Limits](#local-rate-limits) |
 
 When every provider failed, those with a rate limit, server error or lost connection are asked again after a delay, up to `max_retries` times. A provider that timed out, or asks for a wait of more than 60 seconds, is not. The final error names every attempt, and `llm_failure()` gives the last one.
 
 A provider that failed is put in **cooldown**: for as long as its `Retry-After` asked, else for `cooldown_on_rate_limit` (rate limit or quota) or `cooldown_on_error`. Providers in cooldown are asked only after all others failed.
+
+---
+
+## Local Rate Limits
+
+A profile with `rate_limit_rpm` or `rate_limit_tpm` is skipped while the last 60 seconds have used up its limit.
+
+<Note>
+Releases after 0.6.0 enforce these limits. Up to 0.6.0 they are stored but ignored.
+</Note>
+
+```mermaid
+graph TB
+    Q{❓ What does your key limit?} -->|Requests| R[🔢 rate_limit_rpm]
+    Q -->|Tokens| T[🧮 rate_limit_tpm]
+    Q -->|Both| B[⚖️ Set both]
+    Q -->|Nothing| N[♾️ Set neither]
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef limit fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef open fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class R,T,B limit
+    class N open
+```
+
+| You set | Effect |
+|---------|--------|
+| `rate_limit_rpm` only | Limits requests, to stay under the provider's requests-per-minute limit |
+| `rate_limit_tpm` only | Limits tokens, useful with long prompts |
+| Both | Both are checked, and either one can skip the profile |
+| Either one to `0` | The profile is never asked |
+| Neither | No local limit |
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Pool as FailoverProvider
+    participant Main as main (1 request per minute)
+    participant Spare as spare
+
+    Agent->>Pool: Request 1
+    Pool->>Main: Within the limit
+    Main-->>Agent: Answer 1
+    Agent->>Pool: Request 2, seconds later
+    Note over Pool,Main: main is full
+    Pool->>Spare: Ask instead
+    Spare-->>Agent: Answer 2
+```
+
+- **Sliding window:** each request and token count expires 60 seconds after it was recorded, not on the minute.
+- **Requests** are counted when a profile is picked, before sending, so requests that run at the same time cannot pass the limit. Failed requests and dropped streams count, and a run that uses tools makes several requests.
+- **Tokens** are counted after the reply, from its `total_tokens` (or `prompt_tokens + completion_tokens` when that is `0`). A large reply, or several requests at once, can therefore pass the limit. A reply without usage, or a stream that ends before it completes, counts nothing.
+- **No callback:** skipping a full profile is not a failure, so `on_failover` is not called.
+- **Status:** `status().available_profiles` leaves full profiles out.
+
+### When every profile is full
+
+With the default settings the request waits for room, up to 60 seconds at a time, and then sends. It waits at most `max_retries` times, so when many requests run at once, some can still end with `RateLimited`.
+
+To get an answer at once, set `max_retries(0)`, which also turns off retries after server errors:
+
+```rust
+use std::sync::Arc;
+use praisonai::{
+    Agent, AuthProfile, FailoverConfig, FailoverManager, FailoverProvider, LlmConfig, LlmErrorKind,
+};
+
+#[tokio::main]
+async fn main() -> praisonai::Result<()> {
+    let mut manager = FailoverManager::new(FailoverConfig::new().max_retries(0));
+    manager.add_profile(AuthProfile::new("main", "openai", "sk-main").rate_limit_rpm(60));
+    let provider = FailoverProvider::from_profiles(manager, LlmConfig::new("gpt-6-luna"))?;
+    let agent = Agent::new().llm_provider(Arc::new(provider)).build()?;
+
+    match agent.chat("Hello!").await {
+        Ok(answer) => println!("{answer}"),
+        Err(error) => match error.llm_failure() {
+            Some(failure) if failure.kind == LlmErrorKind::RateLimited => {
+                println!("Busy, try again in {:?}", failure.retry_after)
+            }
+            _ => return Err(error),
+        },
+    }
+    Ok(())
+}
+```
+
+`retry_after` is the time until the first profile has room. It is `None` when no full profile will ever have room (a limit of `0`), and then the error comes at once, whatever `max_retries` is. If a profile was asked and failed during the same request, the final error is that failure.
+
+### Count usage yourself
+
+`FailoverManager` used without `FailoverProvider` counts only what you report.
+
+```rust
+use praisonai::{AuthProfile, FailoverManager};
+
+let mut manager = FailoverManager::default();
+manager.add_profile(
+    AuthProfile::new("main", "openai", "sk-main")
+        .rate_limit_rpm(60)
+        .rate_limit_tpm(90_000),
+);
+
+if let Some(name) = manager.get_next_profile().map(|p| p.name.clone()) {
+    manager.record_request(&name); // before you send
+    manager.record_tokens(&name, 1_200); // after the reply, with its token count
+}
+```
+
+`get_next_profile()` returns `None` when every enabled profile is full. `remove_profile()` clears that profile's counts, as does adding a profile with the same name, and `reset_all()` clears all of them.
 
 ---
 
@@ -163,7 +302,7 @@ With profiles, pass the config to `FailoverManager::new(config)`.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `max_retries` | `3` | Rounds through all providers after each one failed in a way that can pass |
+| `max_retries` | `3` | Rounds through all providers after each one failed in a way that can pass, or was at its [local limit](#local-rate-limits) |
 | `retry_delay` | `1.0` | Base delay before such a round (seconds) |
 | `exponential_backoff` | `true` | Double the delay each round |
 | `max_retry_delay` | `60.0` | Longest delay (seconds) |
@@ -252,6 +391,9 @@ Add the profiles, then pass the manager to `FailoverProvider::from_profiles`.
   </Accordion>
   <Accordion title="Retries multiply">
     Build providers with `LlmConfig::max_retries(0)` (`from_profiles` does this for you). A silent server costs its full `LlmConfig::timeout` (10 min by default) before the next one is asked. Set a shorter one.
+  </Accordion>
+  <Accordion title="Local rate limits are not shared">
+    Counts are kept in memory by one `FailoverProvider`. Other processes, other `FailoverProvider`s and restarts start from zero. Set limits on profiles and use `from_profiles`: `new` and `with_config` take none.
   </Accordion>
 </AccordionGroup>
 
