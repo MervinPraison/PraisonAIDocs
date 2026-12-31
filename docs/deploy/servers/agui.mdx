@@ -131,65 +131,52 @@ Nested-router paths may not flatten into the top-level OpenAPI schema at `/opena
 | `name` | str | agent.name | AGUI endpoint name |
 | `description` | str | agent.role | Agent description |
 | `prefix` | str | `""` | URL prefix |
+| `auth_token` | str | `None` | Bearer token required on `POST /agui` |
+| `allowed_origins` | list[str] | `None` | Other web origins that may call from a browser |
+
+## Who May Call
+
+Needs `praisonaiagents` 1.14.0 or newer. `GET /status` stays public.
+
+```python
+from praisonaiagents import Agent, AGUI
+from fastapi import FastAPI
+import os
+import uvicorn
+
+agent = Agent(instructions="You are a helpful assistant")
+agui = AGUI(agent=agent, auth_token=os.environ["AGUI_TOKEN"], allowed_origins=["https://app.example.com"])
+
+app = FastAPI()
+app.include_router(agui.get_router())
+uvicorn.run(app, host="0.0.0.0", port=8000)
+```
+
+`OPTIONS /agui` answers the browser preflight. The server no longer sends `Access-Control-Allow-Origin: *`: list your web app's origin in `allowed_origins`, even when you use a token. Without a token, a page of another site gets `403`.
 
 ## Concurrency & Thread Isolation
 
-One `AGUI(agent=agent)` instance safely serves many concurrent clients — each run's streamed tokens stay in its own SSE stream.
-
-A shared `Agent` still means a **shared `chat_history`**. The request's `threadId` does **not** create a separate conversation history. For per-thread memory, give each thread its own Agent.
+One `AGUI(agent=agent)` serves many clients, and each `threadId` has its own chat history. Needs `praisonaiagents` 1.14.0 or newer. See [AG-UI Conversations](/features/agui-conversations).
 
 ```mermaid
-graph TB
-    subgraph "Shared Agent (default)"
-        A1[Client A<br/>thread-A] -->|POST /agui| S1["AGUI(agent)"]
-        B1[Client B<br/>thread-B] -->|POST /agui| S1
-        S1 --> Agent1[One Agent<br/>one chat_history]
-    end
-    subgraph "Agent per thread"
-        A2[Client A] -->|POST /alice/agui| S2["AGUI(agent_alice)"]
-        B2[Client B] -->|POST /bob/agui| S2b["AGUI(agent_bob)"]
-        S2 --> AgentA[Agent A<br/>own history]
-        S2b --> AgentB[Agent B<br/>own history]
-    end
+graph LR
+    A[Client A<br/>thread-A] -->|POST /agui| S[AGUI]
+    B[Client B<br/>thread-B] -->|POST /agui| S
+    S --> A1[Agent copy<br/>history A]
+    S --> B1[Agent copy<br/>history B]
 
     classDef client fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef server fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
 
-    class A1,B1,A2,B2 client
-    class S1,S2,S2b server
-    class Agent1,AgentA,AgentB agent
+    class A,B client
+    class S server
+    class A1,B1 agent
 ```
-
-| Behaviour | Shared Agent | Agent per thread |
-|-----------|--------------|------------------|
-| Streamed tokens isolated per run | Yes | Yes |
-| `TOOL_CALL_*` events isolated per run | Yes | Yes |
-| `CUSTOM` `praisonai.*` events isolated per run | Yes | Yes |
-| **Conversation history isolated per `threadId`** | **No** | Yes |
 
 <Warning>
-Per-run isolation landed in [PraisonAI#6153](https://github.com/MervinPraison/PraisonAI/pull/6153) and ships in releases **after v4.7.22**. On v4.7.22 and earlier, concurrent runs on one shared Agent can receive each other's streamed tokens — upgrade, or use the Agent-per-thread pattern below.
+In `praisonaiagents` 1.13.0 and earlier, all threads of one `AGUI` share one history. Give each user their own `Agent` and `AGUI(prefix=...)`.
 </Warning>
-
-**Agent per thread** — mount one `AGUI` router per thread (or tenant) with `prefix`:
-
-```python
-from praisonaiagents import Agent, AGUI
-from fastapi import FastAPI
-
-app = FastAPI()
-
-for thread in ["alice", "bob"]:
-    agent = Agent(instructions="You are a helpful assistant")
-    app.include_router(AGUI(agent=agent, prefix=f"/{thread}").get_router())
-
-# Client A → POST /alice/agui, Client B → POST /bob/agui
-```
-
-<Note>
-The server receives the request's `threadId` and `messages`, but does **not** replay them into the Agent's history. Separate history needs the Agent-per-thread pattern above.
-</Note>
 
 ## CopilotKit Integration
 
@@ -246,6 +233,7 @@ data: {"type":"RUN_FINISHED","threadId":"thread-123","runId":"run-456"}
 | `TOOL_CALL_ARGS` | Tool call arguments |
 | `TOOL_CALL_END` | Tool call completed, sent once per call |
 | `TOOL_CALL_RESULT` | Tool output, after `TOOL_CALL_END` |
+| `STATE_SNAPSHOT` | The whole [`state`](/features/agui-request-context), sent when a run changed it |
 | `CUSTOM` (`praisonai.*`) | PraisonAI-specific events for recoverable failures and progress. See below |
 
 `RUN_ERROR` is sent when the run raises an exception, and it is the last frame. Its message is always a fixed text; the [cause is in the server log](/deploy/api/agui-api#error-events). In 4.12.0 a **failed model call** (wrong key, provider error, cut stream) does not raise: the stream ends with `RUN_FINISHED`, without text or with partial text. Treat a run without a text message as failed and read the server log. Recoverable conditions (retry, model fallback, streaming fallback) arrive as `CUSTOM` `praisonai.*` events while the run continues.
@@ -303,7 +291,7 @@ while (true) {
 | Port in use | `lsof -i :8000` |
 | Missing deps | `pip install "praisonaiagents[os]"` |
 | No API key | `export OPENAI_API_KEY="your-key"` |
-| CORS errors | Add CORS middleware to FastAPI app |
+| CORS errors or `403` | Add the page's origin to `allowed_origins` |
 | `/agui` and `/status` missing from `app.routes` | Expected — Starlette nests included routers under `_IncludedRouter`. Verify with `TestClient` (see [Verify Routes](#verify-routes)) or inspect `agui.get_router().routes` directly. Endpoints work at runtime. |
 
 ## Related
