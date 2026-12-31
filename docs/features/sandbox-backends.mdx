@@ -131,6 +131,47 @@ sequenceDiagram
 
 ---
 
+## execute_file arguments and shell files
+
+`DockerSandbox` and `SubprocessSandbox` run a script from your machine, with arguments (the Docker example needs Docker running).
+
+```python
+import asyncio
+from pathlib import Path
+from praisonai_sandbox import DockerSandbox
+
+async def main():
+    Path("build.sh").write_text('echo "building $1"\n')
+    sandbox = DockerSandbox()
+    await sandbox.start()
+    result = await sandbox.execute_file(Path("build.sh"), args=["--release"])
+    print(result.stdout)  # building --release
+    await sandbox.stop()
+
+asyncio.run(main())
+```
+
+| `execute_file()` | 0.3.16 and earlier | Newer releases |
+|------------------|--------------------|----------------|
+| `args=[...]` | Silently dropped | Passed to the script |
+| `.sh` / `.bash` file | Run with `python`, fails with `SyntaxError` | Run with `bash` |
+
+The sandbox runs a copy of the file, so `$0` and `__file__` are not your original path.
+
+`SubprocessSandbox` refuses shell scripts by default. Allow them in its security policy:
+
+```python
+from praisonai_sandbox import SubprocessSandbox
+from praisonaiagents.sandbox import SandboxConfig, SecurityPolicy
+
+policy = SecurityPolicy(allow_subprocess=True, allow_network=True)
+sandbox = SubprocessSandbox(config=SandboxConfig(security_policy=policy))
+```
+
+This also lets Python code start processes, and this backend is not isolation, so run only trusted scripts.
+
+---
+
 ## Docker Shared Workspace
 
 `DockerSandbox` mounts a per-sandbox host directory at `/sandbox` and runs every command in it. That means:
@@ -182,6 +223,8 @@ The two labels also carry different name shapes: managed instances are `praisona
 ```bash
 docker ps --filter label=praisonai=sandbox-exec
 ```
+
+In `praisonai-sandbox` releases newer than 0.3.16, cancelling a `DockerSandbox` run stops its container, even when it prints a lot.
 
 See [Reclaim Stray Sandboxes](/features/reclaim-stray-sandboxes) and [Placement](/features/placement).
 
@@ -239,6 +282,49 @@ config = SandboxConfig(sandbox_type="docker")  # or "subprocess", "ssh"
 ```
 
 Unlike other backends, a `False` return from `write_file()` on Modal is expected — callers that branch on the result (`if not await sandbox.write_file(...)`) can now detect the failed write instead of trusting a false `True`.
+
+### Modal GPUs, time limits and folders
+
+Pick any GPU from [Modal's GPU list](https://modal.com/docs/guide/gpu), with `:N` for several cards.
+
+Install with `pip install "praisonai-sandbox[modal]"` and sign in with `modal setup`.
+
+```python
+import asyncio
+from praisonai_sandbox import ModalSandbox
+from praisonaiagents.sandbox import ResourceLimits
+
+async def main():
+    sandbox = ModalSandbox(gpu="A100:2", timeout=600)
+    result = await sandbox.execute(
+        "import torch; print(torch.cuda.device_count())",
+        limits=ResourceLimits(timeout_seconds=120),
+    )
+    print(result.status, result.stdout)
+    await sandbox.stop()
+
+asyncio.run(main())
+```
+
+| `ModalSandbox` | 0.3.16 and earlier | Newer releases |
+|----------------|--------------------|----------------|
+| `gpu="A100:2"`, `"H100"`, `"L4"`, `"L40S"` or a typo | Silently runs on a T4 | Sent to Modal as written; Modal refuses a name it does not know |
+| Run hits `limits.timeout_seconds` | Limit not applied | `SandboxStatus.TIMEOUT` |
+| `working_dir=` | Ignored | Used as the run's folder |
+| `run_command([...])` list | Joined with spaces | Quoted safely |
+
+A GPU image also gets `torch` and `numpy`. A per-run limit cannot exceed the sandbox's own `timeout`.
+
+## Uploads over 96 KB
+
+`upload_file()` on the [compute providers](/features/compute-providers) `ModalCompute` and `FlyioCompute` handles large files (`ModalSandbox` still has no file storage).
+
+| Provider | How the file travels (releases newer than 0.3.16) |
+|----------|----------------------------------------------------|
+| `ModalCompute` | Modal's own file transfer with Modal 1.4+ and an absolute `remote_path`; otherwise in small pieces |
+| `FlyioCompute` | In small pieces, up to **20 MB**. This is slow for large files (one request per 8 KB), so upload those to object storage and have the machine download them |
+
+In 0.3.16 and earlier, files over about 96 KB fail to upload, because one shell command carries the whole file. A transfer in pieces that breaks off leaves the target file as it was.
 
 ---
 
@@ -319,7 +405,7 @@ from praisonaiagents.sandbox import SandboxConfig, SecurityPolicy
 
 config = SandboxConfig(security_policy=SecurityPolicy.permissive())
 
-modal_sandbox = ModalSandbox(gpu="A100", config=config)
+modal_sandbox = ModalSandbox(gpu="A100:2", config=config)
 ssh_sandbox = SSHSandbox(host="runner.example.com", user="ubuntu", config=config)
 ```
 
