@@ -184,6 +184,79 @@ In releases after PraisonAI 4.13.0 ([PR #8877](https://github.com/MervinPraison/
 
 The check is cautious. It refuses a command when it cannot tell where it will run, for example `cd $d && cat file`. It can also refuse a harmless command: from the workspace root, `cd sub && cat ../file` is denied. Pass `cwd="sub"` instead of using `cd`.
 
+### Effective workspace root
+
+When you do not pass an explicit `workspace_root`, an agent-built permission manager resolves the **effective workspace** in four steps (in releases after PraisonAI 4.13.0, [PR #8995](https://github.com/MervinPraison/PraisonAI/pull/8995)):
+
+1. Explicit `PermissionManager(workspace_root=...)` or a direct assignment `manager.workspace_root = ...` (never widened).
+2. The tool's operator-configured workspace folder (`execute_command.command_folder`, `write_file.read_root`, etc.), when `workspace_root` was defaulted.
+3. The agent's [`Workspace(root=...)`](/features/workspace) (`agent._workspace.root`), when neither 1 nor 2 is set.
+4. The launch directory (`os.getcwd()`).
+
+```mermaid
+graph TB
+    Start[🔍 is_call_denied / is_file_denied] --> Q1{workspace_root<br/>explicitly set?}
+    Q1 -->|yes| Use1[📁 Use configured<br/>workspace_root]
+    Q1 -->|no, defaulted| Q2{Tool has<br/>command_folder<br/>or read_root?}
+    Q2 -->|yes| Use2[🛠️ Use tool's<br/>configured folder]
+    Q2 -->|no| Q3{Agent has<br/>_workspace.root?}
+    Q3 -->|yes| Use3[📦 Use agent's<br/>Workspace root]
+    Q3 -->|no| Use4[🏠 Fall back to<br/>launch directory]
+
+    classDef start fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef use fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fallback fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Q1,Q2,Q3 check
+    class Use1,Use2,Use3 use
+    class Use4 fallback
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Manager as PermissionManager
+
+    User->>Agent: "Edit /etc/hosts"
+    Agent->>Manager: is_call_denied(targets, workspace=/project)
+    Manager->>Manager: Effective root → /project (defaulted → tool workspace)
+    Manager->>Manager: /etc/hosts is external_dir:/etc/*
+    Manager-->>Agent: denied
+    Agent-->>User: 🚫 Refused: outside the project workspace
+```
+
+### Agent Workspace drives the boundary
+
+Attach a [`Workspace`](/features/workspace) and `external_dir:*` automatically guards that folder even if you launch the script from another directory.
+
+```python
+from pathlib import Path
+from praisonaiagents import Agent
+from praisonaiagents.tools.file_tools import create_file_tools
+from praisonaiagents.workspace import Workspace
+
+files = create_file_tools(Workspace(root=Path("sandbox").resolve()))
+
+agent = Agent(
+    name="file-assistant",
+    instructions="Read and write files only inside the workspace.",
+    tools=[files.read_file, files.write_file, files.list_files],
+    approval={"permissions": {"external_dir:*": "deny"}},
+)
+agent.start("Write hello.txt in the project")
+```
+
+### Model-supplied `cwd` cannot widen the boundary
+
+Only the operator-configured tool folder (such as `execute_command.command_folder` or `write_file.read_root`) can act as the effective workspace — a `cwd` passed by the model in tool arguments is never used to widen the boundary. Calls such as `execute_command(command="cat b.txt", cwd="/elsewhere")` or `execute_command(command="cat hosts", cwd="/etc")` are still denied under `external_dir:*: deny`.
+
+<Note>
+An explicitly configured `PermissionManager(workspace_root=...)` (or an explicit `manager.workspace_root = ...` assignment) is never widened by a tool's workspace folder.
+</Note>
+
 ---
 
 ## See outside folders on the approval prompt
@@ -284,7 +357,7 @@ An outside path needs both parts to be allowed: the command and the folder. A de
 
 ## When the Boundary Is Off
 
-A `PermissionManager` you create without `workspace_root` does not check the boundary, and `external_dir:` rules have no effect on commands and files. An agent created with `approval={"permissions": {...}}` always has it on.
+A bare `PermissionManager()` created directly without `workspace_root` does not check the boundary, and `external_dir:` rules have no effect on commands and files. An agent-built manager (such as `Agent(approval={"permissions": {...}})` or YAML `permissions:` via `attach_file_permissions`) always has the boundary on, automatically resolving the [effective workspace root](#effective-workspace-root) from `agent._workspace.root`, the tool's `command_folder` / `read_root`, or the launch directory (in releases after PraisonAI 4.13.0, [PR #8995](https://github.com/MervinPraison/PraisonAI/pull/8995)).
 
 If a path cannot be resolved, it is treated as outside the workspace.
 
