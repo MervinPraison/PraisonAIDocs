@@ -150,6 +150,7 @@ class Task:
         # Failure handling policy configuration
         fail_on_callback_error: bool = False,
         fail_on_memory_error: bool = False,
+        max_retry_delay: float = 300,  # Longest wait in seconds between two retries in an AgentTeam
     ):
         # Add check if memory config is provided
         if memory is not None or (config and config.get('memory_config')):
@@ -181,6 +182,7 @@ class Task:
         self.expected_output = expected_output if expected_output is not None else "Complete the task successfully"
         self.agent = agent
         self.tools = tools if tools else []
+        self._no_tools = tools is not None and not tools  # an empty list was given: not even default tools
         # A TaskContextConfig (markdown workflows build one) carries settings, not
         # tasks: unpack it so the engine sees context_from / retain_full_context
         # and .context stays a list of tasks (F-20).
@@ -270,6 +272,7 @@ class Task:
         # ============================================================
         self.skip_on_failure = skip_on_failure
         self.retry_delay = retry_delay
+        self.max_retry_delay = max_retry_delay
 
         # ============================================================
         # NEW PARAMS FROM WORKFLOWSTEP (Phase 4 Consolidation)
@@ -940,10 +943,12 @@ Context:
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure. This mirrors how Task.callback already detects
             # and awaits coroutine callbacks.
-            if asyncio.iscoroutinefunction(self._guardrail_fn):
-                result = self._run_async_guardrail(task_output)
-            else:
-                result = self._guardrail_fn(task_output)
+            from ..llm._model_middleware import count_helpers
+            with count_helpers(getattr(self.agent, "_count_helper_reply", None)):
+                if asyncio.iscoroutinefunction(self._guardrail_fn):
+                    result = self._run_async_guardrail(task_output)
+                else:
+                    result = self._guardrail_fn(task_output)
 
             # Check if result is already a GuardrailResult
             if isinstance(result, GuardrailResult):

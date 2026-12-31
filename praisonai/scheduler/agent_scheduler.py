@@ -50,7 +50,8 @@ class BlueprintAgent(_BlueprintCost):
         from praisonai._async_bridge import run_sync
         from praisonai.scheduler._dispatch import adispatch_agent
         agent = self._watch(Agent(instructions=self.prompt_text))
-        return run_sync(adispatch_agent(agent, self.prompt_text))
+        # The scheduler's limit, so that a run it gave up on does not go on for ever.
+        return run_sync(adispatch_agent(agent, self.prompt_text), timeout=self.run_limit)
 
 
 class AgentScheduler(_BaseAgentScheduler):
@@ -105,6 +106,8 @@ class AgentScheduler(_BaseAgentScheduler):
         self.on_success = on_success
         self.on_failure = on_failure
         self.timeout = timeout
+        if isinstance(agent, _BlueprintCost):
+            agent.run_limit = timeout or None
         self.max_cost = max_cost
         # Fall back to a ``deliver`` recorded in the config dict (e.g. from
         # ``from_blueprint`` / YAML) so a target set there is honoured too.
@@ -120,7 +123,7 @@ class AgentScheduler(_BaseAgentScheduler):
         self.is_running = False
         self._stop_event = threading.Event()
         self._thread = None
-        self._executor = PraisonAgentExecutor(agent)
+        self._executor = PraisonAgentExecutor(agent, timeout)
         self._execution_count = 0
         self._success_count = 0
         self._failure_count = 0
@@ -497,6 +500,9 @@ class AgentScheduler(_BaseAgentScheduler):
             return None
         try:
             result = self._executor.execute(self.task)
+            run_cost = self._run_cost(result)[0]
+            with self._stats_lock:
+                self._total_cost += run_cost
             logger.debug(f"One-time execution successful: {result}")
 
             # Fold the delivery outcome in so a one-time run is not silently
@@ -524,6 +530,9 @@ class AgentScheduler(_BaseAgentScheduler):
 
             return result
         except Exception as e:
+            run_cost = self._run_cost()[0]  # Failed calls are billed too
+            with self._stats_lock:
+                self._total_cost += run_cost
             logger.error(f"One-time execution failed: {e}")
             raise
 

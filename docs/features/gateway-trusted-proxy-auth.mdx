@@ -1,0 +1,329 @@
+---
+title: "Trusted-Proxy Operator Sign-In"
+sidebarTitle: "Trusted-Proxy Auth"
+description: "Sign operators in from a fronting SSO / forward-auth proxy's identity header, with per-operator scopes and agent limits"
+icon: "id-badge"
+---
+
+Put your sign-on proxy in front of the gateway, and each person reaches your agents as themselves instead of with one shared token.
+
+```python
+import asyncio
+
+from praisonaiagents import Agent
+from praisonai_bot.gateway import WebSocketGateway
+
+
+async def main():
+    gateway = WebSocketGateway.from_config_file("gateway.yaml")  # who may sign in
+    support = Agent(name="support", instructions="You are a support agent.")
+    gateway.register_agent(support, agent_id="support")
+    await gateway.start()
+
+
+asyncio.run(main())
+```
+
+```mermaid
+graph LR
+    subgraph "Trusted-Proxy Sign-In"
+        U[👤 Operator] --> P[🔐 SSO Proxy]
+        P -->|X-Operator-Id| G[🛡️ Gateway]
+        G --> S[⚙️ Scopes and agents]
+        S --> A[🤖 Agent]
+        A --> R[✅ Reply]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class U,A input
+    class S config
+    class P,G process
+    class R result
+```
+
+<Note>
+Needs a PraisonAI release after 4.13.0 ([PR #8888](https://github.com/MervinPraison/PraisonAI/pull/8888)). 4.13.0 and older ignore the `trusted_proxy` block without an error and let direct local requests in without a token, so upgrade first and run [Check it](#quick-start) after you start.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Write gateway.yaml">
+
+This setup is for a proxy on the same machine as the gateway.
+
+```yaml
+# gateway.yaml
+agents:
+  support:
+    instructions: You are a support agent.
+
+channels:
+  local: {}   # no messaging app needed
+
+gateway:
+  host: 127.0.0.1
+  port: 8765
+  trusted_proxies: [127.0.0.1]   # the only address whose header counts
+  allowed_origins: ["https://gateway.example.com"]   # the address people open
+  auth:
+    trusted_proxy:
+      identity_header: X-Operator-Id   # default
+      scopes_by_user:
+        alice@example.com: [admin]
+        bob@example.com:
+          scopes: [read, write]
+          agents: [support]   # bob reaches only this agent
+```
+
+</Step>
+
+<Step title="Start the gateway">
+
+With `praisonai gateway start`, a gateway token also signs in, with every scope. Set your own and keep it private, so that no token saved earlier works:
+
+```bash
+pip install -U "praisonai[bot]"
+export OPENAI_API_KEY="sk-..."
+export GATEWAY_AUTH_TOKEN="$(openssl rand -hex 32)"
+praisonai gateway start --config gateway.yaml
+```
+
+To use your own Python file instead, save the example at the top of this page and run it. It ignores `GATEWAY_AUTH_TOKEN`, so only the proxy signs people in unless you set `gateway.auth_token` in the YAML.
+
+</Step>
+
+<Step title="Check it">
+
+On the gateway machine, send the header the way your proxy does:
+
+```bash
+curl -i -H "X-Operator-Id: alice@example.com" http://127.0.0.1:8765/info   # 200
+curl -i -H "X-Operator-Id: eve@example.com" http://127.0.0.1:8765/info     # refused
+curl -i http://127.0.0.1:8765/info                                         # 401
+```
+
+A `200` on the last two lines means the sign-in policy is not active.
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+Your proxy checks who the person is, and the gateway decides what that person may do.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Proxy as SSO Proxy
+    participant Gateway
+    participant Agent
+
+    User->>Proxy: Request
+    Proxy->>Proxy: Check the sign-on
+    Proxy->>Gateway: Request + X-Operator-Id
+    Gateway->>Gateway: Is the proxy address trusted?
+    Gateway->>Gateway: Look up scopes and agents
+    Gateway->>Agent: Authorized request
+    Agent-->>User: Response
+```
+
+| Rule | What happens |
+|---|---|
+| The connection comes from an address outside `trusted_proxies` | The header is ignored |
+| The identity header appears more than once | Refused |
+| The identity is empty, has a line break, or is over 256 characters | Refused |
+| The identity is not in `scopes_by_user` | Refused, unless `allow_unlisted: true` |
+| The identity differs only in letter case | Treated as a different person |
+| The gateway runs a tunnel (`--tunnel`) and the request comes from this machine | The header is ignored |
+
+---
+
+## Configuration Options
+
+All four keys go under `gateway.auth.trusted_proxy`.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `identity_header` | `str` | `"X-Operator-Id"` | Header your proxy writes the identity into |
+| `scopes_by_user` | `dict` | `{}` | What each identity may do: a list of scopes, or `scopes` plus `agents` |
+| `allow_unlisted` | `bool` | `False` | `True` also admits identities that are not listed |
+| `default_scopes` | `list` | `[]` | Scopes for those unlisted identities |
+
+The block also needs `gateway.trusted_proxies`, a list of IP addresses or CIDR ranges. Without it the gateway does not start. The `--trusted-proxy` flag replaces that list.
+
+### Scopes
+
+Each scope opens its own routes, so `write` does not include `read`.
+
+| Scope | Lets the operator |
+|---|---|
+| `read` | See `/info`, `/metrics`, the model list and stored `/v1/responses` results |
+| `write` | Send messages to agents (`/v1`, `/mcp`) |
+| `approvals` | Answer [approval requests](/features/gateway-approvals-cli) |
+| `pairing` | Manage channel pairing |
+| `admin` | Do everything |
+
+On `/ws`, every scope can also read. The `/v1` routes exist only with `gateway.api.openai: true`. See [Operator Scopes](/features/gateway-operator-scopes) for the full list.
+
+<Warning>
+`agents` limits which agents a person can see and talk to. It does not limit channel controls, approvals or pairing, so give a limited person only `read` and `write`.
+</Warning>
+
+<Warning>
+Scopes do not protect [inbound hooks](/features/gateway-hooks) that have no `auth` secret of their own: a signed-in person without `write` can still run one. Whichever proxy you use, keep `/hooks/` off it.
+</Warning>
+
+---
+
+## Common Patterns
+
+Choose by how people sign in:
+
+```mermaid
+graph TB
+    Q{How do people sign in?} -->|Only me, on this machine| L[No sign-in setup]
+    Q -->|One token for a team| T[gateway.auth.tokens]
+    Q -->|Each person has SSO| P[gateway.auth.trusted_proxy]
+    P --> N[Also set trusted_proxies]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef option fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef best fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class L,T option
+    class P,N best
+```
+
+### nginx with oauth2-proxy
+
+Run oauth2-proxy with `--set-xauthrequest`, then add this inside your HTTPS `server` block:
+
+```nginx
+location /oauth2/ {
+    proxy_pass http://127.0.0.1:4180;
+    proxy_set_header Host $host;
+}
+
+location = /oauth2/auth {
+    internal;
+    proxy_pass http://127.0.0.1:4180;
+    proxy_set_header Host $host;
+    proxy_set_header Content-Length "";
+    proxy_pass_request_body off;
+}
+
+location /hooks/ {
+    return 404;   # hooks are not limited by scopes
+}
+
+location / {
+    auth_request /oauth2/auth;
+    error_page 401 = /oauth2/sign_in;
+    auth_request_set $operator $upstream_http_x_auth_request_email;
+    proxy_set_header X-Operator-Id $operator;   # replaces what the client sent
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;     # for /ws
+    proxy_set_header Connection "upgrade";
+    proxy_pass http://127.0.0.1:8765;
+}
+```
+
+The header name in nginx must match `identity_header`. If they differ, people can set the header themselves.
+
+### Pomerium or Cloudflare Access
+
+Name the header your proxy sends, and list the proxy's address:
+
+```yaml
+gateway:
+  trusted_proxies: [10.0.0.1]
+  auth:
+    trusted_proxy:
+      identity_header: Cf-Access-Authenticated-User-Email   # Pomerium: X-Pomerium-Claim-Email
+      scopes_by_user:
+        alice@example.com: [admin]
+```
+
+The gateway reads the header as plain text and checks no signature, so every route from that address must require sign-on.
+
+A proxy on another machine also needs `allowed_origins`, and `host` set to a private network address. Let only the proxy reach that port, and never send this traffic over an untrusted network without TLS.
+
+### Admit everyone who signs in
+
+Unlisted people get only the default scopes, and reach every agent. Use this only when your proxy already limits sign-in to your own organisation:
+
+```yaml
+gateway:
+  trusted_proxies: [10.0.0.1]
+  auth:
+    trusted_proxy:
+      allow_unlisted: true
+      default_scopes: [read]
+      scopes_by_user:
+        alice@example.com: [admin]
+```
+
+---
+
+## Changes and Upgrades
+
+| What you do or see | What happens |
+|---|---|
+| Edit or remove a person in the `--config` file | The gateway reloads it and closes that person's connections |
+| Change `identity_header` or `trusted_proxies` | All proxy connections close |
+| Remove the whole `trusted_proxy` block | Applies only when a gateway token is set, so the gateway never becomes open |
+| Put another key under `gateway.auth` | The gateway does not start: only `tokens` and `trusted_proxy` are accepted |
+| Run `praisonai gateway doctor --config gateway.yaml` | A wrong policy is reported; `--fix` does not repair it |
+| Use the `/v1` API | Each person's API sessions are private to them |
+| Open the web dashboard | It does not sign in from the proxy header |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Let the proxy write the header">
+The gateway believes whatever a trusted address sends. Your proxy must check the sign-on and overwrite any identity header from the client.
+</Accordion>
+<Accordion title="Keep trusted_proxies narrow">
+List only the proxy's own address. With `127.0.0.1`, every program on the gateway machine can claim to be any operator, including an agent's own shell or web tools. Use it only on a machine you control, with agents that do not have those tools.
+</Accordion>
+<Accordion title="Leave allow_unlisted off">
+Add people to `scopes_by_user` one by one. Unlisted people cannot be limited to certain agents.
+</Accordion>
+<Accordion title="Never allow every origin">
+Keep `allowed_origins` to your real address. With `"*"`, another website could use a person's sign-on cookie to reach your agents.
+</Accordion>
+<Accordion title="Guard the gateway token">
+A gateway token signs in next to the proxy with every scope. Do not share it. For an installed service, put your own long random value in the `GATEWAY_AUTH_TOKEN` line of `~/.praisonai/.env`.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Trusted Proxies" icon="shield-halved" href="/features/gateway-trusted-proxies">
+    Which addresses the gateway believes
+  </Card>
+  <Card title="Operator Scopes" icon="shield-check" href="/features/gateway-operator-scopes">
+    What each scope allows
+  </Card>
+  <Card title="Bind-Aware Auth" icon="lock" href="/features/gateway-bind-aware-auth">
+    Sign-in rules by network address
+  </Card>
+  <Card title="Config Reload" icon="rotate" href="/features/gateway-config-reload">
+    Apply changes without a restart
+  </Card>
+</CardGroup>

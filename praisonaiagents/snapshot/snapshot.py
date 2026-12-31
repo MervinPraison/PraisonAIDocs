@@ -24,6 +24,14 @@ DEFAULT_SNAPSHOT_DIR = str(get_snapshots_dir())
 
 # Bound every git call and never block on an interactive prompt.
 _GIT_TIMEOUT = 60
+# Variables that make git use another repository, index or meaning of a path.
+# A git hook starts its programs with some of them set.
+_GIT_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_ATTR_SOURCE",
+)
 _ALWAYS_IGNORED = {".git", "__pycache__", "*.pyc", ".DS_Store", "node_modules", ".env", "venv", ".venv"}
 
 @dataclass
@@ -159,8 +167,16 @@ class FileSnapshot:
         self, *args, cwd: Optional[str] = None, check: bool = True,
         binary: bool = False, stdin: Optional[bytes] = None,
     ) -> subprocess.CompletedProcess:
-        """Run a git command in the shadow repository."""
-        cmd = ["git"] + list(args)
+        """Run a git command in the shadow repository, without the user's git setup."""
+        env = {k: v for k, v in os.environ.items() if k not in _GIT_VARS}
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        # Signing, the user's hooks and the fsmonitor daemon must not act on this
+        # internal repository. The hooks path points at a folder that never exists.
+        no_hooks = os.path.join(os.path.abspath(self.shadow_path), ".git", "no-hooks")
+        cmd = [
+            "git", "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false",
+            "-c", f"core.hooksPath={no_hooks}", *args,
+        ]
         try:
             result = subprocess.run(
                 cmd,
@@ -170,7 +186,7 @@ class FileSnapshot:
                 input=stdin,
                 check=check,
                 timeout=_GIT_TIMEOUT,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                env=env,
             )
             return result
         except subprocess.TimeoutExpired:
@@ -367,19 +383,24 @@ class FileSnapshot:
         
         # Check if there are changes
         status = self._run_git("status", "--porcelain")
+        # A project without files still needs a snapshot that restore() accepts:
+        # the initial commit is refused, so it gets an empty commit of its own.
+        empty = False
         if not status.stdout.strip():
-            # No changes, return current HEAD
-            head = self._run_git("rev-parse", "HEAD")
-            return SnapshotInfo(
-                commit_hash=head.stdout.strip(),
-                session_id=self.session_id,
-                message="No changes",
-                files_changed=0,
-            )
+            head = self._run_git("rev-parse", "HEAD").stdout.strip()
+            empty = self._history_excluded is None and self._is_initial(head)
+            if not empty:
+                # No changes, return current HEAD
+                return SnapshotInfo(
+                    commit_hash=head,
+                    session_id=self.session_id,
+                    message="No changes",
+                    files_changed=0,
+                )
         
         # Commit changes
         commit_msg = message or f"Snapshot at {time.strftime('%Y-%m-%d %H:%M:%S')}"
-        self._run_git("commit", "-m", commit_msg)
+        self._run_git("commit", *(["--allow-empty"] if empty else []), "-m", commit_msg)
         
         # Get commit hash
         head = self._run_git("rev-parse", "HEAD")
@@ -564,16 +585,25 @@ class FileSnapshot:
         tree = self._run_git("ls-tree", "-rz", "--name-only", commit_hash, binary=True)
         return self._git_paths(tree.stdout)
 
+    def _is_initial(self, commit_hash: str) -> bool:
+        """Whether this is the empty root commit made by ``_ensure_initialized``."""
+        parents = self._run_git("log", "-1", "--format=%P", commit_hash).stdout.strip()
+        return not (parents or self._tree_paths(commit_hash))
+
     def restore(self, commit_hash: str, files: Optional[List[str]] = None) -> bool:
         """
         Restore files from a snapshot.
+
+        The initial snapshot only marks the start of the history and holds no
+        files, so restoring it fails instead of emptying the project. ``track()``
+        on a project without files makes a snapshot of its own, which restores.
 
         Args:
             commit_hash: The commit hash to restore from
             files: Optional list of specific files to restore
 
         Returns:
-            True if successful
+            True if successful, False if nothing was restored
         """
         self._ensure_initialized()
 
@@ -592,6 +622,11 @@ class FileSnapshot:
                         os.makedirs(os.path.dirname(dst), exist_ok=True)
                         shutil.copy2(src, dst)
             else:
+                if self._is_initial(commit_hash):
+                    logger.error(
+                        "Failed to restore: the initial snapshot holds no files. No files were changed."
+                    )
+                    return False
                 # Restore all files: only those actually part of the target
                 # commit's tree, and remove project files that aren't, so undo
                 # cannot resurrect or leak files from a later snapshot.

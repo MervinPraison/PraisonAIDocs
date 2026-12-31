@@ -25,8 +25,8 @@ The user asks a question; the agent retrieves from mem0, Chroma, or a custom kno
 graph LR
     subgraph "Knowledge Backends"
         A[🤖 Agent] --> B{Backend?}
-        B -->|default| C[☁️ mem0]
-        B -->|local| D[🗄️ Chroma]
+        B -->|default| D[🗄️ Chroma]
+        B -->|mem0| C[☁️ mem0]
         B -->|custom| E[🔌 KnowledgeStoreProtocol]
     end
 
@@ -102,8 +102,8 @@ agent = Agent(
 
 | Backend | Description | Best For |
 |---------|-------------|----------|
-| **mem0** (default) | Long-term memory with semantic search | Multi-user apps, persistent memory |
-| **chroma** | Local vector database | Development, single-user apps |
+| **mem0** | Long-term memory with semantic search | Multi-user apps, persistent memory |
+| **chroma** (default) | Local vector database | Development, single-user apps |
 | **sqlite** | Zero-dependency local store | Lightweight fallback, tests |
 | **mongodb** | Document store with Atlas `$vectorSearch` | Multi-tenant production, existing MongoDB |
 | **internal** | Built-in lightweight storage | Simple use cases |
@@ -286,6 +286,72 @@ graph TB
     class R output
 ```
 
+### Which stores can filter
+
+This section covers vector stores you open yourself with `create_knowledge_store()` or search through [`retrieve_knowledge()`](/features/async-knowledge-retrieval), not `Agent` or `Knowledge`.
+
+```python
+from praisonai.persistence import KnowledgeDocument, create_knowledge_store
+
+store = create_knowledge_store("chroma")  # in memory; pip install praisonai chromadb
+store.create_collection("policies", dimension=3)
+store.insert("policies", [
+    KnowledgeDocument(content="Refunds take 5 days.", embedding=[0.1, 0.2, 0.3], metadata={"category": "policy"}),
+])
+
+results = store.search("policies", [0.1, 0.2, 0.3], filters={"category": "policy"})
+print(results[0].content)  # Refunds take 5 days.
+```
+
+After PraisonAI 4.13.0 (PR [#8788](https://github.com/MervinPraison/PraisonAI/pull/8788)), a store that cannot apply `filters` raises `NotImplementedError`. Before, many stores ignored them without a word.
+
+```mermaid
+graph TB
+    Q{Need filters?} -->|No| N[✅ Any store]
+    Q -->|Yes| S{Which store?}
+    S -->|Chroma, Qdrant, Pinecone,<br/>MongoDB, LanceDB, Milvus| A[✅ Search and delete]
+    S -->|Cosmos DB MongoDB API, Upstash,<br/>Valkey, LangChain| M[⚠️ Search only]
+    S -->|All others| X[❌ NotImplementedError]
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef bad fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Q,S question
+    class N,A ok
+    class M warn
+    class X bad
+```
+
+| Store | `search(filters=…)` | `delete(filters=…)` | What you can filter by |
+|-------|:---:|:---:|------------------------|
+| Chroma | ✅ | ✅ | Metadata. Join two or more keys: `{"$and": [{"category": "policy"}, {"year": 2026}]}` |
+| Qdrant | ✅ | ✅ | Metadata |
+| Pinecone | ✅ | ✅ | Metadata |
+| MongoDB (`mongodb_vector`) | ✅ | ✅ | Metadata, as `{"metadata.category": "policy"}`. For search, the Atlas vector index must list that path as a filter field |
+| LanceDB, Milvus | ✅ | ✅ | Only `id`, `content` and `content_hash`. These stores do not keep metadata |
+| Cosmos DB (MongoDB API) | ✅ | ❌ | Metadata, as `{"metadata.category": "policy"}`. Only the nearest `limit` documents are filtered, so you can get fewer results |
+| Upstash | ✅ | ❌ | Metadata, as an Upstash filter string: `"category = 'policy'"` |
+| Valkey | ✅ | ❌ | Only `content_hash`, or one word in `content` |
+| LangChain | ✅ | ❌ | Depends on the LangChain store you wrap |
+| Cassandra, ClickHouse, Cosmos DB (SQL API), Couchbase, LightRAG, LlamaIndex, pgvector, Redis, SingleStore, SurrealDB, Weaviate | ❌ | ❌ | – |
+
+❌ means `NotImplementedError`, and the message names the store and the action:
+
+```text
+The pgvector store cannot apply filters to a search. Keep separate data in separate collections, use a store that filters, such as Chroma, Qdrant or LanceDB, or leave filters out.
+```
+
+To fix it, keep each group of documents in its own collection, or use a store that filters by metadata, such as Chroma. LangChain, LlamaIndex, LightRAG and Couchbase ignore the collection name, so there, open a separate store with its own data for each group.
+
+- **`delete()` takes `ids` or `filters`, not both.** The stores that can delete by filter raise `ValueError` when you pass both. The others raise `NotImplementedError`.
+- **Empty filters are not refused.** `filters=None` and `filters={}` mean "no filter" on every store, as before.
+
+<Warning>
+On SurrealDB, `delete()` without `ids`, or with an empty list, deletes every document in the collection. Up to PraisonAI 4.13.0, this also happens on SingleStore, on Upstash when you pass no `filters`, and on SurrealDB and SingleStore when you pass only `filters`.
+</Warning>
+
 ### MongoDB backend
 
 The MongoDB knowledge adapter honors the same `user_id` / `agent_id` / `run_id` scope on `add()` and `search()`.
@@ -434,8 +500,8 @@ Set `vector_store.provider` to any name below. The value resolves through the Kn
 
 | Provider | Resolves to | Notes |
 |----------|-------------|-------|
-| `mem0` | `Mem0Adapter` | Default when no provider set. Multi-tenant, scope-required. |
-| `chroma` | `ChromaAdapter` | Local persistent vector DB. |
+| `mem0` | `Mem0Adapter` | Multi-tenant, scope-required. |
+| `chroma` | `ChromaAdapter` | Default when no provider set. Local persistent vector DB. |
 | `chromadb` | `ChromaAdapter` | Alias for `chroma`. |
 | `rag` | `ChromaAdapter` | Alias for `chroma`. |
 | `mongodb` | `MongoDBKnowledgeAdapter` | Requires connection string. |
@@ -443,20 +509,48 @@ Set `vector_store.provider` to any name below. The value resolves through the Kn
 | *anything registered via `register_knowledge_adapter()`* | Custom adapter | See [Custom Knowledge Adapters](/features/knowledge-custom-adapters). |
 
 <Warning>
-Setting `vector_store.provider` to a name that isn't a built-in adapter and hasn't been registered raises `ValueError` with the list of valid names. This is intentional — the old behaviour silently ran on Mem0, hiding typos and custom-adapter bugs. The implicit default (omit `vector_store` entirely) still falls back to Mem0.
+Setting `vector_store.provider` to a name that isn't a built-in adapter and hasn't been registered raises `ValueError` with the list of valid names. This is intentional — the old behaviour silently ran on Mem0, hiding typos and custom-adapter bugs. Omit `vector_store` entirely to get Chroma.
 
 Explicit falsey values (`""` or `None`) raise too. Only the missing-config default is silent.
 </Warning>
 
 <Note>
-`qdrant`, `pgvector`, `milvus`, and `pinecone` are **not** top-level Knowledge providers. They are inner backends of mem0. Set `provider: "mem0"` and place the store name inside mem0's nested `config` — see [mem0 Backend](#mem0-backend-default) below.
+`qdrant`, `pgvector`, `milvus`, and `pinecone` are **not** top-level Knowledge providers. They are inner backends of mem0. Set `provider: "mem0"` and place the store name inside mem0's nested `config` — see [mem0 Backend](#mem0-backend) below.
 </Note>
 
 ## Configuration Options
 
-### mem0 Backend (Default)
+### mem0 Backend
 
-The default in Python. The `praisonai knowledge` and `praisonai rag` commands use Chroma instead, see [Knowledge CLI](/cli/knowledge#backend-selection). Top-level `provider` is `mem0`; qdrant, pgvector, and similar stores live inside mem0's nested `config`.
+`provider: "mem0"` turns on mem0, which keeps the entries in a local Chroma store:
+
+```bash
+pip install "praisonaiagents[knowledge]"
+export OPENAI_API_KEY="your-openai-api-key"
+```
+
+```python
+from praisonaiagents import Agent, Knowledge
+
+kb = Knowledge(config={"vector_store": {"provider": "mem0"}})
+kb.store("Refunds take 14 days.", user_id="alice")
+
+agent = Agent(
+    name="Support",
+    instructions="Answer from the knowledge base.",
+    knowledge=kb,
+    memory={"user_id": "alice"},  # the same user as in store()
+)
+agent.start("How long do refunds take?")
+```
+
+<Note>
+This needs a `praisonaiagents` release after 1.13.0 ([PR #8850](https://github.com/MervinPraison/PraisonAI/pull/8850)). Up to 1.13.0, mem0 stores nothing and every search is empty.
+</Note>
+
+The files are in a `mem0` folder inside `vector_store.config.path`. If you set no path, that is `<project>/.praisonai/knowledge/chroma/mem0` for `Knowledge()`, or `<project>/.praisonai/mem0` for `Agent(knowledge={...})`.
+
+To use another store, name it inside `config`:
 
 ```python
 config = {
@@ -473,6 +567,10 @@ config = {
     }
 }
 ```
+
+Other mem0 settings, such as `llm`, `embedder` and `graph_store`, go next to the inner `vector_store`.
+
+mem0 stores documents and other text word for word. Only the embedding model reads the text, unless you add a `graph_store`, which also calls the LLM.
 
 ### Chroma Backend
 
@@ -743,7 +841,7 @@ print(type(kb.memory).__name__)   # 'ChromaAdapter'
 ```
 
 <Warning>
-Explicit `""` and `None` raise as well. Only the implicit default (omit `vector_store` entirely) silently falls back to Mem0 with a debug log — the raise catches typos and custom-adapter registration bugs early.
+Explicit `""` and `None` raise as well. Only omitting `vector_store` entirely gives you the default, Chroma — the raise catches typos and custom-adapter registration bugs early.
 </Warning>
 
 ---
@@ -758,7 +856,11 @@ Top-level `vector_store.provider` accepts only providers with a registered Knowl
 | `qdrant`, `pinecone`, `weaviate`, `milvus`, `pgvector` | Plugin | Call `register_knowledge_adapter(name, adapter_cls)` first (see [Extension: Custom Adapters](#extension-custom-adapters)) |
 
 <Note>
-`qdrant`, `pgvector`, `milvus`, and `pinecone` also work as **inner** backends of mem0 without registration — set `provider: "mem0"` and nest the store under mem0's own `config`. See [mem0 Backend](#mem0-backend-default).
+`qdrant`, `pgvector`, `milvus`, and `pinecone` also work as **inner** backends of mem0 without registration — set `provider: "mem0"` and nest the store under mem0's own `config`. See [mem0 Backend](#mem0-backend).
+</Note>
+
+<Note>
+`redis` and `valkey` are not top-level `vector_store` providers. An agent can search them through a tool: see [Redis and Valkey Knowledge](/features/knowledge-redis-valkey).
 </Note>
 
 ---

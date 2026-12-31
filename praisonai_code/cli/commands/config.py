@@ -704,7 +704,7 @@ def config_provenance(
                 provenance["run.model"] = dict(configured)
             else:
                 from ..configuration.model_resolver import explain_default_model
-                model, model_source = explain_default_model()
+                model, model_source = explain_default_model(use_recent=False)
                 provenance["run.model"] = {
                     "value": model,
                     "layer": "model-resolver",
@@ -789,6 +789,9 @@ def config_sources():
             output.print(f"   • {global_config['_source']} ✓")
         else:
             output.print(f"   • {Path.home() / '.praisonai' / 'config.yaml'} (not found)")
+        saved_servers = resolver._load_saved_mcp_servers(None)
+        if saved_servers:
+            output.print(f"   • {saved_servers['_source']} ✓ (MCP servers only)")
         
         # 6. Built-in defaults
         output.print("6. [cyan]Built-in defaults[/cyan]")
