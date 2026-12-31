@@ -1037,7 +1037,7 @@ sequenceDiagram
     Note over L: Custom-LLM path — Phase 2 keeps tools and can loop again
 ```
 
-On LiteLLM models, the Phase 2 follow-up arrives token by token, like the first reply ([PR #8996](https://github.com/MervinPraison/PraisonAI/pull/8996), in the release after `praisonaiagents` 1.13.0). Plain OpenAI models stream it too. Anthropic, Gemini and Ollama still get each reply as one block through [the non-streaming fallback loop](#the-non-streaming-fallback-loop). The follow-up carries the accumulated `messages` (system prompt, user turn, the assistant tool-call message, and the tool-result messages) and **keeps** `tools`, so the model may call another tool rather than being forced to answer.
+On LiteLLM models, the Phase 2 follow-up arrives token by token, like the first reply ([PR #8996](https://github.com/MervinPraison/PraisonAI/pull/8996), in the release after `praisonaiagents` 1.13.0). Plain OpenAI models stream it too. A [typed stream](#structured-output-with-tools-streamed) holds the text instead. Anthropic, Gemini and Ollama still get each reply as one block through [the non-streaming fallback loop](#the-non-streaming-fallback-loop). The follow-up carries the accumulated `messages` (system prompt, user turn, the assistant tool-call message, and the tool-result messages) and **keeps** `tools`, so the model may call another tool rather than being forced to answer.
 
 ```python
 from praisonaiagents import Agent, tool
@@ -1060,7 +1060,7 @@ On the custom-LLM path both phases go through the same `_completion_with_retry` 
 
 ### Structured output with tools, streamed
 
-Pass `output_pydantic` or `output_json` to `iter_stream()` and the answer after a tool call follows the same schema.
+Pass `output_pydantic` or `output_json` to `iter_stream()` on an agent with tools, and the stream yields only the final answer, in one piece, on models that stream with tools, such as OpenAI's.
 
 ```python
 from pydantic import BaseModel
@@ -1076,7 +1076,7 @@ def get_weather(city: str) -> str:
 
 agent = Agent(
     instructions="You are a weather assistant",
-    llm="openai/gpt-6-luna",
+    model="openai/gpt-6-luna",
     tools=[get_weather],
 )
 
@@ -1084,21 +1084,30 @@ reply = "".join(agent.iter_stream("Weather in Paris?", output_pydantic=Weather))
 print(Weather.model_validate_json(reply).summary)
 ```
 
-```mermaid
-graph LR
-    A[📨 Prompt + schema] --> B[🔧 Tool call]
-    B --> C[🧠 Streamed follow-up<br/>same schema]
-    C --> D[✅ Join and validate]
+For those models, what the stream yields depends on the schema and the tools:
 
-    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+```mermaid
+graph TB
+    Q{Schema passed?} -->|No| S[📡 Text as it arrives]
+    Q -->|Yes| T{Tools attached?}
+    T -->|No| S
+    T -->|Yes| H[⏳ Nothing during tool rounds]
+    H --> F[✅ Final reply only]
+
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef output fill:#10B981,stroke:#7C90A0,color:#fff
-    class A input
-    class B,C process
-    class D output
+    class Q,T decision
+    class S,H process
+    class F output
 ```
 
-A stream yields text, not a model object, so validate the joined reply yourself. Any text the model writes before calling the tool is part of the stream too. A model without [native structured output](/features/structured#native-structured-output) is only asked for JSON in the prompt.
+- **Why the wait.** Some models, such as `gpt-6-luna`, write a draft JSON beside their `tool_calls`. Streamed with the answer, it gives two JSON texts such as `{"city":"Paris","degrees":0}{"city":"Paris","degrees":17}`, which fail validation.
+- **Tool not needed.** The answer still arrives in one piece, because the stream cannot know that no tool call follows until the reply ends.
+- **Claude, Gemini and Ollama.** These do not stream while tools are attached, and text they write beside a tool call is still part of the stream. Use `chat()` for a typed answer with tools on these models.
+- **Validate yourself.** A stream yields text, not a model object. A model without [native structured output](/features/structured#native-structured-output) is only asked for JSON in the prompt.
+
+The final-answer behaviour is in the release after `praisonaiagents` 1.13.0 ([PR #8997](https://github.com/MervinPraison/PraisonAI/pull/8997)), pinned by [`test_a_typed_stream_yields_only_the_answer_after_the_tools`](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-agents/tests/unit/agent/test_start_stream_structured_output.py) and [`test_a_typed_stream_does_not_yield_the_draft_beside_a_tool_call`](https://github.com/MervinPraison/PraisonAI/blob/main/src/praisonai-agents/tests/unit/llm/test_stream_follow_up_is_streamed.py). See [Structured Output](/features/structured) for typed answers without streaming.
 
 ---
 
@@ -1896,7 +1905,9 @@ praisonai run --stream --verbose "Explain quantum computing"
 
 ### "Streaming seems to buffer before showing anything"
 
-This is TTFT, not buffering. The model is generating the first token. Check:
+With `output_pydantic` or `output_json` and tools, the wait is expected: see [Structured output with tools](#structured-output-with-tools-streamed).
+
+Otherwise this is TTFT, not buffering. The model is generating the first token. Check:
 - Model complexity (larger models have higher TTFT)
 - Prompt length (longer prompts take longer to process)
 - Network latency to the API
