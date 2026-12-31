@@ -207,7 +207,11 @@ This needs a release after PraisonAI 4.13.0 ([PR #8948](https://github.com/Mervi
 
 The tool gets the first of these that applies:
 
-1. The agent's own session, from `MemoryConfig(session_id=...)`, `memory="history"` or a database.
+1. The agent's own session ID, from one of these:
+   - `MemoryConfig(session_id=...)` or `memory={"session_id": "..."}`
+   - `auto_save` with history on
+   - a webhook or scheduled run that gives its copy of the agent a session
+   - a database adapter (`MemoryConfig(db=...)`) with history off, which gets a generated ID
 2. The `Session` that made the agent with `Session(...).Agent()`.
 3. The chat, client, request or job that the agent is answering:
 
@@ -219,7 +223,37 @@ The tool gets the first of these that applies:
    | [Jobs API](/features/async-jobs#session-grouping) | The `session_id` of the job, or its `job_id` (such as `run_1a2b3c4d5e6f`) if it has none |
 
 4. In a handoff, a team or a sub-agent, the ID that the calling agent sees.
-5. `"default"` if there is none of these.
+5. The `history_<hash>` ID that the agent generates for `memory="history"` or `MemoryConfig(history=True)` without a `session_id` or `auto_save`.
+6. `"default"` if there is none of these.
+
+The generated `history_<hash>` ID comes late in the list, so one shared agent can give each conversation its own ID.
+
+<Warning>
+This changes only the ID that tools see. An agent with `memory="history"` or `MemoryConfig(history=True)` and no `session_id` still saves every conversation under one `history_<hash>`, so one user's messages can reach another. On a bot with several users, leave `memory` unset: the bot keeps a history for each user.
+</Warning>
+
+```mermaid
+graph TB
+    Start[🔧 Tool reads session_id] --> Own{Agent has its<br/>own session ID?}
+    Own -->|Yes| OwnID[Own ID]
+    Own -->|No| Owner{Made by<br/>a Session?}
+    Owner -->|Yes| OwnerID[Session's ID]
+    Owner -->|No| Conv{Answering a chat,<br/>request or job?}
+    Conv -->|Yes| ConvID[Conversation ID]
+    Conv -->|No| Caller{Calling agent<br/>has an ID?}
+    Caller -->|Yes| CallerID[Caller's ID]
+    Caller -->|No| Hist{History on?}
+    Hist -->|Yes| HistID[history_&lt;hash&gt;]
+    Hist -->|No| Def[default]
+
+    classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Own,Owner,Conv,Caller,Hist decision
+    class OwnID,OwnerID,ConvID,CallerID,HistID,Def result
+```
 
 <Warning>
 On the gateway WebSocket, the HTTP API and the jobs API, the caller can choose this ID. Use it to group data, not to check who the user is or what they may see.
@@ -229,6 +263,8 @@ On the gateway WebSocket, the HTTP API and the jobs API, the caller can choose t
 Up to PraisonAI 4.10.0, tools got `"default"` in bot chats, for agents of a `Session`, and in the agents called by a handoff, a team or a sub-agent. If a tool stored data under that key, it will not find it under the new ID.
 
 Up to PraisonAI 4.13.0 (before [PR #8811](https://github.com/MervinPraison/PraisonAI/pull/8811)), tools also got `"default"` on the gateway WebSocket, in the gateway HTTP API and in jobs. Data stored under `"default"` stays there. To find new data again later, use the same session ID each time.
+
+Up to PraisonAI 4.13.0 (before [PR #8968](https://github.com/MervinPraison/PraisonAI/pull/8968)), an agent with `memory="history"` or `MemoryConfig(history=True)` and no `session_id` or `auto_save` gave its tools its `history_<hash>` ID, also in bot chats. All users of one shared agent had the same ID. Data stored under that ID stays there.
 </Note>
 
 After a handoff, the tool of the second agent sees the session of the first:
@@ -264,6 +300,42 @@ support.start("My order arrived broken, I want a refund")
 ---
 
 ## Common Patterns
+
+**A separate ID per user with one shared bot agent:**
+
+```python
+from praisonaiagents import Agent, tool
+from praisonaiagents.tools import Injected
+from praisonai_bot.bots import Bot
+
+notes = {}
+
+@tool
+def remember(note: str, state: Injected[dict]) -> str:
+    """Store a note for the current conversation."""
+    notes.setdefault(state["session_id"], []).append(note)
+    return "Saved"
+
+agent = Agent(name="helper", instructions="Take notes.", tools=[remember])
+
+# Use your users' Telegram IDs
+Bot("telegram", agent=agent, allowed_users=["111", "222"]).run()
+```
+
+```mermaid
+sequenceDiagram
+    participant Alice
+    participant Bob
+    participant Agent as Shared Agent
+    participant Tool as remember
+
+    Alice->>Agent: "Remember milk"
+    Agent->>Tool: session_id = bot_telegram_111
+    Bob->>Agent: "Remember eggs"
+    Agent->>Tool: session_id = bot_telegram_222
+```
+
+Each user's notes are stored under their own ID, see [Which session ID a tool sees](#which-session-id-a-tool-sees).
 
 **Counting the earlier tool calls of a turn:**
 
