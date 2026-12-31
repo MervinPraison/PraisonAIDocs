@@ -5,16 +5,24 @@ description: "One durable, fail-safe operator brake — halt every new-work admi
 icon: "octagon-pause"
 ---
 
-One shared brake every new-work seam can consult — halt new admissions instantly, keep in-flight runs, resume without a restart.
+Create one file to stop your agents taking new work, and delete it to resume without a restart.
+
+<Warning>
+Needs a `praisonai-bot` release after 0.3.16 ([PraisonAI #8825](https://github.com/MervinPraison/PraisonAI/pull/8825)). Older releases accept the `control` block, even with errors in it, but the gateway and the kanban dispatcher keep taking new work.
+</Warning>
 
 ```mermaid
 graph LR
     subgraph "Global Operator Brake"
         Op[👤 Operator] -->|engage reason, actor| Sentinel[💾 Durable Sentinel<br/>gateway.pause]
-        Sentinel -->|is_engaged| WS[📥 WebSocket Inbound]
+        Sentinel -->|is_engaged| WS[📥 WebSocket]
+        Sentinel -->|is_engaged| HTTP[📥 HTTP / MCP / Webhook]
+        Sentinel -->|is_engaged| CH[📥 Channels]
         Sentinel -->|is_engaged| KB[📥 Kanban Dispatch]
         Sentinel -->|is_engaged| SCH[📥 Scheduler Tick]
-        WS -->|held| Held[🚫 New work refused]
+        WS -->|held| Held[🚫 New work held]
+        HTTP -->|held| Held
+        CH -->|held| Held
         KB -->|held| Held
         SCH -->|held| Held
         InFlight[🤖 In-flight runs] -.->|untouched| Finish[✅ Finish normally]
@@ -28,7 +36,7 @@ graph LR
 
     class Op op
     class Sentinel store
-    class WS,KB,SCH seam
+    class WS,HTTP,CH,KB,SCH seam
     class Held held
     class InFlight,Finish ok
 ```
@@ -37,29 +45,9 @@ graph LR
 
 <Steps>
 
-<Step title="Default — no config, behaviour unchanged">
-
-A gateway with no `control` block defaults to `backend: "off"`, a no-op brake that is byte-for-byte today's behaviour.
+<Step title="Give the pause a file">
 
 ```python
-import asyncio
-import asyncio
-from praisonaiagents import Agent
-from praisonai_bot.gateway import WebSocketGateway
-
-gateway = WebSocketGateway()
-gateway.register_agent(Agent(name="Support", instructions="Help users"), agent_id="support")
-asyncio.run(gateway.start())   # gateway.control defaults to "off" -> NullEmergencyStop
-```
-
-</Step>
-
-<Step title="Enable the durable file brake">
-
-Selecting `backend: "file"` instantiates a durable sentinel that survives a restart and is shared across replicas that point at the same `path`.
-
-```python
-import asyncio
 import asyncio
 from praisonaiagents import Agent
 from praisonaiagents.gateway import EmergencyStopConfig, GatewayConfig
@@ -77,9 +65,7 @@ gateway.register_agent(Agent(name="Support", instructions="Help users"), agent_i
 asyncio.run(gateway.start())
 ```
 
-</Step>
-
-<Step title="Or configure it in gateway.yaml">
+Or in `gateway.yaml`:
 
 ```yaml
 gateway:
@@ -88,33 +74,107 @@ gateway:
     path: ~/.praisonai/state/gateway.pause
 ```
 
+Restart the gateway after you add or change this block. Pausing and resuming need no restart.
+
 </Step>
 
-<Step title="Drive the brake from Python (works today)">
+<Step title="Pause: create the file">
 
-Engage, inspect, and release the durable brake directly — the sentinel behaviour is available today.
+```bash
+mkdir -p ~/.praisonai/state
+touch ~/.praisonai/state/gateway.pause
+```
+
+Users who write now get `The operator has paused new work here. Please try again later.`
+
+`~` is the home of the user that runs the gateway. If that is another user or a container, use an absolute path that both can reach.
+
+</Step>
+
+<Step title="Resume: delete the file">
+
+```bash
+rm ~/.praisonai/state/gateway.pause
+```
+
+</Step>
+
+<Step title="Pause with a reason and a name">
+
+Pause from Python to record who paused and why. Use the same `path` as the gateway.
 
 ```python
 from praisonaiagents.gateway import EmergencyStopConfig
 
 brake = EmergencyStopConfig(
     backend="file",
-    path="/var/lib/praisonai/gateway.pause",
+    path="~/.praisonai/state/gateway.pause",
 ).to_estop()
 
-brake.engage(reason="cost spike", actor="mervin")
-assert brake.is_engaged() is True
-
-state = brake.state()
-# state.engaged, state.reason, state.actor, state.at
-
-brake.disengage()
-assert brake.is_engaged() is False
+brake.engage(reason="cost spike", actor="ops")
+print(brake.state())   # engaged, reason, actor, at
 ```
+
+To resume, delete the file or call `brake.disengage()`.
 
 </Step>
 
 </Steps>
+
+---
+
+## What the Pause Holds
+
+The pause does not stop work that is already running; only new work is held. One exception: on a channel with [`busy_mode: interrupt`](/features/bot-run-control#interrupt-on-built-in-bots), a new message from the same person still cancels their running turn, and then gets the paused message.
+
+| New work | While paused |
+|---|---|
+| WebSocket and chat channel messages | The user gets the paused message as the reply |
+| `POST /v1/chat/completions`, `POST /v1/responses` | Status `200` with the paused message as the answer. `/v1/responses` with `background` or `store` answers `202`, and the run ends as `failed` |
+| MCP tool calls to an agent | The paused message is the result |
+| [Inbound hooks](/features/gateway-hooks) that run an agent | Status `500` with `"rejected": true`. Hooks with `coalesce` answer `202`: with the `sqlite` store they run after the pause, with another store they are lost if the pause is still on when they fire |
+| Turns waiting in the [admission queue](/features/gateway-admission-control) | Refused when their turn comes |
+| [Scheduled jobs](/features/gateway-schedules) | Stay due and run once after the pause, unless their `misfire_grace_seconds` or `until` has passed |
+| [Kanban](/features/kanban) tasks | Stay ready and start after the pause |
+
+<Warning>
+A `webhook` channel answers its sender with success while paused, but the event is not handled and does not run later.
+</Warning>
+
+A refused chat or response request does not use up its `Idempotency-Key`, except with `background` or `store`. See [Safe Retries](/features/gateway-api-endpoints#safe-retries-idempotency-key).
+
+---
+
+## Kanban in Another Process
+
+A dispatcher that runs outside the gateway needs the path of the same pause file:
+
+{/* check-samples: ignore */}
+```bash
+export PRAISONAI_KANBAN_PAUSE_FILE=~/.praisonai/state/gateway.pause
+praisonai kanban dispatch
+```
+
+While paused, the command starts nothing and prints `No ready tasks to spawn`.
+
+---
+
+## See Who Paused and Why
+
+`GET /health` adds `emergency_stop` when `backend` is `file`:
+
+```json
+{
+  "emergency_stop": {
+    "engaged": true,
+    "reason": "cost spike",
+    "actor": "ops",
+    "at": 1767130500.123
+  }
+}
+```
+
+If the gateway needs a token, send it: other callers see only `status`. After `touch`, the file is empty, so `reason` is `unreadable-sentinel` and `actor` is empty.
 
 ---
 
@@ -165,7 +225,7 @@ An ambiguous brake holds new work rather than letting it run freely: any sentine
 |---|---|---|---|
 | Missing | `False` | `False` | `""` |
 | Present, valid JSON object | `True` | `True` | as written |
-| Present, unreadable / corrupt / permission error | `True` | `True` | `"unreadable-sentinel"` |
+| Present but empty (`touch`), corrupt or unreadable | `True` | `True` | `"unreadable-sentinel"` |
 | Valid JSON object, non-numeric `at` (e.g. `[]`) | `True` | `True` | `"unreadable-sentinel"` |
 
 ```python
@@ -202,6 +262,17 @@ Wired into `GatewayConfig` as `control` and surfaces in `GatewayConfig.to_dict()
   Full field, type, and default reference for `EmergencyStopConfig`, `EmergencyStopProtocol`, `NullEmergencyStop`, `FileEmergencyStop`, and `EmergencyStopState`
 </Card>
 
+### Errors at Startup
+
+An unknown key or backend under `control` in `gateway.yaml` stops the gateway with `Invalid gateway.control config:` and one of these messages. An empty `control:` or `backend:` still means off.
+
+| `control` | Message |
+|---|---|
+| `{path: /srv/gateway.pause}` | `'path' needs 'backend: file'` |
+| `{backed: file, path: /srv/gateway.pause}` | `unknown key 'backed'; expected 'backend' and 'path'` |
+| `{backend: file}` | `control backend 'file' requires a 'path'` |
+| `{backend: redis}` | `Invalid control backend 'redis'; expected 'off' or 'file'` |
+
 ---
 
 ## When to Enable
@@ -231,13 +302,15 @@ graph TB
 
 ---
 
-## Roadmap (what this ships vs. what comes next)
+## Not Covered Yet
 
-<Note>
-Kept intentionally minimal per the lightweight-and-powerful mandate: this PR ships the **shared core contract + fail-safe policy + config selector** only. The heavy bot-side wiring (WS inbound, kanban dispatch, scheduler seams) and the `praisonai gateway pause/resume` CLI belong in the wrapper/bot packages and are a natural follow-up that consumes this contract.
-</Note>
+These still take new work while the gateway is paused:
 
-Today's release ships the pure protocol, the `off`/`file` selector, and the audit-safe state snapshot. Selecting `backend: "file"` instantiates the durable brake and wires it into `GatewayConfig.control`; you can already engage it and inspect `state()` from Python. Consultation at the WebSocket inbound, kanban dispatch, and scheduler seams — plus a `praisonai gateway pause/resume` CLI — is follow-up work in the bot/wrapper packages.
+- `BotOS` without a gateway.
+- Scheduled jobs that run outside the gateway, such as a separate `praisonai schedule run` process.
+- Hooks with `deliver_only`, which run no agent but still send their message.
+
+No CLI command pauses the whole gateway yet. `praisonai gateway pause telegram` [pauses one channel](/features/gateway-channel-supervision#pause-channel).
 
 ---
 
@@ -246,7 +319,7 @@ Today's release ships the pure protocol, the `off`/`file` selector, and the audi
 <AccordionGroup>
 
 <Accordion title="Put the sentinel on durable, shared storage">
-Point `path` at a location that survives a restart and is visible to every replica — a mounted volume, not a container's ephemeral `/tmp`. That is what makes the hold outlast a crash and apply fleet-wide.
+Point `path` at a location that survives a restart and is visible to every replica — a mounted volume, not a container's ephemeral `/tmp`. That is what makes the hold outlast a crash and apply fleet-wide. The gateway's user must be able to enter the folder and its parents; otherwise the pause reads as off.
 </Accordion>
 
 <Accordion title="Always pass reason and actor when engaging">
@@ -254,7 +327,7 @@ Point `path` at a location that survives a restart and is visible to every repli
 </Accordion>
 
 <Accordion title="Trust the fail-safe, but alert on it">
-An unreadable or corrupt sentinel counts as engaged on purpose — new work stays held. Treat `state().reason == "unreadable-sentinel"` as a signal to inspect the file, not as a normal engaged state.
+An unreadable or corrupt sentinel counts as engaged on purpose — new work stays held. If nobody paused with `touch`, treat `state().reason == "unreadable-sentinel"` as a signal to inspect the file.
 </Accordion>
 
 <Accordion title="Leave it off unless an operator needs the brake">
@@ -273,6 +346,9 @@ Single-node dev and deployments without on-call control gain nothing from a dura
 </Card>
 <Card title="Gateway Admission Control" icon="gauge-high" href="/features/gateway-admission-control">
   Concurrency ceiling & backpressure.
+</Card>
+<Card title="Gateway Schedules" icon="calendar-clock" href="/features/gateway-schedules">
+  Jobs stay due while paused.
 </Card>
 <Card title="Gateway Graceful Drain" icon="power-off" href="/features/gateway-graceful-drain">
   Drain toward shutdown — orthogonal to the brake.
