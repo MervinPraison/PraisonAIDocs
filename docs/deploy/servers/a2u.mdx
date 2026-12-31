@@ -5,10 +5,10 @@ description: "Deploy agents with A2U (Agent-to-User) event streaming"
 icon: "broadcast-tower"
 ---
 
-Deploy agents with A2U (Agent-to-User) event streaming for real-time agent-to-user communication.
+Stream live agent events to your users with A2U (Agent-to-User).
 
 <Warning>
-In 4.12.0, `praisonai serve a2u` and the routes on a FastAPI app answer every `/a2u/...` request with `422`. Use the Starlette sample under [Python](#python).
+Up to 4.12.0, `praisonai serve a2u`, `praisonai serve unified` and the routes on a FastAPI app answer every `/a2u/...` request with `422`. Update to 4.13.0 or later, or use the Starlette sample under [Python](#python).
 </Warning>
 
 ## CLI
@@ -26,7 +26,15 @@ praisonai serve a2u --port 8083
 ✓ Starting A2U server on 127.0.0.1:8083
   Events: /a2u/events/<stream>
   Discovery: /__praisonai__/discovery
+  This server runs no agents. For the events of your agents, use:
+  praisonai serve unified --file agents.yaml
 ```
+
+Releases up to 4.13.0 do not print the last two lines.
+
+<Warning>
+`praisonai serve a2u` runs no agents, so its stream shows only `keepalive`. To run agents and stream their events, use [`praisonai serve unified`](/deploy/servers/unified#live-event-stream) in a release after 4.13.0.
+</Warning>
 
 ## Python
 
@@ -67,11 +75,13 @@ INFO:     Uvicorn running on http://127.0.0.1:8083
 | Event Type | Description |
 |------------|-------------|
 | `agent.started` | Agent started processing |
-| `agent.thinking` | Agent is thinking/processing |
+| `agent.thinking` | Agent is thinking/processing. Sent only if your code calls `emit_agent_thinking` |
 | `agent.response` | Agent generated response |
 | `agent.completed` | Agent completed task |
 | `agent.error` | Agent encountered error |
 | `agent.tool_call` | Agent called a tool |
+
+In releases after 4.13.0, `praisonai serve unified` sends all of these except `agent.thinking` for you. Each one has a `run_id` that is the same for all events of one request. See [Live Event Stream](/deploy/servers/unified#live-event-stream).
 
 ## Subscribe to Events
 
@@ -119,13 +129,69 @@ emit_agent_response(agent_id, "Here is my response")
 emit_agent_completed(agent_id, {"status": "success"})
 ```
 
+Run this in the same process as the A2U routes. Events do not travel between processes.
+
+### Automatic events on your own server
+
+`publish_agent_events()` sends `agent.started` and `agent.tool_call` for every PraisonAI agent in the process, except agents with their own `HookRegistry`. Your code sends the final answer:
+
+{/* check-samples: ignore */}
+```python
+import uuid
+
+from praisonaiagents import Agent
+from praisonai.endpoints.a2u_server import (
+    current_run_id,
+    emit_agent_completed,
+    emit_agent_error,
+    emit_agent_response,
+    publish_agent_events,
+)
+
+publish_agent_events()  # once is enough
+
+agent = Agent(name="Assistant", instructions="Answer briefly.")
+
+run_id = uuid.uuid4().hex[:12]
+current_run_id.set(run_id)  # for the automatic events
+answer = agent.chat("What is 2 + 2?")
+
+if answer is None:  # the model call failed
+    emit_agent_error("Assistant", "Agent failed", run_id=run_id)
+else:
+    emit_agent_response("Assistant", answer, run_id=run_id)
+    emit_agent_completed("Assistant", answer, run_id=run_id)
+```
+
+The `emit_*` functions do not read `current_run_id`, so pass `run_id` to them yourself.
+
+<Note>
+`publish_agent_events()`, `current_run_id` and `post()` need a PraisonAI release after 4.13.0. CrewAI and AutoGen agents send no automatic events here.
+</Note>
+
+<Warning>
+Every client of the stream sees the tool arguments of all these agents. Before you listen on another host, set `A2U_AUTH_TOKEN` and set `PRAISONAI_A2U_BIND_HOST` to that host.
+</Warning>
+
 ### Emitting events from tool callbacks
 
-Sync emitters (`emit_agent_started`, `emit_agent_thinking`, `emit_agent_tool_call`, `emit_agent_response`, `emit_agent_completed`, `emit_agent_error`) are safe to call from any thread, including a tool callback firing on a background thread. The event bus schedules delivery on the SSE consumer's own loop via `call_soon_threadsafe`, so events published from a different thread reach the stream instead of being silently dropped.
+Sync emitters (`emit_agent_started`, `emit_agent_thinking`, `emit_agent_tool_call`, `emit_agent_response`, `emit_agent_completed`, `emit_agent_error`) are safe to call from any thread, including a tool callback firing on a background thread. The event bus schedules delivery on the SSE consumer's own loop via `call_soon_threadsafe`, so events published from a different thread reach the stream instead of being silently dropped. Outside an event loop they wait for delivery; to send without waiting, use [`post()`](#send-without-waiting-with-post).
 
 Events published in the small window between `POST /a2u/subscribe` and the client's first `GET /a2u/events/sub/{id}` are buffered in a bounded pre-bind deque and drained into the queue on first consume. The cap is the same bound as the runtime queue (`PRAISONAI_A2U_QUEUE_MAX`), so a subscription that never consumes cannot grow without limit.
 
 If the queue is full (slow or stalled consumer), events are still dropped with a warning log — only cross-loop delivery and the subscribe→consume gap are fixed.
+
+### Send without waiting with `post()`
+
+`post()` hands over an event from any thread and returns at once, without a subscriber count. Use it in hooks and tools: outside an event loop, the `emit_*` functions and `publish_sync` wait for delivery, which can hang while the agent keeps the server's event loop busy.
+
+```python
+from praisonai.endpoints.a2u_server import A2UEvent, get_event_bus
+
+get_event_bus().post(A2UEvent(event_type="report.ready", data={"file": "report.pdf"}))
+```
+
+A full queue drops the event, as with the other functions.
 
 ### `publish_sync` and tracked delivery
 
@@ -154,13 +220,15 @@ async def emit():
 
 ```
 event: agent.started
-data: {"agent_id": "agent-123", "agent_name": "MyAgent"}
+data: {"agent_id": "MyAgent", "agent_name": "MyAgent", "run_id": "a1b2c3d4e5f6"}
 id: abc123
 
 event: agent.response
-data: {"agent_id": "agent-123", "response": "Hello!"}
+data: {"response": "Hello!", "run_id": "a1b2c3d4e5f6", "agent_id": "agents"}
 id: def456
 ```
+
+These come from `praisonai serve unified`. Events that you send with `emit_*` have a `run_id` only if you pass one.
 
 ## Python Client
 
@@ -260,7 +328,7 @@ A2U queue full for {sub_id} — dropping event {event_type}
 |-------|-----|
 | Port in use | `lsof -i :8083` |
 | Missing deps | `pip install "praisonai[api]"` |
-| No events | Check agent is emitting events |
+| No events | `serve a2u` runs no agents. Use [`praisonai serve unified`](/deploy/servers/unified#live-event-stream) in a release after 4.13.0 |
 | SSE not connecting | Check the firewall. For `0.0.0.0`, set `A2U_AUTH_TOKEN` |
 | `503` on a public bind | Set `A2U_AUTH_TOKEN` — non-loopback binds refuse unauthenticated traffic |
 | `429` on subscribe | Subscription cap hit; raise `PRAISONAI_A2U_MAX_SUBS` or free subscriptions |
