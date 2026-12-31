@@ -53,12 +53,18 @@ def chat_with_transcript_filter(
         if not fork._is_ephemeral():
             writes.append(partial(write, *args, **kwargs))
 
-    def append_deferred(message):
+    def defer_messages(messages):
+        # A filtered prompt becomes visible only when this fork commits.
+        if messages and "_staged_at" in messages[0]:
+            messages = [{**messages[0], "_staged_at": None}, *messages[1:]]
+        defer(agent._persist_messages, messages)
+
+    def append_deferred(*result):
         with agent._auto_save_lock:
             if committed is None:
-                deferred.append(message)
+                deferred.append(result)
             elif committed:
-                add_result(message)
+                add_result(*result)
 
     def checkpoint(result, messages=None, compacted=None, captured=None, compactor=None):
         # Passing a message snapshot keeps the default store's anchoring check
@@ -84,7 +90,7 @@ def chat_with_transcript_filter(
     fork._budget_cost = agent._budget_cost
     fork._cli_backend_session_state = agent._cli_backend_session_state
     fork._persist_message = partial(defer, agent._persist_message)
-    fork._persist_messages = partial(defer, agent._persist_messages)
+    fork._persist_messages = defer_messages
     fork._persist_compaction_checkpoint = checkpoint
     fork._persist_assistant_delta = noop
     fork._discard_partial_assistant_turn = noop
@@ -117,7 +123,8 @@ def chat_with_transcript_filter(
                 write()
             with agent._history_lock:
                 agent.chat_history.extend(messages)
-                agent.chat_history.extend(deferred)
+                for result in deferred:
+                    add_result(*result)
             committed = True
         agent._auto_save_session()
         return reply
