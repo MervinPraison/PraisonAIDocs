@@ -116,7 +116,7 @@ agent.start("Answer even during a provider outage")
 
 The agent retries the **same turn** against the next model in `fallback_models` in three cases:
 
-- **Outage:** the provider is down, overloaded, refuses the connection or does not answer in time.
+- **Outage:** the provider is down, overloaded, refuses the connection or does not answer in time. In releases after 4.13.0, moving to a different model adds no overload wait — see [Overload cooldown](#overload-cooldown).
 - **Missing model:** the provider answers that the model does not exist or that your key may not use it.
 - **Rate limit:** the model is over its limit (429).
 
@@ -146,6 +146,11 @@ sequenceDiagram
 
 ### How fast the next model takes over
 
+With plain model names such as `gpt-6.2-sol`, releases after 4.13.0 decide the wait like this:
+
+- **Different model:** no added wait after a rate limit (429) or an overload (503).
+- **Same model name:** the wait stays, so the retry backs off.
+
 In releases after 4.13.0, on the LiteLLM route (for example `provider/model` names), PraisonAI retries a failing request only once more, after at most 1 second, before the next model takes over. A longer `retry=` wait does not apply to that switch.
 
 The total wait can be longer: the provider client may first make quick retries of its own, following the server's `Retry-After`, and a stream also asks the first model again without streaming.
@@ -158,6 +163,90 @@ This happens only when all of these are true:
 - No streamed text has been shown.
 
 If the server's name cannot be resolved, or there is no network route to it, the request is retried on its own time budget (300 seconds by default). The last model in the chain keeps its usual retries.
+
+### Overload cooldown
+
+In releases after 4.13.0, a 503 that moves the turn to a different model adds no wait; a 503 that retries the same model still waits.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.config import LLMConfig
+
+agent = Agent(
+    instructions="You are a helpful assistant",
+    model=LLMConfig(model="gpt-6.2-sol", fallback_models=["gpt-6-luna"]),
+)
+agent.start("Answer even when the primary is overloaded")
+```
+
+A chain that names the same model waits before it tries again:
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.config import LLMConfig
+
+agent = Agent(
+    instructions="You are a helpful assistant",
+    model=LLMConfig(model="gpt-6-luna", fallback_models=["gpt-6-luna"]),
+)
+agent.start("Try again if the model is overloaded")
+```
+
+```mermaid
+graph TB
+    Q{Plain model name?}
+    Q -->|"No: provider/model or model object"| Short[Short retry, then next model]
+    Q -->|Yes| Q2{Next entry is the same model?}
+    Q2 -->|No| Skip[Call the next model now]
+    Q2 -->|Yes| Wait[Wait, then try again]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef skip fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef wait fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Q,Q2 question
+    class Short,Skip skip
+    class Wait wait
+```
+
+For plain model names, the wait PraisonAI adds before the next call is:
+
+| Primary error | Next entry | After 4.13.0 | Up to 4.13.0 |
+|---------------|------------|-----------------------|--------------|
+| Rate limit (429) | Different model | None | None |
+| Rate limit (429) | Same model | 30–90 s, or based on `Retry-After` | Same |
+| Overload (503, other server errors, timeouts) | Different model | **None** | About 15 s |
+| Overload (503, other server errors, timeouts) | Same model | About 15 s | Same |
+
+The overload wait is random, between 7.5 and 22.5 seconds on the first failure. The provider client may retry first, following the server's `Retry-After`.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Primary as gpt-6.2-sol
+    participant Fallback as gpt-6-luna
+
+    User->>Agent: prompt
+    Agent->>Primary: chat completion
+    Primary-->>Agent: 503 overloaded
+    alt Up to 4.13.0
+        Note over Agent: wait about 15 s
+    else After 4.13.0
+        Note over Agent: no wait
+    end
+    Agent->>Fallback: same messages
+    Fallback-->>Agent: response
+    Agent-->>User: reply
+```
+
+<Note>
+`provider/model` names and model objects never had this 15-second wait at the switch, and a same-name entry there gets short retries instead. A plain name with `base_url` behaves the same way when LiteLLM is installed; without LiteLLM, it follows the table above.
+</Note>
+
+<Note>
+`agent.start` and `await agent.astart` behave the same, with or without streaming.
+</Note>
 
 ## Fallback after a tool runs
 
@@ -192,6 +281,8 @@ See also: [Replay-Safe Retries](/features/replay-safe-retries), [Agent Retry](/f
 ## Observing the Switch
 
 Subscribe to `HookEvent.MODEL_FALLBACK` (or the `MODEL_FALLBACK` stream event) to react the moment the primary model is swapped out — for alerts, metrics, a UI notice, or a per-user notification.
+
+The hook fires before any [overload cooldown](#overload-cooldown). In releases after 4.13.0, the time from the hook to the backup's answer no longer includes that wait when the model changes.
 
 <Note>
 MODEL_FALLBACK is dispatched through the **agent-scoped** hook registry passed via `Agent(hooks=...)`. Register on the agent's registry (as shown below) so the hook fires on both sync and async runs. Hooks registered only on the global default registry may be skipped on the async path.
