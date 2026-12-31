@@ -1,0 +1,290 @@
+---
+title: "Redis and Valkey Knowledge"
+sidebarTitle: "Redis & Valkey Knowledge"
+description: "Store document embeddings and metadata in Redis or Valkey, and let an agent search them"
+icon: "database"
+---
+
+Keep your documents in Redis or Valkey, and let an agent search them and name the source of each answer.
+
+```mermaid
+graph LR
+    subgraph "Redis and Valkey Knowledge"
+        Q[📋 Question] --> A[🤖 Agent]
+        A --> T[🔎 search_docs tool]
+        T --> S[🗄️ Redis or Valkey]
+        S --> R[✅ Text + metadata]
+    end
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q input
+    class A agent
+    class T,S process
+    class R output
+```
+
+<Note>
+Use a PraisonAI release after 4.13.0. In 4.13.0 and earlier, both stores drop document metadata, and the Redis store fails with "redis is required" when redis-py 6 or newer is installed.
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Start a Server">
+
+The server needs its vector search module, which these images include. The sample below also needs `OPENAI_API_KEY` set.
+
+<Tabs>
+<Tab title="Redis">
+
+```bash
+pip install -U "praisonai[redis]>4.13.0"
+docker run -d -p 127.0.0.1:6379:6379 redis/redis-stack-server
+```
+
+</Tab>
+<Tab title="Valkey">
+
+```bash
+pip install -U "praisonai[valkey]>4.13.0"
+docker run -d -p 127.0.0.1:6379:6379 valkey/valkey-bundle
+```
+
+</Tab>
+</Tabs>
+
+</Step>
+
+<Step title="Simple Usage">
+
+Save a document, then give the agent a tool that searches the store.
+
+```python
+from praisonaiagents import Agent, embedding
+from praisonai.persistence import KnowledgeDocument, create_knowledge_store
+
+store = create_knowledge_store("redis", url="redis://localhost:6379")
+# Valkey: store = create_knowledge_store("valkey", host="localhost", port=6379)
+store.create_collection("docs", dimension=1536)
+
+text = "Refunds take 5 business days."
+store.upsert("docs", [KnowledgeDocument(
+    id="refunds",
+    content=text,
+    embedding=embedding(text).embeddings[0],
+    metadata={"source": "policy.pdf", "page": 4},
+)])
+
+def search_docs(question: str) -> str:
+    """Search the company documents."""
+    hits = store.search("docs", embedding(question).embeddings[0], limit=3)
+    return "\n".join(f"{hit.content} (source: {hit.metadata})" for hit in hits)
+
+agent = Agent(
+    name="Support",
+    instructions="Answer from search_docs and name the source file and page.",
+    tools=[search_docs],
+)
+agent.start("How long do refunds take?")
+```
+
+</Step>
+
+<Step title="With Configuration">
+
+Pass the password if your server requires one, and a `prefix` to keep one app's documents apart from another's.
+
+<Tabs>
+<Tab title="Redis">
+
+```python
+import os
+from praisonai.persistence import create_knowledge_store
+
+store = create_knowledge_store(
+    "redis",
+    host="localhost",
+    port=6379,
+    password=os.getenv("REDIS_PASSWORD"),
+    prefix="support:vec:",
+)
+```
+
+</Tab>
+<Tab title="Valkey">
+
+```python
+import os
+from praisonai.persistence import create_knowledge_store
+
+store = create_knowledge_store(
+    "valkey",
+    host="localhost",
+    port=6379,
+    password=os.getenv("VALKEY_PASSWORD"),
+    prefix="support:vec:",
+)
+```
+
+</Tab>
+</Tabs>
+
+</Step>
+</Steps>
+
+<Warning>
+`Agent(knowledge=...)` cannot use these stores: as a top-level `vector_store` provider, `redis` or `valkey` raises a `ValueError` on first use. Search them through a tool, as above. For providers that work with `knowledge=`, see [Knowledge Backends](/features/knowledge-backends).
+</Warning>
+
+---
+
+## How It Works
+
+The agent calls your tool, and the store returns the closest documents with their metadata.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Tool as search_docs
+    participant Store as Redis or Valkey
+
+    User->>Agent: How long do refunds take?
+    Agent->>Tool: search_docs(question)
+    Tool->>Store: search("docs", embedding)
+    Store-->>Tool: content + metadata
+    Tool-->>Agent: text with source and page
+    Agent-->>User: 5 business days (policy.pdf, page 4)
+```
+
+---
+
+## Metadata
+
+`upsert()` and `insert()` save metadata as JSON text; `search()` and `get()` return it as a dict.
+
+| You save | You get back |
+|----------|--------------|
+| Text, numbers, booleans, `None`, lists, dicts | The same value |
+| `date`, `datetime` | Text, such as `"2026-01-02"` |
+| `tuple` | A list |
+
+### Documents saved before the fix
+
+Documents saved with 4.13.0 or earlier return `metadata={}`. The index keeps working, so add the metadata by saving each document again with the same `id`:
+
+```python
+from praisonai.persistence import create_knowledge_store
+
+store = create_knowledge_store("redis", url="redis://localhost:6379")
+
+document = store.get("docs", ["refunds"])[0]
+document.metadata = {"source": "policy.pdf", "page": 4}
+store.upsert("docs", [document])
+```
+
+### Filters
+
+Metadata is stored but not indexed, so neither store can filter a search by it: `search(..., filters={"source": "policy.pdf"})` raises an error.
+
+To search one group of documents, [give it its own collection](#one-collection-per-group).
+
+---
+
+## Configuration Options
+
+Pass these to `create_knowledge_store()`.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `url` | `str` | `None` | Redis only, such as `redis://localhost:6379`. Replaces `host`, `port` and `password` |
+| `host` | `str` | `"localhost"` | Server host |
+| `port` | `int` | `6379` | Server port |
+| `password` | `str` | `None` | Server password |
+| `prefix` | `str` | `"praison:vec:"` | Start of every key and index name |
+
+<Warning>
+Valkey ignores `url`: set `host` and `port` instead. For Redis with a password, use `host`, `port` and `password`, because the store writes the whole `url` to the log at `INFO` level.
+</Warning>
+
+`create_collection(name, dimension, distance="cosine")` sets how a collection compares documents. For Valkey, use only letters, digits and `_` in the name.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `dimension` | `int` | Required | Length of your embeddings; `1536` for the default `embedding()` model |
+| `distance` | `str` | `"cosine"` | `"cosine"`, `"euclidean"` or `"dot"`. Any other value is treated as `"cosine"` |
+
+<Warning>
+A document whose embedding has another length is saved without an error, but no search finds it. To change `dimension` or `distance`, call `store.delete_collection(name)` first; this also deletes its documents.
+</Warning>
+
+---
+
+## Common Patterns
+
+### One collection per group
+
+Search only the documents you want by keeping each group in its own collection.
+
+```python
+from praisonai.persistence import create_knowledge_store
+
+store = create_knowledge_store("redis", url="redis://localhost:6379")
+store.create_collection("policies", dimension=1536)
+store.create_collection("invoices", dimension=1536)
+```
+
+### One prefix per app
+
+Share a server between apps or environments with a different `prefix` for each.
+
+```python
+from praisonai.persistence import create_knowledge_store
+
+staging = create_knowledge_store("redis", url="redis://localhost:6379", prefix="staging:vec:")
+production = create_knowledge_store("redis", url="redis://localhost:6379", prefix="production:vec:")
+```
+
+A prefix only separates names. Anyone who can log in to the server can read every prefix.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Save the source with every document">
+Put `source` and `page` in the metadata, and return them from your tool so the agent can name them.
+</Accordion>
+<Accordion title="Use one embedding model per collection">
+Embed documents and questions with the same model, and set `dimension` to match it.
+</Accordion>
+<Accordion title="Keep secrets out of metadata">
+Metadata is plain text that anyone with access to the server can read, and your tool passes it to the model.
+</Accordion>
+<Accordion title="Keep the server private">
+The sample server has no password and accepts connections only from your computer. Set a password before you open it to a network.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Knowledge Backends" icon="book" href="/features/knowledge-backends">
+  Backends that work directly with `knowledge=`
+</Card>
+<Card title="Database Persistence" icon="database" href="/features/persistence">
+  All conversation, state and knowledge stores
+</Card>
+<Card title="Async Knowledge Store" icon="bolt" href="/features/async-knowledge-store">
+  Search a store without blocking other agents
+</Card>
+<Card title="Redis State Store" icon="cubes-stacked" href="/features/persistence-redis">
+  Keep agent state in Redis
+</Card>
+</CardGroup>

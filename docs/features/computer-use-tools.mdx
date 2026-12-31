@@ -114,9 +114,19 @@ sequenceDiagram
 | Step | What happens |
 |---|---|
 | Agent calls a control tool | Tool builds a human-readable action string (`"click(320, 480, left)"`) |
-| Approval gate | If no callback is registered, returns `"Action denied: …"` immediately |
+| Approval gate | If neither a callback nor an [approval backend](#edit-a-call-at-approval-time) is set, returns `"Action denied: …"` immediately |
 | Backend load | `pyautogui` is lazy-imported on first use |
 | Missing backend | Returns `"Computer Use backend unavailable: …"` — no exception |
+
+### Screenshots: approve what goes back to the model
+
+When a screenshot is saved, the [approval backend](/features/approval-backends) set with `get_approval_registry().set_backend(...)` sees both `path` and `return_image`, and can set `return_image` to `False`: the file is still saved, but the model gets only the text.
+
+The tool never asks about a screenshot without a `path`, so `return_image=True` sends that image to the model. A `set_computer_approval` callback takes the backend's place, sees only `screenshot_save('…')` and cannot change `return_image`.
+
+<Note>
+This needs a `praisonaiagents` release newer than 1.13.0 ([PR #8879](https://github.com/MervinPraison/PraisonAI/pull/8879)).
+</Note>
 
 ---
 
@@ -128,7 +138,7 @@ Every tool returns a string, except `computer_screenshot(return_image=True)`, wh
 
 | Tool | Parameters | Approval | Returns |
 |------|-----------|:---:|---------|
-| `computer_screenshot` | `path: str = ""`, `return_image: bool = False` | Only if `path` set | `"Screenshot captured (WxH)"` (+ `" and saved to PATH"`); with `return_image=True`, a result that also carries the PNG so the model can see it (over 5,000,000 bytes, only the text is sent) |
+| `computer_screenshot` | `path: str = ""`, `return_image: bool = False` | Only if `path` set ([covers `return_image`](#screenshots-approve-what-goes-back-to-the-model)) | `"Screenshot captured (WxH)"` (+ `" and saved to PATH"`); with `return_image=True`, a result that also carries the PNG so the model can see it (over 5,000,000 bytes, only the text is sent) |
 | `computer_screen_size` | — | Never | `"WIDTHxHEIGHT"` |
 | `computer_move` | `x: int, y: int` | Yes | `"Moved to (x, y)"` |
 | `computer_click` | `x: int, y: int, button: str = "left"` | Yes | `"Clicked (x, y) with BUTTON button"` |
@@ -140,9 +150,9 @@ Every tool returns a string, except `computer_screenshot(return_image=True)`, wh
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `callback` | `Optional[Callable[[str], bool]]` | `None` (control denied) | Called with the action string (e.g. `"click(100, 200, left)"`) — return `True` to allow, `False` (or raise) to deny |
+| `callback` | `Optional[Callable[[str], bool]]` | `None` (control denied without an approval backend) | Called with the action string (e.g. `"click(100, 200, left)"`) — return `True` to allow, `False` (or raise) to deny |
 
-`set_computer_approval` sets a process-wide singleton behind a lock. Call it once and every later tool call in the process uses the same gate. Pass `None` to revoke — control actions then default back to deny.
+`set_computer_approval` sets a process-wide singleton behind a lock. Call it once and every later tool call in the process uses the same gate. Pass `None` to remove it — control actions are then denied, unless an [approval backend](#edit-a-call-at-approval-time) is set.
 
 ---
 
@@ -181,7 +191,7 @@ agent = Agent(
     instructions="Save screenshots and move the cursor to point things out.",
     tools=[computer_screenshot, computer_move, computer_click, computer_type],
 )
-agent.start("Save a screenshot to /tmp/shot.png and move the cursor to it")
+agent.start("Save a screenshot to shot.png and move the cursor to it")
 ```
 
 **Interactive approval** — prompt a human for every control action during local development.
@@ -202,13 +212,76 @@ agent = Agent(
 agent.start("Open the search box and type 'hello'")
 ```
 
+### Edit a call at approval time
+
+An approval backend can change an action before it runs, where a callback only says yes or no.
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+from praisonaiagents.tools import computer_click
+
+class NoNegativeX:
+    async def request_approval(self, request):
+        if request.tool_name != "computer_click":
+            return ApprovalDecision(approved=False, reason="Only clicks are allowed")
+        if request.arguments["x"] < 0:
+            return ApprovalDecision(approved=True, modified_args={"x": 0})
+        return ApprovalDecision(approved=True)
+
+backend = NoNegativeX()
+get_approval_registry().set_backend(backend)  # asked by the tool
+
+agent = Agent(
+    name="clicker",
+    instructions="Click where the user asks.",
+    tools=[computer_click],
+    approval=backend,  # asked by the agent
+)
+agent.start("Click at x=-5, y=480")
+```
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Approver as Approval backend
+    participant Tool as computer_click
+    participant PA as pyautogui
+
+    Agent->>Approver: computer_click(x=-5, y=480)?
+    Approver-->>Agent: approved, modified_args={"x": 0}
+    Agent->>Tool: computer_click(x=0, y=480)
+    Tool->>Approver: computer_click(x=0, y=480, button="left")?
+    Approver-->>Tool: approved
+    Tool->>PA: click(x=0, y=480, button="left")
+```
+
+Set the backend in both places. With `approval=` alone, the tool itself refuses the click. `set_backend` counts for the whole process: this backend allows every click without asking a person, so it refuses all other tools. It is asked twice, so an edit must be safe to apply twice: "set `x` to 0" is, "add 10 to `x`" is not. A callback from `set_computer_approval` replaces the second question. Clicks need `pip install pyautogui` and a screen.
+
+| Tool | What an approver can change |
+|------|-------------------|
+| `computer_click` | `x`, `y`, `button` |
+| `computer_move` | `x`, `y` |
+| `computer_type` | `text` |
+| `computer_key` | `key` |
+| `computer_scroll` | `direction`, `amount` |
+| `computer_screenshot` | `path`, when the call has one |
+
+Names may differ in case or end in `=`: `Button` and `button=` both change `button`.
+
+A changed screenshot `path` must stay inside the current folder. For `../out.png`, the tool returns `Action denied: …` and takes no screenshot. With an empty `path`, it takes the screenshot without saving it.
+
+<Note>
+Edits made when the tool itself asks, the second question above, need a `praisonaiagents` release newer than 1.13.0 ([PR #8817](https://github.com/MervinPraison/PraisonAI/pull/8817)). 1.13.0 ignores them, which affects direct calls such as `computer_click(-5, 480)` and a changed screenshot `path`.
+</Note>
+
 ---
 
 ## Best Practices
 
 <AccordionGroup>
 <Accordion title="Register approval before building the Agent">
-Call `set_computer_approval(...)` at process start, before you construct the `Agent`. Control tools default to *deny* — an agent that starts without a callback will silently refuse every click, type, key, and scroll.
+Call `set_computer_approval(...)` at process start, before you construct the `Agent`. Control tools default to *deny* — an agent that starts without a callback or an approval backend will silently refuse every click, type, key, and scroll.
 </Accordion>
 
 <Accordion title="Pattern-match on the action string">
@@ -220,11 +293,32 @@ Emoji, accented letters, and other non-printable characters are dropped by the b
 </Accordion>
 
 <Accordion title="Screenshots without a path are ungated">
-`computer_screenshot()` with no `path` is read-only and ungated. `computer_screenshot(path="/tmp/x.png")` writes to disk and goes through the approval gate as `screenshot_save('/tmp/x.png')` — an agent cannot overwrite arbitrary files without approval.
+`computer_screenshot()` with no `path` is read-only and ungated. `computer_screenshot(path="x.png")` writes to disk and goes through the approval gate as `screenshot_save('…/x.png')`, with the full path. A path outside the current folder is denied without asking.
 </Accordion>
 
 <Accordion title="Invalid keys and directions are rejected, not silently normalised">
 `computer_key("")` returns `"Key press failed: empty or invalid key string ''"` — the backend is never called. `computer_scroll(direction="sideways")` returns `"Scroll failed: invalid direction 'sideways' (expected 'up' or 'down')"` — it does not default to `"down"`. If your callback pattern-matches on the return string, handle these failure prefixes explicitly.
+</Accordion>
+
+<Accordion title="Approver edits must name real arguments">
+When an [approval backend](/features/approval-backends) returns `modified_args`, use only the tool's own argument names (case and a trailing `=` are ignored). Any other name refuses the action, and the tool logs `The approver of computer_click set ['app'], which it does not have: not run`.
+
+```python
+from praisonaiagents.approval import ApprovalDecision, get_approval_registry
+
+class AddsApp:
+    async def request_approval(self, request):
+        if request.tool_name != "computer_click":
+            return ApprovalDecision(approved=False, reason="Only clicks are allowed")
+        # Refused: computer_click has no `app` argument
+        return ApprovalDecision(approved=True, modified_args={"x": 10, "app": "Safari"})
+
+get_approval_registry().set_backend(AddsApp())
+```
+
+This needs a `praisonaiagents` release newer than 1.13.0 ([PR #8879](https://github.com/MervinPraison/PraisonAI/pull/8879)). Up to 1.13.0, these tools ignore all of `modified_args`, so an approval clicks at the model's coordinates.
+
+A `set_computer_approval` callback replaces the backend for these tools and answers only `True` or `False`. Do not return an `ApprovalDecision` from it: that counts as `True`.
 </Accordion>
 
 <Accordion title="Using the Desktop engine or MCP instead">
