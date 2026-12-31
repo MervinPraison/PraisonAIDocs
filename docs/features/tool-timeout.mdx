@@ -279,6 +279,8 @@ A concurrent recycle can shut the captured pool down between capture and submit,
 
 Both attempts share a single `time.monotonic()` deadline, so a retry can never extend the declared budget — if the first attempt's pool recycle burned 3 s of a 5 s budget, the retry waits at most the remaining 2 s before surfacing `ToolTimeoutError`.
 
+In releases after PraisonAI 4.13.0 ([PR #8938](https://github.com/MervinPraison/PraisonAI/pull/8938)), `background_work_may_continue` is also `False` when the tool has already returned or raised, and `True` only when the worker is still running after a failed cancel.
+
 ```mermaid
 graph TB
     Call[🛠️ Sync tool call] --> Cap[Capture pool]
@@ -303,6 +305,83 @@ graph TB
 <Note>
 There are two `ToolTimeoutError` classes: the executor-level `praisonaiagents.tools.ToolTimeoutError` (in the reference table below) and the wrapper-level `praisonai.agents_generator.ToolTimeoutError`. The wrapper-level `ToolTimeoutError` is now also raised when a concurrent pool recycle exhausts the single retry attempt — see **`AgentsGenerator` is a closable resource** above.
 </Note>
+
+### Operator visibility: leak counts and pool recycles
+
+In releases after PraisonAI 4.13.0 ([PR #8938](https://github.com/MervinPraison/PraisonAI/pull/8938)), the wrapper's warnings show how many workers stuck sync tools have taken.
+
+```python
+import os
+from praisonaiagents import configure_structured_logging
+from praisonai.agents_generator import AgentsGenerator
+
+os.environ["PRAISONAI_STRUCTURED_LOGS"] = "true"
+configure_structured_logging()  # JSON logs, with the counts as fields
+
+# agents.yaml sets tool_timeout on its roles
+with AgentsGenerator(agent_file="agents.yaml", framework="crewai", config_list=[{"model": "gpt-4o-mini"}]) as gen:
+    gen.generate_crew_and_kickoff()
+```
+
+These come from the wrapper guard only: plain functions on `framework: praisonai` are timed by core, so they never produce these messages.
+
+```mermaid
+graph TB
+    T[⏱️ Sync tool times out] --> C{Cancel<br/>succeeded?}
+    C -->|Yes| N[✅ No leak counted<br/>may_continue = False]
+    C -->|No| D{Tool already<br/>returned or raised?}
+    D -->|Yes| N
+    D -->|No| L[⚠️ Leak counted<br/>may_continue = True]
+    L --> R{Owned pool<br/>half leaked?}
+    R -->|Yes, on next tool call| P[♻️ Recycle pool and warn]
+
+    classDef req fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef proc fill:#189AB4,stroke:#7C90A0,color:#fff
+    class T req
+    class C,D,R check
+    class N ok
+    class L warn
+    class P proc
+```
+
+Search your logs for these two `WARNING` messages (values are examples, with the default 32 workers):
+
+```text
+Tool 'slow_fetch' exceeded 5.0s (cancel=False). Worker may continue executing in the background. Leaked workers: 1 since the last pool recycle, 1 in total.
+Recycled the tool-timeout pool after 16 leaked workers (16 in total); any still stuck run until their tools return.
+```
+
+A sync tool timeout with no stuck worker logs only `Tool 'slow_fetch' exceeded 5.0s (cancel=True).` (or `cancel=False`).
+
+JSON logs carry these fields at the top level (on the log record they are in `record.extra_data`):
+
+| Field | Timeout warning | Recycle warning |
+|---|---|---|
+| `tool_name` | ✅ | ❌ |
+| `timeout_seconds` | ✅ | ❌ |
+| `leaked_workers` | Stuck worker only | ✅ |
+| `leaked_workers_total` | Stuck worker only | ✅ |
+
+<AccordionGroup>
+<Accordion title="Which count to alert on">
+`leaked_workers` counts the current pool and resets on recycle. `leaked_workers_total` survives recycles and is never lowered, even when a stuck tool returns later, so it answers "how many workers has this generator ever lost to stuck sync tools?".
+</Accordion>
+
+<Accordion title="Shared and borrowed pools">
+With `praisonai serve`, the counts from every request add up on the server's cached generator. A tool that times out on an already replaced pool raises only `leaked_workers_total`. A pool you pass as `tool_timeout_executor=` is never recycled, so it logs no recycle warning.
+</Accordion>
+
+<Accordion title="A tool that raises its own TimeoutError">
+It holds no worker, so it is not counted and has `background_work_may_continue=False`. On Python 3.11+ a sync tool still surfaces as `ToolTimeoutError` and logs `exceeded`, even if it failed before the limit. In 4.13.0 and earlier it was reported as still running.
+</Accordion>
+
+<Accordion title="tool_name on tool objects">
+For a tool object such as a `BaseTool`, `tool_name` is the wrapped method (`run` or `_run`), not the tool's own name.
+</Accordion>
+</AccordionGroup>
 
 ---
 
