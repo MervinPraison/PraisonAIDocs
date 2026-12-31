@@ -1,0 +1,263 @@
+---
+title: "Background Work From Inside Workflows"
+sidebarTitle: "Background From Workflows"
+description: "Start background work from inside a workflow or team, and let it finish after the outer run returns"
+icon: "clock"
+---
+
+Start a background thread from inside a step, or an `asyncio` task from an async team task, and it keeps running after the outer run returns normally.
+
+```python
+import contextvars
+import threading
+
+from praisonaiagents import Agent, Workflow
+
+writer = Agent(name="Writer", instructions="Write a short report on the topic")
+jobs = []
+
+def write_report(topic):
+    print(Workflow(steps=[writer]).start(topic)["output"])
+
+def start_report(context):
+    job = threading.Thread(
+        target=contextvars.copy_context().run, args=(write_report, context.input)
+    )
+    job.start()
+    jobs.append(job)
+    return "Your report is on its way"
+
+print(Workflow(steps=[start_report]).start("AI agents")["output"])
+jobs[0].join()  # keep the program running until the report is written
+```
+
+```mermaid
+graph LR
+    subgraph "Background Work From Workflows"
+        Outer[🤖 Outer Workflow] -->|starts in a step| Bg[🧵 Background Workflow]
+        Outer --> Done[✅ Outer returns]
+        Bg --> Later[✅ Finishes later]
+    end
+
+    classDef outer fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef bg fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Outer outer
+    class Bg bg
+    class Done,Later result
+```
+
+<Note>
+This needs a release after PraisonAI 4.14.0 ([PR #9059](https://github.com/MervinPraison/PraisonAI/pull/9059)). Up to 4.14.0, background work that copied the context is cancelled with `InterruptedError("Workflow cancelled")` when an async workflow, `parallel()` block, async team, planning step with tools, or handoff to a `chat()`-only agent ends. On those releases, start it with an empty context: use `contextvars.Context().run` instead of `contextvars.copy_context().run`, or `asyncio.create_task(..., context=contextvars.Context())` (Python 3.11 or newer).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="From an async workflow">
+The user gets a reply at once, and the report arrives later.
+
+```python
+import asyncio
+import contextvars
+import threading
+
+from praisonaiagents import Agent, Workflow
+
+writer = Agent(name="Writer", instructions="Write a short report on the topic")
+jobs = []
+
+def write_report(topic):
+    print(Workflow(steps=[writer]).start(topic)["output"])
+
+def start_report(context):
+    job = threading.Thread(
+        target=contextvars.copy_context().run, args=(write_report, context.input)
+    )
+    job.start()
+    jobs.append(job)
+    return "Your report is on its way"
+
+async def main():
+    result = await Workflow(steps=[start_report]).astart("AI agents")
+    print(result["output"])
+
+asyncio.run(main())
+jobs[0].join()
+```
+</Step>
+
+<Step title="From a parallel branch">
+One branch starts the report while another answers the user.
+
+```python
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
+
+from praisonaiagents import Agent, Workflow, parallel
+
+writer = Agent(name="Writer", instructions="Write a short report on the topic")
+responder = Agent(name="Responder", instructions="Answer in one sentence")
+background = ThreadPoolExecutor(max_workers=2)
+
+def write_report(topic):
+    print(Workflow(steps=[writer]).start(topic)["output"])
+
+def start_report(context):
+    background.submit(contextvars.copy_context().run, write_report, context.input)
+    return "Report started"
+
+flow = Workflow(steps=[parallel([start_report, responder])])
+print(flow.start("AI agents")["output"])
+background.shutdown()  # waits for the report
+```
+</Step>
+
+<Step title="From an agent team task">
+An `async` task handler starts the report as an `asyncio` task. Set `async_execution=True` so the handler runs on your event loop, and await the report before the loop ends.
+
+```python
+import asyncio
+
+from praisonaiagents import Agent, AgentTeam, Task, Workflow
+
+writer = Agent(name="Writer", instructions="Write a short report on the topic")
+assistant = Agent(name="Assistant", instructions="Keep the user informed")
+jobs = []
+
+async def start_report(context):
+    report = Workflow(steps=[writer])
+    jobs.append(asyncio.create_task(report.astart("AI agents")))
+    return "Report started"
+
+team = AgentTeam(
+    agents=[assistant],
+    tasks=[Task(description="Start the report", handler=start_report, async_execution=True)],
+)
+
+async def main():
+    await team.astart()
+    report = await jobs[0]
+    print(report["output"])
+
+asyncio.run(main())
+```
+</Step>
+</Steps>
+
+<Warning>
+Do not use `asyncio.create_task` inside a `Workflow` step. In an `async def` step the task is cancelled when the step ends, and a regular step has no running event loop. Use a thread there.
+</Warning>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Outer as Outer Run
+    participant Bg as Background Work
+
+    User->>Outer: start
+    Outer->>Bg: start with a copy of the context
+    Outer-->>User: result (no stop signal)
+    Bg->>Bg: next step checks for a stop
+    Bg-->>User: report
+```
+
+A background copy of the context carries the outer run's stop signal. A run that returns normally never sends it.
+
+| How you start it | Gets the outer run's stop signal |
+|------------------|----------------------------------|
+| `threading.Thread(target=contextvars.copy_context().run, args=(job,))` | Yes |
+| `pool.submit(contextvars.copy_context().run, job)` | Yes |
+| `asyncio.create_task(...)` or `asyncio.to_thread(...)` on your own event loop | Yes, the context is copied for you |
+| `threading.Thread(target=contextvars.Context().run, args=(job,))` | No, it starts with an empty context |
+
+Copy the context when the background work belongs to this run, such as for tracing and so that cancelling the run cancels it too. Use an empty context when it must never be stopped by the run.
+
+<Warning>
+An empty context carries nothing over from the run, including its approvals and network egress policy. To keep the egress policy, wrap your function in `keep_egress_policy` from `praisonaiagents.tools.url_safety`.
+</Warning>
+
+---
+
+## When Background Work Is Stopped
+
+The signal is sent only when the outer run gives up on work that is still running.
+
+| What happens to the outer run | Background work told to stop? |
+|-------------------------------|-------------------------------|
+| Returns normally | No |
+| A workflow step or team task raises an error | No |
+| The planning step of `achat()` raises an error (work started by a planning tool) | Yes |
+| Cancelled while running (`task.cancel()`, `asyncio.wait_for` timeout, Ctrl+C under `asyncio.run`) | Yes |
+| A handoff to a `chat()`-only agent times out while `chat()` is still running | Yes |
+| `parallel(..., timeout=...)` expires with branches still running | Yes |
+| `parallel(..., on_failure="fail_fast")` fails with branches still running | Yes |
+| `fail_fast` fails after every other branch has finished | No |
+
+When a `parallel()` block times out or fails fast, the signal reaches background work started by **any** of its branches, including branches that already finished.
+
+The stop is cooperative: a background workflow ends before its next step with `InterruptedError("Workflow cancelled")`, and its agents send no more model requests.
+
+<Note>
+`Include(workflow=...)` is not background work. It runs as part of the parent, so cancelling the parent cancels it too.
+</Note>
+
+---
+
+## Where This Applies
+
+| Outer run | Example |
+|-----------|---------|
+| Async workflow | `await flow.astart("topic")` |
+| Parallel branches | `parallel([start_report, responder])` |
+| Async agent team | `await team.astart()` |
+| Handoff to an agent that has only `chat()` | `await handoff.execute_async(source, prompt)` |
+| Work started by a planning tool | `await agent.achat("topic")` with `planning=PlanningConfig(tools=[...])` |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Give each background run its own Workflow">
+A `Workflow` can be run again after it finishes, but not twice at once: the second call raises `RuntimeError`. Create it inside the background function.
+</Accordion>
+
+<Accordion title="Keep your program and event loop alive">
+Wait for background work before your script ends: join the thread or shut down the executor. An agent call made after the main code has ended can fail with a misleading `Connection error.` and return no output.
+
+`asyncio.run()` cancels tasks that are still pending when `main()` returns, so keep a reference to each task and await it.
+</Accordion>
+
+<Accordion title="Time limits travel with a copied context">
+A limit on the run that started the work, such as a handoff's `timeout_seconds` (300 seconds by default), still applies to agents in a copied context. Use `contextvars.Context().run` for work that needs longer.
+</Accordion>
+
+<Accordion title="Report errors from inside the background work">
+The outer run has already returned, so nothing raises to the caller. Catch and log errors in the background function, or keep the `Future` or task and check it.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Background Tasks" icon="clock" href="/features/background-tasks">
+  Run prompts and functions with `BackgroundRunner`
+</Card>
+<Card title="Background Subagents" icon="users" href="/features/background-subagents">
+  Let an agent start subagents in the background
+</Card>
+<Card title="Parallel Execution" icon="bolt" href="/features/workflow-parallel">
+  Branches, timeouts and failure strategies
+</Card>
+<Card title="Cooperative Tool Cancellation" icon="ban" href="/features/cooperative-tool-cancellation">
+  Stop a tool that is already running
+</Card>
+</CardGroup>
