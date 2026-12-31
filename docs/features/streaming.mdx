@@ -7,6 +7,10 @@ icon: "bolt"
 
 Stream AI responses token-by-token as they're generated, instead of waiting for the complete response.
 
+<Tip>
+In releases after PraisonAI 4.13.0, streaming Chat Completions from OpenAI or an `OPENAI_BASE_URL` endpoint uses the [Native Fast Path](/features/native-fast-path) by default, so a new process shows its first word sooner with no code change.
+</Tip>
+
 ```python
 from praisonaiagents import Agent
 
@@ -181,7 +185,7 @@ Streaming can fail mid-flight — a context-length overflow, a provider hiccup, 
 <Note>
 **PR [#8872](https://github.com/MervinPraison/PraisonAI/pull/8872) (2026-12-30, in the release after `praisonaiagents` 1.13.0):** On LiteLLM, once the retries are used up, `iter_stream()` asks **once** more without streaming and stops. With `retry=False`, a rate limit or server error gets exactly one request. The fallback no longer starts a new set of retries at each step. Code that reads `agent._last_error` then finds the provider's own error, not an `LLMResponseError`.
 
-`chat()` still runs if `fallback_models` or `recovery_cycles` are set. A server that refuses streaming is still asked without it, and a `400` or `401` still sends three requests.
+`chat()` still runs if `fallback_models` or `recovery_cycles` are set. A server that refuses streaming is still asked without it. For a `400` or `401`, see [Which failures recover](#which-failures-recover).
 </Note>
 
 ```mermaid
@@ -250,11 +254,77 @@ What a bulleted answer looks like when it arrives through the fallback:
 
 Joining the fallback chunks gives back the exact answer, character for character.
 
+### Which failures recover
+
+Set `fallback_models` and `achat(stream=True)` moves to the next model when the first one fails.
+
+```python
+import asyncio
+from praisonaiagents import Agent
+from praisonaiagents.config import LLMConfig
+
+agent = Agent(
+    instructions="You are a helpful assistant",
+    llm=LLMConfig(
+        model="openai/gpt-6-luna",
+        fallback_models=["anthropic/claude-sonnet-5-5"],
+    ),
+)
+
+async def main():
+    # If the primary answers 503, Claude takes the turn.
+    print(await agent.achat("Summarise the benefits of unit tests", stream=True))
+
+asyncio.run(main())
+```
+
+```mermaid
+graph TB
+    E[⚠️ Stream fails] --> Q1{Text already shown<br/>or tool already ran?}
+    Q1 -->|Yes| R[❌ Turn is not restarted]
+    Q1 -->|No| Q2{Provider's answer?}
+    Q2 -->|401 / 402 / 403 / 404| F[❌ Final]
+    Q2 -->|400 / 422| N[🔁 iter_stream: one try<br/>without streaming]
+    Q2 -->|429 / 5xx / server_error| T[🔁 Retry or fallback]
+
+    classDef err fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef step fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef dec fill:#F59E0B,stroke:#7C90A0,color:#fff
+    class E,R,F err
+    class N,T ok
+    class Q1,Q2 dec
+```
+
+[PR #8996](https://github.com/MervinPraison/PraisonAI/pull/8996) (in the release after `praisonaiagents` 1.13.0) changes these cases:
+
+- **`achat(stream=True)` recovery:** the streaming client hands the error to the agent, so retries, `fallback_models` and history shortening run. The OpenAI client used to return `None` without trying them. If nothing recovers, `achat()` still returns `None`.
+- **Text already received:** when a `stream_emitter` listener has part of the answer, the agent does not restart the turn or switch models.
+- **Errors inside a stream:** `server_error`, `overloaded_error` and rate limits carry no HTTP status. With a plain OpenAI model name, `achat(stream=True)` now retries them. With a `provider/model` name, this depends on what LiteLLM reports.
+- **Bad request:** after a `400` or `422`, `iter_stream()` asks once without streaming. `achat(stream=True)` does not promise that extra try.
+- **Refused key or model:** `iter_stream()` does not ask again without streaming, unless the error message mentions streaming or another OpenAI endpoint can take the request.
+
+Requests that `iter_stream()` sends when the server always answers with the same status:
+
+| Status | `gpt-4o-mini` | `openai/gpt-4o-mini` |
+|---|---|---|
+| `401`, `403` | 1 | 1 |
+| `402` | 1 | 4 (LiteLLM drops the status) |
+| `404` | 1 | 2 (also tries Chat Completions) |
+| `400` | 2 | 2 |
+| `422` | 2 | 3 |
+
+Before PR #8996, a `401` took 2 requests on the OpenAI client and 3 on LiteLLM, and a `400` took 3 on LiteLLM.
+
+<Note>
+The provider client can make quick retries of its own after a `503` or `429`, so the first model may receive more than one request before the next model takes over.
+</Note>
+
 ### When a stream fails
 
 Since PraisonAI [PR #8002](https://github.com/MervinPraison/PraisonAI/pull/8002), a broken stream never hands you error text as if it were the answer.
 
-- **Nothing sent yet** (no text, no tool call): the agent asks again without streaming and yields that answer (on LiteLLM with `retry=False`, not after a rate limit or server error). An [out-of-credit error](/features/openai-client-retries#out-of-credit-errors-are-sent-once) from the built-in OpenAI client ends the turn instead.
+- **Nothing sent yet** (no text, no tool call): the agent asks again without streaming and yields that answer (not after a [refused key or model](#which-failures-recover), nor on LiteLLM with `retry=False` after a rate limit or server error). An [out-of-credit error](/features/openai-client-retries#out-of-credit-errors-are-sent-once) from the built-in OpenAI client ends the turn instead.
 - **Cut after text was sent, or after tools ran**: the stream raises.
 
 A stream that fails by raising leaves `agent.last_stop_reason` as `"error"`, unless a more specific reason such as `"timeout"` was already set. This includes a `BudgetExceededError` from the fallback request.
@@ -275,12 +345,12 @@ except Exception as e:
 
 | Situation | Now |
 |---|---|
-| Stream fails or comes back empty before any text or tool call | Asked again without streaming; that answer is yielded. Not for an out-of-credit error from the built-in OpenAI client, or on LiteLLM with `retry=False` after a rate limit or server error |
+| Stream fails or comes back empty before any text or tool call | Asked again without streaming; that answer is yielded. Not for a [refused key or model](#which-failures-recover), an out-of-credit error from the built-in OpenAI client, or on LiteLLM with `retry=False` after a rate limit or server error |
 | LiteLLM / Gemini stream is cut after text was sent | Raises (used to yield `"Error: ..."` as text) |
 | Gemini reply is empty but finished normally | A valid empty answer, not an error |
 | OpenAI chat stream ends after text with no end marker (a `finish_reason`, or a last chunk with usage) | Raises on `api.openai.com`; only a warning on compatible servers that never send one |
 | Responses API stream ends after text without its closing event, or the response is `failed` / `cancelled` | Raises |
-| Follow-up reply after tools fails | Raises, and the tools do not run again. If the server only [refuses to stream](#server-refuses-to-stream), that request is sent again without streaming |
+| Follow-up reply after tools fails | Raises, and the tools do not run again. If the server only [refuses to stream](#server-refuses-to-stream), that request is sent again without streaming. On LiteLLM, so is a `400` or `422` |
 | Tool-call arguments are valid JSON but not an object | Sent back to the model as a tool error |
 
 If the agent has tools and the connection dropped after the request was sent, it raises instead of asking again, because a tool may already have run.
@@ -424,6 +494,10 @@ graph TB
 | `chat(stream=True)` | Configurable | Configurable | Low-level control |
 
 Since [PR #5739](https://github.com/MervinPraison/PraisonAI/pull/5739), `chat(stream=True)` mirrors `start(stream=True)`'s sync-adapter behaviour: on adapters that cannot stream, it falls back to a non-streaming call and returns the completed text — it no longer returns `None`.
+
+---
+
+With `fallback_models` set, `achat(stream=True)` recovers like `achat()`: see [Which failures recover](#which-failures-recover).
 
 ---
 
@@ -658,7 +732,7 @@ LM Studio, vLLM, and llama.cpp stream tool calls correctly — the `LocalOpenAIA
 </Note>
 
 <Note>
-**Follow-up loops through chained tool calls.** The follow-up completion after tools is issued by the custom-LLM streaming path (`praisonaiagents/llm/llm.py::get_response_stream`). It is non-streamed, keeps `tools` available, and now **loops** — if the model responds with another `tool_calls`, those tools are executed with the same executor path as the first turn and the follow-up repeats until the model returns plain content. Loop bound: `max_steps`, else `max_iter` (default 20). Fixed in PraisonAI [PR #5400](https://github.com/MervinPraison/PraisonAI/pull/5400) (closes [#5399](https://github.com/MervinPraison/PraisonAI/issues/5399)).
+**Follow-up loops through chained tool calls.** The follow-up completion after tools is issued by the custom-LLM streaming path (`praisonaiagents/llm/llm.py::get_response_stream`). It is streamed ([PR #8996](https://github.com/MervinPraison/PraisonAI/pull/8996), in the release after `praisonaiagents` 1.13.0; earlier releases fetch it in one piece), keeps `tools` available, and **loops** — if the model responds with another `tool_calls`, those tools are executed with the same executor path as the first turn and the follow-up repeats until the model returns plain content. Loop bound: `max_steps`, else `max_iter` (default 20). Fixed in PraisonAI [PR #5400](https://github.com/MervinPraison/PraisonAI/pull/5400) (closes [#5399](https://github.com/MervinPraison/PraisonAI/issues/5399)).
 </Note>
 
 <Note>
@@ -956,14 +1030,14 @@ sequenceDiagram
     L-->>A: "I'll use tool_name..."
     A->>T: Execute tool_name()
     T-->>A: Tool result
-    A->>L: Phase 2 follow-up (non-streamed, retry-wrapped)
-    L-->>A: Synthesized response (single block)
+    A->>L: Phase 2 follow-up (streamed, retry-wrapped)
+    L-->>A: Synthesized response (token by token)
     A-->>U: Combined stream
     
     Note over L: Custom-LLM path — Phase 2 keeps tools and can loop again
 ```
 
-The Phase 2 follow-up is fetched with `stream=False` and yielded as one block — it is **not** a token stream. It carries the accumulated `messages` (system prompt, user turn, the assistant tool-call message, and the tool-result messages) and **keeps** `tools`, so the model may call another tool rather than being forced to answer.
+On LiteLLM models, the Phase 2 follow-up arrives token by token, like the first reply ([PR #8996](https://github.com/MervinPraison/PraisonAI/pull/8996), in the release after `praisonaiagents` 1.13.0). Plain OpenAI models stream it too. Anthropic, Gemini and Ollama still get each reply as one block through [the non-streaming fallback loop](#the-non-streaming-fallback-loop). The follow-up carries the accumulated `messages` (system prompt, user turn, the assistant tool-call message, and the tool-result messages) and **keeps** `tools`, so the model may call another tool rather than being forced to answer.
 
 ```python
 from praisonaiagents import Agent, tool
@@ -982,7 +1056,49 @@ for chunk in agent.start("What's the weather in Paris?", stream=True):
     print(chunk, end="", flush=True)
 ```
 
-On the custom-LLM path both phases go through the same `_completion_with_retry` wrapper, so transient rate-limit or network errors are retried automatically without any caller intervention. If every retry is exhausted on the follow-up, the stream ends with the error sentinel documented below rather than dropping silently.
+On the custom-LLM path both phases go through the same `_completion_with_retry` wrapper, so transient rate-limit or network errors are retried automatically without any caller intervention. If every retry is exhausted on the follow-up, the stream [raises](#error-handling-in-the-stream).
+
+### Structured output with tools, streamed
+
+Pass `output_pydantic` or `output_json` to `iter_stream()` and the answer after a tool call follows the same schema.
+
+```python
+from pydantic import BaseModel
+from praisonaiagents import Agent
+
+class Weather(BaseModel):
+    city: str
+    summary: str
+
+def get_weather(city: str) -> str:
+    """Get weather for a city."""
+    return f"Weather in {city}: 72°F, sunny"
+
+agent = Agent(
+    instructions="You are a weather assistant",
+    llm="openai/gpt-6-luna",
+    tools=[get_weather],
+)
+
+reply = "".join(agent.iter_stream("Weather in Paris?", output_pydantic=Weather))
+print(Weather.model_validate_json(reply).summary)
+```
+
+```mermaid
+graph LR
+    A[📨 Prompt + schema] --> B[🔧 Tool call]
+    B --> C[🧠 Streamed follow-up<br/>same schema]
+    C --> D[✅ Join and validate]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+    class A input
+    class B,C process
+    class D output
+```
+
+A stream yields text, not a model object, so validate the joined reply yourself. Any text the model writes before calling the tool is part of the stream too. A model without [native structured output](/features/structured#native-structured-output) is only asked for JSON in the prompt.
 
 ---
 
@@ -1084,36 +1200,25 @@ The system prompt is embedded as `messages[0]`. The streaming path splits it out
 
 ## Error Handling in the Stream
 
-If the follow-up LLM call fails after retries, the stream ends with a visible error sentence instead of silently dropping. This sentinel is emitted from the custom-LLM streaming path (`praisonaiagents/llm/llm.py::get_response_stream`) — the native sync-OpenAI path does not currently emit it.
-
-You may receive this exact sentinel string:
-
-```
-[Error: Failed to generate final response after tool execution (ref: followup-1713957912345). Please retry. If it continues, try reducing prompt size.]
-```
-
-| Part | Meaning |
-|------|---------|
-| `ref: followup-<timestamp>` | Correlation ID logged server-side — share this when reporting issues |
-| `Please retry` | Retries already ran internally; another attempt may succeed if the root cause was transient |
-| `reducing prompt size` | Common root cause is context-length or provider capacity errors |
-
-Detect the error sentinel in your stream consumer:
+A follow-up request that fails after a tool raises the provider's error, so wrap the loop in `try`.
 
 ```python
 from praisonaiagents import Agent
 
-agent = Agent(instructions="You are a helpful assistant", tools=["internet_search"])
+def get_weather(city: str) -> str:
+    """Get weather for a city."""
+    return f"Sunny in {city}"
 
-full = ""
-for chunk in agent.iter_stream("Research and summarize quantum computing"):
-    full += chunk
-    print(chunk, end="", flush=True)
+agent = Agent(instructions="You are a helpful assistant", tools=[get_weather])
 
-if "[Error:" in full and "ref:" in full:
-    # Surface ref to your logs / retry externally
-    print(f"\n⚠️ Error detected, check logs for correlation ID")
+try:
+    for chunk in agent.iter_stream("What's the weather in Paris?"):
+        print(chunk, end="", flush=True)
+except Exception as e:
+    print(f"\n[stream failed] {e}")
 ```
+
+The tools have already run at this point, so check their effects before you send the prompt again.
 
 <Note>
 The **initial** LLM call and the **follow-up** LLM call (after tool execution) now share the same retry and rate-limiting behavior — users no longer need to add their own retry wrapper around streaming + tools.
@@ -1800,12 +1905,9 @@ This is TTFT, not buffering. The model is generating the first token. Check:
 
 Normal. Providers may batch tokens for efficiency.
 
-### "Stream ends with `[Error: Failed to generate final response after tool execution (ref: followup-...)]`"
+### "The stream raises after a tool ran"
 
-The follow-up LLM call (the one that synthesizes tool results into a final answer) failed after the built-in retries. Common causes:
-- Persistent rate limit — pair streaming with a [Rate Limiter](/features/rate-limiter) at higher RPM, or back off the caller.
-- Context-length overflow — reduce conversation history or tool-result size.
-- Provider outage — include the `ref:` ID when reporting. The internal log line (`ref=..., model=..., error=...`) makes it searchable.
+The tool succeeded and the follow-up request failed. See [Error Handling in the Stream](#error-handling-in-the-stream). The usual causes are context length and provider capacity, so reduce the prompt size or set `fallback_models` for the next turn.
 
 ### "Streaming with tools returns nothing on Anthropic / Gemini / Ollama"
 
@@ -1838,6 +1940,21 @@ Routed Claude and Gemini models (Bedrock / Vertex AI / OpenRouter prefixes) now 
 ## Related
 
 <CardGroup cols={2}>
+  <Card title="Streaming Tool Events" icon="wrench" href="/features/streaming-tool-events">
+    What each tool call reports
+  </Card>
+  <Card title="Model Fallback" icon="arrows-rotate" href="/features/model-fallback">
+    Move to another model when one fails
+  </Card>
+  <Card title="Error Classification" icon="tags" href="/features/llm-error-classification">
+    Which errors are retried
+  </Card>
+  <Card title="Structured Output" icon="brackets-curly" href="/features/structured">
+    Typed answers from a schema
+  </Card>
+  <Card title="Output Continuation" icon="forward" href="/features/output-continuation">
+    Long answers cut at the token limit
+  </Card>
   <Card title="Bot Streaming Replies" icon="message-pen" href="/features/bot-streaming-replies">
     Live draft replies on messaging platforms using streaming events
   </Card>
