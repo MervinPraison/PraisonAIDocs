@@ -164,7 +164,7 @@ sequenceDiagram
 
 Sessions live at `~/.praisonai/sessions/*.json` — one JSON file per session. The default `DefaultSessionStore` search is a dependency-free substring/keyword scan with no setup. The index hop above appears only when a `SqliteSessionStore` is active; the default flow reads the JSON files directly.
 
-Both stores scan a single **archived + active** projection of each session: `archived_messages` (turns compacted out of the live window) are scanned *ahead* of the active `messages`, so a compacted conversation stays fully recallable rather than losing its raw turns. Every returned context message carries an `archived: bool` flag so the caller can see exactly where the compaction boundary falls instead of having archived turns silently blended into the current window.
+All three built-in stores (`DefaultSessionStore`, `SqliteSessionStore`, `SqliteTranscriptStore`) scan a single **archived + active** projection of each session: `archived_messages` (turns compacted out of the live window) are scanned *ahead* of the active `messages`, so a compacted conversation stays fully recallable rather than losing its raw turns. Every returned context message carries an `archived: bool` flag so the caller can see exactly where the compaction boundary falls instead of having archived turns silently blended into the current window.
 
 <Tip>
 A session-id that was never seen locally can be *hydrated* on demand from a configured mirror via `SessionMirrorProtocol.load(session_id)`. See [Session Mirror](/features/session-mirror).
@@ -191,13 +191,15 @@ graph TD
     Q["How many stored sessions?"]
     Q -->|"Hundreds"| D["DefaultSessionStore<br/>(default; substring scan)"]
     Q -->|"Thousands+ / a long-lived gateway"| S["SqliteSessionStore<br/>(FTS5 index)"]
-    D --> R["Bookends, demotion, lineage dedup<br/>apply to both stores"]
+    G["Gateway default<br/>(session.persist: true)"] --> T["SqliteTranscriptStore<br/>(one SQLite row per session)"]
+    D --> R["Bookends, demotion, lineage dedup<br/>apply to every store"]
     S --> R
+    T --> R
     classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef a fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef r fill:#10B981,stroke:#7C90A0,color:#fff
-    class Q q
-    class D,S a
+    class Q,G q
+    class D,S,T a
     class R r
 ```
 
@@ -340,7 +342,7 @@ Under the default `retention="compact"` policy, older raw turns are moved into `
 
 - **`archived: True`** on a returned context message marks a turn recalled from `archived_messages`. The compaction boundary stays visible to the caller rather than being silently blended into the current window.
 - **`window()` shares the coordinate space.** An `anchor_index` from a discovery hit — including one landing on an archived turn — resolves to the exact same message when you scroll around it.
-- **Both built-in stores use one projection.** `DefaultSessionStore`, `SqliteSessionStore`, and the exported `SqliteTranscriptStore` share the same archived + active projection, so results cannot drift between backends.
+- **All three built-in stores use one projection.** `DefaultSessionStore`, `SqliteSessionStore`, and the exported `SqliteTranscriptStore` share the same archived + active projection, so every backend searches the same turns (in releases after 4.14.0, scoring, bookends, automated demotion, and lineage dedup are also shared through helpers on `DefaultSessionStore` — PR [#9070](https://github.com/MervinPraison/PraisonAI/pull/9070)).
 
 <Note>
 Before this change, cross-session recall indexed only a session's **active** `messages`; compacted raw turns were dropped from the index on the next write and became permanently unsearchable. `session_search` now spans archived + active turns.
@@ -350,7 +352,7 @@ Before this change, cross-session recall indexed only a session's **active** `me
 **Clearing a session preserves archived recall.** `store.clear_session(session_id)` empties only the active window — turns already in `archived_messages` from prior compactions stay searchable through both `search()` and `session_search`, and the session continues to show up in results. This holds for both `DefaultSessionStore` and `SqliteSessionStore` (PraisonAI PR [#5681](https://github.com/MervinPraison/PraisonAI/pull/5681) / issue [#5521](https://github.com/MervinPraison/PraisonAI/issues/5521)). To make a session unrecallable, call `delete_session(session_id)` instead.
 </Note>
 
-**Scoring is stable across compactions.** Both stores skip the synthetic `[Session Summary]` row (`metadata["compaction"]=True`) when computing `score`. The summary paraphrases archived turns that are already scored verbatim, so counting it would make a session's rank depend on how many times it had been compacted. The summary is still included in each hit's `messages`, in `window()`, and in bookends for replay — only the scorer and the SQLite FTS index ignore it. A hit on a compacted session anchors on the actual archived turn, not the summary row (Issue [#5051](https://github.com/MervinPraison/PraisonAI/issues/5051) / PR [#6112](https://github.com/MervinPraison/PraisonAI/pull/6112)).
+**Scoring is stable across compactions.** All three stores skip the synthetic `[Session Summary]` row (`metadata["compaction"]=True`) when computing `score`. The summary paraphrases archived turns that are already scored verbatim, so counting it would make a session's rank depend on how many times it had been compacted. The summary is still included in each hit's `messages`, in `window()`, and in bookends for replay — only the scorer and the SQLite FTS index ignore it. A hit on a compacted session anchors on the actual archived turn, not the summary row (Issue [#5051](https://github.com/MervinPraison/PraisonAI/issues/5051) / PR [#6112](https://github.com/MervinPraison/PraisonAI/pull/6112)). The `SqliteTranscriptStore` backend joined this contract in PR [#9070](https://github.com/MervinPraison/PraisonAI/pull/9070), which consolidated the scoring loop into shared helpers on `DefaultSessionStore`. It needs a PraisonAI release after 4.14.0; up to 4.14.0, `SqliteTranscriptStore` still counts the summary row.
 
 ### SQLite index upgrade (INDEX_CONTENT_VERSION → 2, then 3)
 
@@ -365,7 +367,7 @@ See [Session Store → SqliteSessionStore](/features/session-store#sqlitesession
 
 ## Anchored, Demoted, Deduped Results
 
-Every discovery hit — from either store — carries anchored context, demotes noisy automated runs, and collapses continuations of the same conversation.
+Every discovery hit — from any of the three stores — carries anchored context, demotes noisy automated runs, and collapses continuations of the same conversation.
 
 - **Bookends**: `{"opening": [...], "closing": [...]}` — the first and last 2 user+assistant messages of the session, so the agent sees goal → match → resolution in one call.
 - **Automated demotion**: sessions tagged as automated/scheduled or whose message rate exceeds ~60 msg/hour have their score multiplied by `0.25`.
