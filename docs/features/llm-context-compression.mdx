@@ -30,7 +30,7 @@ graph LR
     subgraph "LLM Context Compression"
         A[📝 Head Protected] --> B[🧠 Middle Summary]
         B --> C[💾 Tail Protected]
-        D[🤖 Auxiliary LLM] --> B
+        D[🤖 Agent's model or small_model] --> B
     end
     
     classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -86,23 +86,95 @@ print(f"Saved {result.tokens_saved} tokens — strategy: {result.strategy_used}"
 
 ---
 
-## How It Works
+## Which Model Writes the Summary
+
+After PraisonAI 4.13.0 ([PR #8860](https://github.com/MervinPraison/PraisonAI/pull/8860)), the agent asks for each summary itself, and this works with every provider.
+
+```python
+from praisonaiagents import Agent, ContextConfig
+
+agent = Agent(
+    name="Researcher",
+    instructions="Research topics across many turns.",
+    model="anthropic/claude-sonnet-5-5",
+    context=ContextConfig(llm_summarize=True, strategy="summarize"),
+)
+
+agent.start("Walk me through the entire history of AI safety research...")
+```
 
 ```mermaid
 sequenceDiagram
     participant User
     participant Agent
-    participant ContextManager
-    participant ContextCompressor
-    participant AuxiliaryLLM
+    participant Checks as Hooks, rate limit, budget
+    participant Model
 
-    User->>Agent: long conversation (50+ turns)
-    Agent->>ContextManager: utilization >= compact_threshold?
-    ContextManager->>ContextCompressor: compress(messages)
+    User->>Agent: Next message in a long chat
+    Agent->>Checks: Summary request
+    Checks->>Model: small_model, or the agent's model
+    Model-->>Agent: Summary
+    Agent->>Checks: Message with shorter history
+    Checks->>Model: The agent's model
+    Model-->>Agent: Answer
+    Agent-->>User: Answer
+```
+
+To pay less for summaries, set [`small_model`](/features/config-file#cheap-auxiliary-model-for-internal-calls) in `.praisonai/config.yaml`:
+
+```yaml
+defaults:
+  small_model: anthropic/claude-haiku-4-5-20251001
+```
+
+Names with a provider prefix, such as `anthropic/...`, need LiteLLM: `pip install "praisonaiagents[llm]"`.
+
+| What | How summaries behave |
+|------|----------------------|
+| Model | `small_model` if set, otherwise the agent's own model |
+| Endpoint and key | The agent's own. A `small_model` from another provider sends the old messages to that provider, with its key from your environment. If you pass an `LLM` object as the model, `small_model` always uses the key and endpoint from your environment. `extra_headers` set in an `llm={...}` dict also go to that provider, so check them for secrets |
+| Hooks | Your [model hooks](/features/middleware#requests-the-agent-makes-for-itself) run. So does PII redaction, if you turned it on with [`enable_pii_redaction()`](/features/context-security-redaction). Old chat messages are cut to 500 characters first, so redaction can miss a value split at that cut |
+| Rate limit | Each summary waits for the agent's rate limiter |
+
+<Warning>
+Summaries count towards the agent's cost and [`max_budget`](/features/agent-max-budget), and they are not saved. Once a chat is long enough to be shortened, every new message asks for them again before the answer.
+
+By default, a summary that would pass the budget is not requested. If a summary uses up the budget, the agent raises `BudgetExceededError` instead of answering.
+</Warning>
+
+The `strategy` decides what the model summarises:
+
+| `strategy` | Summarised by the model |
+|------------|-------------------------|
+| `"smart"` (default) | Long tool outputs. Old chat messages are dropped, not summarised |
+| `"summarize"` | Old chat messages, the first 500 characters of each |
+| `"conversation"` | Old chat messages, only with `conversation_compaction=True` |
+| Any other | Nothing |
+
+If the model gives no summary, the log shows a `WARNING` that starts with `The model gave no summary`, and the context is shortened without a model. With `"summarize"`, short extracts of the ten oldest messages replace the old messages. With `"smart"`, long tool outputs may be cut or dropped.
+
+If a `BEFORE_LLM` hook blocks a summary, its block message takes the place of the old messages or tool output in that request.
+
+<Note>
+Up to PraisonAI 4.13.0, summaries used a separate OpenAI client. With other providers that call failed without a warning, and a placeholder without any content replaced the old messages.
+</Note>
+
+---
+
+## How It Works
+
+`LLMContextCompressorOptimizer` is a separate tool that you call yourself, so the agent's hooks, rate limit and budget do not apply.
+
+```mermaid
+sequenceDiagram
+    participant App as Your code
+    participant ContextCompressor as LLMContextCompressorOptimizer
+    participant AuxiliaryLLM as Your llm_client
+
+    App->>ContextCompressor: optimize(messages, target_tokens)
     ContextCompressor->>AuxiliaryLLM: summarize middle slice
     AuxiliaryLLM-->>ContextCompressor: 750-token summary
-    ContextCompressor-->>Agent: CompressResult (head + summary + tail)
-    Agent->>User: continues with compressed context
+    ContextCompressor-->>App: head + summary + tail
 ```
 
 | Phase | What happens |

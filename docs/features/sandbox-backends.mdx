@@ -131,6 +131,47 @@ sequenceDiagram
 
 ---
 
+## execute_file arguments and shell files
+
+`DockerSandbox` and `SubprocessSandbox` run a script from your machine, with arguments (the Docker example needs Docker running).
+
+```python
+import asyncio
+from pathlib import Path
+from praisonai_sandbox import DockerSandbox
+
+async def main():
+    Path("build.sh").write_text('echo "building $1"\n')
+    sandbox = DockerSandbox()
+    await sandbox.start()
+    result = await sandbox.execute_file(Path("build.sh"), args=["--release"])
+    print(result.stdout)  # building --release
+    await sandbox.stop()
+
+asyncio.run(main())
+```
+
+| `execute_file()` | 0.3.16 and earlier | Newer releases |
+|------------------|--------------------|----------------|
+| `args=[...]` | Silently dropped | Passed to the script |
+| `.sh` / `.bash` file | Run with `python`, fails with `SyntaxError` | Run with `bash` |
+
+The sandbox runs a copy of the file, so `$0` and `__file__` are not your original path.
+
+`SubprocessSandbox` refuses shell scripts by default. Allow them in its security policy:
+
+```python
+from praisonai_sandbox import SubprocessSandbox
+from praisonaiagents.sandbox import SandboxConfig, SecurityPolicy
+
+policy = SecurityPolicy(allow_subprocess=True, allow_network=True)
+sandbox = SubprocessSandbox(config=SandboxConfig(security_policy=policy))
+```
+
+This also lets Python code start processes, and this backend is not isolation, so run only trusted scripts.
+
+---
+
 ## Docker Shared Workspace
 
 `DockerSandbox` mounts a per-sandbox host directory at `/sandbox` and runs every command in it. That means:
@@ -182,6 +223,8 @@ The two labels also carry different name shapes: managed instances are `praisona
 ```bash
 docker ps --filter label=praisonai=sandbox-exec
 ```
+
+In `praisonai-sandbox` releases newer than 0.3.16, cancelling a `DockerSandbox` run stops its container, even when it prints a lot.
 
 See [Reclaim Stray Sandboxes](/features/reclaim-stray-sandboxes) and [Placement](/features/placement).
 
@@ -239,6 +282,49 @@ config = SandboxConfig(sandbox_type="docker")  # or "subprocess", "ssh"
 ```
 
 Unlike other backends, a `False` return from `write_file()` on Modal is expected — callers that branch on the result (`if not await sandbox.write_file(...)`) can now detect the failed write instead of trusting a false `True`.
+
+### Modal GPUs, time limits and folders
+
+Pick any GPU from [Modal's GPU list](https://modal.com/docs/guide/gpu), with `:N` for several cards.
+
+Install with `pip install "praisonai-sandbox[modal]"` and sign in with `modal setup`.
+
+```python
+import asyncio
+from praisonai_sandbox import ModalSandbox
+from praisonaiagents.sandbox import ResourceLimits
+
+async def main():
+    sandbox = ModalSandbox(gpu="A100:2", timeout=600)
+    result = await sandbox.execute(
+        "import torch; print(torch.cuda.device_count())",
+        limits=ResourceLimits(timeout_seconds=120),
+    )
+    print(result.status, result.stdout)
+    await sandbox.stop()
+
+asyncio.run(main())
+```
+
+| `ModalSandbox` | 0.3.16 and earlier | Newer releases |
+|----------------|--------------------|----------------|
+| `gpu="A100:2"`, `"H100"`, `"L4"`, `"L40S"` or a typo | Silently runs on a T4 | Sent to Modal as written; Modal refuses a name it does not know |
+| Run hits `limits.timeout_seconds` | Limit not applied | `SandboxStatus.TIMEOUT` |
+| `working_dir=` | Ignored | Used as the run's folder |
+| `run_command([...])` list | Joined with spaces | Quoted safely |
+
+A GPU image also gets `torch` and `numpy`. A per-run limit cannot exceed the sandbox's own `timeout`.
+
+## Uploads over 96 KB
+
+`upload_file()` on the [compute providers](/features/compute-providers) `ModalCompute` and `FlyioCompute` handles large files (`ModalSandbox` still has no file storage).
+
+| Provider | How the file travels (releases newer than 0.3.16) |
+|----------|----------------------------------------------------|
+| `ModalCompute` | Modal's own file transfer with Modal 1.4+ and an absolute `remote_path`; otherwise in small pieces |
+| `FlyioCompute` | In small pieces, up to **20 MB**. This is slow for large files (one request per 8 KB), so upload those to object storage and have the machine download them |
+
+In 0.3.16 and earlier, files over about 96 KB fail to upload, because one shell command carries the whole file. A transfer in pieces that breaks off leaves the target file as it was.
 
 ---
 
@@ -319,7 +405,7 @@ from praisonaiagents.sandbox import SandboxConfig, SecurityPolicy
 
 config = SandboxConfig(security_policy=SecurityPolicy.permissive())
 
-modal_sandbox = ModalSandbox(gpu="A100", config=config)
+modal_sandbox = ModalSandbox(gpu="A100:2", config=config)
 ssh_sandbox = SSHSandbox(host="runner.example.com", user="ubuntu", config=config)
 ```
 
@@ -380,8 +466,8 @@ Each clause maps to a specific check on the host:
 |--------|------------------------------|
 | `blocked_commands` | Yes — on `run_command()` and `execute()`, before dispatch |
 | `allowed_commands` | Yes — on `run_command()` and `execute()` (has no container analogue) |
-| `blocked_paths` | Yes — realpath + expanduser, on `run_command()` and bash `execute()` |
-| `allowed_paths` | Yes — realpath + expanduser, on `run_command()` and bash `execute()` |
+| `blocked_paths` | Yes — realpath + expanduser, on `run_command()`, bash `execute()` and [Python `args`](#paths-in-python-args) (`args`: newer than `praisonai-sandbox` 0.3.16) |
+| `allowed_paths` | Yes — realpath + expanduser, on `run_command()`, bash `execute()` and [Python `args`](#paths-in-python-args) (`args`: newer than `praisonai-sandbox` 0.3.16) |
 | `max_output_size` | Yes — on both `run_command()` and `execute()` output buffers |
 | `allow_network` | Yes — together with `ResourceLimits.network_enabled`, see [Docker network](/features/sandbox-guarantees#docker-network-needs-the-limits-and-the-policy) |
 | `allow_file_write` | Yes — `False` mounts `/sandbox` read-only and starts the container with `--read-only` (newer than 0.3.16, see [Read-only containers](#read-only-containers)) |
@@ -396,6 +482,31 @@ A relative path such as `./out.txt` starts in the `working_dir` of the call, or 
 
 <Warning>
 Before PR #4303, `DockerSandbox` accepted a `SecurityPolicy` and enforced **none** of it — moving from `subprocess` to `docker` silently discarded every command-level control (`blocked_commands`, `allowed_commands`, `blocked_paths`, `allowed_paths`, `max_output_size`). It now enforces them on the host before dispatch.
+</Warning>
+
+### Paths in Python `args`
+
+In releases newer than `praisonai-sandbox` 0.3.16, a path passed to a Python script through `execute_file(..., args=[...])` is checked against the path rules ([PR #8918](https://github.com/MervinPraison/PraisonAI/pull/8918)).
+
+```python
+import asyncio
+from praisonai_sandbox import DockerSandbox
+
+async def main():
+    with open("show.py", "w") as script:
+        script.write("print('hello')")
+
+    sandbox = DockerSandbox()
+    result = await sandbox.execute_file("show.py", args=["/etc/passwd"])
+    print(result.error)  # Access to blocked path: /etc/passwd
+
+asyncio.run(main())
+```
+
+Only arguments that start with `/`, `~` or `.` are checked, so `--out=/etc/passwd` and `data/secret` are not. With `allowed_paths` set, `./input.txt` is refused unless `/sandbox` or that path is allowed. `blocked_commands` and `allowed_commands` do not apply to `args`.
+
+<Warning>
+This checks the argument text only: the script itself can still open any path inside the container, so do not treat it as a boundary. Arguments that ran before can now be refused.
 </Warning>
 
 ### Read-only containers

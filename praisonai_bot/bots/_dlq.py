@@ -42,7 +42,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Generic, List, Optional, Type, TypeVar, Union
@@ -422,7 +422,9 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     # the durable-outbound contract holds even during recovery.
     _redelivering: Optional[tuple[str, str, str, str]] = None
 
-    def __init__(self, path: Union[str, Path], **limits: int) -> None:
+    def __init__(self, path: Union[str, Path], *, account: str = "", **limits: int) -> None:
+        # Bots of one platform share the default file; each resends its own replies.
+        self.account = account
         # An own thread: the default pool can be full of agent turns that wait
         # for a send. Only one, so replies are sent in the order they came.
         self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="outbound-store")
@@ -454,23 +456,50 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                     error TEXT DEFAULT '',
                     attempts INTEGER DEFAULT 0,
                     owner_pid INTEGER DEFAULT 0,
-                    owner_until REAL DEFAULT 0
+                    owner_until REAL DEFAULT 0,
+                    account TEXT DEFAULT ''
                 )
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_outbound_ts ON outbound_entries(ts)")
             cols = {r[1] for r in conn.execute("PRAGMA table_info(outbound_entries)")}
-            for name, kind in (("owner_pid", "INTEGER"), ("owner_until", "REAL")):
+            for name, kind in (
+                ("owner_pid", "INTEGER DEFAULT 0"), ("owner_until", "REAL DEFAULT 0"),
+                ("account", "TEXT DEFAULT ''"),
+            ):
                 if name in cols:
                     continue
-                try:  # migrate databases that only held failed replies
-                    conn.execute(f"ALTER TABLE outbound_entries ADD COLUMN {name} {kind} DEFAULT 0")
+                try:  # migrate databases of earlier versions
+                    conn.execute(f"ALTER TABLE outbound_entries ADD COLUMN {name} {kind}")
                 except sqlite3.OperationalError as e:  # another process migrated first
                     if "duplicate column" not in str(e).lower():
                         raise
 
+    def _list_oldest_first(self, limit: int = 100) -> List[OutboundDLQEntry]:
+        """The replies of this account, and those stored without one, oldest first."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {self._columns} FROM {self._table} WHERE account IN ('', ?) "
+                "ORDER BY ts LIMIT ?",
+                (self.account, int(limit)),
+            ).fetchall()
+        return [self._entry(*r) for r in rows]
+
     def _key(self, row_id: int) -> tuple[str, int]:
         return (str(self.path.resolve()), row_id)
+
+    def _has_parked(self, platform: str, channel_id: str, reply_text: str, thread_id: str, reply_to: str) -> bool:
+        """Check whether this account has a durable record for the exact reply."""
+        with self._lock, self._connect() as conn:
+            return conn.execute(
+                """SELECT 1 FROM outbound_entries
+                   WHERE account IN ('', ?) AND platform = ? AND channel_id = ?
+                     AND reply_text = ? AND COALESCE(thread_id, '') = ? AND COALESCE(reply_to, '') = ?
+                     AND ts > ?
+                   LIMIT 1""",
+                (self.account, platform, channel_id, reply_text, thread_id or '', reply_to or '',
+                 time.time() - self.ttl_seconds),
+            ).fetchone() is not None
 
     async def begin_outbound(
         self,
@@ -647,13 +676,14 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                 cur = conn.execute(
                     """
                     INSERT INTO outbound_entries(ts, platform, channel_id, reply_text,
-                                                 thread_id, reply_to, error, owner_pid, owner_until)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                                 thread_id, reply_to, error, owner_pid,
+                                                 owner_until, account)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         time.time(), platform, channel_id, reply_text,
                         thread_id, reply_to, error, owner_pid,
-                        time.time() + _OWNER_TRUST_SECONDS if owner_pid else 0,
+                        time.time() + _OWNER_TRUST_SECONDS if owner_pid else 0, self.account,
                     ),
                 )
                 self._evict_overflow_locked(conn)
@@ -707,6 +737,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         send: Callable[[OutboundDLQEntry], Awaitable[Any]],
         *,
         limit: int = 100,
+        prepare: Optional[Callable[[str], str]] = None,
     ) -> int:
         """Boot-time drain of parked replies through ``send`` (Issue #3862).
 
@@ -725,10 +756,14 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         double-park **while** a genuinely-new reply that fails concurrently is
         still persisted.
 
+        ``prepare`` changes the text before it is sent, for example to add a
+        note. Do it here and not in ``send``: a failed send parks the text that
+        it tried, and only a text known here is recognised as the same reply.
+
         Returns the number of successfully redelivered (deleted) entries.
         """
         return await self.replay(
-            lambda entry: self._redeliver_one(send, entry),
+            lambda entry: self._redeliver_one(send, entry, prepare),
             limit=limit,
         )
 
@@ -736,7 +771,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         self,
         send: Callable[[OutboundDLQEntry], Awaitable[Any]],
         entry: OutboundDLQEntry,
+        prepare: Optional[Callable[[str], str]] = None,
     ) -> bool:
+        if prepare is not None:
+            entry = replace(entry, reply_text=prepare(entry.reply_text))
         # Scope the nested-park suppression to *this* entry only, so a re-failed
         # redelivery keeps its single row while unrelated concurrent failures
         # are still persisted (Issue #3862).

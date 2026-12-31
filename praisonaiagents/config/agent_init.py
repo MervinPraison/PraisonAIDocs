@@ -1072,27 +1072,70 @@ def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any]
     return True
 
 
+def _env_names_another_server() -> bool:
+    """True when OPENAI_BASE_URL (or OPENAI_API_BASE) points away from OpenAI and Azure."""
+    from ..llm.model_capabilities import is_openai_hosted_url
+    url = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    return bool(url) and not is_openai_hosted_url(url)
+
+
+def native_web_search_needs_llm(model: str, web_search: Any) -> bool:
+    """True when only the LiteLLM client can ask *model* for its own web search.
+
+    The built-in OpenAI client has no way to send the request. It stays in use
+    without LiteLLM installed, and for a server named only by the environment,
+    which may refuse a hosted tool.
+    """
+    if not web_search:
+        return False
+    import importlib.util
+    if importlib.util.find_spec("litellm") is None:
+        return False
+    from ..llm.model_capabilities import supports_web_search
+    if not supports_web_search(model):
+        return False
+    if _env_names_another_server():
+        logger.warning("web search is not sent to the server in OPENAI_BASE_URL; "
+                       "use llm='openai/%s' to ask for it", model)
+        return False
+    return True
+
+
 def resolve_agent_llm_init_params(
     llm: Any, base_url: Any, api_key: Any, auth: Any, options: Dict[str, Any], default_model: Any,
     *, has_failover: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """``(model_name, llm_init_params)`` for the routes that build an LLM from
-    settings: ``base_url=`` set, a dict with ``"model"``, or ``"provider/model"``.
+    settings: ``base_url=`` set, a dict of settings, or ``"provider/model"``.
+    A bare Claude or Gemini name counts as ``"provider/model"`` of its own provider.
     ``None`` for any other ``llm=`` (the caller's plain OpenAI default).
 
-    The routes differ on purpose: a dict is forwarded with only ``metrics`` and
-    ``max_iter`` added; with ``base_url=`` an explicit ``api_key`` replaces the
+    The routes differ on purpose: a dict is forwarded with ``metrics`` and
+    ``max_iter`` added, plus the web, prompt caching and Claude memory options
+    it does not set itself; with ``base_url=`` an explicit ``api_key`` replaces the
     dict's own, without it the dict's own wins; ``retry=`` never overrides a
     dict's ``max_retries``. *default_model* is called only when no model is named.
     *has_failover* keeps profile rotation on the LLM route for explicit endpoints.
     """
     retry = {'max_retries': options['max_retries']} if 'max_retries' in options else {}
 
+    # {"provider": "panel"} describes a panel of models and names no model itself.
+    if isinstance(llm, dict) and llm and not llm.get('model') and llm.get('provider') != 'panel':
+        if llm.get('provider'):
+            raise ValueError(
+                f"llm={{...}} names the provider {llm['provider']!r} but no model. Add a 'model' key, "
+                f"for example {{'model': '{llm['provider']}/<model name>'}}.")
+        llm = {**llm, 'model': default_model()}
+
     def _from_dict(config: Dict[str, Any]) -> Dict[str, Any]:
         config['metrics'] = options['metrics']
         config['max_iter'] = options['max_iter']
         if retry and 'max_retries' not in config:
             config.update(retry)
+        # Agent(web=, caching=, memory=); a value in the dict itself wins.
+        for key in ('web_search', 'web_fetch', 'prompt_caching', 'claude_memory'):
+            if options.get(key) and key not in config:
+                config[key] = options[key]
         return config
 
     if base_url:
@@ -1112,12 +1155,19 @@ def resolve_agent_llm_init_params(
                             'auth': auth, **options}
     if isinstance(llm, dict) and "model" in llm:
         config = llm.copy()
+        # Settings that name no endpoint or sign-in of their own go to the model's provider.
+        from ..llm.model_providers import names_own_route, own_provider_model_name
+        if not (auth or names_own_route(config)):
+            config['model'] = own_provider_model_name(config['model'])
         if api_key and 'api_key' not in config:
             config['api_key'] = api_key
         if auth and 'auth' not in config:
             config['auth'] = auth
         config = _from_dict(config)
         return config.get('model', default_model()), config
+    from ..llm.model_providers import own_provider_model_name
+    if not auth:  # a subscription sign-in names its provider itself; keep the name as given
+        llm = own_provider_model_name(llm)
     if isinstance(llm, str) and "/" in llm:
         return llm, provider_llm_params(llm, api_key, auth, options)
     return None
