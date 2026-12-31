@@ -376,6 +376,65 @@ assert "_praison_retryable" not in result
 
 ---
 
+## Author-explicit retry verdicts
+
+`is_retryable` on a `ToolExecutionError` decides whether the tool runs again, in `chat()` and `achat()` the same way.
+
+This needs a release after PraisonAI 4.13.0 ([PR #8875](https://github.com/MervinPraison/PraisonAI/pull/8875)). Before it, `chat()` ignored `is_retryable`, and `achat()` ran a tool three times when the argument was left out.
+
+```mermaid
+graph LR
+    A[🛠️ Tool raises ToolExecutionError] --> B{is_retryable?}
+    B -->|True| C[🔁 Run again]
+    B -->|False| D[📄 Model gets the message]
+    B -->|not given| E[⚙️ Retry policy decides]
+
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class A tool
+    class B check
+    class C,D ok
+    class E config
+```
+
+```python
+from praisonaiagents import Agent, ToolExecutionError, tool
+
+@tool
+def charge_card(amount: float) -> str:
+    """Charge the customer's card."""
+    raise ToolExecutionError("card declined", is_retryable=False)  # no automatic retry
+
+@tool
+def get_balance(customer_id: str) -> str:
+    """Look up a balance (read-only)."""
+    raise ToolExecutionError("service busy", is_retryable=True)  # runs again
+
+agent = Agent(
+    name="Cashier",
+    instructions="Take payments.",
+    tools=[charge_card, get_balance],
+)
+agent.start("Check the balance of customer 42, then charge 40 dollars")
+```
+
+| What the tool raises | Runs again? | Counts toward the [circuit breaker](/features/tool-circuit-breaker)? |
+|---|---|---|
+| `ToolExecutionError("…")` | The retry policy decides. By default only messages about timeouts, rate limits or connections run again | Yes |
+| `ToolExecutionError("…", is_retryable=True)` | Yes, up to `max_attempts` runs in total (3 by default) | Yes, each run |
+| `ToolExecutionError("…", is_retryable=False)` | No | No |
+
+- Use `is_retryable=True` only when running the tool twice is harmless.
+- A tool marked `restart_safe=False` or `idempotent = False` runs once, even with `is_retryable=True`.
+- A stopped turn, the [Loop Guard](/features/loop-guard) or an open circuit breaker can end the retries early.
+- The verdict counts only for an error your tool raises itself. A Loop Guard stop from an agent inside the tool counts as a failure of the tool.
+- `exc.is_retryable` still reads `True` when you leave the argument out.
+
+---
+
 ## Returned error dicts run once
 
 A tool that **returns** an error dict has already reached its own decision — the body ran to completion. Re-running it would duplicate side effects (charge money, send a message, write a row) for a decision the tool already made. The sync outer loop therefore surfaces such a dict **exactly once**, regardless of what fields it contains.
@@ -661,6 +720,36 @@ agents:
 
 The agent YAML key `tool_retry_policy` has its own names: `delay` and `max_delay`, in seconds. `max_delay` is 60 seconds if you leave it out. `retry_on` must be a list. The Python names `initial_delay_ms`, `max_delay_ms`, `jitter` and `jitter_factor` have no effect there.
 
+After PraisonAI 4.13.0 ([PR #8854](https://github.com/MervinPraison/PraisonAI/pull/8854)), a warning names each key that is ignored. Up to 4.13.0, such a key was dropped silently.
+
+```yaml
+agents:
+  api_researcher:
+    role: API Researcher
+    tools: [web_search]
+    tool_retry_policy:
+      max_attempts: 7
+      initial_delay_ms: 50     # Python name: ignored, with a warning
+      delay: 0.05              # YAML name, in seconds
+```
+
+```
+WARNING - Agent 'API Researcher': tool_retry_policy ignores ['initial_delay_ms']. Valid keys: max_attempts, delay, backoff_factor, max_delay, retry_on (delay and max_delay are in seconds).
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as praisonai
+    participant Agent
+
+    User->>CLI: agents.yaml with initial_delay_ms
+    CLI-->>User: Warning names the ignored key
+    CLI->>Agent: Policy with the valid keys only
+```
+
+You see the warning with `framework: praisonai`. A `process: workflow` file does not use `tool_retry_policy`, and does not warn.
+
 `retry_on: []` means "retry nothing". The [precedence ladder](#precedence-ladder) says where a field comes from that the policy leaves out, and [CLI usage](#cli-usage) which flag changes which field. Up to PraisonAI 4.10.0, the defaults of the `--tool-retry-*` flags replaced the policy and the `max_retry_limit` of every agent in the file.
 
 ```yaml
@@ -682,6 +771,33 @@ praisonai agents.yaml --tool-retry-delay 250
 # api_researcher: max_attempts=7, delay=0.25s, retry_on=[timeout]
 # summariser:     max_attempts=6 (max_retry_limit 5 + 1), delay=0.25s
 ```
+
+#### Workflow, recipe and gateway files
+
+In releases after PraisonAI 4.13.0, the same mapping also works on a role or agent in workflow YAML, in recipes, and under `agents:` in `gateway.yaml`.
+
+```yaml
+# gateway.yaml
+agents:
+  assistant:
+    instructions: "Answer using the tools."
+    tool_retry_policy:
+      max_attempts: 4
+      delay: 1.0        # seconds
+      max_delay: 30.0   # seconds
+      backoff_factor: 2.0
+      retry_on: [timeout, rate_limit]
+```
+
+| File | `max_attempts` when you leave it out |
+|---|---|
+| Workflow YAML (also a recipe with `steps:`) | `max_retry_limit` under the agent's `execution:` plus one, otherwise `3` |
+| Recipe with `agents:` and `tasks:` | `3` |
+| `gateway.yaml` | `3` |
+
+- A `max_delay` smaller than `delay` is raised to `delay`.
+- In these files, an unknown key is ignored with a warning, and an invalid value such as `max_attempts: 0` raises `ValueError`.
+- A [gateway reload](/features/gateway-config-reload#when-a-reload-is-rejected) with an invalid policy is rejected, and the running agents keep their current one.
 
 ### CLI usage
 

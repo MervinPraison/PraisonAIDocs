@@ -117,7 +117,7 @@ graph TB
 | `'./memory.jsonl'` | A text file. See [FileMemory](#filememory) | Nothing |
 | `{ backend: 'sqlite', userId: 'ana' }` | `./.praisonai/short_term_ana.db` and `long_term_ana.db` | Node 22.13 or later, or `better-sqlite3` |
 | `'sqlite:./memory.db'` | One SQLite file | The same |
-| `{ backend: 'redis', userId: 'ana' }` | The Redis server in `REDIS_URL` | `npm install redis` |
+| `{ backend: 'redis', userId: 'ana' }` | The Redis server in `REDIS_URL` | `npm install redis@5` |
 | `{ backend: 'postgres', userId: 'ana' }` | The PostgreSQL database in `DATABASE_URL` | `npm install pg` |
 | `'mongodb://localhost:27017/app'` | A MongoDB database | `npm install mongodb` |
 | `{ backend: 'chroma', userId: 'ana' }` | A Chroma server, searched by meaning. See [ChromaMemory](#chromamemory) | A running server, and one embedding call for each text |
@@ -305,11 +305,54 @@ const memory = new FileMemory({ filePath: './memory.jsonl', maxEntries: 500 });
 
 If the file already holds more than `maxEntries`, the extra entries are deleted on the next `add()`, not when you open it.
 
-If the file cannot be written, `add()` throws an error and nothing changes: the new entry is not kept and no older entry is deleted. An Agent still replies, and logs a warning.
+### When a write fails
+
+`FileMemory` saves to the file before it changes what you read.
+
+This covers `add()`, `delete()`, `update()`, `clear()` and `fromJSON()`. If the file cannot be written, the call throws an error and your entries stay as they were, so you can try again. An Agent still replies, and logs a warning.
+
+<Warning>
+One case differs: the disk can report a failure after a whole record has reached the file. Such an `add()`, `delete()` or `update()` still counts after a restart, so a repeated `add()` leaves the entry twice.
+</Warning>
+
+<Note>
+Releases up to 1.14.0 do not have all of these guarantees. There, a failed `delete()` cannot be repeated, and the entry comes back after a restart.
+</Note>
+
+### Overlapping calls
+
+One `FileMemory` writes one change at a time, so `await` each write when the order matters.
+
+```mermaid
+graph LR
+    Add([✏️ add / update]) -->|with embeddings| Embed[🔢 Embed]
+    Add -->|without| Queue[📥 Write queue]
+    Embed --> Queue
+    Other([🗑️ delete / clear / fromJSON]) --> Queue
+    Queue --> File[(💾 File)]
+    File --> Entries[🧠 Entries in use]
+    Entries --> Read([✅ Read])
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef out fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Add,Other input
+    class Embed,Queue,File,Entries tool
+    class Read out
+```
+
+With an `embeddingProvider`, `add()` and `update()` make the embedding first, and only then join the queue. Until then:
+
+- Other reads and writes go ahead, so a later `add()` can be saved first. Only `get(id)` and `getVersions(id)` wait for an `update()` of that entry.
+- Updates of one entry are still saved in the order you called them.
+- `clear()`, `fromJSON()` and `delete(id)` win over the unfinished call: it saves nothing, `add()` still returns its entry, and `update()` returns `null`.
+
+Reads such as `getAll()`, `search()` and `query()` wait for the writes in the queue. `size` and `getStats()` do not wait, and count nothing until another call has loaded the file.
 
 ### Make the file smaller
 
-Deleted entries stay in the file as text until it is rewritten. `compact()` rewrites it with only the entries in use:
+Deleted entries stay in the file as text until it is rewritten. `compact()` rewrites it without them:
 
 ```typescript
 import { FileMemory } from 'praisonai';
@@ -318,9 +361,7 @@ const memory = new FileMemory({ filePath: './memory.jsonl' });
 await memory.compact();
 ```
 
-<Warning>
-`compact()` also removes older entries that were kept in the file because `maxEntries` was not set. Copy the file first if you may need them.
-</Warning>
+If you have not set `maxEntries`, `compact()` keeps the older entries in the file.
 
 ---
 
@@ -398,7 +439,7 @@ These options work for `Memory` and `FileMemory`:
 </Accordion>
 
 <Accordion title="Open a file in one place at a time">
-  Two `FileMemory` objects on the same file do not see each other's new entries.
+  Two `FileMemory` objects on the same file do not see each other's new entries. One object writes one change at a time, but nothing locks the file between objects or programs.
 </Accordion>
 
 <Accordion title="Use a store of your own">

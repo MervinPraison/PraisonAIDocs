@@ -88,6 +88,11 @@ class _RssSampler:
                 return proc.memory_info().rss / (1024.0 * 1024.0)
             except Exception:  # pragma: no cover — defensive
                 self._psutil_proc = None
+        try:  # Linux: the memory in use now. The peak below never goes down again.
+            with open("/proc/self/statm", encoding="ascii") as statm:
+                return int(statm.read().split()[1]) * resource.getpagesize() / (1024.0 * 1024.0)
+        except (OSError, ValueError, IndexError, AttributeError):
+            pass
         if resource is None:  # Windows / no stdlib ``resource`` and no psutil.
             return None
         try:
@@ -116,6 +121,9 @@ class AdmissionRejected(Exception):
         super().__init__(message)
         self.message = message
         self.retry_after = retry_after
+
+
+PAUSED_MESSAGE = "The operator has paused new work here. Please try again later."
 
 
 class _TurnSlot:
@@ -257,8 +265,12 @@ class AdmissionGate:
         resource_policy: Optional[object] = None,
         resource_sampler: Optional[object] = None,
         rate_limit_policy: Optional[object] = None,
+        estop: Optional[object] = None,
     ):
         self._policy = policy
+        # The operator's pause (a core ``EmergencyStopProtocol``): while it is
+        # engaged no turn starts, and running turns finish.
+        self._estop = estop
         # Issue #6215: optional per-identity request-rate ceiling (a core
         # ``RateLimitPolicyProtocol``, e.g. ``SlidingWindowRateLimitPolicy``)
         # checked before a turn is admitted, keyed by the caller's rate key
@@ -338,7 +350,14 @@ class AdmissionGate:
         """
         if self._policy is not None and self._max > 0:
             return True
-        return self._resource_enabled or self._rate_limit_enabled
+        return (
+            self._resource_enabled or self._rate_limit_enabled or self._estop is not None
+        )
+
+    def _refuse_if_paused(self) -> None:
+        if self._estop is not None and self._estop.is_engaged():
+            self.rejected += 1
+            raise AdmissionRejected(PAUSED_MESSAGE)
 
     @property
     def in_flight(self) -> int:
@@ -408,6 +427,7 @@ class AdmissionGate:
             yield
             return
 
+        self._refuse_if_paused()
         await self._check_rate_limit(rate_key or session_id)
 
         # Issue #5168: the scope key is the caller-supplied session_id (the
@@ -497,6 +517,15 @@ class AdmissionGate:
                 if scope:
                     self._dec_scope(self._scope_queued, scope)
 
+        if waited:  # a pause, or memory over the limit, may have come while queued
+            try:
+                self._refuse_if_paused()
+                if self._resource_decide() is AdmissionDecision.REJECT:
+                    self.rejected += 1
+                    raise AdmissionRejected()
+            except AdmissionRejected:
+                self._release(sem)
+                raise
         self._take_slot(scope)
         self.admitted += 1
         # Issue #5912: lend the slot back while the turn is parked on a human
@@ -878,6 +907,7 @@ def build_admission_gate(
     max_concurrent_runs_per_scope: int = 0,
     per_user_per_minute: int = 0,
     admission_store: Optional[object] = None,
+    estop: Optional[object] = None,
 ) -> Optional[AdmissionGate]:
     """Construct an :class:`AdmissionGate` from config, or return ``None``.
 
@@ -901,6 +931,9 @@ def build_admission_gate(
     the turn is refused with a ``retry_after`` hint before any work starts.
     ``admission_store`` (Issue #7061, from :func:`build_admission_store`) makes
     that budget shared across workers or replicas; ``None`` keeps it in-process.
+
+    ``estop`` is the operator's pause (``gateway.control``): while it is engaged
+    the gate refuses every new turn.
     """
     # Raises ValueError on a negative / non-integer value (fail fast).
     rate_limit_policy = build_rate_limit_policy(
@@ -919,11 +952,12 @@ def build_admission_gate(
         if no_ceiling:
             # No concurrency ceiling: build a resource-only gate when a
             # resource policy is supplied, else no gate (legacy behaviour).
-            if resource_policy is not None or rate_limit_policy is not None:
+            if any(p is not None for p in (resource_policy, rate_limit_policy, estop)):
                 return AdmissionGate(
                     None,
                     resource_policy=resource_policy,
                     rate_limit_policy=rate_limit_policy,
+                    estop=estop,
                 )
             return None
         try:
@@ -937,5 +971,6 @@ def build_admission_gate(
             max_concurrent_runs_per_scope=max_concurrent_runs_per_scope,
         )
     return AdmissionGate(
-        policy, resource_policy=resource_policy, rate_limit_policy=rate_limit_policy
+        policy, resource_policy=resource_policy, rate_limit_policy=rate_limit_policy,
+        estop=estop,
     )

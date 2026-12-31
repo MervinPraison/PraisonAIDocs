@@ -429,13 +429,18 @@ class ConsoleBackend:
         """
         from rich.markup import escape
 
-        lines = diff.splitlines()
+        from .utils import visible
+
+        lines = diff.replace("\r\n", "\n").rstrip("\n").split("\n")
         rendered = []
         for i, line in enumerate(lines):
             if i >= max_lines:
-                rendered.append("[dim]... (diff truncated)[/dim]")
+                rendered.append(f"[dim]... ({len(lines) - max_lines} more lines)[/dim]")
                 break
-            safe = escape(line)
+            text = visible(line)
+            body = text.rstrip("\\")
+            # Before the closing tag Rich reads two backslashes as one.
+            safe = escape(body) + "\\\\" * (len(text) - len(body))
             if line.startswith("+++") or line.startswith("---"):
                 rendered.append(f"[bold]{safe}[/bold]")
             elif line.startswith("@@"):
@@ -474,32 +479,31 @@ class ConsoleBackend:
         }
         risk_color = risk_colors.get(request.risk_level, "white")
 
+        from .utils import argument_lines, visible_name
+        tool_name = visible_name(request.tool_name)
         tool_info = Text.assemble(
             ("Function: ", "bold"),
-            f"{request.tool_name}\n",
+            f"{tool_name}\n",
             ("Risk Level: ", "bold"),
             (str(request.risk_level).upper(), risk_color),
             "\n",
         )
         if request.agent_name:
             tool_info.append("Agent: ", "bold")
-            tool_info.append(f"{request.agent_name}\n")
+            tool_info.append(f"{visible_name(request.agent_name)}\n")
 
         # For file-mutating tools a rendered unified diff is attached to the
         # request context so the reviewer sees the actual change (path plus
         # +/- hunks) instead of a truncated argument dump. Fall back to the
         # argument summary when no diff is present (non-edit tools).
-        diff = (request.context or {}).get("diff")
+        diff, cut = (request.context or {}).get("diff"), True  # a diff leaves out options such as ``force``
         if diff:
             tool_info.append("Diff:\n", "bold")
             tool_info.append(Text.from_markup(self._render_diff_markup(diff), emoji=False))
         else:
             tool_info.append("Arguments:\n", "bold")
-            for key, value in request.arguments.items():
-                str_value = str(value)
-                if len(str_value) > 100:
-                    str_value = str_value[:97] + "..."
-                tool_info.append(f"  {key}: {str_value}\n")
+            summary, cut = argument_lines(request.arguments, limit=1000)
+            tool_info.append(f"{summary}\n")
             outside = _outside_workspace_line(request)
             if outside:
                 tool_info.append(f"{outside}\n")
@@ -513,7 +517,7 @@ class ConsoleBackend:
         ))
 
         suggested = _suggest_scope_pattern(request)
-        always_label = f"always ({suggested})" if suggested else "always"
+        always_label = f"always ({visible_name(suggested)})" if suggested else "always"
         source: dict = {}
         if self._ready_answers_only and not _stdin_is_terminal():
             from types import SimpleNamespace
@@ -521,16 +525,22 @@ class ConsoleBackend:
 
         try:
             console.print(Text.assemble(
-                (f"Allow {request.tool_name}?", risk_color),
+                (f"Allow {tool_name}?", risk_color),
                 f"  [o] once   [s] this session   [a] {always_label}   "
-                "[n] no   [d] deny & redirect",
+                "[n] no   [d] deny & redirect" + ("   [v] view the whole call" if cut else ""),
             ))
-            choice = Prompt.ask(
-                "Choice",
-                choices=["o", "s", "a", "n", "d"],
-                default="n",
-                **source,
-            )
+            choice = "v"
+            while choice == "v":
+                choice = Prompt.ask(
+                    "Choice",
+                    choices=["o", "s", "a", "n", "d", *(["v"] if cut else [])],
+                    default="n",
+                    **source,
+                )
+                if choice == "v":
+                    if diff:
+                        console.print(Text.from_markup(self._render_diff_markup(diff, len(diff)), emoji=False))
+                    console.print(Text(argument_lines(request.arguments)[0]))
         except TimeoutError:
             return None
         except (KeyboardInterrupt, EOFError):

@@ -182,6 +182,26 @@ class InboundDebouncer:
         """Number of conversations with buffered messages."""
         return len(self._buffers)
 
+    def discard(self, user_id: str, chat_id: str) -> int:
+        """Drop the text this sender has waiting in this chat.
+
+        Keys start with the sender and the chat. The waiting callers get
+        ``None``, as superseded ones do, so no turn starts. Returns how many
+        messages were dropped.
+        """
+        dropped = 0
+        for key in list(self._buffers):
+            if (str(key[0]), str(key[1])) != (str(user_id), str(chat_id)):
+                continue
+            self._timers.pop(key).cancel()
+            dropped += len(self._buffers.pop(key))
+            self._items.pop(key, None)
+            self._first_enqueued.pop(key, None)
+            for future in self._futures.pop(key, []):
+                if not future.done():
+                    future.set_result(None)
+        return dropped
+
     def cancel_all(self) -> int:
         """Cancel all pending debounce timers.  Returns count cancelled."""
         count = 0
@@ -216,6 +236,8 @@ async def join_burst(
     """
     from ._ingress import InboundJournal
 
+    if getattr(session, "_draining", False) is True:  # each sender is told at once, before the bot stops
+        return DebouncedBatch(final=text, items=(item,))
     journal = getattr(session, "_ingress_journal", None)
     if not isinstance(journal, InboundJournal) or not message_id or debouncer._debounce_s <= 0:
         return await debouncer.debounce(key, text, *(() if item is None else (item,)))
@@ -269,6 +291,12 @@ class _Place:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self.leave()
+
+    def leave(self) -> None:
+        """Let the next one in. Only the first call counts."""
+        if self.left.done():
+            return
         # One that leaves early does not let the next one past those before it.
         if self._before is None or self._before.done():
             self.left.set_result(None)
