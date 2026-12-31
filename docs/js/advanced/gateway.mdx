@@ -314,6 +314,55 @@ await operator.connect();
 - Without `authScopes`, every client that may connect is asked and may answer.
 - `setApprovalBackend()` is for the whole program, so it also covers agents outside the gateway.
 
+### Wait Days for an Answer
+
+From version 1.15.0, a turn can end at the question and go on when an operator has answered, also after a restart of the gateway. The gateway above needs these options too:
+
+- `durable: true` and [`onApproval: 'suspend'`](/js/approval#answer-days-later) on the agent
+- [`approvalStore: new ApprovalStore()`](#keep-open-approvals) on the gateway, imported from `praisonai/approval/sqlite-store`
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Gateway
+    participant Operator
+
+    App->>Gateway: message
+    Gateway-->>App: response (final, suspended)
+    Gateway->>Operator: server_request
+    Operator-->>Gateway: server_reply, days later
+    Gateway-->>App: response (final, ok)
+```
+
+`send()` throws when the turn has to wait. The answer comes later through `onFrame`:
+
+```typescript no-check
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const app = new GatewayClient({
+  url: 'ws://127.0.0.1:8765/ws',
+  agentId: 'helper',
+  token: process.env.APP_TOKEN,
+  sessionId: 'clean-up', // use the same one when your app starts again
+  onFrame: (frame) => {
+    if (frame.type === 'response' && frame.outcome?.status === 'ok') console.log(frame.content);
+  }
+});
+
+await app.connect();
+await app.send('Delete old.log').catch((error) => console.log(error.message));
+// This waits for an approval. The answer comes when somebody has decided.
+```
+
+- An app that was away gets the answer when it comes back to its session. The session is kept for `sessionTimeout`, one hour by default, after the app left. When it was gone by then, the answer makes it again and the time starts anew. Raise `sessionTimeout` if your app may come back later.
+- When a turn asked several questions, it goes on after the last answer. After a no, the agent goes on without the tool. To give it a reason, answer with [`/api/approval/resolve`](#http-endpoints).
+- Keep two files through a restart: the store, `~/.praisonai/state/approvals.sqlite`, and the run itself, `~/.praisonai/runs/journal.db`. In a container, put `~/.praisonai` on a volume. Both files hold private data as plain text, such as tool arguments.
+- `durable` and the store need Node.js 22.13 or later, or `npm install better-sqlite3`.
+- Agents in `gateway.yaml` cannot wait like this. Make them in code.
+- Answer at a JavaScript gateway. A [Python gateway](/features/gateway-approval-durability) with the same store closes the question, but the run does not go on.
+- Turns of webhooks and chat bots do not go on by themselves. In your code, call `agent.resolveApproval(runId, id, { approved: true })`, then `agent.start(task, { resumeRunId: runId })`.
+  `RunJournal` from `praisonai` has all three values: `interruptedRuns()` lists the run ids, `runMeta(runId)` has the `task`, and the event of kind `approval` in `events(runId)` has the `id` in its `payload`.
+
 ### Watch or Co-write a Session
 
 `sessionVisibility` says what the other tokens in `authScopes` may do in a session. The default is `'private'`: nothing.
@@ -526,6 +575,29 @@ praisonai-ts gateway start --config gateway.yaml
 
 </Steps>
 
+### Stop, Status and Changes
+
+Since 1.15.0:
+
+```bash
+praisonai-ts gateway status   # does it answer, since when, with which agents
+praisonai-ts gateway stop     # also one that Python started
+```
+
+`gateway start` uses the file again when you save it, and prints what changed. Clients stay connected, and agents that you did not change keep their conversations. A file with an error changes nothing. `--no-watch` turns this off. In your own program, call `gateway.reload()`:
+
+```typescript
+import { gatewayFromConfig, readGatewayConfig } from 'praisonai/gateway/config';
+
+const gateway = await gatewayFromConfig('gateway.yaml');
+await gateway.start();
+
+const changes = await gateway.reload(() => readGatewayConfig('gateway.yaml'));
+console.log(changes);
+```
+
+### Where the File Is Found
+
 Without `--config` the command takes `./bot.yaml`, then `~/.praisonai/bot.yaml` (or the file that `PRAISONAI_BOT_CONFIG` names), then `./gateway.yaml`. `--host` and `--port` replace what the file says. Without a port in either, `GATEWAY_PORT` counts, then `8765`. `--json` prints the result of `doctor` as JSON, for a check before you deploy.
 
 In your own program:
@@ -539,6 +611,47 @@ const gateway = await gatewayFromConfig('gateway.yaml', {
 
 await gateway.start();
 ```
+
+### Status and Stop
+
+From version 1.15.0, two commands work on a running gateway, also on one that Python started:
+
+```bash
+praisonai-ts gateway status
+praisonai-ts gateway stop      # add --force if it does not end
+```
+
+```mermaid
+graph LR
+    Start[🚀 gateway start] --> Status[🔎 gateway status]
+    Status --> Stop[🛑 gateway stop]
+    Stop -->|Ends by itself| Done[✅ Stopped]
+    Stop -->|Still runs after 10 s| Force[⚠️ gateway stop --force]
+    Force --> Done
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef wait fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Start agent
+    class Status,Stop tool
+    class Force wait
+    class Done result
+```
+
+| Option | Used with | Description |
+|--------|-----------|-------------|
+| `--host`, `--port` | all | Address of the gateway. Default: `127.0.0.1`, and `GATEWAY_PORT` or `8765` |
+| `--config <file>` | all | The `gateway.yaml`. `status` and `stop` read a file only when you name it |
+| `--json` | all | Print JSON. For `status` it has the field names of Python |
+| `--force` | `stop` | Ends the process if it does not end by itself within 10 seconds, also when `stop` cannot confirm that it is the gateway. Run `stop` without it first |
+
+- `status` ends with exit code `0` when the gateway is healthy, else `1`.
+- `stop` ends with exit code `1` when it finds no gateway, when the gateway does not end, or when it cannot confirm that the process is the gateway. After a crash it removes the file that is left, and ends with `0`. A TypeScript gateway cancels answers that are being written. On Windows the process ends at once.
+- `status` sends `GATEWAY_AUTH_TOKEN` only to `127.0.0.1`, `::1` and `localhost`. For another host it shows less.
+- From version 1.15.0, a second `start` at the same address fails, and names the process that has it: `A gateway is already running on 127.0.0.1:8765 (PID 12345).`
+- From version 1.15.0, `start` notes the process in `~/.praisonai`. If it cannot write there, the gateway still runs, and `Note: "gateway stop" will not find this gateway.` appears.
 
 ### What the File Can Hold
 
@@ -558,7 +671,7 @@ await gateway.start();
 - A channel whose token is empty, because its variable is not set, is left out. The others start.
 - `tools` takes [built-in tools](/js/tools) by name. The command also finds tools saved with `praisonai-ts tools add`. An agent without `tools` has none.
 - In a group each person has their own conversation. `session: { session_scope: per_chat }` shares one.
-- Changes to the file count after a restart. From version 1.15.0, a running `gateway start` takes them over when you save the file.
+- Changes to the file count after a restart. From version 1.15.0, a running `gateway start` uses changed agents, channels and hooks when you save the file, unless you start it with `--no-watch`. Other changes under `gateway`, such as the port or a token, still need a restart. If the file has an error, the gateway goes on as before, also with access that you took away.
 - `sessionVisibility` and `approvalTimeout` can only be set in code.
 
 Give each token its own rights:
@@ -675,7 +788,7 @@ These stop the start, because the gateway would allow more than the file does:
 |-------|-------------|
 | `gateway.ssl_cert`, `gateway.ssl_key` | A proxy with the certificate in front of the gateway |
 | `channels.<name>.bindings` | `routes` with `dm`, `group` and `default` |
-| `channels.<name>.auto_approve_tools: false`, when an agent has tools | An agent without these tools. From version 1.15.0 also `owner_user_id` or `approval_users`, on Telegram, Slack or Discord |
+| `channels.<name>.auto_approve_tools: false`, when any agent in the file has tools | Agents without tools. From version 1.15.0 also `owner_user_id` or `approval_users`, on Telegram, Slack or Discord. For WhatsApp, [agents and bot in code](/js/bots#agents-a-bot-refuses) |
 
 ### Ask in the Chat
 
@@ -948,7 +1061,7 @@ With `capabilities: ['streaming']` you also get `token_stream`, `tool_call_strea
   </Accordion>
 
   <Accordion title="Check the log after the start">
-    The gateway also runs when a bot cannot start. The log names the bot and the reason, and `/health` shows `running: false`.
+    The gateway also runs when a bot cannot start. The log names the bot and the reason, and `/health` shows `running: false`. The other bots still start. One reason is [`autoApproveTools: false`](/js/bots#agents-a-bot-refuses), when the bot has no agent of its own and refuses the first agent of the gateway.
   </Accordion>
 
   <Accordion title="Another model when one fails">

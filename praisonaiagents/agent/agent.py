@@ -14,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope, _turn_context
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -32,8 +32,9 @@ from .unified_execution_mixin import UnifiedExecutionMixin
 from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
+from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, names_own_route, own_provider_model_name
 
 # Module-level logger for thread safety errors and debugging
 logger = get_logger(__name__)
@@ -92,6 +93,27 @@ def _knowledge_call(agent: "Agent", kwargs: Dict[str, Any]) -> Dict[str, Any]:
     if "agent_id" in kwargs:  # The caller chose, also with None: every entry of the user
         scope.pop("visible_to", None)
     return {**scope, **kwargs}
+
+
+class _AgentAnswerModel:
+    """The model of an agent's own RAG: one call without tools, on the route ``chat()`` uses."""
+
+    def __init__(self, agent: "Agent"):
+        self._agent = agent
+
+    def chat(self, messages: List[Dict[str, Any]], temperature: Optional[float] = None,
+             **unused: Any) -> str:
+        if unused:  # this route has the agent's own settings for these
+            logger.warning("An agent's own RAG ignores %s; set them on the agent's model.",
+                           ", ".join(sorted(unused)))
+        response = self._agent._chat_completion(
+            messages, temperature=temperature, tools=[], stream=False  # [] = no tools, None = the agent's
+        )
+        if isinstance(response, str):  # a hook or model middleware answered
+            return response
+        if response is None:
+            raise RuntimeError("The model call returned no response; the log has the cause.")
+        return self._agent._extract_llm_response_content(response) or ""
 
 
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
@@ -177,7 +199,8 @@ from ..config.feature_configs import (
 # function-local relative import per construction (#5835).
 from ..config.parse_utils import canonical_preset_key, validate_preset_string
 from ..config.agent_init import (
-    _is_file_path, provider_llm_params, resolve_agent_approval, resolve_agent_caching,
+    _is_file_path, native_web_search_needs_llm, provider_llm_params,
+    resolve_agent_approval, resolve_agent_caching,
     resolve_agent_execution,
     resolve_agent_guardrails, resolve_agent_history, resolve_agent_hooks, resolve_agent_knowledge,
     resolve_agent_learn, resolve_agent_llm_init_params, resolve_agent_llm_options,
@@ -297,7 +320,7 @@ _COMPLETION_PATTERNS = (
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
 
 
-class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
+class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
     # Class-level counter for generating unique display names for nameless agents
     _agent_counter = 0
     # Partial result of the last cancelled run_autonomous_async(); None otherwise.
@@ -386,8 +409,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
         ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
         ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
-        ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
-        ("COHERE_API_KEY", "cohere/command-r"),
+        ("GROQ_API_KEY", "groq/openai/gpt-oss-120b"),
+        ("COHERE_API_KEY", "cohere/command-a-03-2025"),
         ("OLLAMA_HOST", "ollama/llama3.2"),
     )
 
@@ -452,7 +475,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             options, self._get_default_model, has_failover=has_failover,
         )
         model, params = resolved or (model, None)
-        if params is None and (self.auth or has_failover):
+        if params is None and (self.auth or has_failover or native_web_search_needs_llm(
+                model, options.get("web_search"))):
             params = provider_llm_params(model, self._openai_api_key, self.auth, options)
         self.llm = model
         self._llm_init_params = params
@@ -472,7 +496,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         inst = self._llm_instance
         if inst is not None:
             try:
-                inst._agent_history_append = self._append_to_chat_history
+                inst._agent_history_append = self._append_deferred_tool_message
             except Exception:
                 logger.debug("Could not wire deferred history callback onto %s", type(inst).__name__, exc_info=True)
 
@@ -525,7 +549,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
 
     @property
     def llm_instance(self):
-        return self._ensure_llm_instance()
+        state = self._active_turn_state()
+        return (state and state["llm_instance"]) or self._ensure_llm_instance()
 
     @llm_instance.setter
     def llm_instance(self, value):
@@ -753,11 +778,11 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             goal: Primary objective the agent aims to achieve.
             backstory: Background context shaping personality and decisions.
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
-            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-4-5"), LLMConfig object, or custom LLM.
-                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-4-5"]).
+            llm: Model name string ("gpt-6-luna", "anthropic/claude-sonnet-5-5"), LLMConfig object, or custom LLM.
+                Can accept LLMConfig(model="gpt-6-luna", fallback_models=["anthropic/claude-sonnet-5-5"]).
                 Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
                 provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
-            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-4-5".
+            model: The model to use, e.g. "gpt-6-luna" or "anthropic/claude-sonnet-5-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
             base_url: Custom LLM endpoint URL (e.g., for Ollama). Kept separate for auth.
@@ -975,6 +1000,14 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 "max_retry_limit": "moved into execution=; use execution=ExecutionConfig(max_retry_limit=...).",
                 "max_execution_time": "moved into execution=; use execution=ExecutionConfig(max_execution_time=...).",
                 "user_id": "moved into memory=; use memory=MemoryConfig(user_id=...).",
+                "policy": (
+                    "is an attribute, not a parameter; set "
+                    "agent.policy = PolicyEngine(...) after creating the agent."
+                ),
+                "session_store": (
+                    "it belongs to memory=; use "
+                    "memory=MemoryConfig(session_store=..., session_id=...)."
+                ),
                 # Same migration, different container: these two were flat
                 # kwargs before they were grouped into tool_config. Without a
                 # hint the user gets a bare "unexpected keyword argument" and
@@ -1044,9 +1077,9 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                     "Please install with: pip install \"praisonaiagents[memory]\""
                 )
 
-        # Handle backward compatibility for required fields
+        # Agent(tools=[...]) or Agent(model=...) alone is a plain assistant
         if all(x is None for x in [name, role, goal, backstory, instructions]):
-            raise ValueError("At least one of name, role, goal, backstory, or instructions must be provided")
+            instructions = "You are a helpful assistant."
 
         # Configure logging only once at the class level
         if not hasattr(Agent, '_logging_configured'):
@@ -1786,7 +1819,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 self.tools = tools
         # Otherwise, fall back to OpenAI environment/name (cached for performance)
         else:
-            model_name = llm or Agent._get_default_model()
+            # OPENAI_MODEL_NAME and PRAISONAI_MODEL may hold a bare Claude or Gemini name.
+            # With an endpoint given here, the name goes to that server as it is.
+            model_name = llm or (Agent._get_default_model() if base_url or auth
+                                 else own_provider_model_name(Agent._get_default_model()))
             # Pointing at a non-OpenAI endpoint without naming a model leaves the
             # OpenAI default in place, so the endpoint is asked for a model it
             # has never heard of -- Ollama answers 404 "model 'gpt-4o-mini' not
@@ -1831,7 +1867,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             # the *resolved* name so `llm="ollama/x"` and OLLAMA_HOST agree.
             _has_provider_prefix = isinstance(model_name, str) and "/" in model_name
             # Auth profiles rotate inside LLM, so they force the custom-LLM path.
-            if auth or _has_provider_prefix or getattr(self, "_failover_manager", None) is not None:
+            # So does the model's own web search, which only LLM can request.
+            if (auth or _has_provider_prefix
+                    or getattr(self, "_failover_manager", None) is not None
+                    or native_web_search_needs_llm(model_name, web_search)):
                 # A subscription auth provider only takes effect inside LLM
                 # (which injects the resolved OAuth credentials), so a bare
                 # model name plus auth= must still build an LLM instance rather
@@ -1850,11 +1889,17 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
 
         # Store fallback models for resilience (defensive copy to avoid external mutations)
         self.fallback_models = list(fallback_models) if fallback_models else []
+        # An endpoint or sign-in of the agent's own serves bare names as they are.
+        own_route = getattr(self, "_llm_init_params", None) or {}
+        if not (base_url or auth or names_own_route(own_route)):
+            self.fallback_models = [own_provider_model_name(m) for m in self.fallback_models]
         
         # tools= / toolsets= -> the tool list (names resolved, toolsets merged).
         self.tools = resolve_agent_tools(
             tools, toolsets, self.llm, getattr(self, 'display_name', 'unknown'),
             self._resolve_tool_names, self._resolve_tools_list)
+        # tools=[] means no tools: defaults are for a list that was not given.
+        self._explicit_empty_tools = isinstance(tools, (list, tuple)) and not self.tools
 
         # Inject default tools for autonomy mode (after self.tools is initialized)
         # ONLY inject if caller didn't provide tools - avoid duplicates with CLI/wrapper tools
@@ -1863,7 +1908,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             if config.default_tools is not None:
                 # User provided custom default tools via AutonomyConfig
                 self.tools.extend(config.default_tools)
-            elif not self.tools:
+            elif not self.tools and not self._explicit_empty_tools:
                 # Only inject AUTONOMY_PROFILE if no tools were provided by caller
                 # This prevents duplicates when CLI/wrapper already provides tools
                 try:
@@ -1916,6 +1961,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # one Agent could otherwise read the same last-saved index in separate
         # worker threads and each persist the same turns, duplicating history.
         self._auto_save_lock = threading.Lock()
+        # Deferred results that _auto_save_last_index counts but no save has written yet.
+        self._late_results = []
         self.cache = cache
         self.system_template = system_template
         self.prompt_template = prompt_template
@@ -2002,7 +2049,8 @@ Your Role: {self.role}
 
         # Store user_id
         self.user_id = user_id or _DEFAULT_USER_ID
-        self._user_named, self._team_named_user = bool(user_id), False
+        # The user this agent named itself, or None; a team can overwrite user_id.
+        self._own_user_id, self._team_named_user = user_id or None, False
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2027,6 +2075,10 @@ Your Role: {self.role}
         # Resolve auto-apply rules config: None/True -> auto-discover + apply,
         # False -> disabled, RulesConfig -> custom. Discovery-gated so zero-config
         # runs pay no cost when no instruction file is present.
+        # PRAISON_NO_RULES turns the default off for every construction path, e.g.
+        # for the agents of a YAML file; an explicit ``rules`` wins.
+        if rules is None and os.environ.get("PRAISON_NO_RULES", "").strip().lower() in ("1", "true", "yes"):
+            rules = False
         self._rules_config = None if isinstance(rules, bool) else rules
         self._rules_enabled = rules is not False
         
@@ -2137,21 +2189,16 @@ Your Role: {self.role}
                         agent_name=self.name,
                         workspace_root=working_folder(),
                     )
-                    if isinstance(self._approval_permissions, dict):
-                        _mgr.load_rules_from_config(self._approval_permissions)
-                    elif isinstance(self._approval_permissions, (list, tuple)):
+                    if isinstance(self._approval_permissions, (list, tuple)):
                         for _rule in self._approval_permissions:
-                            if isinstance(_rule, PermissionRule):
-                                _mgr.add_rule(_rule, persist=False)  # for this agent only
+                            if not isinstance(_rule, PermissionRule):
+                                raise ValueError(f"a list of rules must hold PermissionRule objects, got {_rule!r}")
+                            _mgr.add_rule(_rule, persist=False)  # for this agent only
+                    elif self._approval_permissions:
+                        _mgr.load_rules_from_config(self._approval_permissions)
                 self._permission_manager = _mgr
-            except Exception as _e:
-                if _operator_rules or get_user_permissions():
-                    raise ValueError(
-                        f"The permission rules of the user or operator could not be applied to agent {self.name!r}: {_e}"
-                    ) from _e
-                logging.getLogger(__name__).warning(
-                    "Could not initialize PermissionManager from permissions config: %s", _e
-                )
+            except Exception as _e:  # never run without rules that someone wrote
+                raise ValueError(f"The permission rules could not be applied to agent {self.name!r}: {_e}") from _e
 
         # Pending approvals for async (non-blocking) mode
         self._pending_approvals = {}
@@ -2308,7 +2355,7 @@ Your Role: {self.role}
         
         # Session store for JSON-based persistence (lazy - no imports until used)
         # Used when session_id is provided but no DB adapter
-        self._session_store = None
+        self._session_store = getattr(_memory_config, "session_store", None)
         self._session_store_initialized = False
         
         # History injection settings (for auto-injecting session history into context)
@@ -2521,12 +2568,22 @@ Your Role: {self.role}
             elif k in ("_tool_executor", "_cli_backend_session_locks"):
                 # Thread pools and locks can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events"):
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events",
+                       "_skill_review_lock_obj"):
                 # Per-agent lazy locks and turn records. The clone builds its own if needed.
                 continue
-            elif k == "_Agent__hook_runner":
-                # Holds locks; rebuilt lazily on first use.
+            elif k == "_in_skill_review":
+                object.__setattr__(result, k, False)  # the copy runs no review yet
+            elif k in ("_active_turn_token", "_turns_in_flight"):
+                # A clone starts outside the source agent's running turn.
+                continue
+            elif k in ("_Agent__hook_runner", "_Agent__openai_client",
+                       "_unified_dispatcher", "_base_unified_dispatcher"):
+                # Hold locks and connections; rebuilt lazily on first use.
                 object.__setattr__(result, k, None)
+            elif k == "_last_error":
+                # Provider errors hold the HTTP response and can't be copied.
+                object.__setattr__(result, k, v)
             elif k in ("_Agent__cache_lock", "_knowledge_lock"):
                 object.__setattr__(result, k, threading.RLock())
             elif k in ("_cost_lock", "_auto_save_lock"):
@@ -2688,7 +2745,7 @@ Your Role: {self.role}
                     for t in self.tools
                     if not getattr(t, "_praison_sandbox_tool", False)
                 ]
-                if self.tools else None
+                if self.tools else ([] if self._explicit_empty_tools else None)
             ),
             
             # Skip handoffs entirely - they shouldn't be shared across channels
@@ -2736,8 +2793,8 @@ Your Role: {self.role}
             # Tool configuration - use consolidated config when available  
             'tool_config': getattr(self, '_tool_config', None),
             
-            # Retry configuration
-            'retry': getattr(self, '_retry_config', None),
+            # Only what the user set: the default must not become an explicit policy
+            'retry': None if self._explicit_retries() is None else self._retry_config or False,
             
             # CLI backend
             'cli_backend': getattr(self, '_cli_backend', None),
@@ -2815,8 +2872,11 @@ Your Role: {self.role}
         clone._retrieval_config = copy.copy(self._retrieval_config)
         clone._knowledge_agent_id = self._knowledge_agent_id
         # Memory and knowledge are scoped to the user.
-        clone.user_id, clone._user_named = self.user_id, self._user_named
+        clone.user_id, clone._own_user_id = self.user_id, self._own_user_id
         clone._team_named_user = self._team_named_user
+        # learn=False and tools=[] keep a bot's defaults off; unset and off look the same above.
+        clone._learn_enabled = self._learn_enabled
+        clone._explicit_empty_tools = getattr(self, "_explicit_empty_tools", False)
         # Settings made on the agent after it was built are not in its configuration.
         if self._policy is not None:
             clone._policy = self._policy  # one engine for all channels; else plugin policies stay
@@ -3318,84 +3378,43 @@ Your Role: {self.role}
             monitor_enabled=bool(cc.monitor_enabled or getattr(cc.monitor, "enabled", False)),
         )
 
-    def _create_llm_summarize_fn(self) -> Optional[Callable]:
+    def _create_llm_summarize_fn(self) -> Callable:
         """
-        Create an LLM summarization function using the agent's LLM.
-        
-        Returns a function that can be used by the context optimizer to
-        intelligently summarize conversation history.
-        
+        Create the summarization function of the context manager.
+
         Returns:
-            Callable that takes (messages, max_tokens) and returns summary string,
-            or None if LLM is not available.
+            ``summarize(content, max_tokens)`` for a list of old messages or the text of
+            one long tool output. It raises when the model gives no summary: the optimizers
+            then shorten the messages without a model. ``summarize.ask(prompt)`` sends a
+            prompt as it is, for the conversation analyzer.
         """
-        def llm_summarize(messages: Union[List[Dict[str, Any]], str], max_tokens: int = 500) -> str:
-            """Summarize conversation messages or a single raw tool result."""
-            tool_output = isinstance(messages, str)
+        def ask(prompt: str, max_tokens: Optional[int] = None) -> str:
             try:
-                # Resolve the auxiliary model before budgeting its request.
-                primary_model = self.llm if isinstance(self.llm, str) else None
-                try:
-                    from ..config.loader import get_small_model
-                    model_name = get_small_model(
-                        primary_model=primary_model, fallback=DEFAULT_MODEL
-                    ) or DEFAULT_MODEL
-                except Exception:
-                    model_name = primary_model or DEFAULT_MODEL
-
-                prompt_template = f"""Summarize the following conversation in a concise way that preserves key information, decisions, and context. Keep the summary under {max_tokens} tokens.
-
-Conversation:
-{{}}
-
-Summary:"""
-                if tool_output:
-                    from ..context.budgeter import resolved_model_limit
-                    from ..context.manager import _fit_user_message
-                    from ..context.tokens import estimate_message_tokens, estimate_messages_tokens
-
-                    # Leave room for the request framing and the generated summary.
-                    # Unknown model names use a conservative window.
-                    model_limit = resolved_model_limit(model_name) or 8192
-                    frame = {"role": "user", "content": prompt_template.format("tool: ")}
-                    input_budget = model_limit - max_tokens - estimate_messages_tokens([frame])
-                    evidence = {"role": "user", "content": messages}
-                    if estimate_message_tokens(evidence) > input_budget:
-                        evidence = _fit_user_message(evidence, input_budget)
-                        if evidence is None:
-                            return ""
-                    conversation_text = f"tool: {evidence['content']}"
-                else:
-                    conversation_text = "\n".join([
-                        f"{m.get('role', 'unknown')}: {m.get('content', '')[:500]}"
-                        for m in messages if m.get('content')
-                    ])
-
-                client = _get_llm_functions()['get_openai_client'](
-                    api_key=self.api_key, base_url=self.base_url
-                )
-                # Native OpenAI summaries need no retrievable response.
-                client_base_url = getattr(client, "base_url", self.base_url)
-                storage = {"store": False} if not client_base_url else {}
-                response = client.create_completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt_template.format(conversation_text)}],
-                    max_tokens=max_tokens,
-                    temperature=0.3,
-                    **storage,
-                )
-
-                summary = response.choices[0].message.content
-                if tool_output:
-                    # An empty summary tells the optimizer to keep the original tool result.
-                    return summary if isinstance(summary, str) and summary.strip() else ""
-                return summary or "[Summary unavailable]"
+                return self._ask_helper_model(prompt, max_tokens=max_tokens)
             except Exception as e:
-                logger.debug(f"LLM summarization failed: {e}")
-                if tool_output:
-                    return ""
-                return f"[Previous conversation summary - {len(messages)} messages]"
-        
+                logger.warning("The model gave no summary, so the context is only shortened: %s", e)
+                raise
+
+        def llm_summarize(content: Any, max_tokens: int = 500) -> str:
+            """Summarize messages or one text with this agent's model, or its ``small_model``."""
+            is_tool_output = isinstance(content, str)
+            kind = "tool output" if is_tool_output else "conversation"
+            template = (
+                f"Summarize the following {kind} in a concise way that preserves key information, "
+                f"decisions, and context. Keep the summary under {max_tokens} tokens.\n\n"
+                f"{kind.capitalize()}:\n{{}}\n\nSummary:"
+            )
+            if is_tool_output:
+                content = self._fit_helper_input(content, template.format(""), max_tokens)
+                if content is None:
+                    return ""  # no room for any of it: the optimizer keeps the original
+            else:
+                content = "\n".join(
+                    f"{m.get('role', 'unknown')}: {str(m['content'])[:500]}" for m in content if m.get("content")
+                )
+            return ask(template.format(content), max_tokens)
+
+        llm_summarize.ask = ask
         return llm_summarize
 
     @property
@@ -3597,17 +3616,14 @@ Summary:"""
         deadline), ``"planning_failed"`` (a planned turn failed), or ``"error"``. Lets CLI/CI callers
         branch on the terminal reason instead of parsing a magic string.
         """
-        # The OpenAI-native routes record their reason on the agent: agents share
-        # the client, whose own field may describe another agent's turn. Prefer it
-        # so a provider block/refusal isn't masked by a backend default of "completed".
+        # Each turn records its reason on the agent: agents may share the OpenAI client
+        # or an LLM object, whose own field may describe another agent's turn.
         own = getattr(self, '_last_stop_reason', None)
-        # Prefer a specific agent-owned provider block/refusal/truncation before
-        # any backend fallback so a stale backend reason (e.g. ``max_steps``)
-        # cannot mask the OpenAI-native classification recorded for this turn.
-        if own and own != "completed":
-            return own
-        reason = getattr(getattr(self, 'llm_instance', None), '_last_stop_reason', None)
-        return reason or own or "completed"
+        llm = getattr(self, 'llm_instance', None)
+        if (own and own != "completed") or hasattr(type(llm), '_report_stop_reason'):
+            return own or "completed"
+        # An LLM look-alike does not report to the agent.
+        return getattr(llm, '_last_stop_reason', None) or own or "completed"
 
     @property
     def agent_id(self) -> str:
@@ -3703,8 +3719,16 @@ Summary:"""
             from ..approval.utils import approved_arguments, read_tool_paths
             from ..permissions import PermissionAction
             from ..tools.path_safety import read_filter
+            from .tool_execution import _checking_tools
 
             def policy_hook(name, arguments):
+                # Judge the tool that code reaches, also when the turn has another one of that name.
+                tool = scoped_registry.get(name)
+                runs = None if tool is None else [tool]
+                with _checking_tools(self, runs):
+                    return judge(name, arguments, runs)
+
+            def judge(name, arguments, runs):
                 if self._turn_is_over():  # code left behind by a cut turn may still be running
                     return self._tool_not_started(name)["error"], arguments
                 deny = self._check_permission_manager_deny(name, arguments)
@@ -3726,7 +3750,7 @@ Summary:"""
                         deny = self._check_permission_manager_deny(name, arguments)
                         if isinstance(deny, dict):
                             return deny.get("error"), arguments
-                verdict = self._check_tool_policy_and_guardrails(name, arguments)
+                verdict = self._check_tool_policy_and_guardrails(name, arguments, runs)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
                 if self._turn_is_over():  # the checks can take long
@@ -5433,7 +5457,7 @@ Summary:"""
             logger.debug("RulesManager not available")
             self._rules_manager = None
         except Exception as e:
-            logger.debug(f"Could not initialize RulesManager: {e}")
+            logger.warning("The agent runs without its rules, they could not be loaded: %s", e)
             self._rules_manager = None
     
     def get_rules_context(self, file_path: Optional[str] = None, include_manual: Optional[List[str]] = None) -> str:
@@ -5859,27 +5883,30 @@ Summary:"""
                             if hasattr(rag_config_obj, key):
                                 setattr(rag_config_obj, key, value)
                     
-                    # Get LLM instance for RAG
-                    llm = None
-                    if hasattr(self, 'llm_instance') and self.llm_instance:
-                        llm = self.llm_instance
-                    
-                    # rerank=True without rerank_model has no backend reranker,
-                    # so use the zero-dependency keyword reranker; with
-                    # rerank_model the vector store already reranks.
+                    # A store that runs rerank_model itself (mem0) needs no second
+                    # reranker. Everywhere else use the zero-dependency keyword one.
                     reranker = None
-                    if rag_config_obj.rerank and not getattr(self._retrieval_config, "rerank_model", None):
+                    if rag_config_obj.rerank:
+                        from praisonaiagents.rag.pipeline import store_reranks
                         from praisonaiagents.rag.retriever import SimpleReranker
-                        reranker = SimpleReranker()
+                        rerank_model = getattr(self._retrieval_config, "rerank_model", None)
+                        if not rerank_model or not store_reranks(self.knowledge):
+                            reranker = SimpleReranker()
+                            if rerank_model:
+                                logger.warning(
+                                    "rerank_model=%r is not used: the knowledge store does not run it. "
+                                    "Results are reranked by keywords instead.",
+                                    rerank_model,
+                                )
 
                     self._rag_instance = RAG(
                         knowledge=self.knowledge,
                         config=rag_config_obj,
-                        llm=llm,
+                        llm=_AgentAnswerModel(self),
                         reranker=reranker,
                     )
                 except ImportError:
-                    logger.warning("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
+                    logger.warning("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
                     return None
         
         return self._rag_instance
@@ -5931,7 +5958,7 @@ Summary:"""
                 unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
                 if not unsupported:
                     raise
-            named = self._user_named or self._team_named_user
+            named = self._own_user_id or self._team_named_user
             if unsupported == ["user_id"] and not named and self.user_id == _DEFAULT_USER_ID:
                 del scope["user_id"]  # nobody chose a user, so there is none to scope by
                 continue
@@ -5976,7 +6003,7 @@ Summary:"""
         
         rag = self.rag
         if not rag:
-            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
+            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
         
         kwargs = _knowledge_call(self, kwargs)
         
@@ -6012,7 +6039,7 @@ Summary:"""
         
         rag = self.rag
         if not rag:
-            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
+            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
         
         kwargs = _knowledge_call(self, kwargs)
         
@@ -6047,7 +6074,7 @@ Summary:"""
         
         rag = self.rag
         if not rag:
-            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
+            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
         
         # Pass agent context
         kwargs = _knowledge_call(self, kwargs)
@@ -6088,25 +6115,26 @@ Summary:"""
             context_pack = rag.retrieve("What are the key findings?")
             response = agent.chat_with_context("What are the key findings?", context_pack)
         """
-        # Build augmented prompt with context
-        augmented_prompt = f"""Based on the following context, answer the question.
+        # The context gets the same input check as the message, by itself.
+        allowed, text, error = self._validate_input_with_guardrail(context.context)
+        if not allowed:
+            logger.warning("Agent %s: context blocked by guardrail: %s", self.name, error)
+            self._last_guardrail_error = error
+            return self._guardrail_blocked_message(error)
+        # For the request of this turn only: the history keeps the message itself.
+        token = _turn_context.set((self, text))
+        try:
+            response = self.chat(message, **kwargs)
+        finally:
+            _turn_context.reset(token)
 
-Context:
-{context.context}
-
-Question: {message}
-
-Answer:"""
-        
-        # Call chat with augmented prompt
-        response = self.chat(augmented_prompt, **kwargs)
-        
         # Add citations if configured
-        if isinstance(response, str) and citations_mode == "append" and context.has_citations:
+        answered = isinstance(response, str) and response != self._GUARDRAIL_BLOCKED_REPLY
+        if answered and text and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
-            response = response + sources
+            response = response.rstrip() + sources  # one blank line before "Sources:"
         
         return response
     
@@ -6328,6 +6356,8 @@ Answer:"""
         """The most recent rejection message a guardrail sent back to the model."""
         return getattr(self, "_last_guardrail_error", None)
 
+    _GUARDRAIL_BLOCKED_REPLY = "I'm sorry, but I can't share that response because it did not pass the safety guardrail."
+
     def _guardrail_blocked_message(self, error=None):
         """Fixed, user-facing string returned when an input or output guardrail blocks a run.
 
@@ -6342,12 +6372,15 @@ Answer:"""
         it stays auditable without reaching the caller. The rejection is also
         exposed programmatically via :attr:`last_guardrail_error`.
         """
+        if isinstance(error, (BudgetExceededError, InterruptedError)):
+            raise error  # the turn was stopped; no guardrail refused anything
         self._mark_db_run_error()
         self._mark_planned_turn_blocked()
+        self._last_stop_reason = "error"
         reason = str(error) if error else getattr(self, "_last_guardrail_error", None)
         if reason:
             logger.info(f"Agent {self.name}: guardrail block reason: {reason}")
-        return "I'm sorry, but I can't share that response because it did not pass the safety guardrail."
+        return self._GUARDRAIL_BLOCKED_REPLY
 
     def _process_guardrail(self, task_output):
         """Process the guardrail validation for a task output.
@@ -6623,7 +6656,7 @@ Answer:"""
             self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
 
             logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
-            time.sleep(total_delay)
+            self._wait_in_turn(total_delay)
 
             # Regenerate response for retry
             try:
@@ -6647,6 +6680,8 @@ Answer:"""
                     # not drop the evidence behind the answer it just corrected.
                     tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
@@ -6671,6 +6706,7 @@ Answer:"""
         See ``_apply_guardrail_with_retry`` for the ``messages`` contract.
         """
         from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
+        from .retry_utils import interruptible_sleep
         from .tool_execution import _active_turn_cancel
 
         turn = _active_turn_cancel.get()
@@ -6720,7 +6756,7 @@ Answer:"""
             self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
 
             logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
-            await asyncio.sleep(total_delay)
+            await interruptible_sleep(total_delay, check_interval=0.05, interrupt_fn=self._turn_is_over)
 
             # Regenerate response for retry (async version)
             try:
@@ -6745,6 +6781,8 @@ Answer:"""
                     # not drop the evidence behind the answer it just corrected.
                     tool_turns.extend(_tool_turns_for_response(captured, response))
                 current_response = self._completion_text(response).strip()
+            except (BudgetExceededError, InterruptedError):
+                raise
             except Exception as e:
                 logger.error(f"Agent {self.name}: Error during guardrail retry: {e}")
                 self._call_on_error(e)  # the turn ends with a "blocked" reply, not as a failed one
@@ -7034,7 +7072,7 @@ Answer:"""
         keys in ``provider_runtime_configs``.
 
         Args:
-            model_name: Model name string (e.g., "anthropic/claude-3-sonnet")
+            model_name: Model name string (e.g., "anthropic/claude-sonnet-5-5")
 
         Returns:
             Provider name if detectable, None otherwise
@@ -7081,7 +7119,7 @@ Answer:"""
             self._cli_backend_session_locks = session_locks
         return session_id or f"agent-{self.agent_id}", started_sessions, session_locks
 
-    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, **kwargs) -> Optional[str]:
+    async def _chat_via_cli_backend(self, prompt: str, cli_backend: Any = None, context: Optional[str] = None, **kwargs) -> Optional[str]:
         """Chat implementation using CLI backend delegation.
         
         Args:
@@ -7167,7 +7205,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=self._apply_prompt_templates(prompt),
+                prompt=self._apply_prompt_templates(self._with_context_block(prompt, context)),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,

@@ -193,6 +193,132 @@ The manager agent evaluates each step's output based on:
   </Step>
 </Steps>
 
+## Patterns inside a hierarchical flow
+
+Hierarchical flows run `parallel`, `loop`, `route`, `repeat`, `if_` / `when`, `include` and `Discussion` steps as patterns, and the manager reviews the result of each pattern once.
+
+<Note>
+This needs a `praisonaiagents` release after 1.13.0. In 1.13.0 and earlier, a hierarchical flow does not run the pattern: it sends the pattern to a model as text and can still report `completed` ([PraisonAI #8852](https://github.com/MervinPraison/PraisonAI/pull/8852)).
+</Note>
+
+<Tabs>
+  <Tab title="Python">
+```python
+from praisonaiagents import Agent, AgentFlow, parallel
+
+market = Agent(name="market", instructions="Research market trends")
+competitors = Agent(name="competitors", instructions="Research competitors")
+writer = Agent(name="writer", instructions="Summarise the findings")
+
+workflow = AgentFlow(
+    steps=[parallel([market, competitors]), writer],
+    process="hierarchical",
+    manager_llm="gpt-6-luna",
+)
+result = workflow.start("Analyse the AI tooling market")
+print(result["output"])
+```
+  </Tab>
+  <Tab title="YAML">
+```yaml
+name: market-workflow
+process: hierarchical
+manager_llm: gpt-6-luna
+input: Analyse the AI tooling market
+
+agents:
+  market:
+    instructions: Research market trends
+  competitors:
+    instructions: Research competitors
+  writer:
+    instructions: Summarise the findings
+
+steps:
+  - parallel:
+      - agent: market
+      - agent: competitors
+  - agent: writer
+```
+
+```bash
+praisonai workflow run workflow.yaml
+```
+  </Tab>
+</Tabs>
+
+```mermaid
+graph LR
+    subgraph "Pattern in a Hierarchical Flow"
+        In[📄 Task] --> A[🤖 market]
+        In --> B[🤖 competitors]
+        A --> O[📦 Combined Output]
+        B --> O
+        O --> M{"Manager<br/>Reviews Once"}
+        M -->|Approved| Next[✅ Next Step]
+        M -->|Rejected| Fail[❌ Failed + Reason]
+    end
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef manager fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fail fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class In input
+    class A,B,O agent
+    class M manager
+    class Next success
+    class Fail fail
+```
+
+| Pattern | Manager reviews |
+|---------|-----------------|
+| `parallel()` | All branch outputs, joined in the order you declared them |
+| `loop()` | The output of every iteration, joined |
+| `route()` | The output of the last step in the matched branch |
+| `if_()` / `when()` | The output of the last step in the branch that ran |
+| `repeat()` | The output of the last iteration |
+| `include()` | The output of the included workflow (a hierarchical one also reviews its own steps) |
+| `Discussion` | The last turn |
+
+- **Review timing:** the manager reviews after the pattern has run. A rejection stops later steps, but does not undo tool calls or files already written.
+- **Rejected:** the flow stops with `status: "failed"`. `failure_reason` names the pattern by type and position, such as `parallel_0`.
+- **Nothing ran:** when `route()` matches no branch and has no default, `if_()` is false with no `else`, or `parallel()` has no steps, the manager is not called and any earlier output passes on.
+- **Empty loop:** the manager is not called, and the loop's output is empty.
+- **Early stop:** a step that returns `StepResult(stop_workflow=True)` inside `route()`, `if_()`, `repeat()` or `Discussion` ends the flow with that step's output. Inside `parallel()` or `loop()`, the flow ends with the joined outputs. Neither is reviewed by the manager.
+- **Early stop in `include()`:** only the included workflow ends. The manager reviews its output and the flow goes on.
+
+### Route a question to the right team
+
+```python
+from praisonaiagents import Agent, AgentFlow, parallel, route
+
+classifier = Agent(name="classifier", instructions="Reply with one word: tech or legal")
+backend = Agent(name="tech_backend", instructions="Answer backend questions")
+frontend = Agent(name="tech_frontend", instructions="Answer frontend questions")
+legal = Agent(name="legal", instructions="Answer legal questions")
+writer = Agent(name="writer", instructions="Format the final reply")
+
+workflow = AgentFlow(
+    steps=[
+        classifier,
+        route({
+            "tech": [parallel([backend, frontend])],
+            "legal": [legal],
+        }),
+        writer,
+    ],
+    process="hierarchical",
+    manager_llm="gpt-6-luna",
+)
+
+result = workflow.start("How do I configure CORS on the staging server?")
+print(result["output"])
+```
+
+The user asks a question, `classifier` labels it, and `route()` runs both tech agents together or the legal agent. The manager reviews the label, then the branch's answer, then the final reply.
+
 ## Handling Failures
 
 <CodeGroup>
@@ -212,11 +338,16 @@ elif result["status"] == "completed":
 ```
 
 ```python With Callbacks
-def on_step_error(workflow, step, error):
-    print(f"Step '{step.name}' failed: {error}")
+from praisonaiagents import Agent, AgentFlow
+
+researcher = Agent(name="researcher", instructions="Research topics")
+writer = Agent(name="writer", instructions="Write content")
+
+def on_step_error(step_name, error):
+    print(f"Step '{step_name}' failed: {error}")
 
 workflow = AgentFlow(
-    steps=[agent1, agent2],
+    steps=[researcher, writer],
     process="hierarchical",
     hooks={"on_step_error": on_step_error}
 )

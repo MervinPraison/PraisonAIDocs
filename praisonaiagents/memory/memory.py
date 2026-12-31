@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Union, Literal
 import logging
 from praisonaiagents._logging import get_logger
 from datetime import datetime, timezone
+from uuid import uuid4
 
 # Decomposed memory functionality - imported as mixins for backward compatibility
 from .core import MemoryCoreMixin
@@ -19,7 +20,9 @@ from .adapters import get_memory_adapter, get_first_available_memory_adapter
 from .adapters.sqlite_adapter import (
     SqliteMemoryAdapter,
     _metadata_user_id,
+    _owner_key,
     _register_ltm_search_functions,
+    _register_owner_functions,
 )
 from .adapters.factories import (
     _CHROMA_MEMORY_TIER,
@@ -47,6 +50,21 @@ CACHE_BOUNDARY = "--- CACHE_BOUNDARY ---"
 # Atlas vector search caps numCandidates and requires limit <= numCandidates.
 _ATLAS_MAX_VECTOR_CANDIDATES = 10_000
 
+
+
+def _mongo_vector_documents(collection, pipeline):
+    """Fall back to text when MongoDB rejects the vector query."""
+    try:
+        return list(collection.aggregate(pipeline))
+    except Exception as exc:
+        try:
+            from pymongo.errors import OperationFailure
+        except ImportError:
+            raise exc from None
+        if not isinstance(exc, OperationFailure):
+            raise
+        logger.warning("MongoDB vector search failed (%s); falling back to text search", type(exc).__name__)
+        return []
 
 
 class Memory(MemoryCoreMixin):
@@ -412,8 +430,19 @@ class Memory(MemoryCoreMixin):
             base_config["use_configured_embedder"] = True
             base_config["embedding_model"] = self._configured_embedding_model(self.cfg.get("embedder", {}))
             return base_config
-        elif provider_name in ["mem0", "chroma", "mongodb"]:
-            # Factory-based adapters accept full config
+        elif provider_name in ["mem0", "mongodb", "dakera"]:
+            # These adapters read their own keys (connection_string, api_key,
+            # url, ...) from a nested "config". MemoryConfig(config={...}) puts
+            # the same keys next to "provider", so collect them from there.
+            if "config" not in base_config:
+                own = {
+                    key: value for key, value in self.cfg.items()
+                    if key not in base_config and key not in ("provider", "db_path", "learn", "user_id")
+                }
+                if own:
+                    base_config["config"] = own
+            return base_config
+        elif provider_name == "chroma":
             return base_config
         else:
             # Default: return base config and let adapter handle filtering
@@ -574,6 +603,7 @@ class Memory(MemoryCoreMixin):
                 timeout=30.0,  # 30 second timeout for lock contention
                 busy_timeout_ms=30000,  # 30 seconds
             )
+            _register_owner_functions(self._local.stm_conn)
             # The direct-SQLite paths read and write short_mem; create it so a
             # first search or fallback write cannot fail on a missing table (R-02).
             self._local.stm_conn.execute(
@@ -760,7 +790,7 @@ class Memory(MemoryCoreMixin):
         logger.info(f"Processed metadata: {metadata}")
         
         # Generate unique ID and timestamp once
-        ident = str(time.time_ns())
+        ident = uuid4().hex
         created_at = time.time()
         
         # Protocol-driven storage: Try adapter first if available
@@ -959,10 +989,7 @@ class Memory(MemoryCoreMixin):
             # Over-fetch when a metadata_filter is present so scoped results
             # ranked beyond `limit` are still evaluated before truncation.
             fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
-            # Pass rerank and other kwargs to Mem0 search
-            search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
-            search_params.update(kwargs)
-            results = self._safe_mem0_search(self.mem0_client, **search_params)
+            results = self._mem0_search(query, fetch_limit, metadata_filter, rerank=rerank, **kwargs)
             filtered = [r for r in results if r.get("score", 1.0) >= relevance_cutoff]
             if min_quality > 0:
                 filtered = [
@@ -1007,7 +1034,7 @@ class Memory(MemoryCoreMixin):
                             }
                         ]
                         
-                        for doc in self.mongo_short_term.aggregate(pipeline):
+                        for doc in _mongo_vector_documents(self.mongo_short_term, pipeline):
                             results.append({
                                 "id": str(doc["_id"]),
                                 "text": doc["content"],
@@ -1086,7 +1113,11 @@ class Memory(MemoryCoreMixin):
                     # Over-fetch when a metadata_filter is present so post-filtering
                     # can still return up to `limit` scoped results.
                     adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
-                    adapter_results = self.memory_adapter.search_short_term(query, limit=adapter_limit, **kwargs)
+                    search = self.memory_adapter.search_short_term
+                    owner = (metadata_filter or {}).get("user_id")
+                    if owner is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_short_term:
+                        kwargs["user_id"] = owner  # before the limit, so that others' rows don't use it up
+                    adapter_results = search(query, limit=adapter_limit, **kwargs)
                     adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                     if min_quality > 0:
                         adapter_results = [
@@ -1191,7 +1222,7 @@ class Memory(MemoryCoreMixin):
         logger.info(f"Processed metadata: {metadata}")
         
         # Generate unique ID
-        ident = str(time.time_ns())
+        ident = uuid4().hex
         created = time.time()
 
         # Protocol-driven storage: Try adapter first whenever one is configured.
@@ -1330,12 +1361,9 @@ class Memory(MemoryCoreMixin):
         fetch_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
 
         if self.use_mem0 and hasattr(self, "mem0_client"):
-            # Pass rerank and other kwargs to Mem0 search
-            search_params = {"query": query, "limit": fetch_limit, "rerank": rerank}
-            search_params.update(kwargs)
-            results = self._safe_mem0_search(self.mem0_client, **search_params)
+            results = self._mem0_search(query, fetch_limit, metadata_filter, rerank=rerank, **kwargs)
             # Filter by quality
-            filtered = [r for r in results if r.get("metadata", {}).get("quality", 0.0) >= min_quality]
+            filtered = [r for r in results if (r.get("metadata") or {}).get("quality", 0.0) >= min_quality]
             logger.info(f"Found {len(filtered)} results in Mem0")
             found.extend(filtered)
 
@@ -1371,7 +1399,7 @@ class Memory(MemoryCoreMixin):
                             }
                         ]
                         
-                        for doc in self.mongo_long_term.aggregate(pipeline):
+                        for doc in _mongo_vector_documents(self.mongo_long_term, pipeline):
                             text = doc["content"]
                             # Add memory record citation
                             if "(Memory record:" not in text:
@@ -1448,15 +1476,18 @@ class Memory(MemoryCoreMixin):
         # memory_adapter regardless of provider name), so data stored via a
         # registered adapter (e.g. "dakera") remains findable rather than being
         # lost to the legacy long_mem query that was never written to.
-        if not found and getattr(self, "memory_adapter", None):
+        # mem0 was asked above, for the right user; its adapter reads the same store.
+        if not found and getattr(self, "memory_adapter", None) and not (
+                self.use_mem0 and hasattr(self, "mem0_client")):
             try:
                 # Over-fetch when a metadata_filter is present so post-filtering
                 # can still return up to `limit` scoped results.
                 adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 search = self.memory_adapter.search_long_term
                 if getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
-                    if user_id is not None:
-                        kwargs["user_id"] = user_id
+                    owner = (metadata_filter or {}).get("user_id")
+                    if owner is not None:
+                        kwargs["user_id"] = owner  # before the limit, so that others' rows don't use it up
                     category = (metadata_filter or {}).get("category")
                     if isinstance(category, str):
                         kwargs["_category"] = category
@@ -1654,7 +1685,7 @@ class Memory(MemoryCoreMixin):
                     if user_id:
                         cursor = conn.execute(
                             f"DELETE FROM {table} WHERE id = ? AND memory_user_id({metadata_column}) = ?",
-                            (memory_id, str(user_id)),
+                            (memory_id, _owner_key(user_id)),
                         )
                     else:
                         cursor = conn.execute(f"DELETE FROM {table} WHERE id = ?", (memory_id,))
@@ -2042,7 +2073,7 @@ class Memory(MemoryCoreMixin):
         elif self.use_mongodb and hasattr(self, "mongo_users"):
             try:
                 from datetime import datetime, timezone
-                ident = str(time.time_ns())
+                ident = uuid4().hex
                 doc = {
                     "_id": ident,
                     "user_id": user_id,
@@ -2062,10 +2093,7 @@ class Memory(MemoryCoreMixin):
         If mem0 is used, pass user_id in. Otherwise fallback to local filter on user in metadata.
         """
         if self.use_mem0 and hasattr(self, "mem0_client"):
-            # Pass rerank and other kwargs to Mem0 search
-            search_params = {"query": query, "limit": limit, "user_id": user_id, "rerank": rerank}
-            search_params.update(kwargs)
-            return self._safe_mem0_search(self.mem0_client, **search_params)
+            return self._mem0_search(query, limit, {"user_id": user_id}, rerank=rerank, **kwargs)
         elif self.use_mongodb and hasattr(self, "mongo_users"):
             try:
                 results = []
@@ -2121,24 +2149,8 @@ class Memory(MemoryCoreMixin):
         """
         # If using mem0, pass all parameters directly
         if self.use_mem0 and hasattr(self, "mem0_client"):
-            search_params = {
-                "query": query,
-                "limit": limit,
-                "rerank": rerank
-            }
-            
-            # Add optional parameters if provided
-            if user_id is not None:
-                search_params["user_id"] = user_id
-            if agent_id is not None:
-                search_params["agent_id"] = agent_id
-            if run_id is not None:
-                search_params["run_id"] = run_id
-                
-            # Include any additional kwargs
-            search_params.update(kwargs)
-            
-            return self._safe_mem0_search(self.mem0_client, **search_params)
+            scope = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}
+            return self._mem0_search(query, limit, scope, rerank=rerank, **kwargs)
         
         # For MongoDB or local memory, use specific search methods
         if user_id:
@@ -2694,12 +2706,14 @@ class Memory(MemoryCoreMixin):
             # returns `type`, so normalize to keep that public field populated
             # for backward compatibility while retaining any adapter-specific
             # keys the record already carries.
+            # mem0 lists the entries of one user, the others all of them.
+            scope = {"user_id": self._default_user_id} if self.use_mem0 and self._default_user_id else {}
             return [
                 {
                     **record,
                     "type": record.get("type") or record.get("memory_type"),
                 }
-                for record in self.memory_adapter.get_all_memories()
+                for record in self.memory_adapter.get_all_memories(**scope)
             ]
 
         all_memories = []
@@ -2868,6 +2882,15 @@ class Memory(MemoryCoreMixin):
         """Ensure connections are closed when leaving a context manager block."""
         self.close_connections()
     
+    def _mem0_search(self, query, limit, scope=None, **kwargs) -> List[Dict[str, Any]]:
+        """Search mem0 within the ids of ``scope`` and return plain records."""
+        from .adapters.factories import mem0_records, mem0_scoped
+
+        ids = {k: v for k in ("user_id", "agent_id", "run_id") if (v := (scope or {}).get(k)) is not None}
+        # Without an id: the user that store_long_term() names for such a text.
+        params = mem0_scoped({**ids, **kwargs, "query": query, "limit": limit}, self._default_user_id)
+        return mem0_records(self._safe_mem0_search(self.mem0_client, **params))
+
     def _safe_mem0_search(self, mem0_client, **kwargs):
         """
         Defensive wrapper for mem0.search() to handle MongoDB vector store compatibility.

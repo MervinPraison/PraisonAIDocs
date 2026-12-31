@@ -347,7 +347,25 @@ def _command_in(run: Callable, root: str) -> Callable:
     return execute_command
 
 
-def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
+def configured_mcp_servers() -> List[dict]:
+    """The enabled MCP servers that the default tools of a session connect to.
+
+    The config is that of the *selected workspace*, not of the process cwd:
+    ``praisonai code --workspace project-b`` run from project A must load
+    project B's MCP servers. code.py sets the variable for ``--workspace``.
+    """
+    from pathlib import Path
+
+    from praisonai_code.cli.commands.run import _collect_mcp_servers_from_config
+    from praisonai_code.cli.configuration.resolver import resolve_config
+
+    workspace = os.environ.get("PRAISONAI_WORKSPACE") or os.environ.get("PRAISON_WORKSPACE")
+    return _collect_mcp_servers_from_config(resolve_config(cwd=Path(workspace) if workspace else None))
+
+
+def _load_mcp_tools(
+    verbose: bool = False, existing_tools: Optional[List[Callable]] = None
+) -> Dict[str, Callable]:
     """Load MCP tools for the interactive/code session.
 
     The code session built *zero* MCP tools -- ``mcp`` appeared nowhere in
@@ -361,36 +379,15 @@ def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
     """
     tools: Dict[str, Callable] = {}
     try:
-        from praisonai_code.cli.commands.run import (
-            _build_mcp_tools,
-            _collect_mcp_servers_from_config,
-        )
-        from praisonai_code.cli.configuration.resolver import resolve_config
+        from praisonai_code.cli.commands.run import _build_mcp_tools
     except ImportError as exc:
         logger.debug("MCP tools unavailable: %s", exc)
         return tools
 
-    # Resolve project config from the *selected workspace*, not the process cwd.
-    # ``praisonai code --workspace project-b`` run from project A must load
-    # project B's MCP servers, not A's. The workspace env var is set by code.py
-    # for the ``--workspace`` flag; fall back to cwd when unset.
-    from pathlib import Path
-
-    workspace = (
-        os.environ.get("PRAISONAI_WORKSPACE")
-        or os.environ.get("PRAISON_WORKSPACE")
-        or None
-    )
     try:
-        config = resolve_config(cwd=Path(workspace) if workspace else None)
+        servers = configured_mcp_servers()
     except Exception as exc:  # noqa: BLE001
         logger.debug("MCP config could not be resolved: %s", exc)
-        return tools
-
-    try:
-        servers = _collect_mcp_servers_from_config(config)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("MCP server collection failed: %s", exc)
         return tools
 
     # Project-declared servers were already checked by the resolver
@@ -404,7 +401,7 @@ def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
 
     try:
         mcp_tools = _build_mcp_tools(
-            env_mcp, env_mcp_env, servers, verbose=verbose
+            env_mcp, env_mcp_env, servers, verbose=verbose, existing_tools=existing_tools
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("MCP tools failed to load: %s", exc)
@@ -412,12 +409,8 @@ def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
 
     for tool in mcp_tools or []:
         name = getattr(tool, "__name__", None) or getattr(tool, "name", None)
-        if not name:
-            continue
-        if name in tools:
-            logger.debug("Duplicate MCP tool name %r; keeping the first", name)
-            continue
-        tools[name] = tool
+        if name:
+            tools[name] = tool
 
     if tools:
         logger.debug("Loaded %d MCP tool(s): %s", len(tools), ", ".join(tools))
@@ -714,7 +707,11 @@ def _load_edit_tools(config: ToolConfig) -> Dict[str, Callable]:
     if config.approval_mode == "auto":
         try:
             from praisonaiagents.approval import add_yaml_approved_tools
-            add_yaml_approved_tools(["edit_file", "apply_patch"])
+            try:
+                # The user's own ``ask`` rules still ask, as they do for the ACP tools.
+                add_yaml_approved_tools(["edit_file", "apply_patch"], unless_asked=True)
+            except TypeError:  # an older core
+                add_yaml_approved_tools(["edit_file", "apply_patch"])
         except ImportError:
             # Older core without the non-clobbering merge helper: fall back but
             # preserve every tool already approved in this context (not just the
@@ -868,10 +865,15 @@ def _load_acp_tools(config: ToolConfig) -> Dict[str, Callable]:
     tools = {}
     
     try:
-        _, all_tools = _get_shared_runtime(config)
+        runtime, all_tools = _get_shared_runtime(config)
         
         for tool in all_tools:
             name = tool.__name__
+            if name == "acp_execute_command":
+                from praisonaiagents.tools.path_safety import start_folder
+
+                # The folder a call starts in, for the agent's permission check.
+                tool.command_folder = functools.partial(start_folder, os.path.realpath(runtime.config.workspace))
             if name.startswith("acp_"):
                 tools[name] = tool
         
@@ -999,18 +1001,13 @@ def get_interactive_tools(
         and (groups is None or "mcp" in groups or "interactive" in groups)
     )
     if want_mcp:
-        mcp_tools = _load_mcp_tools()
-        if mcp_tools:
-            # Never let an MCP server shadow a built-in tool name.
-            for name, tool in mcp_tools.items():
-                if name in all_tools:
-                    logger.warning(
-                        "MCP server exposes %r, which collides with a built-in "
-                        "tool; keeping the built-in.", name
-                    )
-                    continue
-                all_tools[name] = tool
-                tool_names.add(name)
+        # An MCP server never replaces a built-in tool: a tool with a used name
+        # comes back as ``<server>_<tool>``.
+        mcp_tools = _load_mcp_tools(
+            existing_tools=[tool for name, tool in all_tools.items() if name in tool_names]
+        )
+        all_tools.update(mcp_tools)
+        tool_names.update(mcp_tools)
 
     # Filter to requested tools
     result = []

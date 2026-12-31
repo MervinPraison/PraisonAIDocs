@@ -6,6 +6,7 @@ Provides citations, streaming, and async support.
 """
 
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import BudgetExceededError
 import re
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
@@ -19,10 +20,27 @@ logger = get_logger(__name__)
 # Named options of retrieve() and of a store's search(): never sent to the model
 _SEARCH_ONLY_OPTIONS = ("top_k", "limit", "hybrid", "rerank", "filters", "visible_to")
 
+# Options of one model call: never sent to the store
+_MODEL_OPTIONS = ("temperature", "max_tokens", "top_p", "stop", "seed", "presence_penalty",
+                  "frequency_penalty", "reasoning_effort")
+
 
 def _model_options(options: Dict[str, Any]) -> Dict[str, Any]:
-    """The options of one call that a non-streamed model request takes."""
-    return {k: options[k] for k in ("temperature",) if options.get(k) is not None}
+    """The options that belong to the model, without those that are None."""
+    return {k: options[k] for k in _MODEL_OPTIONS if options.get(k) is not None}
+
+
+def store_reranks(knowledge: Any) -> bool:
+    """Whether the knowledge store uses the reranker model in its configuration.
+
+    mem0 does. The built-in Chroma, SQLite and MongoDB adapters ignore it and say
+    so with ``reranks = False``; a store without that attribute is trusted.
+    """
+    config = getattr(knowledge, "config", None)
+    backend = config.get("reranker") if isinstance(config, dict) else None
+    if not isinstance(backend, dict) or not backend.get("provider"):
+        return False
+    return getattr(getattr(knowledge, "memory", None), "reranks", True) is not False
 
 
 class DefaultCitationFormatter:
@@ -209,6 +227,7 @@ class RAG:
         **kwargs,
     ) -> List[Any]:
         """Retrieve, then rerank; the options apply to this call only."""
+        kwargs = {k: v for k, v in kwargs.items() if k not in _MODEL_OPTIONS}
         if hybrid is None and self._strategy_name(None) == RetrievalStrategy.HYBRID.value:
             hybrid = True
         results = self._retrieve(query=query, top_k=top_k, rerank=rerank, hybrid=hybrid, **kwargs)
@@ -249,10 +268,9 @@ class RAG:
         knowledge (e.g. mem0 with rerank_model), which has its own default."""
         if self.reranker and (self.config.rerank if rerank is None else rerank):
             return True
-        cfg = getattr(self.knowledge, "config", None)
-        backend = cfg.get("reranker") if isinstance(cfg, dict) else None
-        if not isinstance(backend, dict) or not backend.get("provider"):
+        if not store_reranks(self.knowledge):
             return False
+        backend = self.knowledge.config["reranker"]
         return bool(backend.get("default_rerank") if rerank is None else rerank)
 
     def _rerank(
@@ -381,6 +399,8 @@ class RAG:
             if coerce_answer and not isinstance(response, str):
                 return str(response)
             return response
+        except (BudgetExceededError, InterruptedError):
+            raise  # A stopped agent is not an answer
         except Exception as e:
             if _metadata is not None:
                 _metadata["generation_failed"] = True
@@ -729,6 +749,8 @@ class RAG:
                 # Simulate streaming while preserving newlines and indentation
                 for token in re.findall(r'\S+\s*|\s+', str(answer)):
                     yield token
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.error(f"Streaming failed: {e}")
             yield f"Error: {e}"
@@ -793,6 +815,8 @@ class RAG:
                     if chunk is sentinel:
                         break
                     yield chunk
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.error(f"Async streaming failed: {e}")
             yield f"Error: {e}"
