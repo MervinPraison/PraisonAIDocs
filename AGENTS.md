@@ -382,6 +382,9 @@ EVERY code example MUST:
 3. Use realistic but simple data
 4. Be the SHORTEST way to accomplish the task
 5. Show the feature being documented, not unrelated features
+6. Compile with the version on npm if it is a TypeScript sample in docs/js/ that imports from 'praisonai'
+   (write no-check after the language if it must not compile, or needs a version that is not on npm yet;
+   command: docs/js/development.mdx)
 ```
 
 ### 5.2 Import Patterns
@@ -608,6 +611,7 @@ Before submitting any documentation page, verify:
 - [ ] No placeholder values like "your-key-here"
 - [ ] `python -I scripts/check_samples.py docs --only features/foo.mdx --source ../PraisonAI --baseline scripts/samples_baseline.json` finds nothing new (page without `docs/`; needs Python 3.12 or newer, `pip install praisonai praisonai-tools` and a checkout of PraisonAI at the tag of that release). After you correct, move or delete a page with known problems, add `--update-baseline` and name the old and the new page after `--only`
 - [ ] A block that shows a wrong call on purpose has `{/* check-samples: ignore */}` on the line above it
+- [ ] TypeScript samples in `docs/js/` pass `npm run check:docs` (see `docs/js/development.mdx`); only one that is meant not to compile, or that needs a version that is not on npm yet, is marked `no-check`
 
 ### 9.4 Diagrams
 - [ ] Color scheme matches standard
