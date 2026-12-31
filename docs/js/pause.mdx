@@ -1,0 +1,377 @@
+---
+title: "Pause and Resume"
+sidebarTitle: "Pause"
+description: "Stop a flow, wait for an answer from a person or another system, then carry on, even days later"
+icon: "pause"
+---
+
+A `pause()` step stops an [AgentFlow](/js/agent-flow) with a question, and `flow.answer()` brings the answer and carries on.
+
+```mermaid
+graph LR
+    Input([📥 Input]) --> A[🤖 Writer]
+    A --> P{⏸️ pause}
+    P -->|question| H[👤 Person or system]
+    H -->|"answer()"| B[🤖 Editor]
+    B --> Out([✅ Output])
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef wait fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Input input
+    class A,B agent
+    class P wait
+    class H tool
+    class Out done
+```
+
+<Note>
+This needs praisonai 1.15.0 or later.
+</Note>
+
+## Quick Start
+
+<Steps>
+
+<Step title="Ask a person">
+The writer drafts an email, the flow waits for your feedback, and the editor uses it.
+
+```typescript
+import { Agent, AgentFlow, pause } from 'praisonai';
+
+const writer = new Agent({ name: 'Writer', instructions: 'You write short emails' });
+const editor = new Agent({ name: 'Editor', instructions: 'You improve emails' });
+
+const flow = new AgentFlow({ name: 'email', cache: true })
+  .agent(writer)
+  .addStep(pause({ name: 'feedback', message: 'What should change?\n{{previous_output}}' }))
+  .agent(editor, 'Improve this email:\n{{Writer}}\n\nWhat to change: {{previous_output}}');
+
+const task = 'Tell customers about our new opening hours';
+const { paused } = await flow.run(task);
+console.log(paused?.message); // What should change? Dear customers, ...
+
+const { output } = await flow.answer('Make it shorter', task);
+console.log(output);
+```
+
+Give `answer()` the same input as `run()`. The writer does not run again.
+</Step>
+
+<Step title="Accept only a valid answer">
+`output` says what the answer must look like. `when()` sends the email only after a yes. This sample needs `npm install zod`.
+
+```typescript
+import { Agent, AgentFlow, Task, pause, when } from 'praisonai';
+import { z } from 'zod';
+
+const writer = new Agent({ name: 'Writer', instructions: 'You write short emails' });
+const send = new Task({ name: 'send', execute: async (_answer, context) => `Sent: ${context.get('Writer')}` });
+
+const flow = new AgentFlow({ name: 'approval', cache: true })
+  .agent(writer)
+  .addStep(pause({
+    name: 'check',
+    message: 'Send this email?\n{{previous_output}}',
+    output: z.object({ ok: z.boolean() })
+  }))
+  .addStep(when('{{check.ok}}', [send])); // after a no, nothing is sent
+
+const task = 'Tell customers about our new opening hours';
+const { paused } = await flow.run(task);
+console.log(paused?.message);
+
+const { output } = await flow.answer({ ok: true }, task);
+console.log(output);
+```
+
+`flow.answer('yes', task)` would throw here, and the flow would still wait for a valid answer.
+</Step>
+
+<Step title="Answer days later">
+`FileStepCache` keeps the run in a file, so another process can bring the answer. Save this as `approval.mts`:
+
+```typescript
+import { Agent, AgentFlow, FileStepCache, pause } from 'praisonai';
+
+const writer = new Agent({ name: 'Writer', instructions: 'You write short emails' });
+const editor = new Agent({ name: 'Editor', instructions: 'You improve emails' });
+
+const flow = new AgentFlow({ name: 'email', cache: new FileStepCache('approval.json') })
+  .agent(writer)
+  .addStep(pause({ name: 'feedback', message: 'What should change?\n{{previous_output}}' }))
+  .agent(editor, 'Improve this email:\n{{Writer}}\n\nWhat to change: {{previous_output}}');
+
+const task = 'Tell customers about our new opening hours';
+const feedback = process.argv[2];
+const { paused, output } = feedback ? await flow.answer(feedback, task) : await flow.run(task);
+
+console.log(paused ? paused.message : output);
+```
+
+```bash
+npx tsx approval.mts                    # prints the question and ends
+npx tsx approval.mts "Make it shorter"  # later: prints the finished email
+```
+</Step>
+
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Flow as AgentFlow
+    participant Cache
+    participant Reviewer
+
+    User->>Flow: run(input)
+    Flow->>Cache: keep the result of each step
+    Flow-->>User: paused: step, message, id
+    User->>Reviewer: show the message
+    Note over User,Reviewer: minutes or days
+    Reviewer-->>User: the answer
+    User->>Flow: answer(data, input)
+    Flow->>Cache: read the earlier results
+    Flow->>Cache: keep the answer
+    Flow-->>User: output
+```
+
+| After | `paused` | `output` |
+|---|---|---|
+| The flow waits | `{ step, message, id }` | `undefined` |
+| The flow ended | `undefined` | The output of the last step |
+| A step failed | `undefined` | `undefined`, and the last entry in `results` has the status `'failed'` |
+
+The answer is the output of the pause. The next step gets it as its input and as `{{previous_output}}`, and every later step finds it under the name of the pause: `{{check.ok}}` or `context.get('check')`.
+
+The flow needs a [`cache`](#choose-a-cache). Without one, `run()` throws before the first step. `db`, `runId` and `resume` do not work with `pause()`.
+
+---
+
+## Configuration Options
+
+`pause()` takes these options:
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `name` | `string` | required | Name of the step. Later steps find the answer under it. |
+| `message` | `string \| (input, context) => string \| Promise<string>` | the input of the step, as text | The question. A text can hold `{{input}}`, `{{previous_output}}` and variables. |
+| `output` | zod schema, another Standard Schema, or JSON Schema | any plain data | What the answer must look like |
+
+`paused` tells you where the flow waits:
+
+| Field | Type | Description |
+|---|---|---|
+| `step` | `string` | Name of the pause |
+| `message` | `string` | The question, with all names filled in |
+| `id` | `string` | Differs for every question, also in the rounds of a loop |
+
+`flow.answer(data, input, options)` returns the same as `run()`:
+
+| Argument | Description |
+|---|---|
+| `data` | The answer: plain data, as JSON holds it |
+| `input` | The input that `run()` was given |
+| `options.variables` | The variables that `run()` was given, if any |
+| `options.pauseId` | `paused.id` of the question. An answer that comes late or twice then does not count for the next question. |
+| `options.signal` | Stops the flow, as for `run()` |
+
+### Choose a Cache
+
+```mermaid
+graph TB
+    Q{Where does the answer arrive?} -->|In the same program| M["cache: true"]
+    Q -->|In another process, or after a restart| F["new FileStepCache('run.json')"]
+    Q -->|On several servers| S[Your own object with get, set and add]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef pick fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class M,F,S pick
+```
+
+`cache: true` keeps 128 entries. When it is full, the one that was not used for the longest time goes: that step runs again, and a dropped answer is asked for again. Use `new InMemoryStepCache(1000)` for more. A `FileStepCache` drops nothing. It reads and writes the whole file at every step, so call its `clear()` when no flow waits any more: that deletes the file with all its runs.
+
+### When `answer()` Throws
+
+The answer is not kept in these cases, so you can try again.
+
+| Message | What to do |
+|---|---|
+| `The answer does not fit the pause "check": ...` | Send data that fits `output` |
+| `... does not wait for an answer with this input, these variables and this cache` | Call `run()` first, and give `answer()` the same input, variables and cache |
+| `The pause "..." was answered already` | Nothing. If the flow stopped after it, call `run()`. |
+| `The answer is for another pause` | Show the question that waits now |
+| `The answer was not used: ...` | The pause or something before it changed, for example the instructions of an agent. Call `run()` to get the new question. |
+
+When a step after the pause fails, the answer is kept. Call `run()` with the same input to go on.
+
+---
+
+## Common Patterns
+
+### Fill In a Form
+
+The answer can be an object with several fields.
+
+```typescript
+import { Agent, AgentFlow, pause } from 'praisonai';
+import { z } from 'zod';
+
+const planner = new Agent({ name: 'Planner', instructions: 'You plan short trips' });
+
+const flow = new AgentFlow({ name: 'trip', cache: true })
+  .addStep(pause({
+    name: 'form',
+    message: 'When do you want to go to {{input}}, and with how many people?',
+    output: z.object({ month: z.string(), people: z.number().int().min(1) })
+  }))
+  .agent(planner, 'Plan a weekend in {{input}} in {{form.month}} for {{form.people}} people');
+
+const { paused } = await flow.run('Lisbon');
+console.log(paused?.message);
+
+const { output } = await flow.answer({ month: 'May', people: 2 }, 'Lisbon');
+console.log(output);
+```
+
+### Ask in Every Round of a Loop
+
+Each round has its own question and its own `id`. Answer until nothing is `paused`.
+
+```typescript
+import { createInterface } from 'node:readline/promises';
+import { Agent, AgentFlow, Loop, pause } from 'praisonai';
+
+const writer = new Agent({ name: 'Writer', instructions: 'You write a one-line slogan for a product' });
+const flow = new AgentFlow({ name: 'slogans', cache: true, variables: { products: ['tea', 'coffee'] } })
+  .addStep(new Loop([
+    writer,
+    pause({ name: 'rating', message: 'How good is this, from 1 to 5?\n{{previous_output}}' })
+  ], { over: 'products' }));
+
+const terminal = createInterface({ input: process.stdin, output: process.stdout });
+let run = await flow.run('spring');
+while (run.paused) {
+  const rating = await terminal.question(`${run.paused.message}\n> `);
+  run = await flow.answer(Number(rating), 'spring', { pauseId: run.paused.id });
+}
+terminal.close();
+console.log(run.context.get('loop_outputs')); // [5, 4]
+```
+
+In [`parallel()`](/js/workflows#parallel-steps), the other branches finish first. When several branches pause, you get one question after the other.
+
+### Answer from a Webhook
+
+Another system sends the answer to your webhook. Call `askDelivery()` to get the question, and `onDelivery()` from the webhook handler of your server. One file can hold the runs of many orders. Make the agent and the flow anew for each order: an agent that is used again remembers the orders before.
+
+```typescript
+import { Agent, AgentFlow, FileStepCache, pause } from 'praisonai';
+
+const cache = new FileStepCache('orders.json');
+
+function orderFlow() {
+  const clerk = new Agent({ name: 'Clerk', instructions: 'You write one-line order updates' });
+  return new AgentFlow({ name: 'order', cache })
+    .addStep(pause({ name: 'delivery', message: 'Where is order {{input}}?', output: { type: 'string', minLength: 1 } }))
+    .agent(clerk, 'Write an update for order {{input}}. News: {{previous_output}}');
+}
+
+export async function askDelivery(order: string) {
+  const { paused } = await orderFlow().run(order);
+  return { order, pauseId: paused?.id, question: paused?.message }; // send this to the other system
+}
+
+export async function onDelivery(order: string, pauseId: string, status: string) {
+  const { output } = await orderFlow().answer(status, order, { pauseId });
+  return output ?? 'The update could not be written';
+}
+```
+
+<Warning>
+`answer()` does not check who answers, and the answer goes into a prompt. Check who sent the request before you call `onDelivery()`. If it throws, reply with an error status and keep the message in your logs.
+</Warning>
+
+### Watch a Flow That Pauses
+
+The last event of [`streamEvents()`](/js/agent-flow#watch-a-flow) is `paused`. Give the answer in the options of the next call.
+
+```typescript
+import { Agent, AgentFlow, pause } from 'praisonai';
+
+const flow = new AgentFlow({ name: 'title', cache: true })
+  .addStep(pause({ name: 'tone', message: 'Which tone?' }))
+  .agent(new Agent({ name: 'Writer', instructions: 'You write titles' }), 'Write a title about {{input}}. Tone: {{previous_output}}');
+
+for await (const event of flow.streamEvents('tea')) {
+  if (event.type === 'paused') console.log(event.step, event.message, event.id);
+}
+
+for await (const event of flow.streamEvents('tea', { answer: { data: 'cheerful' } })) {
+  if (event.type === 'text') process.stdout.write(event.delta);
+  if (event.type === 'error') console.error(event.error.message);
+}
+```
+
+`event.result` is `{ status: 'paused', output: undefined, results, paused }`.
+
+### In a YAML File
+
+Write `pause:` in a [workflow file](/js/workflow-files#patterns), and answer with [`--answer`](/js/workflows-cli#answer-a-pause).
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Do something with a no">
+    The flow goes on after any valid answer, also after `{ ok: false }`. Put the steps for a yes into `when('{{check.ok}}', [send])`.
+  </Accordion>
+
+  <Accordion title="Send the pauseId with the answer">
+    A button that is clicked twice sends two answers. With `pauseId`, the second one throws and is not taken for the next question.
+  </Accordion>
+
+  <Accordion title="Give each piece of work its own input and flow">
+    A second `run()` with the same input takes finished steps from the cache, so an email is not sent again. Put an order number or a date in the input. Make the agents and the flow anew for each one, as in [Answer from a Webhook](#answer-from-a-webhook): otherwise the agents mix them up, and after a restart an answer may be refused.
+  </Accordion>
+
+  <Accordion title="Keep secrets out of the flow">
+    The cache holds the outputs, the answers, the questions, the variables that steps set and what the agents said. A `FileStepCache` keeps them as plain text. Read a password from the environment inside the step that needs it, and do not return it.
+  </Accordion>
+
+  <Accordion title="Change a waiting flow with care">
+    A step runs again when its input, its text, its agent or a step before it changed, and then the question can change too. Let the open runs end before you change the flow.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="AgentFlow" icon="diagram-project" href="/js/agent-flow">
+    Steps, options and events
+  </Card>
+  <Card title="Conditional Flows" icon="code-branch" href="/js/flow">
+    Let the answer choose the next step
+  </Card>
+  <Card title="Workflow Files" icon="file-code" href="/js/workflow-files">
+    Write a flow with a pause in YAML
+  </Card>
+  <Card title="Workflows CLI" icon="terminal" href="/js/workflows-cli">
+    Answer a pause on the command line
+  </Card>
+  <Card title="Approval" icon="shield-check" href="/js/approval">
+    Ask a person before a tool runs
+  </Card>
+</CardGroup>
