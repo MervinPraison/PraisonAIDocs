@@ -1,0 +1,339 @@
+---
+title: "Save & Resume Flows"
+sidebarTitle: "Save & Resume"
+description: "Save a flow after each step, and continue it later in another process"
+icon: "rotate"
+---
+
+Give a flow a `db` and a `runId`, and it saves its state after each step, so you can continue it later in another process.
+
+```mermaid
+graph LR
+    Run([📥 Run]) --> Save[(💾 Save after each step)]
+    Save --> Stop[💥 Crash or approval]
+    Stop --> Resume[🔄 Resume]
+    Resume --> Done([✅ Finish])
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef store fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef resume fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef done fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Run input
+    class Save store
+    class Stop stop
+    class Resume resume
+    class Done done
+```
+
+<Warning>
+This needs version 1.15.0 or later. It is not on npm yet if you still get 1.14.0. `npm view praisonai version` shows the newest release.
+</Warning>
+
+## Quick Start
+
+A contract is drafted, waits for a person to approve it, and is then finished.
+
+<Steps>
+
+<Step title="Write the flow">
+Both programs below use this file, so the steps are the same.
+
+```typescript contract.ts
+import { Agent, AgentFlow, db } from 'praisonai';
+
+const drafter = new Agent({ name: 'Drafter', instructions: 'You draft contract clauses' });
+const finisher = new Agent({ name: 'Finisher', instructions: 'You polish contract clauses' });
+
+export const store = db('sqlite:./runs.db');
+
+export const flow = new AgentFlow('contract')
+  .agent(drafter, 'Draft a clause for: {{input}}')
+  .step('approval', (draft, context) => {
+    if (!context.get('approved')) throw new Error('waiting for approval');
+    return draft;
+  })
+  .agent(finisher, 'Finish this clause: {{previous_output}}');
+```
+</Step>
+
+<Step title="Save a run">
+The flow stops at `approval`, and the draft is saved. Run it with `npx tsx start.mts`. The ending `.mts` lets you use `await` at the top level.
+
+```typescript start.mts
+import { flow, store } from './contract';
+
+const { results } = await flow.run('Payment terms', { db: store, runId: 'contract-7' });
+console.log(results.at(-1)?.error?.message); // waiting for approval
+```
+</Step>
+
+<Step title="Answer the waiting step and resume">
+Run this later, also after a restart. The draft is not written again.
+
+```typescript approve.mts
+import { flow, store } from './contract';
+
+const { output } = await flow.resume('contract-7', {
+  db: store,
+  variables: { approved: true },
+});
+console.log(output);
+```
+</Step>
+
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant AgentFlow
+    participant Database
+
+    User->>AgentFlow: run(input, { db, runId })
+    AgentFlow->>Database: New run
+    AgentFlow->>AgentFlow: Step 1
+    AgentFlow->>Database: Save after step 1
+    AgentFlow->>AgentFlow: Step 2 fails
+    AgentFlow->>Database: Mark as failed
+    User->>AgentFlow: resume(runId, { db })
+    AgentFlow->>Database: Read the run
+    AgentFlow->>AgentFlow: Step 2 again, then the rest
+    AgentFlow->>Database: Mark as completed
+    AgentFlow-->>User: { output, results, context }
+```
+
+`results` holds the finished steps from before as well. As in every flow, a failed step does not make `run()` or `resume()` throw, except in a [`parallel()`](/js/workflows#parallel-steps) set to do so. `(await store.getRun(runId))?.status` is `failed` when the flow stopped.
+
+A flow without a `db` saves nothing and works as before.
+
+---
+
+## Which Pattern to Use
+
+```mermaid
+graph TB
+    Start{What do you want<br/>to continue?}
+    Start --> Chat[A conversation<br/>with one agent]
+    Start --> Flow[A TypeScript<br/>AgentFlow]
+    Start --> Team[A Python<br/>AgentTeam]
+    Start --> Md[A Python<br/>markdown workflow]
+    Chat --> ChatA[db + sessionId<br/>on the Agent]
+    Flow --> FlowA[db + runId<br/>this page]
+    Team --> TeamA[Team Checkpoint<br/>& Resume]
+    Md --> MdA[Workflow Checkpoint<br/>& Resume]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef case fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start q
+    class Chat,Flow,Team,Md case
+    class ChatA,FlowA,TeamA,MdA ok
+```
+
+| You want to continue | Use |
+|---|---|
+| A conversation with one agent | [`db` and `sessionId`](/js/database) on the Agent |
+| A TypeScript flow after a crash or an approval | This page |
+| A Python `AgentFlow` | [Step-Result Cache](/features/workflow-step-cache#durable-resume-filestepcache) |
+| A Python team | [Team Checkpoint & Resume](/features/team-checkpoint-resume) |
+| A Python markdown workflow | [Workflow Checkpoint & Resume](/features/workflow-checkpoint-resume) |
+
+---
+
+## Configuration Options
+
+`run()`, `resume()` and `streamEvents()` take the same options.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `db` | `DbAdapter` | – | Where the run is saved. Needs `runId` or `resume`. |
+| `runId` | `string` | – | The id to save a new run under |
+| `resume` | `string` | – | The id of a saved run to continue. `flow.resume(id, options)` sets it for you. |
+| `variables` | `object` | `{}` | Values for this run. On a resume, they win over the saved ones. |
+| `signal` | `AbortSignal` | – | Stops the run. You can resume it later. |
+
+Every [database](/js/database#which-database-should-i-use) that `db()` makes can save runs. `memory:` is gone when the program ends.
+
+---
+
+## What Is Saved
+
+Each run is one entry in the database, which `await store.getRun('contract-7')` returns.
+
+| Field | Value |
+|---|---|
+| `id` | The `runId` |
+| `sessionId` | `workflow:` and the name of the flow |
+| `status` | `running`, then `completed` or `failed` |
+| `metadata.flow.version` | `1`, the format of the saved state |
+| `metadata.flow.steps` | The names of the steps |
+| `metadata.flow.next` | Index of the next step to run |
+| `metadata.flow.input` | What the flow was started with |
+| `metadata.flow.currentInput`, `lastOutput` | What the next step gets, and the last output |
+| `metadata.flow.variables` | The variables |
+| `metadata.flow.results`, `stepResults` | The results of the finished steps |
+
+---
+
+## Common Patterns
+
+### Resume After a Crash
+
+Start the run when it is new, and continue it when it is not.
+
+```typescript
+import { Agent, AgentFlow, db } from 'praisonai';
+
+const researcher = new Agent({ name: 'Researcher', instructions: 'You collect facts' });
+const writer = new Agent({ name: 'Writer', instructions: 'You write short articles' });
+
+const flow = new AgentFlow('article')
+  .agent(researcher, 'Collect facts about {{input}}')
+  .agent(writer, 'Write an article from these facts');
+
+const store = db('sqlite:./runs.db');
+const runId = 'article-electric-bikes';
+
+const saved = await store.getRun(runId);
+if (saved?.status === 'completed') {
+  console.log('Already done:', saved.metadata?.flow.lastOutput);
+} else {
+  const { output } = saved
+    ? await flow.resume(runId, { db: store })
+    : await flow.run('electric bikes', { db: store, runId });
+  console.log(output);
+}
+```
+
+### Pass a Note With the Approval
+
+`variables` can also fill in the prompts of later steps.
+
+```typescript
+import { Agent, AgentFlow, db } from 'praisonai';
+
+const writer = new Agent({ name: 'Writer', instructions: 'You write customer emails' });
+const editor = new Agent({ name: 'Editor', instructions: 'You edit emails' });
+
+const flow = new AgentFlow('email')
+  .agent(writer, 'Write an email about {{input}}')
+  .step('review', (draft, context) => {
+    if (!context.get('note')) throw new Error('waiting for a review');
+    return draft;
+  })
+  .agent(editor, 'Change this email: {{previous_output}}. Note of the reviewer: {{note}}');
+
+const store = db('sqlite:./runs.db');
+
+await flow.run('a late delivery', { db: store, runId: 'email-42' });
+
+// Later, when the reviewer has answered
+const { output } = await flow.resume('email-42', { db: store, variables: { note: 'Offer a discount' } });
+console.log(output);
+```
+
+### Watch a Resumed Flow
+
+`streamEvents()` takes `resume` in place of an input. This does the same as `approve.mts` from the Quick Start:
+
+```typescript watch.mts
+import { flow, store } from './contract';
+
+const options = { db: store, resume: 'contract-7', variables: { approved: true } };
+
+for await (const event of flow.streamEvents(undefined, options)) {
+  if (event.type === 'step_start') console.log(`\n${event.step}`);
+  if (event.type === 'text') process.stdout.write(event.delta);
+  if (event.type === 'error') console.error(event.error.message);
+}
+```
+
+Only the steps that still run send events.
+
+---
+
+## Limits and Rules
+
+- **One pattern is one step.** `parallel`, `loop`, `repeat`, `route`, `when` and `include` run again as a whole. Their branches are not saved one by one.
+- **Do not resume a run that is still at work.** Its steps would run twice. Nothing checks this for you: a program that was killed leaves the status `running` too.
+- **A step that failed, was cut off or could not be saved runs again from its start.** If it sends an email or takes a payment, make sure that doing it twice is safe.
+- **The steps must have the same names in the same order.** Changed code inside a step, or other steps inside a pattern, are not noticed: the new code runs.
+- **An agent remembers earlier turns only with its own [`sessionId`](/js/sessions).** Add a `db` to keep them in a database.
+- **An agent without a `name` gets another one in each process.** Name it if a later step reads its answer by name.
+- **Values are saved as JSON.** A `Date` comes back as its text, an `Error` in a variable or output as an empty object. A `Map`, a `Set` or a function ends the run with an error that names the step.
+- **Everything is saved as plain text.** Known forms of API keys are removed from error messages, but not from inputs, outputs or variables.
+- **A variable of the flow that a step deleted comes back.**
+- **Agents and flows share the ids of runs.** In one database, do not use the `runId` of an Agent for a flow.
+- **There is no command for this** in `praisonai-ts` yet.
+
+---
+
+## Errors You May See
+
+These make `run()` and `resume()` throw. `streamEvents()` reports them in its `error` event.
+
+| Message | What to do |
+|---|---|
+| `` `runId` and `resume` need a `db`, where the run is saved. `` | Pass `db` |
+| `` A run with a `db` needs a `runId` to be saved under, or `resume` with the id of a saved run. `` | Pass `runId` |
+| `` `resume` goes on with run '…' under its own id: leave out `runId`. `` | Leave out `runId` |
+| `Run '…' goes on with its own input: leave out the input to resume it.` | Pass `undefined` as the input |
+| `` This `db` only keeps messages, not runs. Use one such as db("sqlite:./data.db"). `` | Use a database made by `db()` |
+| `` There is a run '…' already. Go on with it by flow.resume('…', { db }), or choose another `runId`. `` | Resume it, or choose a new id |
+| `There is no run '…' to resume.` | Check the id and the database |
+| `Run '…' is completed: there is nothing to resume.` | Start a new run with a new id |
+| `Run '…' cannot be resumed: it is not a workflow run, or another version saved it.` | The id belongs to an Agent, or to another version of the SDK |
+| `Run '…' cannot be resumed: it was saved with the steps …, and the workflow has ….` | Use the steps the run was saved with |
+| `Workflow run '…' could not be saved after step '…': …` | The end of the message has the reason: a value that JSON cannot hold, or a database that failed. It can also say `before step '…'` or `as completed`. |
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Choose a runId you can find again">
+    Use an id from your own data, such as `order-42`. You need it to resume.
+  </Accordion>
+
+  <Accordion title="Check who may resume a run">
+    On a server, check that the signed-in user may open this run and approve it. Do not pass a `runId` or `variables` from a request unchecked: `approved` is a variable like any other.
+  </Accordion>
+
+  <Accordion title="Keep secrets out of a flow">
+    Inputs, outputs and variables are saved as plain text. Read keys from the environment inside the step that needs them.
+  </Accordion>
+
+  <Accordion title="Keep step names stable">
+    A run cannot be resumed after a step was renamed. The name of an `.agent()` step holds the agent's name and the first 30 characters of its prompt, so changing those counts too. `.addStep({ name, execute })` lets you choose the name.
+  </Accordion>
+
+  <Accordion title="Name your agents">
+    After a resume, `context.get('Writer')` finds the answer of `.agent(writer)` only if the agent has that `name`. With a prompt, as in `.agent(writer, '…')`, the step has a longer name: use `.addStep({ name, execute })` to read it by name.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="AgentFlow" icon="diagram-project" href="/js/agent-flow">
+    Steps, options and events of a flow
+  </Card>
+  <Card title="Database" icon="database" href="/js/database">
+    Choose where runs are saved
+  </Card>
+  <Card title="Sessions" icon="clock-rotate-left" href="/js/sessions">
+    Continue a conversation with one agent
+  </Card>
+  <Card title="Team Checkpoint & Resume" icon="users" href="/features/team-checkpoint-resume">
+    The same for a Python team
+  </Card>
+</CardGroup>
