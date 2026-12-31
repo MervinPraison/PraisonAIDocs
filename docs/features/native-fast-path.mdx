@@ -29,7 +29,7 @@ graph LR
 ```
 
 <Note>
-On by default in releases after PraisonAI 4.13.0 ([PraisonAI PR #8945](https://github.com/MervinPraison/PraisonAI/pull/8945)). On 4.13.0 and earlier, opt in with `PRAISONAI_NATIVE=1`.
+On by default in releases after PraisonAI 4.13.0 ([PraisonAI PR #8945](https://github.com/MervinPraison/PraisonAI/pull/8945)). On 4.13.0 and earlier, opt in with `PRAISONAI_NATIVE=1`; streams there always use the `openai` SDK. Streaming Chat Completions joined the fast path after 4.13.0 ([PraisonAI PR #8972](https://github.com/MervinPraison/PraisonAI/pull/8972)).
 </Note>
 
 ## What Changes for Callers
@@ -37,6 +37,7 @@ On by default in releases after PraisonAI 4.13.0 ([PraisonAI PR #8945](https://g
 Because the fast path is active by default, these behaviours apply unless you set `PRAISONAI_NATIVE=0`:
 
 - Raw responses are `FastView` (Chat Completions) or `ResponseView` (Responses API) objects. Attribute access, `str`/`repr`, `model_dump`, `==`, copy and pickle match the SDK's `ChatCompletion` / `Response`, but `isinstance(resp, ChatCompletion)` and `isinstance(resp, Response)` are **`False`**.
+- Streamed chunks are `FastView` objects too, so `isinstance(chunk, ChatCompletionChunk)` is **`False`**, as is `isinstance(stream, openai.Stream)` (async: `openai.AsyncStream`).
 - To pass a raw response or its output items to another `openai` client, convert it first with `item.model_dump()`.
 - Requests carry `User-Agent: praisonaiagents` and **no** `X-Stainless-*` headers.
 - Organisation and project headers (`OPENAI_ORG_ID` / `OPENAI_PROJECT_ID`, and `organization` / `project` attributes on the client) are carried on the fast path just as on the SDK path.
@@ -100,12 +101,21 @@ logging.basicConfig()
 logging.getLogger("praisonaiagents.llm._fast_client").setLevel(logging.DEBUG)
 ```
 
-No `Fast LLM path not used: ...` line means the call went through the fast transport. If a line appears, it names why the call fell back to the SDK (for example `stream or missing args`).
+No `Fast LLM path not used: ...` line means the call went through the fast transport. If a line appears, it names why the call fell back to the SDK. For example:
+
+```text
+DEBUG:praisonaiagents.llm._fast_client:Fast LLM path not used: stream
+```
+
+| Reason | Meaning |
+|---|---|
+| `missing args` | A required field is absent (`model` and `messages`, or `model` and `input`) |
+| `stream` | `stream=True` on the Responses API, or on Chat Completions with a custom transport that cannot stream |
 </Step>
 </Steps>
 
 <Note>
-The fast path covers Chat Completions and the [Responses API](/models/openai#transparent-responses-api-routing). Streaming still uses the `openai` SDK.
+The fast path covers Chat Completions (including `stream=True`) and non-streaming [Responses API](/models/openai#transparent-responses-api-routing) calls, so `agent.start(..., stream=True)` uses it on `api.openai.com` too. Streaming calls to the Responses API still use the `openai` SDK.
 </Note>
 
 <Warning>
@@ -131,7 +141,8 @@ PraisonAI checks each call before sending anything, then uses either the fast tr
 
 | Goes through the fast path | Falls back to the `openai` SDK |
 |---|---|
-| Non-streaming `chat.completions.create` and `responses.create` | `stream=True` on either endpoint |
+| Non-streaming `chat.completions.create` and `responses.create` | `stream=True` on `responses.create` |
+| `stream=True` on `chat.completions.create` (built-in transport, or a custom one with `open_stream`; async: `aopen_stream`) | `stream=True` on Chat Completions with a custom transport that lacks `open_stream` (async: `aopen_stream`) |
 | Standard chat fields (`model`, `messages`, `tools`, `temperature`, `response_format`, …) | `beta.*` and any other client method |
 | Responses fields (`model`, `input`, `instructions`, `tools`, `reasoning`, `text`, `previous_response_id`, …) | `extra_headers` or `extra_body` (or any unknown kwargs) |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `OPENAI_MAX_RETRIES`, `OPENAI_TIMEOUT`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `OPENAI_MODEL_NAME` | Any other `OPENAI_*` env var set |
@@ -171,8 +182,9 @@ If nothing is listening at `OPENAI_BASE_URL`, the call fails in about 2 seconds,
 graph TB
     Q{Your calls}
     Q -->|Non-streaming chat or Responses| Y[⚡ Default — leave it alone]
-    Q -->|Streaming, any endpoint| N1[📦 SDK used anyway, no effect]
-    Q -->|Need isinstance ChatCompletion/Response| N2[🔧 Set PRAISONAI_NATIVE=0]
+    Q -->|Streaming Chat Completions, transport that can stream| Y
+    Q -->|Streaming Responses API, or a custom transport that cannot stream| N1[📦 SDK used anyway, no effect]
+    Q -->|Need isinstance checks on SDK types| N2[🔧 Set PRAISONAI_NATIVE=0]
 
     classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef yes fill:#10B981,stroke:#7C90A0,color:#fff
@@ -206,6 +218,18 @@ Measured against a local mock server (model response time not included).
 | Tasks per second, 32 at a time | 467 | 915 | **+96%** |
 
 A script that imports only `Agent` and uses no tools gains the most. Importing `Task` or `AgentTeam`, or asking for structured output, loads `pydantic` and adds to the start time.
+
+### Streaming Chat Completions
+
+| Metric (median) | `openai` SDK | Fast path |
+|---|---|---|
+| First streamed word, from process start | 812 ms | **193 ms** |
+| Memory | 55 MB | **30 MB** |
+| Turn, 20 chunks | 2.9 ms | **2.0 ms** |
+| Turn, 500 chunks | 19.0 ms | **16.3 ms** |
+| Turn, 2,000 chunks | 66 ms | **57 ms** |
+
+Model thinking time is not included. Most of the gain is in starting up; once running, each turn saves only a few milliseconds.
 
 ---
 
@@ -302,7 +326,7 @@ The fast path uses the same retry count, timeout and retry rules as the SDK. See
 Short-lived workers, CLIs and serverless functions benefit automatically: fewer modules load and the first task finishes sooner.
 </Accordion>
 <Accordion title="Opt out if you need ChatCompletion or Response instances">
-Code that checks `isinstance(resp, ChatCompletion)` or `isinstance(resp, Response)` sees `False` on fast-path responses. Use attribute access or `model_dump()`, or set `PRAISONAI_NATIVE=0`.
+Code that checks `isinstance(resp, ChatCompletion)` or `isinstance(resp, Response)` sees `False` on fast-path responses, and `ChatCompletionChunk`, `openai.Stream` or `openai.AsyncStream` checks on streams do too. Use attribute access or `model_dump()`, or set `PRAISONAI_NATIVE=0`.
 </Accordion>
 <Accordion title="Update request audits">
 Gateways or logs that match on the OpenAI SDK `User-Agent` or `X-Stainless-*` headers will see `User-Agent: praisonaiagents` instead.

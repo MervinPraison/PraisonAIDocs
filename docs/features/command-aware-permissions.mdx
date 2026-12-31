@@ -145,8 +145,8 @@ With `bash:rm *` and `write:/etc/*` set to deny, all of these are denied:
 | Subshell | `(cd /tmp && rm -rf x)` |
 | Command substitution | `echo $(rm -rf x)` |
 | Variable set before the command | `FOO=bar rm -rf x` |
-| Wrapper such as `sudo`, `env`, `nice`, `timeout`, `nohup`, `xargs` | `sudo -u root rm -rf x` |
-| Nested shell | `bash -c 'rm -rf x'` |
+| [Wrapper](#wrapped-commands) such as `sudo`, `env`, `nice`, `timeout`, `stdbuf`, `nohup`, `xargs` | `sudo -u root rm -rf x` |
+| [Nested shell](#wrapped-commands) | `bash -c 'rm -rf x'` |
 | Full path in a system folder | `/usr/bin/rm -rf x` |
 | Redirect to a file | `echo x >> /etc/hosts` |
 
@@ -155,6 +155,104 @@ Text in single quotes is plain text, so `echo '$(rm -rf x)'` is not treated as `
 <Info>
 The built-in `execute_command` runs one program at a time. It returns an error for shell syntax such as `&&`, `|`, `>` and `$(...)`, whatever your rules say.
 </Info>
+
+---
+
+## Wrapped Commands
+
+A rule on the inner command still applies when a shell or utility below wraps it.
+
+```mermaid
+graph LR
+    A[🔧 timeout -s KILL 5 bash -lc ...] --> B[⏱️ Skip timeout and its options]
+    B --> C[🐚 Open the bash -lc string]
+    C --> D[🎯 rm -rf x]
+    D --> E[🚫 Denied by bash:rm *]
+
+    classDef wrapper fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef step fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef inner fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef blocked fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class A wrapper
+    class B,C step
+    class D inner
+    class E blocked
+```
+
+```python
+from praisonaiagents.permissions import PermissionManager
+
+manager = PermissionManager()
+manager.load_rules_from_config({"bash:rm *": "deny", "bash:*": "allow"})
+
+for command in [
+    'bash -lc "rm -rf /tmp/x"',
+    'env -S "rm -rf /tmp/x"',
+    "timeout -s KILL 5 rm -rf /tmp/x",
+    "stdbuf -o L rm -rf /tmp/x",
+    "env -i FOO=bar rm -rf /tmp/x",
+    "sudo -u root --chdir /tmp rm -rf x",
+]:
+    print(manager.check(f"bash:{command}").action.value)  # deny
+```
+
+| Wrapper | Understood forms |
+|---|---|
+| `bash`, `sh`, `zsh`, `dash`, `ksh`, `ash` | `-c`, grouped flags (`-lc`, `-euxc`), options after `-c` (`-l`, `--`, `-o pipefail`) |
+| `env` | `VAR=value`, `-i`, `-u NAME`, `-C DIR`, `-S "..."`, `--split-string="..."` |
+| `sudo` | `VAR=value`, `-u root`, `--user root`, `--chdir /tmp` |
+| `doas` | `-u root` |
+| `timeout` | the duration, `-s KILL`, `-k 2s`, `--signal`, `--kill-after` |
+| `stdbuf` | `-oL`, `-o L`, `--output L` |
+| `nice`, `ionice` | `-n 5`, `-c 3`, `--adjustment 5`, `--class 3` |
+| `nohup`, `setsid`, `time`, `command`, `exec`, `busybox`, `xargs` | the command written next, or after options that take no separate value |
+
+<Info>
+Releases after PraisonAI 4.13.0 ([PR #8967](https://github.com/MervinPraison/PraisonAI/pull/8967)) add grouped shell flags, options after `-c`, `env -S`, `VAR=value` after `env` or `sudo` options, and separate option values such as `timeout -s KILL` or `stdbuf -o L`. In 4.13.0, many of these get past a `deny` rule.
+</Info>
+
+<Warning>
+**Some commands are not unwrapped**, so `bash:rm *` does not stop them:
+
+- Other launchers, such as `find -exec`, `watch`, `flock`, `eval`, `su -c` and `chroot`.
+- Commands after shell words such as `then`, `do`, `{` or `!`, as in `bash -c 'if true; then rm -rf x; fi'`.
+- Commands fed into a shell, such as `echo "rm -rf x" | sh`.
+- Some other separate option values, such as `xargs -n 1 rm -rf x`, `xargs -I {} rm {}` or `env -a name rm x`.
+- `timeout inf rm x`, because only a number is read as the duration.
+- A bare `rm`, as in `xargs -0 rm`. Add `"bash:rm": "deny"` to block it.
+
+To block everything you have not listed, [allow only the commands you need](#common-patterns).
+</Warning>
+
+### Not a nested command
+
+Here `-c` does not start a nested command, so the line is checked as a `bash` command:
+
+| Command | Why |
+|---|---|
+| `bash -onoclobber script.sh` | The `c` belongs to the `-o` value |
+| `bash -- -c script.sh` | `--` ends the shell options |
+| `bash script.sh -c arg` | `-c` is an argument of the script |
+
+The contents of script files are not read.
+
+### Wrapped paths
+
+The [workspace boundary](/features/workspace-boundary) also sees paths inside wrappers:
+
+```python
+from praisonaiagents.permissions import PermissionManager
+
+manager = PermissionManager(workspace_root=".")
+manager.load_rules_from_config({"bash:*": "allow"})
+
+print(manager.check('bash:bash -lc "cat /etc/hosts"').action.value)  # ask
+```
+
+Add `"external_dir:*": "deny"` to block such a command in an agent. In 4.13.0, this wrapped command is allowed.
+
+The folder given to `sudo -D` or `sudo -R` is not checked.
 
 ---
 
