@@ -1,23 +1,59 @@
 ---
 title: "SurrealDB"
-description: "SurrealDB conversation store"
+sidebarTitle: "SurrealDB"
+description: "SurrealDB conversation and vector stores"
 icon: "database"
 ---
 
 # SurrealDB
 
-Multi-model database. The store keeps your agent's sessions and messages, so a conversation goes on after a restart.
+Multi-model database. It keeps your agent's sessions and messages, so a conversation goes on after a restart, and it can search your documents as a vector store.
+
+```mermaid
+graph LR
+    Agent[🤖 Agent] --> Conv[💬 Conversation store]
+    Agent --> Vec[📚 Vector store]
+    Conv --> DB[(🗄️ SurrealDB)]
+    Vec --> DB
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef store fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class Conv,Vec,DB store
+```
 
 ## Setup
 
+Follow the tab for your PraisonAI version.
+
+<Tabs>
+<Tab title="PraisonAI 4.13.0">
+Install in a separate virtual environment, in two steps:
+
 ```bash
-pip install praisonai "surrealdb<0.4"
-docker run -d -p 8000:8000 surrealdb/surrealdb start --user root --pass root
+pip install "praisonai==4.13.0"
+pip install "surrealdb==0.3.2"
+docker run -d -p 127.0.0.1:8000:8000 surrealdb/surrealdb:v2 start --user root --pass root
 ```
 
 <Warning>
-The store needs a `surrealdb` Python package older than 0.4. With a newer one it stops at the start with `TypeError: object NoneType can't be used in 'await' expression`.
+The second command downgrades `websockets`, and pip reports a conflict with `praisonai-bot`, so do not run bots or the gateway from this environment. `RuntimeError: Event loop is closed` can be printed when your script exits.
 </Warning>
+
+Keep both commands separate: `pip install praisonai "surrealdb<0.4"` installs 0.2.0, which the store cannot use.
+</Tab>
+<Tab title="After 4.13.0">
+No release after 4.13.0 is on PyPI yet. These commands work once one is.
+
+```bash
+pip install "praisonai>4.13.0" "surrealdb>=1.0.8,<4"
+docker run -d -p 127.0.0.1:8000:8000 surrealdb/surrealdb start --user root --pass root
+```
+
+The store then works with `surrealdb` 1.x, 2.x and 3.x, and defines its tables on connect, so an empty SurrealDB 3 database reads as empty (PR [#8881](https://github.com/MervinPraison/PraisonAI/pull/8881)).
+</Tab>
+</Tabs>
 
 ## Quick Start
 
@@ -57,5 +93,135 @@ Pass these in `conversation_options`, or directly to `praisonai.persistence.conv
 | `database` | `"conversations"` | Database name |
 | `username`, `password` | `None` | Sign-in. Used only when both are set |
 | `table_prefix` | `"praison_"` | Prefix for the table names |
+| `auto_create_tables` | `True` | Define the two tables on connect. No effect up to PraisonAI 4.13.0 |
 
-`delete_messages(session_id)` deletes every message of the session. `delete_messages(session_id, [])` deletes nothing; up to PraisonAI 4.10.0 the empty list deleted every message too.
+## Deleting
+
+| Call | After PraisonAI 4.13.0 | Up to 4.13.0 |
+|------|------------------------|--------------|
+| `delete_messages(session_id)` | Deletes every message, returns the number deleted | Deletes every message, returns `-1` |
+| `delete_messages(session_id, ids)` | Deletes those messages, returns the number deleted | Returns `len(ids)`, but can leave the messages in place |
+| `delete_messages(session_id, [])` | Deletes nothing, returns `0` | Same. Up to 4.10.0 the empty list deleted every message |
+| `delete_session(session_id)` | Returns `False` for a missing session | Always returns `True` |
+
+## Vector Store
+
+`surrealdb_vector` lets an agent search your documents in SurrealDB, in releases after PraisonAI 4.13.0 (PR [#8881](https://github.com/MervinPraison/PraisonAI/pull/8881)).
+
+```mermaid
+graph LR
+    Q[❓ Question] --> Agent[🤖 Agent]
+    Agent --> Tool[🔍 search_docs]
+    Tool --> DB[(🗄️ SurrealDB)]
+    DB --> Answer[✅ Answer]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q,Agent agent
+    class Tool,DB tool
+    class Answer result
+```
+
+<Steps>
+<Step title="Save a document">
+```python
+from praisonaiagents.embedding import embedding
+from praisonai.persistence import create_knowledge_store, KnowledgeDocument
+
+store = create_knowledge_store(
+    "surrealdb_vector",
+    url="ws://localhost:8000/rpc",
+    username="root",
+    password="root",
+)
+store.create_collection("documents", dimension=1536)
+
+text = "Refunds are accepted within 30 days."
+store.upsert("documents", [
+    KnowledgeDocument(
+        id="refunds",
+        content=text,
+        embedding=embedding(text).embeddings[0],
+        metadata={"source": "policy"},
+    )
+])
+```
+</Step>
+
+<Step title="Let the agent search it">
+```python
+from praisonaiagents import Agent
+from praisonaiagents.embedding import embedding
+from praisonai.persistence import create_knowledge_store
+
+store = create_knowledge_store(
+    "surrealdb_vector",
+    url="ws://localhost:8000/rpc",
+    username="root",
+    password="root",
+)
+
+def search_docs(query: str) -> str:
+    """Search the company documents."""
+    found = store.search("documents", embedding(query).embeddings[0])
+    return "\n".join(doc.content for doc in found)
+
+agent = Agent(
+    name="Assistant",
+    instructions="Answer from the documents.",
+    tools=[search_docs],
+)
+agent.start("What is the refund window?")
+```
+</Step>
+</Steps>
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `url` | `"ws://localhost:8000/rpc"` | Server address. Always pass it to `create_knowledge_store` |
+| `namespace` | `"praisonai"` | Namespace |
+| `database` | `"vectors"` | Database name |
+| `username`, `password` | `None` | Required. Without them you get `ValueError` |
+| `embedding_dim` | `1536` | Accepted, not used |
+
+| Method | What it does |
+|--------|--------------|
+| `create_collection`, `delete_collection` | Make or remove a collection |
+| `collection_exists`, `list_collections`, `count` | Look at what is stored |
+| `insert` | Add documents. An ID that already exists is skipped with a warning |
+| `upsert` | Add or replace documents |
+| `search`, `get` | Read documents with their metadata |
+| `delete` | Delete by `ids`. Without `ids` it deletes nothing and returns `0` |
+
+`search()` uses cosine similarity. Passing `filters` to `search()` or `delete()` raises `NotImplementedError`.
+
+<Warning>
+Up to PraisonAI 4.13.0, `delete(collection)` without `ids` deletes every document in the collection, even when you pass `filters`.
+</Warning>
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Name the backend">
+A `ws://` URL does not say which database it is, so tell `db()`.
+</Accordion>
+<Accordion title="Change the sign-in for real servers">
+`root` / `root` is for local testing only.
+</Accordion>
+<Accordion title="Keep session IDs stable">
+Reuse the same `session_id` to continue a conversation after a restart.
+</Accordion>
+</AccordionGroup>
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Database Persistence" icon="database" href="/features/persistence">
+  Compare all persistence backends
+</Card>
+<Card title="Persistence Overview" icon="hard-drive" href="/persistence/overview">
+  How stores work with agents
+</Card>
+</CardGroup>

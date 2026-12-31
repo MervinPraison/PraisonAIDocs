@@ -335,15 +335,18 @@ class SimpleReranker:
         top_k: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Rerank results by keyword overlap with query."""
-        query_words = set(query.lower().split())
+        from ..knowledge.rerankers import _document_words, _without_common_words, _words
+
+        # "What is the ...?" is in most passages; count the words asked about.
+        query_words = _words(query)
+        query_words = _without_common_words(query_words) or query_words
         
         scored = []
         for result in results:
             # Knowledge adapters may return SearchResultItem objects
             if not isinstance(result, dict) and hasattr(result, 'to_dict'):
                 result = result.to_dict()
-            text = (result.get('text') or result.get('memory') or '').lower()
-            text_words = set(text.split())
+            text_words = _document_words(result.get('text') or result.get('memory') or '')
             
             # Calculate overlap score
             overlap = len(query_words & text_words)

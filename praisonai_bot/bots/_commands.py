@@ -785,7 +785,9 @@ def format_help(
     return "\n".join(lines)
 
 
-def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str:
+def handle_stop_command(
+    session_manager, user_id: str, chat_id: str = "", debouncer=None
+) -> str:
     """Handle a /stop command to cancel an active run.
     
     This function works with both the legacy BotSessionManager approach
@@ -795,10 +797,15 @@ def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str
         session_manager: BotSessionManager instance or SessionRunControl
         user_id: User ID to cancel run for
         chat_id: Chat the command came from; a run there is cancelled first
+        debouncer: The channel's InboundDebouncer, so that text still waiting in
+            the ``debounce_ms`` window is dropped as well
 
     Returns:
         Response message: success, failure, or that other replicas were asked to stop
     """
+    # Text still in the ``debounce_ms`` window has no run to cancel yet.
+    waiting = debouncer.discard(user_id, chat_id) if debouncer is not None else 0
+
     # Handle SessionRunControl (newer approach)
     if hasattr(session_manager, 'stop'):
         try:
@@ -827,13 +834,18 @@ def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str
         )
         if was_cancelled:
             return "✅ Current task cancelled. Send a new message to start fresh."
-        # With a shared turn lock the run may be on another gateway replica.
+        # With a shared turn lock the run may be on another gateway replica,
+        # also when text of this user was still waiting here.
         request_remote_stop = getattr(session_manager, "request_remote_stop", None)
         if request_remote_stop is not None and request_remote_stop(user_id, chat_id):
+            if waiting:
+                return "⏳ Waiting messages dropped. A stop request was sent to the other gateway replicas."
             return (
                 "⏳ No task runs on this gateway replica. "
                 "A stop request was sent to the others."
             )
+        if waiting:
+            return "✅ Current task cancelled. Send a new message to start fresh."
         return "ℹ️ No active task to cancel."
 
     else:
@@ -1154,10 +1166,13 @@ def check_code_skew(session_manager) -> Optional[str]:
     return None
 
 
-def _storage_key_for(session_manager, user_id: str) -> str:
-    """The key *user_id*'s session is stored under, or the user id itself."""
+def _storage_key_for(session_manager, user_id: str, **route: str) -> str:
+    """The key *user_id*'s session is stored under, or the user id itself.
+
+    *route* is what the turn gives ``chat()``: with ``per_chat`` the chat has the session.
+    """
     try:
-        return session_manager._storage_key(user_id)
+        return session_manager._storage_key(user_id, **route)
     except Exception:
         return user_id
 
@@ -1431,6 +1446,7 @@ def handle_recap_command(
     session_manager,
     user_id: str,
     agent: Optional["Agent"] = None,
+    **route: str,
 ) -> str:
     """Handle /recap — a read-only session summary on demand.
 
@@ -1443,11 +1459,12 @@ def handle_recap_command(
         session_manager: BotSessionManager instance.
         user_id: User ID issuing the command.
         agent: Current agent instance (unused; kept for dispatch symmetry).
+        route: ``account``, ``chat_id``, ``thread_id``, as the turn gives them.
 
     Returns:
         A short recap block, or guidance when there is nothing to recap.
     """
-    storage_key = _storage_key_for(session_manager, user_id)
+    storage_key = _storage_key_for(session_manager, user_id, **route)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):
@@ -1877,6 +1894,7 @@ def handle_resume_command(
 def get_last_user_message(
     session_manager,
     user_id: str,
+    **route: str,
 ) -> Optional[str]:
     """Return the most recent non-empty user message for *user_id*, or None.
 
@@ -1887,11 +1905,13 @@ def get_last_user_message(
     Args:
         session_manager: BotSessionManager instance.
         user_id: User ID issuing the command.
+        route: ``account``, ``chat_id``, ``thread_id``, ``chat_type``, as the
+            turn gives them.
 
     Returns:
         The previous user message text, or ``None`` if there is nothing to retry.
     """
-    storage_key = _storage_key_for(session_manager, user_id)
+    storage_key = _storage_key_for(session_manager, user_id, **route)
 
     history: List[Dict[str, Any]] = []
     if hasattr(session_manager, "_histories"):

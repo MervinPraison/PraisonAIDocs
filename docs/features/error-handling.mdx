@@ -79,7 +79,7 @@ agent = Agent(instructions="Use divide.", tools=[divide])
 try:
     print(agent.start("Divide 10 by 0."))   # the model explains the problem
 except ToolExecutionError as e:
-    # Only when the model keeps repeating a call that cannot work, or the tool keeps failing
+    # Only when the Loop Guard stops the turn (up to PraisonAI 4.13.0, also for an open circuit breaker)
     print(f"Tool {e.tool_name} was stopped: {e.message}")
 ```
 
@@ -345,7 +345,7 @@ These rules hold for `start()`, `chat()` and `achat()`, except where noted:
 2. **The tool returns `{"error": "..."}`.** The model gets the dict in the same way.
 3. **The call is refused**, for example by an approval, a permission, a policy or a guardrail. The model gets the refusal as an error and can choose another way.
 4. **The model repeats a call that does not help.** The [Loop Guard](/features/loop-guard) stops the turn with `ToolExecutionError`.
-5. **The tool keeps failing.** After 5 failures in a row, the [circuit breaker](/features/tool-circuit-breaker) blocks the tool. `start()` and `chat()` then raise `ToolExecutionError`, while `achat()` gives the error to the model. The same holds for a tool marked `idempotent = True` that times out on every try.
+5. **The tool keeps failing.** After 5 failures in a row, the [circuit breaker](/features/tool-circuit-breaker) blocks the tool. The model gets the refusal as an error. The same holds for a tool marked `idempotent = True` that times out on every try. Up to PraisonAI 4.13.0, `start()` and `chat()` raised `ToolExecutionError` in both cases.
 
 ```mermaid
 graph TB
@@ -355,7 +355,7 @@ graph TB
         STool -->|raises| SReturn[📄 Error dict goes to the model]
         STool -->|returns error dict| SReturn
         STool -->|refused| SReturn
-        STool -->|same call or failure again and again| SRaise[🛑 ToolExecutionError]
+        STool -->|Loop Guard stops the turn| SRaise[🛑 ToolExecutionError]
         SReturn --> SAns[✅ The model corrects the call or answers]
     end
 
@@ -391,6 +391,62 @@ The answer of a turn with a failed tool looks like any other answer. When it mat
 </Warning>
 
 [Tool Error Handling](/features/tool-error-handling) shows how to retry a tool and how to change what the model sees. For async tools see [Async Tool Safety](/features/async-tool-safety).
+
+### What a stopped turn keeps
+
+When a `ToolExecutionError` ends a turn, the agent remembers what its tools already did.
+
+```mermaid
+sequenceDiagram
+    participant U as 👤 User
+    participant A as 🧠 Agent
+    participant T as 🔧 Tools
+
+    U->>A: Book a hotel and wait for the confirmation
+    A->>T: book_hotel
+    T-->>A: booked
+    A->>T: booking_status, again and again
+    T-->>A: pending
+    A--xU: ToolExecutionError
+    U->>A: Do not check again. What is done so far?
+    A-->>U: The hotel is booked, the status is pending
+```
+
+```python
+from praisonaiagents import Agent, ToolExecutionError
+
+def book_hotel(city: str) -> str:
+    """Book a hotel in a city."""
+    return f"booked a hotel in {city}"
+
+def booking_status() -> str:
+    """Get the status of the booking."""
+    return "pending"
+
+agent = Agent(
+    instructions="Book the hotel, then check the status until it is confirmed.",
+    tools=[book_hotel, booking_status],
+)
+
+try:
+    print(agent.chat("Book a hotel in Paris."))
+except ToolExecutionError as e:
+    print(f"Stopped: {e.message}")
+    print(agent.chat("Do not check again. What is done so far?"))  # the agent still knows about the booking
+```
+
+| What ended the turn | Tool results in the chat history |
+|---|---|
+| `ToolExecutionError`, from the loop guard or an open circuit breaker | Kept, together with the prompt. A call without a result gets an error that says its result is unknown |
+| `BudgetExceededError` | Not kept |
+
+With a [`session_id`](/features/session-persistence), the session saves them too. Models that run through LiteLLM leave some calls out of both, for example calls that timed out, and keep nothing from a durable run. See [What is saved in a session](/features/session-persistence#what-is-saved-in-a-session).
+
+This needs a release after PraisonAI 4.13.0 ([PR #8830](https://github.com/MervinPraison/PraisonAI/pull/8830)). Before, the chat history lost the results of a stopped turn.
+
+<Warning>
+The model can still repeat a call, and a call with an unknown result may have gone through. If a tool pays, books or sends something, let the tool itself check whether that was already done.
+</Warning>
 
 ---
 

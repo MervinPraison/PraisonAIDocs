@@ -123,6 +123,14 @@ class ImageAgent(Agent):
             llm=llm,
             **kwargs
         )
+        from ..utils.model_alias import resolve_model_connection
+        chosen = kwargs.get("model") if llm is None else llm
+        image_model, api_base, api_key = resolve_model_connection(
+            chosen, None, "ImageAgent", api_base or kwargs.get("base_url"), api_key,
+            also_reads=("api_version",),
+        )
+        if isinstance(chosen, dict):
+            api_version = api_version or chosen.get("api_version")
         # Store image generation configuration
         self.image_config = ImageGenerationConfig(
             style=style,
@@ -134,7 +142,7 @@ class ImageAgent(Agent):
         )
         
         # Only an explicit llm=/model= names an image model; the base Agent's chat default must not leak into image calls
-        self._image_llm_set = llm is not None or kwargs.get("model") is not None
+        self._image_llm_set = image_model is not None
 
         # Lazy load litellm
         self._litellm = None
@@ -177,8 +185,7 @@ class ImageAgent(Agent):
                 import litellm
                 from litellm import image_generation
                 
-                # Configure litellm to disable success handler logs
-                litellm.success_callback = []
+                # Quiet LiteLLM, but leave the callbacks that the user registered
                 litellm._logging._disable_debugging()
                 
                 self._litellm = image_generation
@@ -357,6 +364,8 @@ class ImageAgent(Agent):
                 config["api_key"] = self.image_config.api_key
             if self.image_config.api_base:
                 config["api_base"] = self.image_config.api_base
+            if self.image_config.api_version:
+                config["api_version"] = self.image_config.api_version
             
             config.update(kwargs)
             
@@ -443,6 +452,8 @@ class ImageAgent(Agent):
                 config["api_key"] = self.image_config.api_key
             if self.image_config.api_base:
                 config["api_base"] = self.image_config.api_base
+            if self.image_config.api_version:
+                config["api_version"] = self.image_config.api_version
             
             config.update(kwargs)
             

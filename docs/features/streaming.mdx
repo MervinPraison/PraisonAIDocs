@@ -172,10 +172,16 @@ Keep `max_tokens` small for interactive UIs to bound latency and cost.
 
 ## What happens when streaming fails
 
-Streaming can fail mid-flight — a context-length overflow, a provider hiccup, a sync adapter that refuses to stream — and when it does, `start(stream=True)` and `iter_stream()` fall back to a single non-streaming `chat()` call so your caller still gets an answer.
+Streaming can fail mid-flight — a context-length overflow, a provider hiccup, a sync adapter that refuses to stream — and when it does, `start(stream=True)` and `iter_stream()` fall back to a non-streaming request so your caller still gets an answer.
 
 <Note>
 **Committed turns are surfaced, not silently retried.** A streamed turn is *committed* the moment it yields its first non-empty text chunk to your code, or starts running a local tool. If the same turn fails after that, the original error is raised — no `chat()` fallback runs, because a replay would either duplicate text you already received or run a tool a second time. Failures **before** the first chunk (including pre-dispatch connect / DNS / TLS errors) still fall back exactly as before, except an [out-of-credit error](/features/openai-client-retries#out-of-credit-errors-are-sent-once) from the built-in OpenAI client. Turns that expose `tools` are additionally covered by the replay-safety gate — see [Replay-Safe Retries → Streaming → Non-Streaming Fallback is Gated Too](/features/replay-safe-retries#streaming--non-streaming-fallback-is-gated-too).
+</Note>
+
+<Note>
+**PR [#8872](https://github.com/MervinPraison/PraisonAI/pull/8872) (2026-12-30, in the release after `praisonaiagents` 1.13.0):** On LiteLLM, once the retries are used up, `iter_stream()` asks **once** more without streaming and stops. With `retry=False`, a rate limit or server error gets exactly one request. The fallback no longer starts a new set of retries at each step. Code that reads `agent._last_error` then finds the provider's own error, not an `LLMResponseError`.
+
+`chat()` still runs if `fallback_models` or `recovery_cycles` are set. A server that refuses streaming is still asked without it, and a `400` or `401` still sends three requests.
 </Note>
 
 ```mermaid
@@ -248,7 +254,7 @@ Joining the fallback chunks gives back the exact answer, character for character
 
 Since PraisonAI [PR #8002](https://github.com/MervinPraison/PraisonAI/pull/8002), a broken stream never hands you error text as if it were the answer.
 
-- **Nothing sent yet** (no text, no tool call): the agent asks again without streaming and yields that answer. An [out-of-credit error](/features/openai-client-retries#out-of-credit-errors-are-sent-once) from the built-in OpenAI client ends the turn instead.
+- **Nothing sent yet** (no text, no tool call): the agent asks again without streaming and yields that answer (on LiteLLM with `retry=False`, not after a rate limit or server error). An [out-of-credit error](/features/openai-client-retries#out-of-credit-errors-are-sent-once) from the built-in OpenAI client ends the turn instead.
 - **Cut after text was sent, or after tools ran**: the stream raises.
 
 A stream that fails by raising leaves `agent.last_stop_reason` as `"error"`, unless a more specific reason such as `"timeout"` was already set. This includes a `BudgetExceededError` from the fallback request.
@@ -269,7 +275,7 @@ except Exception as e:
 
 | Situation | Now |
 |---|---|
-| Stream fails or comes back empty before any text or tool call | Asked again without streaming; that answer is yielded. Not for an out-of-credit error from the built-in OpenAI client |
+| Stream fails or comes back empty before any text or tool call | Asked again without streaming; that answer is yielded. Not for an out-of-credit error from the built-in OpenAI client, or on LiteLLM with `retry=False` after a rate limit or server error |
 | LiteLLM / Gemini stream is cut after text was sent | Raises (used to yield `"Error: ..."` as text) |
 | Gemini reply is empty but finished normally | A valid empty answer, not an error |
 | OpenAI chat stream ends after text with no end marker (a `finish_reason`, or a last chunk with usage) | Raises on `api.openai.com`; only a warning on compatible servers that never send one |
@@ -434,6 +440,25 @@ agent = Agent(instructions="You are a helpful assistant")
 for chunk in agent.start("Explain quantum computing", stream=True):
     print(chunk, end="", flush=True)
 ```
+
+### Save a Streamed Answer to a File
+
+Set `output_file` and read the stream to its end; the answer is saved once, not piece by piece.
+
+```python
+from praisonaiagents import Agent, OutputConfig
+
+agent = Agent(
+    instructions="You are a helpful writer",
+    output=OutputConfig(output_file="poem.txt", stream=True),
+)
+
+for chunk in agent.start("Write a haiku about winter"):
+    print(chunk, end="", flush=True)
+# poem.txt now holds the haiku
+```
+
+If you stop reading early, or the turn fails or is cut, the file keeps its old content. This needs a `praisonaiagents` release after 1.13.0. See [Save Output → Streamed Answers](/features/save-output#streamed-answers).
 
 ### `chat(stream=True)` Sync-Adapter Fallback
 
@@ -1071,11 +1096,13 @@ Requests that a server gets when it answers each one with `503`:
 
 | `retry=` of the agent | `chat(stream=True)` | `iter_stream()`, which also tries without streaming |
 |---|---|---|
-| Not set | 4 | 20 |
-| `RetryBackoffConfig(max_retries=2)` | 3 | 15 |
-| `False` | 1 | 3 |
+| Not set | 4 | 5 |
+| `RetryBackoffConfig(max_retries=2)` | 3 | 4 |
+| `False` | 1 | 1 |
 
-- A server that has no `/responses` route is still asked only once before the turn falls back to chat completions.
+Before [PR #8872](https://github.com/MervinPraison/PraisonAI/pull/8872), `iter_stream()` sent 20, 15 and 3.
+
+- A server that has no `/responses` route is still asked only once before the turn falls back to chat completions. Since PR #8872 this also holds for a stored conversation (`server_side_conversation=True`), which used to be asked three times or fail the turn.
 - A server that cannot be reached, for example because DNS fails: the request is repeated for up to 300 seconds, as in `chat()`, also with `retry=False`. See [LLM Network Retry Budget](/features/llm-network-retry-budget).
 - A stream that breaks after it has begun is not repeated.
 
@@ -1239,6 +1266,8 @@ print(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
 If you set `stream_options` yourself (for example to opt out of the usage chunk), the SDK respects your choice and does not clobber it. Otherwise `{"include_usage": True}` is the default.
 </Note>
 
+When an agent uses a tool and the answer that follows is cut and [continued](/features/output-continuation), its token numbers add up every part. The `STREAM_END` event itself carries no token numbers.
+
 `StreamMetrics` gives the timing and the number of streamed text pieces (`token_count`). The token numbers of the provider are in the `llm_end` display callback:
 
 ```python
@@ -1342,6 +1371,46 @@ agent = Agent(name="Writer", instructions="Write product copy")
 for chunk in agent.iter_stream("Announce our new espresso machine"):
     print(chunk, end="", flush=True)
 ```
+
+---
+
+## Refused Streamed Turns
+
+<Note>
+In releases after PraisonAI 4.13.0, a refused stream yields the reason as text instead of nothing ([PR #8918](https://github.com/MervinPraison/PraisonAI/pull/8918)).
+</Note>
+
+```mermaid
+graph LR
+    A[📝 Prompt] --> B{🪝 BEFORE_LLM}
+    B -->|allow| C[🤖 Streamed reply]
+    B -->|deny| D[⛔ Refusal text]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef stop fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class A input
+    class B check
+    class C ok
+    class D stop
+```
+
+```python
+from praisonaiagents import Agent
+from praisonaiagents.hooks import HookRegistry, HookEvent, HookResult
+
+hooks = HookRegistry()
+hooks.register_function(HookEvent.BEFORE_LLM, lambda data: HookResult.deny("policy"))
+
+agent = Agent(instructions="Be brief.", hooks=hooks)
+print("".join(agent.iter_stream("go")))  # [LLM request blocked by hook: policy]
+```
+
+- `BEFORE_AGENT` and `AFTER_AGENT` each run once for a refused turn, and the refused prompt is not kept in history.
+- When a stream falls back to `chat()`, a `BEFORE_AGENT` prompt rewrite is applied only once.
+- A streamed reply is never reflected on. An agent with reflection on logs this once: `Agent <name>: reflection is not applied to streamed responses (iter_stream / stream=True). Use chat() or achat() for a reflected answer.`
 
 ---
 
