@@ -136,7 +136,7 @@ Probes each channel (`auth.test`, `getMe`, …) and surfaces bot identity (e.g. 
 praisonai gateway test --config /path/to/bot.yaml
 ```
 
-Combines credential probes + offline shell wiring. It exits with code `1` when a probe or the shell check fails, for example when [nobody may answer approvals](/features/bot-shell-execution#who-may-approve) (after PraisonAI 4.12.0). Add optional flags:
+Combines credential probes + offline shell wiring. It exits with code `1` when a probe or the shell check fails, for example when [nobody may answer approvals](/features/bot-shell-execution#who-may-approve) (since PraisonAI 4.13.0). Add optional flags:
 
 ```bash
 # Shell bot smoke (requires LLM API key)
@@ -285,6 +285,8 @@ Each top-level key maps to a per-channel or per-check sub-object:
 
 `event_loop` and `cpu` are absent until the first measurement, about 0.5 seconds after the gateway starts serving. A caller that fails the gateway's auth check gets only `status`.
 
+A WebSocket client gets the same data as `health` in its `joined` message. In releases after 4.13.0, `event_loop` and `cpu` are left out if you use [operator scopes](/features/gateway-operator-scopes) and the client has neither `read` nor `admin`.
+
 The `reason` field comes from `evaluate_channel_health(...)` and takes one of these values:
 
 | `reason` | When |
@@ -340,7 +342,15 @@ Lowering `stale_after` / `startup_grace` too aggressively causes false-positive 
 
 ## Runtime tier (`--check-runtime`)
 
-`--check-runtime` (or `check_runtime(config)`) probes `/info`, `/health`, `/ready`, and `/live`. `/ready` requires `ready=true` and `/live` requires `alive=true` in the body; the bearer token is only attached to `/info` over loopback or HTTPS (never over remote plaintext HTTP).
+`--check-runtime` (or `check_runtime(config)`) probes `/info`, `/health`, `/ready`, and `/live`. `/ready` requires `ready=true` and `/live` requires `alive=true` in the body.
+
+The command sends the gateway token to `/info`, `/health` and `/ready`, so that it can show channel names (releases up to 4.13.0 send it to `/info` only, and do not look in the config file). It uses the first token it finds: `gateway.auth_token` in the config file, then `GATEWAY_AUTH_TOKEN`, then `~/.praisonai/.env`.
+
+Over plain HTTP it sends the token only if `gateway.host` is `127.0.0.1`, `localhost` or `::1`. With another host, such as `0.0.0.0`, it sends none, so a gateway that needs the token refuses `/info` and the check fails.
+
+<Warning>
+The gateway does not read `gateway.auth_token` from the YAML file when it starts, but a [config reload](/features/gateway-config-reload) does. Set only `GATEWAY_AUTH_TOKEN`, or keep both values the same. Otherwise the check can send the wrong token, and a reload can bring back an old one.
+</Warning>
 
 ```bash
 praisonai gateway test --config bot.yaml --check-runtime --json
@@ -370,7 +380,7 @@ channels:
 ```
 
 ```bash
-curl -i http://127.0.0.1:8765/ready
+curl -i -H "Authorization: Bearer $GATEWAY_AUTH_TOKEN" http://127.0.0.1:8765/ready
 ```
 
 With Discord down and Slack up, the gateway answers `200`:
@@ -390,8 +400,9 @@ If both channels are `FAILED`, the answer is `503` and both are in `failing`. Wh
 |-------|------|---------|
 | `ready` | bool | `true` when `failing` is empty. |
 | `failing` | list | Reasons the gateway is not ready. Any entry gives `503`. |
-| `degraded` | list | Channels that are down but do not block readiness. They never change the status code. |
+| `degraded` | list | Channels that are down but do not block readiness, and `event-loop-busy` while the gateway is slow. They never change the status code. |
 | `uptime` | float | Seconds since the gateway started. |
+| `retry_after` | int? | Seconds to wait before you ask again. Always `2`, and only present with `event-loop-busy`. |
 
 ```mermaid
 graph TB
@@ -426,7 +437,8 @@ graph TB
 | Channel is `FAILED`, another channel is serving | `channel:<name>` | `degraded` |
 | Channel is waiting to retry | `channel:<name>` | `degraded` |
 | Channel credential was rejected (`CREDENTIAL_UNAVAILABLE`) | `channel:<name>` | `degraded` |
-| Channel was skipped because it has no token | `channel:<name>` | `degraded` |
+| Channel was skipped because it has no token | `channel:<name>` | `degraded`, until a [config reload](/features/gateway-config-reload) removes the channel |
+| Event loop answers, but [late](#busy-event-loop) | `event-loop-busy` | `degraded` |
 | Channel is paused or stopped | none | neither |
 
 A channel is serving when it is connected and not paused, failed, waiting to retry, or waiting for a credential. Webhook channels count as serving too, unless they have recorded an error. Both lists can have entries at once, for example when one channel is `FAILED` and the only other one is waiting to retry; the answer is then `503`.
@@ -439,7 +451,57 @@ A channel is serving when it is connected and not paused, failed, waiting to ret
 `200` does not prove that a channel is serving. If every channel is waiting to retry, has no valid credential, or is paused, `/ready` still answers `200`, because those channels can recover without a restart.
 </Note>
 
-`/ready` needs no token, so anyone who can reach it can read the channel names in both lists. It never includes error text.
+#### Channel names need the token
+
+Anyone who can reach `/ready` gets the status, but only a request with the gateway token gets channel names. Without it, all `channel:<name>` entries in a list become one `channel`:
+
+```json
+{
+  "ready": true,
+  "failing": [],
+  "degraded": ["channel"],
+  "uptime": 842.1
+}
+```
+
+On a gateway bound to loopback, a direct request from the same machine sees the names without a token, unless you use a [tunnel](/features/gateway-tunnel) or set `ALLOW_LOOPBACK_BYPASS=false`. Releases up to 4.13.0 show the names to everyone. `/ready` never includes error text.
+
+#### Busy event loop
+
+`event-loop-busy` means that the gateway works, but everything in it is slow. It needs a release later than 4.13.0.
+
+```json
+{
+  "ready": true,
+  "failing": [],
+  "degraded": ["event-loop-busy"],
+  "uptime": 842.1,
+  "retry_after": 2
+}
+```
+
+The gateway sets a timer every half second and notes how late it fires:
+
+```mermaid
+graph LR
+    T[⏱️ Last three timers] --> Q{Each at least<br/>500 ms late?}
+    Q -->|Yes| Busy[⚠️ 200<br/>event-loop-busy<br/>retry_after: 2]
+    Q -->|No| OK[✅ 200<br/>no entry]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class T input
+    class Q check
+    class Busy warn
+    class OK good
+```
+
+One slow moment does not count: the delay must last about three seconds. The entry goes away with the next timer that is less than 500 ms late. It is not shown while `failing` has an entry.
+
+If you see it often, look for a tool that blocks, or give the gateway more CPU. To restart a gateway that no longer answers at all, turn on the [Event-Loop Watchdog](/features/gateway-loop-watchdog).
 
 ### Degraded channels in the CLI
 
@@ -457,7 +519,7 @@ Degraded channels do not fail the runtime check. `gateway test` also probes each
 
 ### Credential probe warnings
 
-A `⚠` line under a channel names a feature that will not work. The `✓` or `✗` above it tells you whether the token itself works.
+A `⚠` line under a channel names a feature that will not work, or something the probe could not check. The `✓` or `✗` above it tells you whether the token itself works.
 
 ```bash
 $ praisonai gateway doctor
@@ -496,6 +558,14 @@ SLACK_APP_TOKEN missing — Socket Mode will not start
 This warning fires even when `bot.probe()` succeeds with `SLACK_BOT_TOKEN` alone — because inbound Socket Mode still needs `SLACK_APP_TOKEN` (`xapp-…`). See [Inbound Message Gate → Slack @mentions](/features/inbound-message-gate#slack-mentions).
 
 Set `SLACK_APP_TOKEN` in the environment, or reference it on the channel as `app_token: ${SLACK_APP_TOKEN}`. An explicitly empty `app_token: ""` still warns, because it overrides the environment variable when the bot runs.
+
+#### WhatsApp token that can only send
+
+```
+The token may not read the phone number (whatsapp_business_management), so the check could not confirm it
+```
+
+This is normal for a Cloud API token that has only the `whatsapp_business_messaging` permission. The channel passes and the gateway starts. You can ignore the warning: sending and answering messages needs no other permission. Send a test message to confirm the token and the number. Needs a `praisonai-bot` release after 0.3.16.
 
 <Accordion title="Warnings in JSON output">
 `gateway doctor --json` and `gateway test --json` put the same text in `probes.<channel>.details.warnings[]`, and the scopes Slack reported in `details.scopes`. Both keys are left out when there is nothing to report.
@@ -614,7 +684,7 @@ Only macOS LaunchAgents are scanned today (no systemd support). A PID mismatch b
 - A `DLQ (<name>): praisonai bot dlq list --path <sqlite>` hint per channel (path from `resolve_platform_dlq_path()`).
 
 <Note>
-The bearer token is only attached to the `/info` probe over loopback or HTTPS — never over remote plaintext HTTP.
+`gateway status` sends the bearer token only to a loopback address.
 </Note>
 
 ---
@@ -704,7 +774,7 @@ from praisonai_bot.gateway.preflight import (
 | `DuplicateService` | `label`, `installed`, `running`, `pid`, `plist_path`, `token_fingerprints` |
 | `DuplicateCheckResult` | `ok`, `services`, `shared_tokens`, `hermes_platforms`, `pid_lock`, `warnings` |
 
-For the `/ready` probe, `body` is the [readiness response](#readiness-response): `check_runtime(path).to_dict()["ready"]["body"]["degraded"]` lists the degraded channels. `body` is `None` when the gateway cannot be reached, and older gateways send no `degraded`.
+For the `/ready` probe, `body` is the [readiness response](#readiness-response): `check_runtime(path).to_dict()["ready"]["body"]["degraded"]` lists the degraded channels, and `event-loop-busy` while the gateway is slow. `body` is `None` when the gateway cannot be reached, and older gateways send no `degraded`.
 
 <Note>
 Since [#4197](https://github.com/MervinPraison/PraisonAI/pull/4197), the `pid_lock` dict (from `GatewayPIDLock.get_lock_info()`) includes an optional `create_time: float | None` field, and `is_running` returns `True` only when the PID **and** the fingerprint match. Older 4-line lock files (no fingerprint) fall back to the previous PID-only check.
@@ -758,7 +828,7 @@ if not result.ok:
 print(result.message)
 ```
 
-After PraisonAI 4.12.0, the check fills in environment variables, access groups and defaults first, as the gateway does. A channel that asks in a chat where nobody may answer gives this issue:
+Since PraisonAI 4.13.0, the check fills in environment variables, access groups and defaults first, as the gateway does. A channel that asks in a chat where nobody may answer gives this issue:
 
 ```text
 discord: nobody may answer approvals, so commands are refused; set approval_users

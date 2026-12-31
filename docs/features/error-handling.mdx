@@ -5,7 +5,7 @@ description: "Catch and recover from agent, tool, and LLM errors"
 icon: "shield-alert"
 ---
 
-Structured exceptions tell you what failed, whether to retry, and which agent or run was involved, without parsing raw tracebacks. Two kinds of failure do not raise: the model gets the error of a tool as its result, and a failed model call makes `start()` and `chat()` return `None`. One exception: if the model or the address does not exist (404), the call raises an error.
+Structured exceptions tell you what failed, whether to retry, and which agent or run was involved, without parsing raw tracebacks. Two kinds of failure do not raise: the model gets the error of a tool as its result, and a failed model call makes `start()` and `chat()` return `None`. A model or address that does not exist (404) and a spent [`max_budget`](/features/agent-max-budget) do raise.
 
 ```python
 from praisonaiagents import Agent, PraisonAIError
@@ -249,7 +249,7 @@ graph TB
 
 ## Observing a terminal LLM failure
 
-`chat()` / `achat()` return `None` on an unrecoverable LLM failure (a 500, a revoked key, a 429 after all retries). As of [PR #5764](https://github.com/MervinPraison/PraisonAI/pull/5764), `agent.last_stop_reason` is set to `"error"` in that same path, so callers (web handlers, bots, batch jobs) can tell "the model answered empty" from "the model never answered".
+`chat()` / `achat()` return `None` on an unrecoverable LLM failure (a 500, a revoked key, a 429 after all retries). As of [PR #5764](https://github.com/MervinPraison/PraisonAI/pull/5764), `agent.last_stop_reason` is set to `"error"` in that same path, so callers (web handlers, bots, batch jobs) can tell "the model answered empty" from "the model never answered". A spent `max_budget` raises `BudgetExceededError` instead.
 
 ```python
 from praisonaiagents import Agent
@@ -264,6 +264,31 @@ if reply is None and agent.last_stop_reason == "error":
 ```
 
 The reason is reset to `"completed"` at the start of every turn, so an `"error"` from a previous turn cannot leak into the next one.
+
+After PraisonAI 4.13.0 ([PR #8901](https://github.com/MervinPraison/PraisonAI/pull/8901)), `chat()` and `achat()` also report `"error"` when a turn is refused or raises, as streams already did:
+
+| What happened | What your code gets | `last_stop_reason` |
+|---|---|---|
+| A [guardrail refused](/features/guardrail-blocked-response) the prompt or answer | The fixed blocked string | `"error"` |
+| `max_budget` is spent | `BudgetExceededError` raised | `"error"` |
+| [Loop guard](/features/loop-guard) halts a repeating tool call | `ToolExecutionError` raised | `"error"` |
+| Any other exception from the turn | The exception | `"error"` |
+
+After 4.13.0, read the reason for a raised turn in `except`:
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="Assistant", instructions="Be helpful")
+
+try:
+    reply = agent.chat("Draft a reply")
+except Exception:
+    print("Turn stopped:", agent.last_stop_reason)
+    raise
+```
+
+A raised turn keeps a more specific reason that was already set, such as `"timeout"`. A blocked `start()` on a planning agent reports `"planning_failed"`. A cancelled call (`InterruptedError`), and an exception from a managed `backend=` in `chat()` or `achat()`, are not covered.
 
 With `agent.start(..., stream=True)` a failed turn gives no chunks instead of `None`. Check `agent.last_stop_reason` after the loop. A stream that breaks after text was sent raises the error, see [When a stream fails](/features/streaming#when-a-stream-fails).
 
@@ -283,6 +308,23 @@ See [When the error callback runs](/features/llm-error-classification#when-the-e
 ### A failed turn fires `ON_ERROR`
 
 A failed turn ends with the `ON_ERROR` hook as its terminal event: `BEFORE_AGENT` → model call fails → `ON_ERROR` → `chat()` returns `None`. `AFTER_AGENT` does **not** fire on the failure path, by design. `agent._last_error` is still populated and the `FutureWarning` is still emitted. See [Hook Events → Error Events](/features/hook-events#error-events).
+
+### Failed turns on the gateway
+
+These gateway routes report a failed model call as an error:
+
+| Where | How a failed turn shows up |
+|-------|----------------------------|
+| [WebSocket client](/features/gateway-turn-error-codes) | Final frame with `outcome.status: "error"` and `outcome.error` |
+| [`/v1/chat/completions`, `/v1/responses`](/features/gateway-api-endpoints#when-a-turn-fails) | Status `500` with `error.code`. A stream ends with the error as its last frame |
+| [Background run](/features/gateway-api-endpoints#background-runs) | `status: "failed"` with `error.message` |
+| [MCP `tools/call`](/features/gateway-api-endpoints#when-a-turn-fails) | `isError: true` |
+| [Inbound hook](/features/gateway-hooks#when-the-model-call-fails) | Status `500` with `ok: false`. A coalesced hook answers `202` before it runs |
+| [Scheduled job](/features/scheduled-run-policy#what-the-gateway-counts-as-a-failed-run) | The run is recorded as `failed` |
+
+This needs PraisonAI 4.13.0 or later ([PR #8438](https://github.com/MervinPraison/PraisonAI/pull/8438)).
+
+A [webhook channel](/features/webhook-channel#response-contract) is different: it can answer `200` although the model call failed.
 
 <CardGroup cols={2}>
 <Card title="Run Outcome" icon="flag-checkered" href="/features/run-outcome">

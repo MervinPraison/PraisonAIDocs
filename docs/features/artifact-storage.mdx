@@ -27,6 +27,12 @@ The user asks for a large result; the agent stores the overflow on disk. Credent
 Importing `ToolConfig` from `praisonaiagents` needs PraisonAI 4.12.0 or later. In earlier versions, use `from praisonaiagents.config import ToolConfig`.
 </Note>
 
+<Note>
+The retrieval tools also work with `await agent.achat(...)`, `await agent.astart(...)` and a tool `timeout`. Each agent reads from its own store, even when agents run side by side; give each store its own folder to [keep artifacts separate](#works-with-async-and-timeouts).
+
+This needs a release after PraisonAI 4.13.0. Up to 4.13.0, the tools can answer `Artifact store not available`, or read the store of another agent.
+</Note>
+
 ```mermaid
 graph LR
     subgraph "Artifact Overflow Flow"
@@ -122,6 +128,7 @@ sequenceDiagram
     participant User
     participant Agent
     participant Tool
+    participant AgentState
     participant ArtifactStore
 
     User->>Agent: "Summarise the release notes"
@@ -130,18 +137,78 @@ sequenceDiagram
     Agent->>ArtifactStore: store(content, metadata)
     ArtifactStore-->>Agent: ArtifactRef (path, summary, size)
     Agent-->>Agent: Preview + [ArtifactRef ...] in context
+    Agent-->>User: Summary
+    User->>Agent: "Any breaking changes?"
+    Agent->>AgentState: read store from AgentState
     Agent->>ArtifactStore: artifact_grep(path, "breaking change")
     ArtifactStore-->>Agent: Matching lines with context
-    Agent-->>User: Summary with key findings
+    Agent-->>User: The breaking changes
 ```
 
 When a tool returns output larger than `output_limit`, the agent:
 
 1. Writes the full content to `~/.praisonai/artifacts/{agent_id}/{run_id}/`
 2. Replaces the oversize output with a short preview and an `[ArtifactRef ...]` line
-3. Gains six new tools (auto-registered) to page through the stored content
+3. Gains six new tools (auto-registered) to page through the stored content, from its next run on
 
 The agent picks these up autonomously — you do not call them manually.
+
+---
+
+## Works with Async and Timeouts
+
+The retrieval tools work the same with `chat`, `achat`, `start` and `astart`, also with a tool `timeout` set.
+
+```python
+import asyncio
+from praisonaiagents import Agent, ToolConfig
+
+def read_log() -> str:
+    """Return the application log."""
+    return "\n".join(f"line {i}: ok" for i in range(5000))
+
+agent = Agent(
+    name="Log Analyst",
+    instructions="Analyse application logs",
+    tools=[read_log],
+    tool_config=ToolConfig(enable_artifacts=True, timeout=30),
+)
+
+async def main():
+    await agent.astart("Summarise the log")
+    print(await agent.astart("What does line 2500 of the log say?"))
+
+asyncio.run(main())
+```
+
+The first run stores the log; the second one finds the line in the artifact.
+
+Each agent reads from its own store, but default stores share the folder `~/.praisonai/artifacts/`, so an agent can also list and read the files of other agents there. To keep artifacts separate, give each agent a [custom store](#quick-start) with its own `base_dir`, not inside the folder of another store:
+
+```mermaid
+graph LR
+    subgraph "Agent A"
+        A1[🤖 Agent A] --> A2[📦 AgentState]
+        A2 --> A3[💾 Store A, own base_dir]
+    end
+    subgraph "Agent B, running side by side"
+        B1[🤖 Agent B] --> B2[📦 AgentState]
+        B2 --> B3[💾 Store B, own base_dir]
+    end
+    A3 -. "isolated" .- B3
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef state fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef store fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class A1,B1 agent
+    class A2,B2 state
+    class A3,B3 store
+```
+
+This separates the retrieval tools only. File or shell tools can still open these folders.
+
+An agent without `enable_artifacts=True` does not get the retrieval tools. If you add one yourself, it answers `Artifact store not available` instead of reading another agent's store.
 
 ---
 
@@ -170,7 +237,7 @@ The agent picks these up autonomously — you do not call them manually.
 
 ## Retrieval Tools the Agent Gains
 
-These tools are **auto-registered on first overflow** — you do not add them manually.
+These tools are **auto-registered on first overflow** and ready from the agent's next run — you do not add them manually.
 
 | Tool | Signature | Returns |
 |------|-----------|---------|
@@ -187,7 +254,7 @@ When a tool output is too large, the agent sees a truncated preview with a line 
 [Artifact from web_search: /home/user/.praisonai/artifacts/agent1/run1/abc123.artifact (204.8 KB) - First 200 chars of content...]
 ```
 
-The agent then calls `artifact_grep`, `artifact_chunk`, or other tools autonomously to retrieve the parts it needs.
+From its next run on, the agent calls `artifact_grep`, `artifact_chunk`, or other tools autonomously to retrieve the parts it needs.
 
 <Warning>
 `artifact_load` loads the entire file into memory. For large files, prefer `artifact_head`, `artifact_tail`, or `artifact_chunk` to page through the content.
@@ -347,7 +414,7 @@ graph TB
 
 ### Long web scrapes
 
-An agent scrapes a 200 KB page. The preview shows head and tail, and the agent uses `artifact_grep` to find "pricing" without re-scraping:
+An agent scrapes a 200 KB page. The preview shows head and tail, and a follow-up question lets the agent use `artifact_grep` to find "pricing" without re-scraping:
 
 ```python
 from praisonaiagents import Agent, ToolConfig
@@ -363,12 +430,15 @@ agent = Agent(
 )
 
 agent.start("Find pricing tiers on stripe.com")
-# Agent scrapes page → overflow stored → uses artifact_grep("pricing") autonomously
+# Agent scrapes page → overflow stored → answers from the preview
+
+agent.start("Which tier includes phone support?")
+# Agent can now search the stored page with artifact_grep
 ```
 
 ### Log file analysis
 
-`read_file` over a 5 MB log spills to disk. The agent uses `artifact_chunk` to inspect around an error timestamp:
+`read_file` over a 5 MB log spills to disk. On a follow-up question, the agent can use `artifact_chunk` to inspect around an error timestamp:
 
 ```python
 from praisonaiagents import Agent, ToolConfig
@@ -385,7 +455,10 @@ agent = Agent(
 )
 
 agent.start("Find what caused the 503 errors at 14:32 UTC in /var/log/app.log")
-# Agent reads file → overflow stored → uses artifact_chunk(start_line=4500, end_line=4600)
+# Agent reads file → overflow stored → answers from the preview
+
+agent.start("Show the lines around the first 503 error")
+# Agent can now read the stored log with artifact_grep and artifact_chunk
 ```
 
 ### Custom store backend

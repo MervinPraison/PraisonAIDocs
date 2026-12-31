@@ -460,7 +460,7 @@ Always document ALL options from the SDK:
 |-----------|-----|-------|
 | **Concise** | "Planning breaks tasks into steps" | "Planning is a feature that allows agents to break down complex tasks into smaller, more manageable steps" |
 | **Active voice** | "Enable planning with `planning=True`" | "Planning can be enabled by setting the planning parameter to True" |
-| **Direct** | "Use `gpt-4o` for planning" | "It is recommended that you consider using gpt-4o for planning" |
+| **Direct** | "Use `gpt-6.2-sol` for planning" | "It is recommended that you consider using gpt-6.2-sol for planning" |
 | **Specific** | "Set `timeout=60` for slow servers" | "Increase the timeout if needed" |
 Additional style rules:
 - All documents should focus on **non-developers**.
@@ -606,6 +606,8 @@ Before submitting any documentation page, verify:
 - [ ] All imports included
 - [ ] Examples are minimal (shortest way)
 - [ ] No placeholder values like "your-key-here"
+- [ ] `python -I scripts/check_samples.py docs --only features/foo.mdx --source ../PraisonAI --baseline scripts/samples_baseline.json` finds nothing new (page without `docs/`; needs Python 3.12 or newer, `pip install praisonai praisonai-tools` and a checkout of PraisonAI at the tag of that release). After you correct, move or delete a page with known problems, add `--update-baseline` and name the old and the new page after `--only`
+- [ ] A block that shows a wrong call on purpose has `{/* check-samples: ignore */}` on the line above it
 
 ### 9.4 Diagrams
 - [ ] Color scheme matches standard

@@ -15,8 +15,8 @@ graph LR
         Crash --> Resume[🔁 resume_run_id]
         Resume --> Replay[📒 Tool 1 from journal]
         Replay --> Inflight{🔎 Tool 2 in-flight?}
-        Inflight -->|restart_safe=True| T2[🔧 Tool 2 live]
-        Inflight -->|effectful / undeclared| Gate[🛑 NotSafelyResumable]
+        Inflight -->|safe to repeat| T2[🔧 Tool 2 live]
+        Inflight -->|not safe to repeat| Gate[🛑 NotSafelyResumable]
         T2 --> Done[✅ Success]
     end
 
@@ -149,6 +149,8 @@ A retryable failure leaves the run resumable. A non-retryable failure marks it `
 
 A tool that **raises** does not end the run. Its error is handed to the model as the tool result, the same on `chat()` and `achat()`, so the turn continues and the run is not finalized `failed` by that tool. A `restart_safe=False` tool that raises still runs exactly once. See [Tool Error Handling](/features/tool-error-handling).
 
+When a tool error is shortened, to fit a token budget or the output limit, the journal also records its original retry category. A resumed run keeps that category instead of working it out again from the shortened text. See [Truncated tool errors keep their retry category](/features/tool-error-handling#truncated-tool-errors-keep-their-retry-category).
+
 A per-tool `NotSafelyResumable` outcome does not by itself change the run status; the loop continues and the run finalizes normally on the next iteration.
 
 ---
@@ -192,6 +194,10 @@ graph TB
     Mode -->|No| Param{Explicit idempotency_key param?}
     Param -->|Yes| RKey[🔑 Per-dispatch key]
     Param -->|"No (**kwargs only)"| NoKey[➖ No key injected]
+    DKey --> Again{"Task runs again after a rejected answer?"}
+    RKey --> Again
+    Again -->|Same tool and arguments| Same[🔑 Same key again]
+    Again -->|Other arguments or a further call| New[🔑 New key]
 
     classDef start fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -199,19 +205,24 @@ graph TB
     classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
 
     class Call start
-    class Mode,Param config
-    class DKey,RKey process
+    class Mode,Param,Again config
+    class DKey,RKey,Same,New process
     class NoKey warn
 ```
 
 | Mode | Key value | Who receives it |
 |------|-----------|-----------------|
-| Durable (`durable=True`) | `"{run_id}:{seq}:{function_name}"` — the same on resume | Tools with an `idempotency_key` parameter **or** `**kwargs` |
+| Durable (`durable=True`) | `"{run_id}:{seq}:{function_name}"` — the same on resume if the model repeats the call with the same arguments | Tools with an `idempotency_key` parameter **or** `**kwargs` |
 | Default (non-durable) | A fresh per-dispatch key (`uuid4().hex`) | Only tools with an **explicit** `idempotency_key` parameter — `**kwargs` alone receives nothing |
 
-- **Retries reuse the key** — middleware that retries its downstream handler within one dispatch sees the same key on every attempt.
-- **Separate calls get distinct keys** — each new tool execution gets a new key.
-- **Caller-supplied keys are kept** — outside a durable run, an `idempotency_key=` argument you pass is not overwritten. Inside a durable run the journal key is always used so replays stay stable.
+- **Middleware retries reuse the key** — middleware that retries its downstream handler within one dispatch sees the same key on every attempt.
+- **Task retries reuse the key** — when a guardrail, a reviewer or structured output rejects the answer of an `AgentTeam` task and the task runs again, the same tool with exactly the same arguments gets the same key, also in a durable run. Other arguments (even a reworded note), a further call and the next team run get a new key. See [No retry after a tool has run](/features/task-retry-policy#no-retry-after-a-tool-has-run).
+- **Separate calls get distinct keys** — two equal calls in one attempt get two keys.
+- **Caller-supplied keys are kept** — outside a durable run, an `idempotency_key=` argument that you or the model passes is not overwritten. Inside a durable run the journal key is always used so replays stay stable.
+
+<Note>
+Keys that stay the same across task retries need a `praisonaiagents` release after 1.13.0 ([PR #8841](https://github.com/MervinPraison/PraisonAI/pull/8841)). Up to 1.13.0, each attempt gets a new key. Retries of an `AgentFlow` step, or by an agent's own `guardrails`, still get a new key.
+</Note>
 
 <Note>
 `AgentState.metadata["idempotency_key"]` is now populated for every native tool call, durable or not. Do not use its presence to detect durable mode — check `get_durable_run() is not None` instead.
@@ -229,16 +240,22 @@ is_durable = get_durable_run() is not None
 
 ## Restart-Safety Contract for Tools
 
-A tool can declare whether it is safe to re-run after a crash — on resume, an in-flight tool is only re-executed when this declaration says so, otherwise it surfaces a typed outcome for the operator to reconcile.
+A tool can declare whether it is safe to re-run after a crash — on resume, an in-flight tool is only re-executed when this declaration, or for an undeclared tool [its name](#the-name-reads-fallback), says so; otherwise it surfaces a typed outcome for the operator to reconcile.
+
+<Warning>
+**Behaviour change ([PR #8728](https://github.com/MervinPraison/PraisonAI/pull/8728)).** Before, an undeclared tool ran again on resume unless its name held a writing word, so `charge_card`, `pay` and `ship_order` could run twice. Now it runs again only when its name clearly reads. If your own tool is safe to repeat and its name does not say so, mark it `@tool(restart_safe=True)`.
+
+`praisonaiagents` 1.13.0 and earlier still use the old rule: there, mark every tool that pays, sends or writes `restart_safe=False`.
+</Warning>
 
 ```mermaid
 graph TB
     Inflight[🔎 In-flight call on resume] --> Check{restart_safe?}
     Check -->|True| Replay[🔧 Re-executed live]
     Check -->|False| Gate[🛑 NotSafelyResumable]
-    Check -->|None / undeclared| Heuristic{Read-only name?}
+    Check -->|None / undeclared| Heuristic{Name clearly reads?}
     Heuristic -->|Yes| Replay
-    Heuristic -->|Uncertain| Gate
+    Heuristic -->|No| Gate
 
     classDef start fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
@@ -275,14 +292,14 @@ agent.start("Bill customer C-99 for report R-42")
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `restart_safe` | `Optional[bool]` | `None` | Declare replay behaviour for durable resume. `True` = safe to re-run (read-only / idempotent). `False` = effectful; must never be silently re-executed on resume. `None` = undeclared — falls back to the read-only name heuristic and fails closed when uncertain. |
+| `restart_safe` | `Optional[bool]` | `None` | Declare replay behaviour for durable resume. `True` = safe to re-run (read-only / idempotent). `False` = effectful; must never be silently re-executed on resume. `None` = undeclared — re-run only when [its name clearly reads](#the-name-reads-fallback); any other tool returns `NotSafelyResumable`. |
 
 Pick the value by asking whether the tool has an external side effect that is not safe to repeat.
 
 ```mermaid
 graph TB
     Q1{External side effect?<br/>send / write / charge / delete} -->|No| Safe[restart_safe=True]
-    Q1 -->|Yes| Q2{Idempotent?<br/>dedups on idempotency_key}
+    Q1 -->|Yes| Q2{Idempotent?<br/>dedups on your own id,<br/>such as an invoice number}
     Q2 -->|Yes| Safe
     Q2 -->|No| Unsafe[restart_safe=False]
 
@@ -299,11 +316,62 @@ The class attribute form `BaseTool.restart_safe` is the equivalent for subclass-
 
 The same declaration also gates the ordinary tool-retry loops: a `restart_safe=False` tool is executed exactly once even when a transient error would normally be retried. See [Tool Retry & Backoff → Retrying Non-Idempotent Tools](/features/tool-retry-backoff#retrying-non-idempotent-tools).
 
+### The name-reads fallback
+
+An undeclared tool of your own may run again on resume only when its name passes all three checks (releases after `praisonaiagents` 1.13.0).
+
+| Check | May run again | Held back |
+|-------|---------------|-----------|
+| The first word is `get`, `list`, `search`, `read`, `find`, `fetch`, `show`, `view`, `lookup`, `describe`, `count`, `grep` or `glob`, or the last word is `search` | `get_order`, `listFiles`, `web_search` | `charge_card`, `pay`, `ship_order` |
+| No word is `and`, `or`, `then` or `replace` | `find_order` | `find_and_pay`, `search_replace`, `get_or_create` |
+| No writing word, such as `send`, `commit` or `put`, appears anywhere in the name, even inside another word | `get_result` | `get_commit_log`, `get_output` (`put`), `get_information` (`rm`) |
+
+This tool may run again, because its name starts with `get`:
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+def get_order(order_id: str) -> str:
+    """Get the status of an order."""
+    return f"{order_id}: paid"
+
+agent = Agent(
+    name="Shop",
+    instructions="Answer questions about orders.",
+    tools=[get_order],
+    execution=ExecutionConfig(durable=True),
+)
+agent.start("What is the status of order A-1042?")
+```
+
+This one is held back with `NotSafelyResumable`, because `ship` is not a reading verb:
+
+```python
+from praisonaiagents import Agent, ExecutionConfig
+
+def ship_order(order_id: str) -> str:
+    """Ship an order."""
+    return f"{order_id}: shipped"
+
+agent = Agent(
+    name="Shop",
+    instructions="Ship the orders.",
+    tools=[ship_order],
+    execution=ExecutionConfig(durable=True),
+)
+agent.start("Ship order A-1042")
+```
+
+An explicit `@tool(restart_safe=True)` or `@tool(restart_safe=False)` is better in both cases, because the mark always wins over the name. Mark a tool `restart_safe=False` if it acts despite a reading name, such as a `get_...` tool that also writes.
+
+- **Built-in tools** — PraisonAI's own reading tools, such as `code_read_file`, `todo_list`, `web_crawl` and `scrape_page`, may run again without a mark. The full list is in `praisonaiagents/agent/durable.py`; the writing words are in `tool_execution.py` next to it.
+- **MCP tools** — a prefix that PraisonAI adds for the server does not count: `shop_get_order` is judged as `get_order`. With `tools=MCP(...)`, only the name decides, because a mark on one of the server's tools is not read. To decide yourself, call the server from your own `@tool(restart_safe=...)` function.
+
 ---
 
 ## When resume returns `NotSafelyResumable`
 
-An effectful or undeclared tool that was in-flight at the crash is not re-run — the resumed turn records a typed outcome instead, so the operator can reconcile the external action.
+A tool that was in-flight at the crash is not re-run when it is marked `restart_safe=False`, or is undeclared and [its name does not clearly read](#the-name-reads-fallback) — the resumed turn records a typed outcome instead, so the operator can reconcile the external action.
 
 ```python
 {
@@ -410,7 +478,7 @@ agent.execution.resume_run_id = invoice_run_id
 agent.start("Charge invoice #A-1042")
 ```
 
-Approvals are not written to the journal. If the run stops while a tool waits for approval, the resumed run does not ask again and does not run the tool, unless the tool is marked `restart_safe=True`. The model gets the [`NotSafelyResumable`](#when-resume-returns-notsafelyresumable) result. To keep a record of requests and answers, see [Durable Approvals](/features/durable-approvals).
+Approvals are not written to the journal. If the run stops while a tool waits for approval, the resumed run does not ask again and does not run the tool, unless the tool is marked `restart_safe=True` or is undeclared and [its name clearly reads](#the-name-reads-fallback). The model gets the [`NotSafelyResumable`](#when-resume-returns-notsafelyresumable) result. To keep a record of requests and answers, see [Durable Approvals](/features/durable-approvals).
 
 ---
 
@@ -426,11 +494,11 @@ The default `~/.praisonai/runs/journal.db` is lost when a container is recreated
 </Accordion>
 
 <Accordion title="Keep tools idempotent as belt-and-braces">
-Opt into the auto-injected `idempotency_key` so a tool that crashes *before* recording its result still dedups on retry.
+Opt into the auto-injected `idempotency_key` so a repeated call can be deduped. On resume the key is the same only if the model sends exactly the same arguments, so mark a tool that pays or sends `restart_safe=True` only if it also dedups on your own id, such as an invoice number.
 </Accordion>
 
 <Accordion title="Declare restart_safe on every tool used in a durable run">
-`True` for read-only / idempotent tools; `False` for anything that sends, writes, charges, or deletes. Undeclared tools fall back to a name heuristic and fail closed on uncertainty — safe, but noisier than an explicit declaration.
+`True` for read-only / idempotent tools; `False` for anything that sends, writes, charges, or deletes. Undeclared tools run again only when [their name clearly reads](#the-name-reads-fallback); any other returns `NotSafelyResumable` on resume.
 </Accordion>
 
 <Accordion title="Handle NotSafelyResumable on resume">

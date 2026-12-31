@@ -224,18 +224,21 @@ Create an agent server for remote access:
 
 ```python
 # remote_agent_server.py
+from datetime import datetime
 from flask import Flask, request, jsonify
-from praisonaiagents import Agent
+from praisonaiagents import Session
 
 app = Flask(__name__)
+agents = {}  # one agent for each session, so that users don't share a conversation
 
-# Create your agent
-agent = Agent(
-    name="Remote Assistant",
-    instructions="You are a helpful remote assistant.",
-    tools=[...],  # Your tools
-    memory=True
-)
+def get_agent(session_id):
+    if session_id not in agents:
+        agents[session_id] = Session(session_id=session_id).Agent(
+            name="Remote Assistant",
+            instructions="You are a helpful remote assistant.",
+            memory=True,
+        )
+    return agents[session_id]
 
 @app.route('/agent', methods=['POST'])
 def handle_message():
@@ -244,10 +247,11 @@ def handle_message():
     session_id = data.get('session_id')
     
     # Process message
-    response = agent.chat(message, session_id=session_id)
+    agent = get_agent(session_id)
+    response = agent.chat(message)
     
     return jsonify({
-        'content': response,
+        'response': response,  # Session.chat() reads this key
         'session_id': session_id,
         'metadata': {
             'agent_name': agent.name,
@@ -297,14 +301,10 @@ session = Session(
     
     # Optional timeout (default: 30 seconds)
     timeout=60,
-    
-    # Optional headers for authentication
-    headers={
-        "Authorization": "Bearer token",
-        "X-API-Key": "api_key"
-    }
 )
 ```
+
+`Session` sends no headers of your own, so it cannot log in to a protected server. Keep the server in a private network, or put a proxy that adds the credentials in between.
 
 ## State Management
 
@@ -349,15 +349,14 @@ Sub-agent transcripts (from `session.Agent(...)`) live inside that same `state.j
 
 ### Session Context
 
-Access session context programmatically:
+Build a text from the memory and knowledge of the session that fits a question:
 
 ```python
-# Get session context
-context = session.get_context()
-print(f"Session ID: {context['session_id']}")
-print(f"User ID: {context['user_id']}")
-print(f"Created: {context['created_at']}")
-print(f"Messages: {context['message_count']}")
+context = session.get_context("What does the user prefer?", max_items=3)
+print(context)
+
+print(f"Session ID: {session.session_id}")
+print(f"User ID: {session.user_id}")
 ```
 
 ### Multi-Agent Sessions
@@ -409,20 +408,24 @@ Sub-agent transcripts written by pre-#4126 versions **that carry the tags** (`pa
 
 To recover **untagged** pre-tag transcripts (older records that predate the tagging change), opt in with `PRAISONAI_SESSION_LEGACY_AGENT_KEYS=1` (accepts `1` / `true` / `yes` / `on`). Set it only when you know which on-disk records are legacy sub-agent transcripts — an untagged id like `"chat_support_agent"` may be a real user session.
 
-### Session Middleware
+### Hooks in a Session
 
-Add custom middleware to sessions:
+A session has no middleware of its own. Give hooks to the agents that you create in it:
 
 ```python
-def logging_middleware(message, response):
-    print(f"[{datetime.now()}] Message: {message}")
-    print(f"[{datetime.now()}] Response: {response[:100]}...")
-    return response
+from praisonaiagents import Session
+from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
 
-session = Session(
-    session_id="logged_session",
-    middleware=[logging_middleware]
-)
+registry = HookRegistry()
+
+@registry.on(HookEvent.AFTER_AGENT)
+def log_answer(event_data):
+    print(f"Answer: {event_data.response[:100]}")
+    return HookResult.allow()
+
+session = Session(session_id="logged_session")
+agent = session.Agent(name="Assistant", instructions="Be helpful.", hooks=registry)
+agent.chat("Hello")
 ```
 
 ## Session Expiry & Cleanup
@@ -669,15 +672,11 @@ async def connect_to_agents():
         agent_url="http://analysis-server:8000/agent"
     )
     
-    # Send tasks in parallel
-    research_task = research_session.chat_async("Research market trends")
-    analysis_task = analysis_session.chat_async("Analyse competitor data")
-    
-    # Wait for results
-    research_result = await research_task
-    analysis_result = await analysis_task
-    
-    return research_result, analysis_result
+    # chat() waits for the answer, so each call runs in its own thread
+    return await asyncio.gather(
+        asyncio.to_thread(research_session.chat, "Research market trends"),
+        asyncio.to_thread(analysis_session.chat, "Analyse competitor data"),
+    )
 
 # Run the distributed system
 results = asyncio.run(connect_to_agents())
@@ -740,6 +739,8 @@ agent.start("Remember that I prefer dark mode")
 
 The session is saved after every `start()`, `run()`, `astart()` and `arun()`. Up to PraisonAI 4.10.0, `astart()` and `arun()` saved it only with `history=True`. If calls on one agent overlap, each message is still saved once.
 
+With `start(stream=True)`, the session is saved after the last chunk. Up to PraisonAI 4.13.0, it was saved before the turn ran, so the last turn was missing unless `auto_save` named the agent's own session (the same name as `session_id`, or `history=True` without a `session_id`).
+
 Check what an async run saved:
 
 ```python
@@ -766,6 +767,25 @@ for message in get_default_session_store().get_chat_history("s1"):
 <Note>
 The standalone `auto_save` parameter on `Agent(...)` is **deprecated**. Use `memory=MemoryConfig(auto_save="name")` instead.
 </Note>
+
+### Auto-Save to a Copy
+
+Give `auto_save` a different name than `session_id` to keep a separate copy of the conversation, for example to archive it.
+
+```python
+from praisonaiagents import Agent, MemoryConfig
+
+agent = Agent(
+    instructions="You are a helpful assistant.",
+    memory=MemoryConfig(session_id="live", auto_save="live-copy"),
+)
+
+for chunk in agent.start("Say hi", stream=True):
+    print(chunk, end="", flush=True)
+# After PraisonAI 4.13.0, "live" and "live-copy" both hold this turn
+```
+
+Clearing or deleting one session does not remove the other, so delete both to remove a conversation. See [Idempotent saves](/features/session-persistence#idempotent-saves) for restarts and streams that stop early.
 
 ### Auto-Save vs Manual Save
 

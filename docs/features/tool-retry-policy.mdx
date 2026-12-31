@@ -178,19 +178,69 @@ sequenceDiagram
 | 5 | `HookEvent.ON_RETRY` fires before each retry |
 | 6 | When no attempts remain, or the error is not retryable, the model receives the error as the tool's result and the run continues |
 
-An error is tagged `rate_limit` when its message contains either `"rate…limit"` or `"too many requests"` — the latter catches HTTP 429 responses whose bodies use the standard phrasing without the word "limit":
+The error text must name a temporary failure. These phrases count, in upper or lower case:
 
-`connection_error` matches `connect` or `network` in the message, so `RuntimeError("cannot connect")` is retried. A raised `TimeoutError`, `ConnectionError`, `requests.ConnectionError` or `httpx` timeout is retried whatever its message says, also when it has none. Only the error is looked at, not the name of the tool.
+| Type | Phrases in the error text |
+|---|---|
+| `timeout` | `timeout`, `timed out` |
+| `rate_limit` | `rate limit`, `rate-limit`, `rate_limit`, `RateLimit`, `request rate … limit` (at most 40 characters between), `too many requests` |
+| `connection_error` | `connection` directly before `error`, `refused`, `reset`, `aborted`, `closed`, `failed`, `lost`, `broken`, `dropped` or `terminated`. `was`, `is`, `has been` or `attempts` may come between |
+| | `closed`, `lost`, `dropped`, `reset` or `establish` directly before `connection`. `the`, `a` or `new` may come between |
+| | `cannot connect`, `can't connect`, `could not connect`, `couldn't connect`, `unable to connect`, `failed to connect`, also with `reconnect` |
+| | `error connecting`, `problem connecting`, `failure connecting`, `no connection could be made`, `server disconnected` |
+| | `network error`, `network failure`, `network is unreachable`, `network is down` |
+
+So `RuntimeError("cannot connect")` and `Exception("HTTP 429: Too Many Requests")` are retried. A raised `TimeoutError`, `ConnectionError`, `requests.ConnectionError` or `httpx` timeout is retried whatever its message says, also when it has none. Only the error is looked at, not the name of the tool.
 
 <Note>
 Since PR [#5849](https://github.com/MervinPraison/PraisonAI/pull/5849), remote MCP tools (`HTTPStreamMCPTool`, `SSEMCPTool`, `WebSocketMCPTool`) also join this loop: their failures are structured dicts with `"mcp_error": True`. See [MCP](/features/mcp#transport-level-failures-on-remote-mcp-tools).
 </Note>
 
+### Similar words are not retried
+
+An error that only shares a word with these phrases is `unknown`, so the tool runs once:
+
+- `"Payment declined: corporate spending limit reached"`
+- `"Accurate count is not possible: size limit"`
+- `"Printer is disconnected"`
+- `"SMS sent, but the network fee could not be booked"`
+- `"Agent 'x' not found on Joy Trust Network"`
+- `"No account is connected to this user"`
+- `"Connected account has no permission"`
+
 ```python
-# Both of these classify as rate_limit and are retried by default:
-raise Exception("Rate limit exceeded")
-raise Exception("HTTP 429: Too Many Requests")
+from praisonaiagents import Agent
+
+def charge_card(amount: str) -> str:
+    """Charge a customer's card."""
+    raise RuntimeError("Payment declined: corporate spending limit reached")
+
+agent = Agent(
+    name="Billing",
+    instructions="Charge the customer.",
+    tools=[charge_card],
+)
+
+agent.start("Charge $99 for the invoice")  # each call runs charge_card once
 ```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Tool as charge_card
+    User->>Agent: "Charge $99 for the invoice"
+    Agent->>Tool: charge_card(amount="99")
+    Tool-->>Agent: Payment declined: corporate spending limit reached
+    Note over Agent: unknown error, not retried
+    Agent-->>User: "The payment was declined: spending limit reached"
+```
+
+<Note>
+Up to PraisonAI 4.13.0, an error was retried if its text had `rate` and `limit`, `connect` or `network` anywhere in it. The "corporate spending limit" error ran the tool three times. Changed after that release, on 30 December 2026, in [PR #8743](https://github.com/MervinPraison/PraisonAI/pull/8743).
+</Note>
+
+A payment that fails with `connection reset` is still retried. To turn off retries for such a tool, declare it with [`@tool(restart_safe=False)`](/features/tool-retry-backoff#retrying-non-idempotent-tools).
 
 ---
 
@@ -542,7 +592,7 @@ graph TB
 | `max_attempts` | `int` | `3` | Total attempts including the first try. At least 1 |
 | `initial_delay_ms` | `int` | `1000` | Delay before first retry, in milliseconds. 0 or more |
 | `backoff_factor` | `float` | `2.0` | Multiplier applied to delay per attempt. At least 1.0 |
-| `retry_on` | `set[str]` | `{"timeout","rate_limit","connection_error"}` | Error types that trigger a retry. Add `"unknown"` to retry every other error. `rate_limit` matches messages containing `"rate…limit"` **or** `"too many requests"` |
+| `retry_on` | `set[str]` | `{"timeout","rate_limit","connection_error"}` | Error types that trigger a retry. Add `"unknown"` to retry every other error. `rate_limit` and `connection_error` match [whole phrases](#how-it-works), such as `rate limit` or `connection refused` |
 | `jitter` | `bool` | `False` | Add randomized jitter to delays |
 | `jitter_factor` | `float` | `0.25` | Jitter range as fraction of delay (±25%). From 0.0 to 1.0 |
 | `max_delay_ms` | `int` | `30000` | **Hard ceiling** on the delay between retries. Applied *after* jitter, so no wait ever exceeds this value ([PR #5050](https://github.com/MervinPraison/PraisonAI/pull/5050)). Not less than `initial_delay_ms` |
@@ -558,7 +608,7 @@ A `loop_blocked` result comes from [Loop Guard](/features/loop-guard). Bumping `
 </Tip>
 
 <Note>
-**Approved tools (after PraisonAI 4.12.0):** if an approver edited the call, each retry runs the edited arguments and the approver is asked once. A backend with `reuse_answers = False` is asked on each attempt. See [Approval edits and retries](/features/approval#approval-edits-and-retries).
+**Approved tools (since PraisonAI 4.13.0):** if an approver edited the call, each retry runs the edited arguments and the approver is asked once. A backend with `reuse_answers = False` is asked on each attempt. See [Approval edits and retries](/features/approval#approval-edits-and-retries).
 </Note>
 
 ---

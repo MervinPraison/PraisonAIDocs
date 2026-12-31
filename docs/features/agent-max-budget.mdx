@@ -20,6 +20,8 @@ agent.start("Summarise today's AI news")
 
 The cap covers everything this agent object spends, across all its `chat()` and `start()` calls. It does not reset between them.
 
+After PraisonAI 4.13.0, it also covers the answers of `agent.query()`, `agent.rag_query()` and `agent.rag` ([PR #8738](https://github.com/MervinPraison/PraisonAI/pull/8738)). They raise `BudgetExceededError` too. See [Cap what RAG questions cost](/features/rag#cap-what-rag-questions-cost).
+
 ```mermaid
 graph LR
     U[User Prompt] --> A[Agent Run]
@@ -107,7 +109,7 @@ When spend reaches $0.50, the run stops with `BudgetExceededError` including age
 
 ```python
 import asyncio
-from praisonaiagents import Agent, ExecutionConfig
+from praisonaiagents import Agent, BudgetExceededError, ExecutionConfig
 
 agent = Agent(
     name="AsyncResearcher",
@@ -118,14 +120,15 @@ agent = Agent(
 async def main():
     try:
         await agent.astart("Research the history of AI")
-    except Exception as e:
-        if "BudgetExceeded" in type(e).__name__:
-            print(f"Budget exceeded: {e}")
+    except BudgetExceededError as e:
+        print(f"Budget exceeded: ${e.total_cost:.4f} of ${e.max_budget:.4f}")
 
 asyncio.run(main())
 ```
 
-With models on the LiteLLM route, `astart()` raises `BudgetExceededError` the same way `start()` does. With OpenAI models it returns `None` instead, so check the result as well.
+`astart()` and `achat()` raise `BudgetExceededError` with every model, the same way `start()` and `chat()` do. Before [PraisonAI PR #8726](https://github.com/MervinPraison/PraisonAI/pull/8726) they returned `None` with OpenAI models when the budget was spent. Catch the error for that case, and keep any `None` check for [failed model calls](/features/error-handling#observing-a-terminal-llm-failure).
+
+A stream that raises `BudgetExceededError` leaves `agent.last_stop_reason` as `"error"`. After PraisonAI 4.13.0 ([PR #8901](https://github.com/MervinPraison/PraisonAI/pull/8901)), `chat()` and `achat()` do the same, even if no model request was sent.
 
 </Step>
 
@@ -223,7 +226,9 @@ except Exception as e:
 
 Budget tracking adds zero overhead when `max_budget` is `None` (the default).
 
-Schedulers use the same brake — see [Async Scheduler → Budget-aware Scheduling](/features/async-agent-scheduler#budget-aware-scheduling). A scheduler's `max_cost` counts what the agent spends after the scheduler is created. Scheduled wakes count against the source agent's budget whether the reply is visible or silent — see [Shared-Session Wakes](/features/scheduler-shared-session-wakes). Setting `max_cost=0` on `AsyncAgentScheduler` is a real (zero) budget and short-circuits `start()` (returns `False`, no background task) when combined with `run_immediately=True`. As of [PraisonAI PR #5766](https://github.com/MervinPraison/PraisonAI/pull/5766) the sync `AgentScheduler` matches this behavior on every entry point, including `execute_once()` (returns `None`) and `start(run_immediately=True)`.
+Schedulers use the same brake — see [Async Scheduler → Budget-aware Scheduling](/features/async-agent-scheduler#budget-aware-scheduling). A scheduler's `max_cost` counts what the agent spends after the scheduler is created. Scheduled wakes count against the source agent's budget whether the reply is visible or silent — see [Shared-Session Wakes](/features/scheduler-shared-session-wakes). Setting `max_cost=0` is a real (zero) budget on both schedulers: the agent never runs, and `execute_once()` returns `None`. With `run_immediately=True`, `start()` on `AsyncAgentScheduler` then returns `False` and starts no background task.
+
+After PraisonAI 4.13.0, runs of `execute_once()` count toward `max_cost` too, on both schedulers. Up to 4.13.0, a program that only called `execute_once()` never reached a limit above 0. See [Manual one-shot runs](/features/async-agent-scheduler#manual-one-shot-runs).
 
 ## Configuration Options
 
@@ -255,6 +260,7 @@ agents:
 
 - The cap counts per agent copy: each channel copy and each room copy has its own $0.50, until the gateway restarts.
 - The value must be a number above zero. Anything else stops the config from loading.
+- At the cap, a WebSocket client gets the [error](/features/gateway-turn-error-codes) "The agent has reached its budget." with code `billing` and `retryable: false`.
 
 You can also limit [time per turn](/features/execution-time-caps#on-the-gateway) and [steps per turn](/features/max-steps#on-the-gateway). The same keys work under `agent:` in a [`bot.yaml`](/features/standalone-bot-yaml#agent-section) that you run with `praisonai bot start`.
 
@@ -271,8 +277,10 @@ Set `max_budget` on any agent that runs unattended or loops over tools. $0.25–
 `on_budget_exceeded="warn"` lets you see full output while still logging when you'd have been stopped in production.
 </Accordion>
 
-<Accordion title="Retrying after the cap sends no request">
-For a provider/model agent with `on_budget_exceeded="stop"`, once it has crossed `max_budget`, every later `chat()` / `achat()` raises `BudgetExceededError` again before contacting the provider. Catching the error and retrying cannot spend more — create a new agent (or one with a higher cap) to continue.
+<Accordion title="Retrying chat() after the cap sends no model request">
+With `on_budget_exceeded="stop"`, once an agent has crossed `max_budget`, every later `chat()` / `achat()` raises `BudgetExceededError` again before it sends a model request, whichever model it uses. To continue, create a new agent (or one with a higher cap).
+
+Do not retry a streamed `start()` or `iter_stream()`: with OpenAI models, each retry pays for one more request before it raises.
 </Accordion>
 
 <Accordion title="Combine with rate limiting">

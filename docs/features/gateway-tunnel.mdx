@@ -53,7 +53,12 @@ graph LR
 ```
 
 <Note>
-Needs a PraisonAI release later than 4.12.0.
+Needs PraisonAI 4.13.0 or later. Release 4.13.0 itself differs from this page:
+
+- All visitors share one limit. Add `--trusted-proxy 127.0.0.1` to separate them.
+- The hosts `::1`, `::` and `127.0.0.2` are refused.
+- The public URL stays in `allowed_origins` when the tunnel closes.
+- A refused start ends with exit code `75`, and replaces the saved start options.
 </Note>
 
 ## Quick Start
@@ -195,7 +200,7 @@ There is one setting, in two places:
 
 [Gateway](/gateway) lists all other `gateway:` keys.
 
-The gateway runs one of these commands, with its own port:
+The gateway runs one of these commands, with its own address and port:
 
 | Program | Command |
 |---|---|
@@ -208,7 +213,8 @@ The gateway runs one of these commands, with its own port:
 |---|---|
 | `praisonai gateway restart` | Uses the same `--tunnel` value again, and reads `gateway.tunnel` from the file |
 | `praisonai gateway restart` with an [installed service](/features/gateway-cli) | Uses only `gateway.tunnel`. A service does not see your `export` lines, so put `GATEWAY_AUTH_TOKEN` and the other variables in `~/.praisonai/.env` |
-| You edit `gateway.tunnel` while the gateway runs | Nothing until you restart the gateway |
+| You remove `gateway.tunnel` while the gateway runs | It closes with the next [config reload](/features/gateway-config-reload), unless you started with `--tunnel` |
+| You change `gateway.tunnel` in another way | Nothing until you restart the gateway |
 
 To drop a `--tunnel` value, run `praisonai gateway stop`, then start again without it.
 
@@ -220,18 +226,49 @@ A gateway with a tunnel is on the internet, so it follows stricter rules than a 
 
 | Rule | Details |
 |---|---|
-| The token is always needed | Local requests need it too, even with `ALLOW_LOOPBACK_BYPASS=true`. The exceptions are the `/health`, `/ready` and `/live` status checks, a [hook](/features/gateway-hooks#security) with its own `auth`, and `/webhooks/<channel>`, which the channel checks itself |
+| The token is always needed | Local requests need it too, even with `ALLOW_LOOPBACK_BYPASS=true`. The exceptions are the `/health`, `/ready` and `/live` status checks, a [hook](/features/gateway-hooks#security) with its own `auth`, `/webhooks/<channel>`, which the channel checks itself, and a [portal](/features/gateway-portals) link, which has its own token |
 | Placeholder tokens are refused | A value such as `change-me` stops the start, and is refused on reload |
 | No `ssl_cert` or `ssl_key` | The tunnel serves HTTPS itself |
-| The gateway listens on `127.0.0.1` | `localhost` works too. `0.0.0.0` also needs `allowed_origins`. `::1` and other addresses are refused |
+| The gateway listens on this machine | `127.0.0.1` (the default), `localhost`, `::1` and other loopback addresses work. `0.0.0.0` and `::` also need `allowed_origins`. A network address such as `192.168.1.10` is refused |
+| [Limits count each visitor](#limits-for-each-visitor) | One visitor cannot use up the limits of the others |
 | Shell commands ask first | A channel with `allow_shell` asks for approval, unless you set `auto_approve_shell_acknowledge_exposed: true`. See [Shell Execution](/features/bot-shell-execution#exposure-aware-auto-approval) |
 | Your keys are not in the tunnel program's environment | It gets `NGROK_*`, `TUNNEL_*` and proxy variables, but not the gateway token or model keys. The tunnel provider can still read the traffic, with the tokens in it |
 | `gateway pause`, `resume` and `reconnect` are refused | These commands send no token. Use the [REST API](/features/gateway-channel-supervision#operator-controls) with the token |
-| The public URL is an allowed origin | The gateway adds it to `allowed_origins`, so a web page on that address can connect |
+| The public URL is an allowed origin | The gateway adds it to `allowed_origins`, so a web page on that address can connect. It removes the URL when you stop the gateway or a reload closes the tunnel, unless you listed it yourself. If the tunnel program ends by itself, restart the gateway |
 
 <Warning>
-Set `GATEWAY_AUTH_TOKEN` as an environment variable. The gateway does not read `gateway.auth_token` from the YAML file when it starts. If the variable is not set, a local gateway makes a token and saves it in `~/.praisonai/.env`.
+Set `GATEWAY_AUTH_TOKEN` as an environment variable. The gateway does not read `gateway.auth_token` from the YAML file when it starts, only on a [config reload](/features/gateway-config-reload). If the variable is not set, a local gateway makes a token and saves it in `~/.praisonai/.env`.
 </Warning>
+
+### Limits for Each Visitor
+
+The tunnel program tells the gateway each visitor's address, so wrong tokens lock out only the address that sent them.
+
+```mermaid
+graph LR
+    A[👤 Visitor A<br/>ten wrong tokens] --> T[🔌 Tunnel program]
+    B[👤 Visitor B<br/>right token] --> T
+    T -->|A's address| LA[⚠️ A is locked out]
+    T -->|B's address| LB[✅ B connects]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef good fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,B input
+    class T process
+    class LA warn
+    class LB good
+```
+
+| Limit | For each visitor address |
+|---|---|
+| Wrong tokens | 10 in a minute |
+| New WebSocket connections, also with the right token | 10 in a minute |
+| Open WebSocket connections that have not signed in | 32, see [Edge Protections](/features/gateway-edge-protections) |
+
+Releases after 4.13.0 need no setting for this. People who share one address, such as an office, share its limits. The address never replaces the token. For a proxy that you run yourself, see [Trusted Proxies](/features/gateway-trusted-proxies).
 
 ---
 
@@ -253,17 +290,6 @@ graph TB
     class C,N option
     class P best
 ```
-
-### Limit Each Visitor Separately
-
-Trust the tunnel's address, so that each visitor gets a separate rate limit:
-
-```bash
-praisonai gateway start --config gateway.yaml \
-  --tunnel cloudflared --trusted-proxy 127.0.0.1
-```
-
-Without it, all visitors share one limit, and ten wrong tokens in a minute lock out everyone. See [Trusted Proxies](/features/gateway-trusted-proxies).
 
 ### Receive Channel Webhooks
 
@@ -296,14 +322,14 @@ Leave `auto_approve_shell_acknowledge_exposed` off for channels on a gateway wit
 
 ## Troubleshooting
 
-The first four messages stop the start with exit code `75`. An installed service may then start again several times.
+With the first four messages, `praisonai gateway start` ends with [exit code](/features/gateway-exit-codes) `78`: fix the setting before you start again.
 
 | Message contains | Fix |
 |---|---|
 | `The tunnel program 'ngrok' is not installed or not on the PATH.` | Install the program, or add it to the `PATH` |
 | `gateway.auth_token is a known-weak/placeholder value` | `export GATEWAY_AUTH_TOKEN="$(openssl rand -hex 16)"` |
 | `A tunnel cannot be used with ssl_cert/ssl_key` | Remove the two SSL settings, or the tunnel |
-| `A tunnel connects to 127.0.0.1, where a gateway bound to ... does not listen.` | Remove `host` from the `gateway:` block, or set it to `127.0.0.1` |
+| `A tunnel connects to a loopback address, where a gateway bound to ... does not listen.` | Remove `host` from the `gateway:` block, or set it to `127.0.0.1` |
 | `No public address, serving locally only` | Run the command shown in the log to see the cause. With ngrok, check `NGROK_AUTHTOKEN` first |
 | `has ended, so the public address no longer works` | Restart the gateway |
 

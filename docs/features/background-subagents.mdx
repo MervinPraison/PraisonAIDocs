@@ -120,7 +120,40 @@ agent = Agent(
 )
 ```
 
-<Note>Auto-delivery needs a running gateway: the origin chat is filled from the turn's session context. In a bare `Agent` (no gateway) the job stays pull-only — collect it with `subagent_result`. See [When auto-delivery kicks in](#when-auto-delivery-kicks-in).</Note>
+<Note>Auto-delivery needs a [chat that the gateway can send to](#when-auto-delivery-kicks-in): the origin chat is filled from the turn's session context. In a bare `Agent` (no gateway) the job stays pull-only — collect it with `subagent_result`.</Note>
+</Step>
+
+<Step title="Continue the conversation when the job finishes">
+
+Ask for `continue_on_complete=True` when the agent should act on the result, not only show it (needs a release after PraisonAI 4.13.0):
+
+```python
+from praisonai_bot.bots import Bot, BotOS
+from praisonaiagents import Agent
+from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+subagent = create_subagent_tool(agent_factory=Agent)  # spawn_subagent + subagent_result
+
+agent = Agent(
+    name="Researcher",
+    instructions=(
+        "When the user asks for research, spawn a background subagent with "
+        "background=True and continue_on_complete=True. Say that you started, then end your turn. "
+        "You get a new turn with the result: decide what to do next."
+    ),
+    tools=[subagent["function"], subagent["result_tool"]["function"]],
+)
+
+# Set TELEGRAM_BOT_TOKEN, and use your own Telegram user ID
+BotOS(bots=[Bot("telegram", agent=agent, allowed_users=["123456789"])]).run()
+```
+
+1. The user asks: "Research Python 3.13, then pick the three most useful features for us."
+2. The agent starts the job, replies "Started, I'll follow up", and ends its turn.
+3. When the job finishes, the gateway gives the same agent one new turn with the result.
+4. The agent uses more tools if needed, then replies in the same chat.
+
+See [Continue on Complete](#continue-on-complete) for the limits and the fallbacks.
 </Step>
 
 <Step title="Fan out and collect all results">
@@ -198,11 +231,16 @@ sequenceDiagram
     BG->>M: on_complete → messenger.send("origin", text)
     M-->>U: 📬 Result delivered (no active turn)
     Note over BG: on send OK → info.delivered = True<br/>on send fail → stays delivered = False
+    opt continue_on_complete=True
+        BG->>M: messenger.continue_turn(prompt)
+        M->>A: one new turn with the result
+        A-->>U: reply in the same chat
+    end
 ```
 
 The result goes through the same outbound messenger and `DeliveryRouter` path that `send_message` uses — no extra configuration beyond `deliver="origin"`.
 
-The model never picks the chat. At spawn time the origin (`platform`, `chat_id`, `thread_id`, `user_id`) is filled from the turn's session context. The captured `user_id` is also what scopes [`/tasks`](/features/bot-commands#tasks) to the caller's own jobs.
+Built-in delivery only sends to the turn's own chat. At spawn time the origin (`platform`, `chat_id`, `thread_id`, `user_id`) is filled from the turn's session context. The captured `user_id` is also what scopes [`/tasks`](/features/bot-commands#tasks) to the caller's own jobs.
 
 ### When auto-delivery kicks in
 
@@ -210,7 +248,7 @@ The result is sent back automatically only when **all** of these hold:
 
 1. The host did **not** pass its own `on_job_complete` to `create_subagent_tool(...)` (an explicit callback always wins).
 2. `deliver="origin"` — any other token (e.g. `"telegram:123"`, `"all"`) stays pull-only unless the host passes `on_job_complete`.
-3. The spawning turn has an outbound messenger registered (a running gateway / `BotOS`).
+3. The spawning turn has an outbound messenger registered: a chat of `BotOS` or, in a release after PraisonAI 4.13.0, of a `gateway.yaml` channel. Turns of Linear and webhook channels have no chat.
 4. The active send policy does not deny `"origin"` (the same check `send_message` uses).
 5. The target is the turn's **own** chat — any explicit `chat_id` / `platform` / `thread_id` is empty or equal to the current turn's.
 
@@ -246,6 +284,85 @@ Without a gateway the job is pull-only: `info.delivered` stays `False` and `info
 <Note>Cancelling a background job after it has started does not deliver a late result or fire `JOB_COMPLETED` — the job ends in `CANCELLED` and the chat stays quiet.</Note>
 
 <Note>A background subagent does not take over the time limit or the cancel of the turn that started it. Only its own agent's [`max_execution_time`](/features/execution-time-caps#what-a-timeout-stops) applies.</Note>
+
+---
+
+## Continue on Complete
+
+`continue_on_complete=True` gives the agent one new turn in the same chat when its background job finishes or fails.
+
+<Note>This needs a release after PraisonAI 4.13.0 ([PR #8793](https://github.com/MervinPraison/PraisonAI/pull/8793)).</Note>
+
+```mermaid
+graph TB
+    Q{Who needs<br/>the result?}
+    Q -->|The user, as it is| D["📬 deliver='origin'"]
+    Q -->|The agent, to go on<br/>with the work| C[🤖 continue_on_complete=True]
+    Q -->|The agent,<br/>in this same turn| P[📥 subagent_result]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef pull fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q check
+    class D ok
+    class C agent
+    class P pull
+```
+
+| | `deliver="origin"` | `continue_on_complete=True` |
+|---|---|---|
+| **The chat gets** | The job's output as text | The agent's reply to that output |
+| **The agent runs again** | No | Yes, one more turn |
+| **Extra model cost** | None | At least one model call |
+
+With both set, the chat gets the output first and then the agent's reply.
+
+### What the agent gets
+
+The new turn starts with the job's status, its task and its result, not with a user message.
+
+It runs in the same session, with the tool permissions of the turn that started the job.
+
+The prompt is at most **4000 characters**, and [known secrets are masked](/features/outbound-secret-scrub) in it, but not in what `subagent_result` returns. A longer result is cut, and the agent reads `The result is cut. subagent_result("<job_id>") returns more of it.` Give the agent `subagent_result` too, as in the example.
+
+<Warning>A result can contain text that tries to steer the agent, for example from a web page. It is [labelled as data](/features/inter-agent-provenance), which is no guarantee, and the new turn runs without a new user message. Require [approval](/features/approval) for risky tools.</Warning>
+
+### When the call is refused
+
+A refused call starts no job and returns `{"success": False, "error": "...", "output": None}`.
+
+| `error` | Reason |
+|---------|--------|
+| `continue_on_complete needs background=True` | The call has no `background=True` |
+| `continue_on_complete needs a running bot or gateway that can start a new turn. Use subagent_result to collect the result instead.` | The turn is not in a chat of `BotOS` or of a `gateway.yaml` channel. A plain `Agent`, a single `Bot(...)`, `praisonai bot start`, and Linear and webhook channels get this error |
+| `Failed to send to origin: ...` | The [send policy](/features/send-policy) denies this chat |
+
+### Turn limit
+
+Finished jobs can start at most **5** new turns for one user message.
+
+All jobs that follow from that message share the limit, so an agent that starts three jobs per turn cannot multiply its turns ([#8562](https://github.com/MervinPraison/PraisonAI/issues/8562)). The next user message starts again at zero.
+
+### When no new turn runs
+
+The result usually still reaches the chat as text, once:
+
+| What happens | What the chat gets |
+|--------------|--------------------|
+| The turn limit is reached | The result as text |
+| [`/new`](/features/bot-commands#new) before the new turn starts | The result as text; the cleared conversation stays cleared |
+| [`/stop`](/features/bot-commands#stop) in the turn that started the job | The result as text |
+| `/stop` in the new turn | Nothing more |
+| A user message cuts the new turn ([`busy_mode: interrupt`](/features/bot-run-control#interrupt-on-built-in-bots)) | The result as text |
+| The new turn fails, times out or gives an empty answer | The result as text |
+| The agent answers `NO_REPLY` | Nothing more |
+| The user no longer has access to the bot | Nothing more |
+| The channel restarts | The result as text, if the channel is back when the job finishes |
+| The whole gateway stops | Nothing |
+
+<Tip>`/stop` does not stop a job that runs in the background. Use [`/tasks cancel <id>`](/features/bot-commands#tasks): a cancelled job starts no turn.</Tip>
 
 ---
 
@@ -338,7 +455,7 @@ def log_completion(input):
 
 ### `spawn_subagent`
 
-The model cannot set origin fields. The model-visible schema has only `task`, `agent_name`, `context`, `tools`, `llm`, `permission_mode`, `background` and `deliver`; `platform`, `chat_id`, `thread_id` and `session_id` are Python-only parameters, injected from the turn's session context at spawn time. Explicit callers (Python code) can still override them.
+Leave `platform`, `chat_id`, `thread_id` and `session_id` empty: the first three are filled from the turn's session context at spawn time. The model may see and set all four, so a host's `on_job_complete` must check `info.origin` before it sends anywhere.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -350,10 +467,11 @@ The model cannot set origin fields. The model-visible schema has only `task`, `a
 | `tools` | `list` | `None` | Tools to give the subagent |
 | `background` | `bool` | `False` | When `True`, return immediately with a `job_id` |
 | `deliver` | `str` | `""` | Delivery token: `"origin"`, `"all"`, `"platform:chat_id[:thread_id]"`, or `""` (pull-only) |
-| `platform` | `str` | `""` | Python-only. Origin platform; defaults to the turn's platform. |
-| `chat_id` | `str` | `""` | Python-only. Origin chat id; defaults to the turn's chat. A different chat opts out of auto-delivery. |
-| `thread_id` | `str` | `""` | Python-only. Origin thread id; defaults to the turn's thread. |
-| `session_id` | `str` | `""` | Python-only. Origin session id to preserve context. |
+| `continue_on_complete` | `bool` | `False` | When `True`, the finished job starts [one new turn](#continue-on-complete) of the agent in this chat. Needs `background=True`, a running gateway and a release after PraisonAI 4.13.0 |
+| `platform` | `str` | `""` | Origin platform; defaults to the turn's platform. |
+| `chat_id` | `str` | `""` | Origin chat id; defaults to the turn's chat. A different chat opts out of auto-delivery. |
+| `thread_id` | `str` | `""` | Origin thread id; defaults to the turn's thread. |
+| `session_id` | `str` | `""` | Origin session id to preserve context. |
 
 **Returns (foreground):** Full result dict with `output`, `success`, `error`.
 
@@ -375,7 +493,7 @@ The model cannot set origin fields. The model-visible schema has only `task`, `a
 ---
 
 <Note>
-**Backward compatibility:** With no `deliver` target, behaviour is byte-for-byte as before — pull-only via `subagent_result`. The delivery path is purely additive.
+**Backward compatibility:** With no `deliver` target and no `continue_on_complete`, behaviour is byte-for-byte as before — pull-only via `subagent_result`. The delivery path is purely additive.
 </Note>
 
 ## Observability

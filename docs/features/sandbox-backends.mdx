@@ -242,6 +242,93 @@ Unlike other backends, a `False` return from `write_file()` on Modal is expected
 
 ---
 
+## Remote sandboxes refuse unenforceable policies
+
+E2B, Modal, Novita, Daytona and SSH run code on another machine, where a `SecurityPolicy` is not applied, so they refuse a policy with limits.
+
+```mermaid
+graph TB
+    Start([Your SecurityPolicy]) --> Q{Has limits?}
+    Q -->|No policy, or permissive| R[Any backend]
+    Q -->|Yes| B{Which backend?}
+    B -->|docker / sandlock| L[Applied on this computer<br/>docker does not check imports]
+    B -->|subprocess| S[Commands, paths, imports checked<br/>network and file-write limits refused]
+    B -->|e2b / modal / novita<br/>daytona / ssh| X[UnenforceablePolicyError]
+
+    classDef start fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef partial fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef refused fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Start start
+    class Q,B question
+    class L,R ok
+    class S partial
+    class X refused
+```
+
+This example needs `pip install "praisonai-sandbox[e2b]"` and `E2B_API_KEY`:
+
+```python
+from praisonaiagents import Agent, SandboxConfig, SecurityPolicy
+
+agent = Agent(
+    name="Coder",
+    instructions="Run Python.",
+    sandbox=SandboxConfig(
+        sandbox_type="e2b",
+        security_policy=SecurityPolicy.permissive(),  # or leave security_policy out
+    ),
+)
+result = agent.execute_code_sync("print('Hello from E2B')")
+print(result.stdout)
+```
+
+| `security_policy` | On a remote backend |
+|-------------------|---------------------|
+| Not given | Runs |
+| `SecurityPolicy.permissive()` | Runs |
+| `SecurityPolicy()` or `SecurityPolicy.standard()` | Refused: `allow_network` is `False` by default |
+| `SecurityPolicy.strict()` | Refused: `allow_network=False, allow_file_write=False, max_output_size=102400` |
+
+With an Agent, the error comes from the first `execute_code_sync()` call. When you create the backend yourself, it comes from the constructor. `UnenforceablePolicyError` is a `ValueError`, and it names every field to change:
+
+```
+UnenforceablePolicyError: E2BSandbox cannot enforce SecurityPolicy(allow_network=False). The code runs on the remote machine, where the policy is not applied. Limit that machine itself, use a backend on this computer that applies them (sandbox_type='docker' for the network, file writes, commands and paths, 'subprocess' for commands, paths and imports), or loosen these fields to accept it (SecurityPolicy.permissive() sets none of them).
+```
+
+| Field | Named in the error when |
+|-------|-------------------------|
+| `allow_network`, `allow_file_write` | `False` |
+| `allowed_paths`, `allowed_commands`, `allowed_imports` | Not empty |
+| `blocked_paths`, `blocked_commands`, `blocked_imports` | Not empty, and different from the default list |
+| `max_output_size` | Not `1048576` (the default), `10485760` (the `permissive()` value) or `0` (no limit) |
+
+`allow_subprocess=False` is not named: a program that the code starts reaches nothing on that machine that the code itself doesn't.
+
+<Warning>
+A policy that is accepted is still not applied. With `SecurityPolicy(allow_network=True)`, the default blocked lists and the output limit do nothing on a remote backend.
+</Warning>
+
+`ModalSandbox` and `SSHSandbox` take the policy through `config=`, and read nothing else from it:
+
+```python
+from praisonai_sandbox import ModalSandbox, SSHSandbox
+from praisonaiagents.sandbox import SandboxConfig, SecurityPolicy
+
+config = SandboxConfig(security_policy=SecurityPolicy.permissive())
+
+modal_sandbox = ModalSandbox(gpu="A100", config=config)
+ssh_sandbox = SSHSandbox(host="runner.example.com", user="ubuntu", config=config)
+```
+
+<Note>
+This needs a `praisonai-sandbox` release newer than 0.3.16. In 0.3.16 and earlier, remote backends ignore the policy without an error, and `ModalSandbox` and `SSHSandbox` have no `config=` ([PR #8786](https://github.com/MervinPraison/PraisonAI/pull/8786)). Compute providers (`tools_run_on="e2b"`) take no `SecurityPolicy`.
+</Note>
+
+---
+
 ## Docker SecurityPolicy enforcement
 
 `DockerSandbox` enforces command-level `SecurityPolicy` clauses on every `run_command()` and, since [PR #8325](https://github.com/MervinPraison/PraisonAI/pull/8325), on `execute()`. The check runs on the host ([PR #4303](https://github.com/MervinPraison/PraisonAI/pull/4303), closing [issue #4302](https://github.com/MervinPraison/PraisonAI/issues/4302)). A refused command returns `SandboxResult(status=FAILED, error=…)` and no container is started.
@@ -297,6 +384,8 @@ Each clause maps to a specific check on the host:
 | `allowed_paths` | Yes — realpath + expanduser, on `run_command()` and bash `execute()` |
 | `max_output_size` | Yes — on both `run_command()` and `execute()` output buffers |
 | `allow_network` | Yes — together with `ResourceLimits.network_enabled`, see [Docker network](/features/sandbox-guarantees#docker-network-needs-the-limits-and-the-policy) |
+| `allow_file_write` | Yes — `False` mounts `/sandbox` read-only and starts the container with `--read-only` (newer than 0.3.16, see [Read-only containers](#read-only-containers)) |
+| `allowed_imports`, `blocked_imports` | **No** — Python code is not scanned |
 | `allow_subprocess` | **No** — the container is the boundary that clause approximates |
 
 A relative path such as `./out.txt` starts in the `working_dir` of the call, or in `/sandbox` without one.
@@ -308,6 +397,55 @@ A relative path such as `./out.txt` starts in the `working_dir` of the call, or 
 <Warning>
 Before PR #4303, `DockerSandbox` accepted a `SecurityPolicy` and enforced **none** of it — moving from `subprocess` to `docker` silently discarded every command-level control (`blocked_commands`, `allowed_commands`, `blocked_paths`, `allowed_paths`, `max_output_size`). It now enforces them on the host before dispatch.
 </Warning>
+
+### Read-only containers
+
+With `allow_file_write=False`, code in the container cannot write files, not even to `/tmp`.
+
+`SecurityPolicy.strict()` sets it, so use a policy with `allow_file_write=True` for code that saves files. Two places stay writable: `/dev/shm`, which is memory that goes away with the container, and your own `sandbox.write_file()` calls, which write from the host.
+
+### Container privileges
+
+Every `execute()` and `run_command()` container starts without Docker's usual rights:
+
+| Docker option | Why |
+|---------------|-----|
+| `--cap-drop=ALL` | Root in the container gets no extra rights |
+| `--cap-add=DAC_OVERRIDE` | Read and write files in `/sandbox` |
+| `--cap-add=FOWNER` | `chmod` them |
+| `--cap-add=CHOWN` | Unpack archives there |
+| `--security-opt no-new-privileges` | A program cannot gain rights later |
+
+Commands such as `apt-get install`, or switching users with `su`, need Docker's usual rights. Ask for them with `docker_privileges`:
+
+```python
+from praisonaiagents import Agent, ResourceLimits, SandboxConfig
+
+agent = Agent(
+    name="Builder",
+    instructions="Install tools and use them.",
+    sandbox=SandboxConfig(
+        sandbox_type="docker",
+        resource_limits=ResourceLimits(network_enabled=True, timeout_seconds=120),  # apt-get needs the network
+        metadata={"docker_privileges": "default"},
+    ),
+)
+result = agent.execute_code_sync(
+    "apt-get update -qq && apt-get install -y -qq tree && tree --version",
+    language="bash",
+)
+print(result.stdout)
+```
+
+Each call starts a new container, so install a package and use it in the same call.
+
+<Warning>
+Use `docker_privileges` only for code you trust: it removes every protection in the table above. For untrusted code, use an image that already contains the tools.
+</Warning>
+
+<Note>
+Read-only containers and dropped rights need a `praisonai-sandbox` release newer than 0.3.16. In 0.3.16 and earlier, `allow_file_write=False` has no effect on Docker ([PR #8786](https://github.com/MervinPraison/PraisonAI/pull/8786)). They apply to `DockerSandbox`, not to `tools_run_on="docker"`.
+</Note>
 
 ### How `blocked_commands` matches
 
@@ -370,6 +508,8 @@ PR #2003 exposes all built-in sandboxes through `SandboxRegistry` — selectable
 | Name | Source | Typical use |
 |------|--------|-------------|
 | `capsule` | Plugin (via `praisonai.sandbox`) | Plugin-provided secure sandbox — install via `praisonai-plugins[capsule]` |
+| `boxd` | Plugin (via `praisonai.sandbox`) | boxd machines (requires `BOXD_API_KEY`) — install via `praisonai-plugins[boxd]` |
+| `kosa8` | Plugin (via `praisonai.sandbox`) | kosa8 Cloud sandboxes (requires `KOSA8_API_KEY`) — install via `praisonai-plugins[kosa8]` |
 
 ### Two different destination sets
 
@@ -551,7 +691,7 @@ result = agent.execute_code_sync("print('checking'); raise SystemExit(3)")
 print(result.exit_code, result.stdout)  # 3 checking
 ```
 
-See [Novita Sandbox](/features/novita-sandbox#failing-commands) for the details. `E2BCompute`, the provider behind `tools_run_on="e2b"`, gives the same guarantees: see [Compute Providers](/features/compute-providers#failing-commands-and-sandbox-lifetime). They do not cover the `e2b` sandbox backend (`E2BSandbox`).
+See [Novita Sandbox](/features/novita-sandbox#failing-commands) for the details. `E2BCompute`, the provider behind `tools_run_on="e2b"`, gives the same guarantees: see [Compute Providers](/features/compute-providers#failing-commands-and-sandbox-lifetime). The `e2b` sandbox backend (`E2BSandbox`) also returns the output of failing code and renews its lifetime, in `praisonai-sandbox` releases newer than 0.3.16; failing Python code returns exit code 1, whatever code it asked for. See [E2B Sandbox](/features/e2b-sandbox#results-and-failures).
 
 ### Installing Optional Backends
 
@@ -572,6 +712,8 @@ As of [PR #4073](https://github.com/MervinPraison/PraisonAI/pull/4073) the `prai
 | `e2b` | `pip install 'praisonai-sandbox[e2b]'` | `pip install 'praisonai[e2b]'` |
 | `novita` | `pip install 'praisonai-sandbox[novita]'` (+ `NOVITA_API_KEY`) | `pip install 'praisonai[novita]'` |
 | `capsule` | `pip install 'praisonai-plugins[capsule]'` | — |
+| `boxd` | `pip install 'praisonai-plugins[boxd]'` (+ `BOXD_API_KEY`) | — |
+| `kosa8` | `pip install 'praisonai-plugins[kosa8]'` (+ `KOSA8_API_KEY`) | — |
 
 <Tip>
 Run `praisonai sandbox backends` to see the first thing each unavailable backend is missing. See [Backends](/cli/sandbox#backends).
@@ -852,7 +994,7 @@ from praisonai_sandbox import SSHSandbox
 # Remote server execution
 sandbox = SSHSandbox(
     host="remote.server.com",
-    username="runner"
+    user="runner"
 )
 result = await sandbox.run_command(["python", "remote_task.py"])
 ```

@@ -380,7 +380,7 @@ Since [PraisonAI PR #2916](https://github.com/MervinPraison/PraisonAI/pull/2916)
 | `on_success` | `Optional[Callable[[Any], None]]` | `None` | Callback function on successful execution |
 | `on_failure` | `Optional[Callable[[Exception], None]]` | `None` | Callback function on failed execution |
 | `timeout` | `Optional[int]` | `None` | **NEW** — Maximum execution time per run in seconds. `None` means no limit. Enforced with `asyncio.wait_for()`. |
-| `max_cost` | `Optional[float]` | `1.00` | **NEW** — Maximum total cost in USD. Scheduler auto-stops on **every** entry point when the running total reaches the cap: the scheduled loop, `start(run_immediately=True)`, and `execute_once()`. `0` (and any negative value) is a real zero budget that trips immediately; only `None` disables the brake. Default `$1.00` is a safety guard. |
+| `max_cost` | `Optional[float]` | `1.00` | **NEW** — Maximum total cost in USD. When the running total reaches the cap, the schedule stops and `execute_once()` returns `None` without a run. Runs of `execute_once()` add to the total [after PraisonAI 4.13.0](#manual-one-shot-runs). `0` (and any negative value) is a real zero budget that trips immediately; only `None` disables the brake. Default `$1.00` is a safety guard. |
 
 <Note>
 **Fixed in [PraisonAI #3420](https://github.com/MervinPraison/PraisonAI/issues/3420):** `max_cost=0` is now a real (zero) budget — the scheduler trips immediately instead of running unbounded (previously `0` was silently treated as "no cap"). Combined with `run_immediately=True`, the immediate run trips the brake, so `await scheduler.start(...)` returns **`False`** and does **not** spin up the background task. Check the return value before assuming the scheduler is live.
@@ -398,10 +398,14 @@ if not started:
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `schedule_expr` | `str` | Required | Schedule expression (e.g., "hourly", "*/1h", "3600") |
-| `max_retries` | `int` | `3` | Maximum retry attempts on failure |
+| `max_retries` | `int` | `3` | Attempts per run, including the first |
 | `run_immediately` | `bool` | `False` | If True, run agent immediately, then wait one interval before the next run. The sync `AgentScheduler` from `praisonai.scheduler` behaves the same way as of [PR #8088](https://github.com/MervinPraison/PraisonAI/pull/8088) |
 
 `start()` returns a `bool`: `True` when the background task is running, `False` when it never starts — already running, a parse error, or an immediate run that tripped the budget brake (see the `max_cost` note above).
+
+Between failed attempts, the scheduler waits about 30, 60, 120, 240, then 300 seconds. When every attempt fails, the two waits of the default `max_retries=3` add about 90 seconds before `on_failure` is called, and `max_retries=5` adds about 450 seconds. In PraisonAI 4.12.0, it was about 60 and 120 seconds. See [Budget and Retries](/cli/scheduler#budget-and-retries).
+
+With `run_immediately=True`, `start()` returns only after the first run and its retries end.
 
 ## Reading Stats
 
@@ -447,7 +451,9 @@ Statistics can be read in both sync and async contexts with different guarantees
 | `delivered_deliveries` | `int` | Runs whose configured `deliver=` target was accepted by the router. Bumped **only** by a `DELIVERED` outcome — never inferred. |
 | `undelivered_deliveries` | `int` | Runs whose configured `deliver=` target failed (router returned `False` or the send raised). Bumped **only** by an `UNDELIVERED` outcome — surfaced via `on_failure`, never silent. |
 
-Both counters are explicit: `SUPPRESSED` and `NOT_CONFIGURED` runs contribute **zero** to each, so `delivered_deliveries + undelivered_deliveries ≤ successful_executions`. See the [per-outcome counter table](/features/scheduler-delivery#delivery-outcomes) for which cell each run lands in.
+Both counters are explicit: `SUPPRESSED` and `NOT_CONFIGURED` runs contribute **zero** to each, so for scheduled runs `delivered_deliveries + undelivered_deliveries ≤ successful_executions`. See the [per-outcome counter table](/features/scheduler-delivery#delivery-outcomes) for which cell each run lands in.
+
+Runs of [`execute_once()`](#manual-one-shot-runs) add to the delivery fields and, after PraisonAI 4.13.0, to the cost fields, but not to the execution counts. If you only use `execute_once()`, `total_executions` and `cost_per_execution` stay `0`.
 
 Since [PR #1857](https://github.com/MervinPraison/PraisonAI/pull/1857) the shared stats builder landed on `_BaseAgentScheduler`; since [PR #5322](https://github.com/MervinPraison/PraisonAI/pull/5322) `AsyncAgentScheduler.get_stats_sync()` inherits it, so the sync and async surfaces return the same dict shape (including `runtime_seconds` and `cost_per_execution`) and the delivery-counter pair is read under `_delivery_lock`. Before #5322 the async `get_stats_sync()` overrode the base and omitted those two keys.
 
@@ -708,7 +714,7 @@ graph TB
 
 ### What counts against the budget
 
-- **Every scheduled run**, with its retries, and also when it fails. The amount comes from the agent's `total_cost`, an estimate from token prices. A model without a known price is counted at a generic rate.
+- **Every scheduled run**, with its retries, and, after PraisonAI 4.13.0, **every [`execute_once()`](#manual-one-shot-runs) run**. Both also count when they fail or their result can't be delivered. The amount comes from the agent's `total_cost`, an estimate from token prices. A model without a known price is counted at a generic rate.
 - **Not** what the agent spent before you gave it to the scheduler.
 - An agent without `total_cost`, such as a recipe, counts only if its result reports token usage, priced from `DEFAULT_PRICING`.
 - **A model call that the scheduler's `timeout` cut**, since the provider bills it. The request goes on until the provider answers, and its cost is counted at the end of a later run. So the schedule can stop one or two runs after it reached the budget. Up to PraisonAI 4.10.0, such a call was not counted.
@@ -721,15 +727,29 @@ Before [PR #8090](https://github.com/MervinPraison/PraisonAI/pull/8090), an `Age
 
 ### Manual one-shot runs
 
-`execute_once()` runs the agent once outside the schedule loop and honours `max_cost` like the scheduled loop does.
+`execute_once()` runs the agent once outside the schedule loop, for example from your own timer or web handler, and counts toward the same `max_cost`.
 
 ```python
-scheduler = AsyncAgentScheduler(agent, task, max_cost=1.00)
-scheduler._total_cost = 1.00    # simulate an exhausted budget
-assert await scheduler.execute_once() is None   # no LLM call, no cost added
+import asyncio
+from praisonaiagents import Agent
+from praisonai.scheduler import AsyncAgentScheduler
+
+async def main():
+    agent = Agent(name="News", instructions="Summarise the news in one sentence.")
+    # A tiny limit, so that the first run already crosses it
+    scheduler = AsyncAgentScheduler(agent, task="What is new in AI?", max_cost=0.000001)
+
+    print(await scheduler.execute_once())  # the answer
+    print(await scheduler.execute_once())  # None after PraisonAI 4.13.0: budget used up, no model call
+
+asyncio.run(main())
 ```
 
-When the running total has already reached the cap, the call logs a warning and returns `None` without hitting the LLM. Before [PraisonAI PR #5766](https://github.com/MervinPraison/PraisonAI/pull/5766), manual `execute_once()` could bill one extra call past the cap.
+Once the total has reached the limit, `execute_once()` returns `None` and logs a warning. With `max_cost=0.2`, for example: `Budget limit reached: $0.3000 >= $0.2; skipping run`. The sync `AgentScheduler` works the same way, without `await`.
+
+Reuse one scheduler, because each new one starts at $0. Calls that overlap, as in a web handler, are all checked before their costs are known, so together they can go over the limit.
+
+Up to PraisonAI 4.13.0, `execute_once()` did not add its cost to the total, so a program that only called `execute_once()` never reached a limit above 0 and saw a cost of $0 ([PR #8745](https://github.com/MervinPraison/PraisonAI/pull/8745)).
 
 ### When a run counts as failed
 

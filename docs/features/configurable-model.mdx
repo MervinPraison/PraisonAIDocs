@@ -5,7 +5,11 @@ description: "Switch models per-call or permanently at runtime without recreatin
 icon: "sliders"
 ---
 
-One agent, many models — override the LLM for a single call with `config=`, or permanently swap it with `switch_model()`, all while keeping your conversation history intact.
+One agent, many models — override the LLM for a single call with `config=`, or permanently swap it with `switch_model()`, all while keeping your conversation history intact. The same `config={...}` works on every call that runs a turn: `chat()`, `start()`, `run()`, their async forms and streams.
+
+<Note>
+`config=` needs a `praisonaiagents` release after 1.13.0 ([PR #8727](https://github.com/MervinPraison/PraisonAI/pull/8727)). Up to 1.13.0 it is accepted and ignored. `switch_model()` works in all of them.
+</Note>
 
 
 ```mermaid
@@ -125,7 +129,51 @@ agent.chat("Now write a 500-word essay on climate change.")
 `switch_model()` updates the agent in place. All future calls use the new model, and the conversation history is fully preserved.
 
 </Step>
+
+<Step title="Stream one answer from another model">
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="FlexBot",
+    instructions="Answer questions helpfully.",
+    model="gpt-6-luna"
+)
+
+for chunk in agent.start(
+    "Write a detailed technical analysis.",
+    stream=True,
+    config={"model": "gpt-6.2-sol"},
+):
+    print(chunk, end="", flush=True)
+```
+
+The agent stays on `gpt-6-luna`, even if you stop reading the stream early.
+
+</Step>
 </Steps>
+
+---
+
+## Where `config=` Works
+
+Pass the same dictionary to any of these calls.
+
+| Call | What you get |
+|------|--------------|
+| `agent.chat(prompt, config={...})` | The answer |
+| `await agent.achat(prompt, config={...})` | The answer, async |
+| `agent.start(prompt, config={...})` | The answer, also shown in a terminal; chunks if the agent has streaming on |
+| `await agent.astart(prompt, config={...})` | The answer, async |
+| `agent.run(prompt, config={...})` | The answer, without terminal output |
+| `await agent.arun(prompt, config={...})` | The answer, async and without terminal output |
+| `agent.start(prompt, stream=True, config={...})` | Chunks, as they arrive |
+| `agent.iter_stream(prompt, config={...})` | Chunks, as they arrive |
+
+<Note>
+Two kinds of agent differ. In iterative autonomy mode, `start()` and `astart()` ignore `config=`. With a managed `backend=`, the model is the backend's choice: PraisonAI's managed backends ignore `config=`. Only `iter_stream()` applies it, because it does not use the backend.
+</Note>
 
 ---
 
@@ -149,7 +197,32 @@ sequenceDiagram
     Agent-->>User: Answer
 ```
 
-Per-call config overrides are isolated to that single invocation and never mutate the agent's defaults. This makes them safe for concurrent use — multiple threads can call the same agent with different models simultaneously.
+Per-call config overrides are isolated to that single invocation and never mutate the agent's defaults.
+
+When the agent uses tools, every step of the tool loop goes to the model named in `config=`:
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Model as Model from config
+    participant Tool
+
+    User->>Agent: chat("question", config={"model": "gpt-6.2-sol"})
+    Agent->>Model: Request 1
+    Model-->>Agent: Tool call
+    Agent->>Tool: Run tool
+    Tool-->>Agent: Result
+    Agent->>Model: Request 2 (same model)
+    Model-->>Agent: Final answer
+    Agent-->>User: Answer
+```
+
+Some extra steps can use another model:
+
+- **Fallback models:** if the named model fails, a [fallback](/features/model-fallback) can finish the turn.
+- **Planning:** the plan uses the `llm` of the planning settings, or else the agent's own model.
+- **Reflection:** the review uses the `llm` of the reflection settings. Without one, it runs on the agent's own model or on the model from `config=`, depending on the provider, so set `llm` to be sure.
 
 `switch_model()` updates `agent.llm` and recreates the internal LLM instance. Conversation history stored in `agent._chat_history` is untouched.
 
@@ -157,13 +230,13 @@ Per-call config overrides are isolated to that single invocation and never mutat
 
 ## Configuration Options
 
-**`chat()` config keys:**
+**`config=` keys**, all optional:
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `model` | `str` | Override model name for this call (e.g. `"gpt-6.2-sol"`, `"claude-sonnet-5-5"`) |
+| `model` | `str` | Override model name for this call (e.g. `"gpt-6.2-sol"`, `"anthropic/claude-sonnet-5-5"`) |
 | `temperature` | `float` | Override temperature for this call. GPT-6 models ignore it, so pair it with a model that accepts sampling, as below |
-| `provider` | `str` | Override provider (e.g. `"openai"`, `"anthropic"`) |
+| `provider` | `str` | Override provider, written as in a LiteLLM model name (e.g. `"openai"`, `"anthropic"`, `"deepseek"`, `"azure"`, `"gemini"`) |
 
 ```python
 response = agent.chat(
@@ -174,6 +247,33 @@ response = agent.chat(
     }
 )
 ```
+
+**Rules:**
+
+- Any other key is left out of the request, and a warning in the log names it.
+- A `temperature=` argument on the call wins over `config["temperature"]`.
+- A `config` that is not a dictionary, or a `model` or `provider` that is not a string, raises `TypeError`. A stream raises it when you read the first chunk.
+- An empty `config` changes nothing.
+
+**Which address and key are used:**
+
+The provider in the model name decides whether the turn keeps the agent's server address and API key.
+
+| Agent's model | `config=` | Address and key |
+|---------------|-----------|-----------------|
+| `gpt-6-luna` | `{"model": "gpt-6.2-sol"}` or `{"model": "openai/gpt-6.2-sol"}` | The agent's own |
+| `gpt-6-luna` | `{"model": "deepseek/deepseek-chat"}` | DeepSeek's, from `DEEPSEEK_API_KEY` |
+| `gpt-6-luna` | `{"model": "deepseek-chat", "provider": "deepseek"}` | Same as the row above |
+| `gpt-6-luna` | `{"provider": "azure"}` | Azure's, from `AZURE_API_KEY`, `AZURE_API_BASE` and `AZURE_API_VERSION`; the model is `azure/gpt-6-luna` |
+
+Another provider needs LiteLLM: `pip install "praisonaiagents[llm]"`. That provider also receives the conversation so far, so use a separate agent for anything it must not see.
+
+<Warning>
+To change provider, always name it: `anthropic/claude-sonnet-5-5`, not `claude-sonnet-5-5`. A name without a provider can go to the wrong place:
+
+- On a `gpt-6-luna` agent, `claude-sonnet-5-5` goes to the agent's own server with the agent's own key.
+- On an `ollama/llama3` agent, `gpt-6.2-sol` goes to OpenAI, even if the agent has a private `base_url`.
+</Warning>
 
 **`switch_model()` signature:**
 
@@ -223,6 +323,45 @@ creative = agent.chat(
 )
 ```
 
+**Run one tool-using task on a stronger model:**
+
+```python
+from praisonaiagents import Agent
+
+def read_policy(topic: str) -> str:
+    """Return the company policy on a topic."""
+    return f"{topic}: refunds are allowed within 30 days."
+
+agent = Agent(
+    name="Auditor",
+    instructions="Check answers against policy.",
+    model="gpt-6-luna",
+    tools=[read_policy],
+)
+
+agent.chat(
+    "Audit this reply: 'Refunds are allowed for 60 days.'",
+    config={"model": "anthropic/claude-sonnet-5-5"},
+)
+```
+
+This needs `ANTHROPIC_API_KEY` in your environment.
+
+**Send one call through another provider:**
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="FlexBot", instructions="Help.", model="gpt-6-luna")
+
+agent.chat(
+    "Summarise this contract clause.",
+    config={"provider": "openrouter", "model": "openai/gpt-6.2-sol"},
+)
+```
+
+This runs `openrouter/openai/gpt-6.2-sol` with your `OPENROUTER_API_KEY`.
+
 **Escalate on failure:**
 
 ```python
@@ -248,11 +387,19 @@ def safe_chat(agent, prompt):
 </Accordion>
 
 <Accordion title="Per-call config is thread-safe">
-  Config overrides are applied within the scope of a single `chat()` call and never persist to agent state. Multiple concurrent callers can override different models on the same agent instance safely.
+  Config overrides are applied within the scope of a single call and never persist to agent state. Multiple concurrent callers can override different models on the same agent instance safely.
+</Accordion>
+
+<Accordion title="Keep API keys out of config">
+  `config` takes only `model`, `provider` and `temperature`. Set the key of another provider in its environment variable, such as `ANTHROPIC_API_KEY`.
+</Accordion>
+
+<Accordion title="switch_model() inside a tool is for later turns">
+  If a tool calls `switch_model()` during a `config=` turn, that turn finishes on the model from `config=`. The switch applies from the next call.
 </Accordion>
 
 <Accordion title="Conversation history survives model switches">
-  `switch_model()` only changes the model — it does not clear `agent._chat_history`. The new model receives the full conversation context from previous turns.
+  `switch_model()` only changes the model — it does not clear `agent._chat_history`. The new model receives the full conversation context from previous turns. A `config=` turn also joins the history, so the agent's own model sees it on the next call.
 </Accordion>
 </AccordionGroup>
 
@@ -266,5 +413,8 @@ def safe_chat(agent, prompt):
 </Card>
 <Card title="Model Router" icon="route" href="/features/model-router">
   Dynamic model selection based on task type
+</Card>
+<Card title="Override Routing for One Turn" icon="shuffle" href="/features/model-router#overriding-routing-for-one-turn">
+  Name a model and RouterAgent steps aside
 </Card>
 </CardGroup>

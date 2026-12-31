@@ -116,7 +116,7 @@ agent = Agent(
     name="SecureAgent",
     instructions="Execute code with strict security.",
     sandbox=SandboxConfig(
-        sandbox_type="e2b",
+        sandbox_type="docker",
         resource_limits=ResourceLimits(memory_mb=512, timeout_seconds=60),
         security_policy=SecurityPolicy.standard(),
     )
@@ -387,18 +387,28 @@ The mount does not widen the boundary — `ls /Users` from inside the container 
 
 ```python
 import os
-from praisonaiagents import SandboxConfig
+from praisonaiagents import Agent, SandboxConfig
 
 os.environ.setdefault("E2B_API_KEY", os.getenv("E2B_API_KEY", ""))
 config = SandboxConfig.e2b()
 agent = Agent(sandbox=config)
 ```
 
-| Requirements | `E2B_API_KEY` + `pip install "praisonai-sandbox[e2b]"` (or `pip install praisonaiagents[sandbox] e2b-code-interpreter`) |
+| Requirements | `E2B_API_KEY` + `pip install "praisonai-sandbox[e2b]"` (`e2b-code-interpreter` 2.0.0 or later) |
 |--------------|---------------------------------------------------------------------------|
 | **Use case** | Cloud, scalable, full filesystem + shell |
 | **Isolation** | ✅ Cloud VM isolation |
 | **Performance** | Good (network dependent) |
+
+The E2B sandbox needs a `praisonai-sandbox` release newer than 0.3.16; earlier releases do not start with E2B 2.x. With a newer release:
+
+- Printed output comes back in `result.stdout`.
+- Failing bash commands return their real exit code and output.
+- `env` and `working_dir` apply to each call.
+- Each run extends the life of the VM, so long sessions keep going.
+- `timeout_seconds` is the only limit that applies. Network, memory and CPU limits are ignored, and a `SecurityPolicy` with limits is [refused](/features/sandbox-backends#remote-sandboxes-refuse-unenforceable-policies).
+
+See [E2B Sandbox](/features/e2b-sandbox) for examples.
 </Tab>
 
 <Tab title="Native OS">
@@ -623,11 +633,10 @@ As of [PR #4875](https://github.com/MervinPraison/PraisonAI/pull/4875), the subp
 </Note>
 
 <Warning>
-`blocked_imports` is now enforced on `execute()`. The rest of `SecurityPolicy` is still **not** enforced on the subprocess `execute()` path:
+The subprocess backend checks the text of the code before it runs. That is a safety net, not isolation:
 
-- `allow_network=False` does **not** block outbound HTTPS — code importing a module that isn't on the blocked list can still open a socket.
-- `blocked_paths=['~/.ssh', ...]` does **not** stop reading an SSH private key.
-- Command-level clauses (`blocked_commands`, `allowed_commands`, `blocked_paths`, `allowed_paths`) apply on `run_command()` only, not `execute()`.
+- `allow_network=False` and `allow_file_write=False` are refused with `UnenforceablePolicyError`, because a plain process cannot keep them. `SecurityPolicy()` and `SecurityPolicy.strict()` both set `allow_network=False`.
+- `blocked_paths` counts only for paths written out in the code. A path that the code puts together while it runs is not seen.
 - A separate process is **not** a security boundary — a different PID is not evidence of isolation.
 
 For real containment, use a real container backend (`docker` / `e2b`), `sandlock` for a kernel-enforced local boundary, or `AgentFlow(run_on=…)`.
@@ -645,7 +654,7 @@ from praisonaiagents import Agent, SandboxConfig, SecurityPolicy
 agent = Agent(
     name="Coder",
     instructions="Run Python.",
-    sandbox=SandboxConfig(security_policy=SecurityPolicy.strict()),
+    sandbox=SandboxConfig(security_policy=SecurityPolicy(allow_network=True)),
 )
 
 result = agent.execute_code_sync("import subprocess\nprint('RAN')")
@@ -655,10 +664,10 @@ result = agent.execute_code_sync("import subprocess\nprint('RAN')")
 
 | Setting | Effect on subprocess child |
 |---------|----------------------------|
-| `allow_network=False` | Strips `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` from child env |
+| `allow_network=False` | Refused with `UnenforceablePolicyError` |
 | `allow_network=True` | Passes proxy vars through from host |
 | `max_output_size` | Truncates stdout/stderr; appends `[OUTPUT TRUNCATED]` |
-| `allow_file_write` | Controls file write permissions (implementation varies by backend) |
+| `allow_file_write=False` | Refused with `UnenforceablePolicyError`. Other backends: `sandlock` blocks writes with Landlock. In `praisonai-sandbox` releases newer than 0.3.16, `docker` makes the container read-only, and `e2b`, `modal`, `novita`, `daytona` and `ssh` refuse it too; earlier releases ignore it there |
 | `allow_subprocess` | Controls subprocess creation (implementation varies by backend) |
 | `blocked_paths` | Prevents access to specified paths |
 | `blocked_commands` | Blocks execution of specified shell commands |
@@ -953,15 +962,16 @@ from praisonaiagents import Agent, SandboxConfig, ResourceLimits, SecurityPolicy
 
 # Level 1: Bool (simplest)
 # Configures agent.execute_code(); gives the model NO tool; leaves tools= callables on the host.
-agent = Agent(sandbox=True)
+agent = Agent(name="Coder", sandbox=True)
 
 # Level 2: Factory shortcut
-agent = Agent(sandbox=SandboxConfig.docker("python:3.12-slim"))
+agent = Agent(name="Coder", sandbox=SandboxConfig.docker("python:3.12-slim"))
 
 # Level 3: Full config
 agent = Agent(
+    name="Coder",
     sandbox=SandboxConfig(
-        sandbox_type="e2b",
+        sandbox_type="docker",
         resource_limits=ResourceLimits(memory_mb=512, timeout_seconds=60),
         security_policy=SecurityPolicy.standard(),
     )
@@ -988,7 +998,7 @@ agent = Agent(
 | `working_dir` | `str` | `"/workspace"` | Working directory within sandbox. **The Docker backend uses `/sandbox` as its effective default** (the bind-mount target for `_temp_dir`); setting `working_dir` still overrides it when it differs from `/sandbox`. |
 | `env` | `Dict[str, str]` | `{}` | Environment variables |
 | `resource_limits` | `ResourceLimits` | `ResourceLimits()` | CPU, memory, timeout limits |
-| `security_policy` | `SecurityPolicy` | `SecurityPolicy()` | File and network access rules |
+| `security_policy` | `SecurityPolicy` | `None` | File and network access rules. Without one, the backend uses its own default, which is never refused |
 | `auto_cleanup` | `bool` | `True` | Auto-cleanup after execution |
 | `persist_files` | `bool` | `False` | Keep files between runs |
 | `mount_paths` | `List[str]` | `[]` | Paths to mount (host:container format) |
@@ -1034,7 +1044,7 @@ policy = SecurityPolicy.standard()
 # Permissive policy (trusted code only)
 policy = SecurityPolicy.permissive()
 
-# Custom policy
+# Custom policy (sandlock; docker ignores blocked_imports; other backends refuse allow_network=False)
 policy = SecurityPolicy(
     allow_network=False,
     allow_file_write=True,
@@ -1043,6 +1053,12 @@ policy = SecurityPolicy(
     blocked_imports=["subprocess", "os.system"]
 )
 ```
+
+Each backend applies different fields: see the [guarantee matrix](/features/sandbox-guarantees#guarantee-matrix).
+
+<Warning>
+`SecurityPolicy()`, `.standard()` and `.strict()` fail on `subprocess` and on every remote backend, because they set `allow_network=False`. To keep that limit, use `docker`. On `subprocess`, `SecurityPolicy(allow_network=True)` keeps the code checks. On a remote backend, leave `security_policy` out. `SecurityPolicy.permissive()` sets no limits: for trusted code only. The remote backends refuse them in `praisonai-sandbox` releases newer than 0.3.16; earlier releases ignore the policy. See [Remote sandboxes refuse unenforceable policies](/features/sandbox-backends#remote-sandboxes-refuse-unenforceable-policies).
+</Warning>
 
 ---
 
@@ -1076,8 +1092,8 @@ agent = Agent(
     name="SecurityReviewer", 
     instructions="Review code for security issues.",
     sandbox=SandboxConfig(
-        sandbox_type="e2b",
-        security_policy=SecurityPolicy.strict(),  # Maximum security
+        sandbox_type="docker",
+        security_policy=SecurityPolicy.strict(),  # No network; no file writes in releases newer than 0.3.16
     )
 )
 

@@ -144,7 +144,7 @@ These have no CLI flag — set them in the config file.
 
 - **`output` + `num_examples` are validated up-front** — missing either exits `1` with `error: 'output' and 'num_examples' (or --num) are required`.
 - **Atomic write** — `generate` writes to a sibling temp file (via `tempfile.mkstemp` next to the destination) and `os.replace`s the destination only when **at least one row is produced**. A run that fails on credentials, recipe, or every teacher request (no JSON-mode support, all timeouts, etc.) leaves any pre-existing file byte-for-byte untouched — the temp file is unlinked and the CLI still exits `1` with `error: no rows generated`. A self-referential `dedup_from` is also read before it would be emptied.
-- **File permissions preserved on overwrite** — when the destination already exists, the atomic swap keeps its existing mode. For a fresh file, mode falls back to `0o666 & ~umask` (what a plain `open(path, "w")` would have produced), so downstream validation / training jobs can still read a shared corpus.
+- **File permissions preserved on overwrite** — when the destination already exists, the atomic swap keeps its existing mode. Releases newer than 0.3.16 also keep its group, where the system allows it. For a fresh file, mode falls back to `0o666 & ~umask` (what a plain `open(path, "w")` would have produced), so downstream validation / training jobs can still read a shared corpus.
 - **Symlink destinations are followed** — `--output` pointing at a symlink updates the file the link points at, rather than replacing the link itself with a regular file. Consumers reading through the link continue to see the fresh corpus.
 - **Dedup is on-write and cross-run** — the normaliser hashes `instruction`; rows whose normalised instruction is already seen (from `dedup_from` or earlier in the run) are silently skipped.
 - **Zero unique rows exits `1`** with `error: no rows generated — check endpoint/api_key/deployment and provider JSON-mode support`.
@@ -470,7 +470,7 @@ Malformed JSONL lines are skipped with a `⚠ skipping malformed JSON on line N`
 
 ### Behaviour worth knowing
 
-- **Atomic write** — `validate` writes to a sibling temp file next to the destination and `os.replace`s it only when **at least one row survived QC**. An `--out` that aliases the input is never truncated when everything is dropped; the existing corpus stays byte-for-byte intact. File mode and symlink destinations are handled the same as `generate`/`dedup`.
+- **Atomic write** — `validate` writes to a sibling temp file next to the destination and `os.replace`s it only when **at least one row survived QC**. An `--out` that aliases the input is never truncated when everything is dropped; the existing corpus stays byte-for-byte intact. File mode, group and symlink destinations are handled the same as `generate`/`dedup`.
 - **Zero-kept exits `1`** — when QC drops every row, `validate` exits `1` with `error: no rows kept — all rows were dropped by QC ({drops}); any existing --out was left intact`. The `drops` dict names the actual reasons — typically `low_script_purity` for wrong-language corpora.
 
 ### Example config
@@ -640,7 +640,14 @@ praisonai-train from-trials trials.json -o data/train.jsonl
 Feed the JSONL straight into the trainer — no reshaping needed.
 
 ```bash
-praisonai-train llm data/train.jsonl --model unsloth/gemma-2-2b-it-bnb-4bit
+praisonai-train llm data/train.jsonl --model unsloth/gemma-2-2b-it-bnb-4bit --max-seq-length 2048
+```
+
+To run both steps in one go, join them with `&&`. With no row to export, `from-trials` exits `1`, so training never starts on an older or empty file.
+
+```bash
+praisonai-train from-trials trials.json -o data/train.jsonl &&
+  praisonai-train llm data/train.jsonl --model unsloth/gemma-2-2b-it-bnb-4bit --max-seq-length 2048
 ```
 
 </Step>
@@ -685,9 +692,14 @@ print(TrialReport.load("trials.json").pass_rates(), after.pass_rates())
   - `frontier_only=True` (default) → drop cases where `pass_rate == 0` or `pass_rate == 1` (`skipped_saturated`) — saturated cases add K near-duplicates of already-mastered behaviour, zero-pass cases have nothing to export.
   - Tool-using runs excluded by default (`skipped_tool_runs`) — exporting only the final text of a run that used tools would train the model to answer *without* the tools it actually needed.
 - **Deterministic emission order** — case, then attempt, so output files are byte-reproducible.
-- **Exit code `1` on zero rows written** — with a stderr hint pointing at `--all` / `--include-saturated`, or to check that the report has passing tool-free attempts. An existing output file is replaced by an empty one.
+- **Zero rows exits `1`** — nothing is written, and an existing `--out` file and its `.meta.json` sidecar are left intact. The message is `error: no rows exported — check --all/--include-saturated or whether the report has passing, tool-free attempts; nothing written`. When `--qc` dropped every row, it names the [QC reasons](#export-trials-with-qc) instead.
+- **Atomic write** — the dataset and its sidecar are both prepared as temp files before either one is swapped in, so a full disk or a crash while preparing them leaves the existing files as they were. File mode, group and symlinks are handled the same as `generate`.
 - **Alpaca vs ShareGPT** — the (often sole) user prompt is **never dropped**. With a system turn, `instruction = system` and `input = "\n".join(all user turns)`; without a system turn, `instruction = first user turn` and `input = "\n".join(remaining user turns)`. Conversations are truncated at the final assistant turn; assistant content is the raw generated text.
 - **Pass-threshold handling** — resolved in a fixed order: an explicit `passed` boolean wins; otherwise the attempt's `score` is compared against its own threshold (`pass_threshold` / `threshold` / `min_score`), so `0.3` under a `pass_threshold: 0.5` counts as a failure; only when no threshold is carried does it fall back to `score > 0`.
+
+<Warning>
+Keeping the existing files and the atomic write need a `praisonai-train` release newer than 0.3.16 ([PR #8732](https://github.com/MervinPraison/PraisonAI/pull/8732)). Up to 0.3.16, a run with no rows still exits `1` but replaces `--out` with an empty file and overwrites its sidecar. Write to a new path there.
+</Warning>
 
 ### Console output
 
@@ -756,7 +768,7 @@ def export_trials(
 | `qc` | `bool` | `False` | Run emitted rows through the `validate` QC filter (see [Export trials with QC](#export-trials-with-qc)) |
 | `qc_cfg` | `dict \| None` | `None` | QC overrides — e.g. re-enable a target-script check with `{"script_range": [...]}` |
 
-Returns an `ExportSummary` dataclass — the counter fields below plus a `to_dict()` method and a CLI-friendly `__str__` that emits `written=X skipped_failed=Y ...`.
+Returns an `ExportSummary` dataclass — the counter fields below plus a `to_dict()` method and a CLI-friendly `__str__` that emits `written=X skipped_failed=Y ...`. With no row to export it raises nothing and writes no file (up to 0.3.16, an empty one), so check `summary.written` before you train.
 
 | Field | Type | Counts |
 |-------|------|--------|
@@ -771,7 +783,7 @@ Returns an `ExportSummary` dataclass — the counter fields below plus a `to_dic
 
 ### Provenance sidecar
 
-Every run writes `{path}.jsonl.meta.json` alongside the dataset — every emitted row is traceable to its source case, attempt, and score.
+Every run that exports at least one row writes `{path}.meta.json` (such as `train.jsonl.meta.json`) alongside the dataset — every emitted row is traceable to its source case, attempt, and score.
 
 ```json
 {
@@ -845,7 +857,7 @@ The CLI mirrors this — pass `--qc`, and when QC drops everything the error nam
 
 ```bash
 praisonai-train from-trials trials.json --qc -o data/train.jsonl
-# error: no rows exported — QC dropped all rows: {'too_short': 8}
+# error: no rows exported — QC dropped all rows: {'too_short': 8}; nothing written
 ```
 
 ### `ExportSummary` QC fields
@@ -894,7 +906,8 @@ praisonai-train dedup batch_*.jsonl --out merged.jsonl
 ### Behaviour worth knowing
 
 - **Atomic write** — the command writes to a sibling temp file and does `os.replace()` on success, so an `--out` that aliases an input is never truncated before its rows are read, and a malformed line never leaves a partial file.
-- **File mode and symlinks handled the same as `generate`** — the atomic swap preserves the destination's existing mode (or `0o666 & ~umask` for a fresh file), and a symlink destination is followed so the swap lands on the target, not the link itself.
+- **Zero rows exits `1`** — when the input files hold no rows, nothing is written and an existing `--out` file is left intact. The message is `error: no rows in the input files; nothing written`.
+- **File mode, group and symlinks handled the same as `generate`** — the atomic swap preserves the destination's existing mode and, where the system allows it, its group (or uses `0o666 & ~umask` for a fresh file), and a symlink destination is followed so the swap lands on the target, not the link itself.
 - **Exact-dup key** = sha1 of the normalised `instruction + input + output`, removed first; near-dup runs on the survivors.
 - **Missing path** raises `FileNotFoundError` and names the path.
 - **Report** prints at the end:
@@ -903,6 +916,10 @@ praisonai-train dedup batch_*.jsonl --out merged.jsonl
     in=15000  kept=12873  removed=2127 (14.2% dup)
     wrote 12873 unique rows -> merged.jsonl
   ```
+
+<Warning>
+Exit `1` on zero rows, and keeping the existing file and its group, need a `praisonai-train` release newer than 0.3.16 ([PR #8732](https://github.com/MervinPraison/PraisonAI/pull/8732)). Up to 0.3.16, `dedup` with no input rows replaces `--out` with an empty file and exits `0`.
+</Warning>
 
 ### Which engine to pick
 
@@ -1141,8 +1158,8 @@ sequenceDiagram
 - **Chunk boundaries** — chunks are cut at a paragraph, then a line, then a word. Each next chunk starts `overlap` characters earlier, on a word boundary.
 - **JSON mode with fallback** — each request asks for `response_format={"type": "json_object"}`; on HTTP 400 it retries without, so servers without JSON mode still work.
 - **Fail-closed on a dead endpoint** — if every model call fails, the command prints the last error and the endpoint URL, exits `1`, and writes nothing.
-- **Zero rows exits `1`** — same contract as `generate` and `validate`: nothing is written and an existing `--out` file is left intact. (`from-trials` writes an empty file in this case.) The message is `error: no rows generated; nothing written. Try a larger model, a lower --min-grounded, or more text.`
-- **Atomic write** — rows go to a sibling temp file that replaces `--out` on success, with the same symlink and file-mode handling as `generate` and `validate`.
+- **Zero rows exits `1`** — same contract as `generate`, `validate`, `dedup` and `from-trials` (the last two in releases newer than 0.3.16): nothing is written and an existing `--out` file is left intact. The message is `error: no rows generated; nothing written. Try a larger model, a lower --min-grounded, or more text.`
+- **Atomic write** — rows go to a sibling temp file that replaces `--out` on success, with the same symlink, file mode and group handling as `generate` and `validate`.
 - **PDF support is optional** — text, Markdown, reStructuredText and HTML need nothing extra. A `.pdf` without `pypdf` raises `RuntimeError("Reading a PDF needs pypdf: pip install pypdf")`.
 - **Short answers** — small local models write short answers; the prompt asks for full sentences, and `validate` drops answers under 20 characters.
 

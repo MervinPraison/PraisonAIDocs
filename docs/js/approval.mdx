@@ -227,6 +227,82 @@ Import it from `praisonai/ai`. The function of the same name in `praisonai` belo
 
 ---
 
+## Answer Days Later
+
+From version 1.15.0, `onApproval: 'suspend'` ends the run at the question instead of waiting. The run goes on after the answer, also in another program.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Agent
+    participant Person
+
+    App->>Agent: start(task)
+    Agent-->>App: RunSuspendedError with the question
+    App->>Person: May I?
+    Note over App,Person: Hours or days
+    Person-->>App: Yes
+    App->>Agent: resolveApproval()
+    App->>Agent: start(task, { resumeRunId })
+    Agent-->>App: Answer
+```
+
+```typescript no-check
+import { createInterface } from 'node:readline/promises';
+import { Agent, RunSuspendedError } from 'praisonai';
+
+const deleteFile = (path: string) => `deleted ${path}`;
+
+const agent = new Agent({
+  name: 'Keeper',
+  instructions: 'You look after files.',
+  llm: 'gpt-6-luna',
+  tools: [deleteFile],
+  approval: true,
+  durable: true,
+  onApproval: 'suspend',
+});
+
+const task = 'Delete old.log';
+try {
+  console.log(await agent.start(task));
+} catch (error) {
+  if (!(error instanceof RunSuspendedError)) throw error;
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  for (const { id, toolName, arguments: args } of error.pendingApprovals) {
+    const answer = await terminal.question(`Run ${toolName} with ${JSON.stringify(args)}? (y/n) `);
+    await agent.resolveApproval(error.runId, id, { approved: answer === 'y' });
+  }
+  terminal.close();
+  console.log(await agent.start(task, { resumeRunId: error.runId }));
+}
+```
+
+To go on in another program, keep `error.runId`, and call `start()` there with the same task, on an agent with the same tools. With `start(task, { returnOutcome: true })` nothing is thrown: the [outcome](/js/run-outcome) has `reason: 'suspended'`, `runId` and `pendingApprovals`.
+
+| Answer | What happens |
+|---|---|
+| `{ approved: true }` | The tool runs once, with the arguments that were shown |
+| `{ approved: true, modifiedArgs }` | The tool runs once with `modifiedArgs`, which replace all arguments |
+| `{ approved: false, reason }` | The tool does not run, and the model reads the `reason` |
+
+- It needs `durable: true` and Node.js 22.13 or later. On older versions, install `better-sqlite3`.
+- Rules of an `ApprovalManager` still count. Handlers, backends and the terminal are not asked.
+- Answer every question before you go on. The run stops again at those that are open.
+- An answer counts once. A second one throws an error with the code `APPROVAL_NOT_OPEN`.
+- Keep `approval: true`, or `approval` on the tool. `onApproval` alone does not make a tool ask.
+- When the agent is a tool or a handoff of another one, set `durable: true` and `onApproval: 'suspend'` on both. Answer and go on with the `runId` of the outer one.
+- In a team, `start()` throws the `RunSuspendedError`. In a flow, it is the `error` of the step in `results`. Neither goes on after the answer, and a team with `durable: true` refuses such an agent. In a flow, use [`pause()`](/js/agent-flow#wait-for-a-person) to wait.
+- It does not work with `planning` or `autonomy: 'full_auto'`.
+
+<Warning>
+`~/.praisonai/runs/journal.db` holds the task, tool arguments, results and answers as plain text. `resolveApproval()` does not check who answers, so do that in your app.
+</Warning>
+
+The default is `onApproval: 'wait'`. For a gateway, see [Keep Open Approvals](/js/advanced/gateway#keep-open-approvals).
+
+---
+
 ## ApprovalManager
 
 Deny rules are checked first, then approve rules, then the handlers.
@@ -264,12 +340,13 @@ graph TB
     Start -->|A person at the terminal| Console[ConsoleBackend]
     Start -->|Another agent| AgentB[AgentApproval]
     Start -->|A function of yours| Callback[CallbackBackend]
+    Start -->|A person in a chat| Chat[TelegramApproval, SlackApproval,<br/>DiscordApproval]
 
     classDef pick fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef backend fill:#189AB4,stroke:#7C90A0,color:#fff
 
     class Start pick
-    class Auto,Console,AgentB,Callback backend
+    class Auto,Console,AgentB,Callback,Chat backend
 ```
 
 <Tabs>
@@ -342,6 +419,82 @@ For runs that nobody watches and where every tool is safe.
 `setApprovalBackend(backend, manager)` sets it for one `ApprovalManager` instead. `setApprovalBackend(null)` removes it, and `getApprovalBackend()` gives the current one.
 
 On a server without a terminal, `setApprovalBackend(gateway.approvals)` asks the people connected to your [gateway](/js/advanced/gateway#approve-tools).
+
+### Approve From a Chat
+
+From version 1.15.0, a question can go to Telegram, Slack or Discord, with the buttons "✅ Approve" and "❌ Deny".
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Chat
+    participant You
+
+    Agent->>Chat: Tool, risk and all arguments
+    You->>Chat: ✅ Approve
+    Chat-->>Agent: The tool runs
+```
+
+<Tabs>
+<Tab title="Telegram">
+```typescript no-check
+import { Agent, TelegramApproval, setApprovalBackend } from 'praisonai';
+
+// The token comes from TELEGRAM_BOT_TOKEN
+setApprovalBackend(new TelegramApproval({ chatId: '123456789' })); // your own user id
+
+const deleteFile = (path: string) => `deleted ${path}`;
+
+const agent = new Agent({
+  instructions: 'You look after files.',
+  tools: [deleteFile],
+  approval: true,
+});
+console.log(await agent.chat('Delete old.log'));
+```
+
+Write to your bot once before, because a Telegram bot cannot start a chat. In a private chat you are the one who may approve. A group needs `allowedApprovers`.
+</Tab>
+<Tab title="Slack">
+```typescript no-check
+import { SlackApproval, setApprovalBackend } from 'praisonai';
+
+// The tokens come from SLACK_BOT_TOKEN and SLACK_APP_TOKEN
+setApprovalBackend(new SlackApproval({
+  channel: 'C0123456789',
+  allowedApprovers: ['U0123456789'],
+}));
+```
+
+Turn on **Interactivity** in the settings of your Slack app, or no press arrives. For a direct message, give a user id as `channel`. Then `allowedApprovers` may be left out. Before Node.js 22, also run `npm install ws`.
+</Tab>
+<Tab title="Discord">
+```typescript no-check
+import { DiscordApproval, setApprovalBackend } from 'praisonai';
+
+// The token comes from DISCORD_BOT_TOKEN
+setApprovalBackend(new DiscordApproval({
+  channelId: '123456789012345678',
+  allowedApprovers: ['234567890123456789'],
+}));
+```
+
+Leave **Interactions Endpoint URL** empty in the settings of your Discord app, or no press arrives. `allowedApprovers` is always needed. Before Node.js 22, also run `npm install ws`.
+</Tab>
+</Tabs>
+
+| Option | Default | Description |
+|---|---|---|
+| `chatId`, `channel` or `channelId` | `TELEGRAM_CHAT_ID`, `SLACK_CHANNEL` or `DISCORD_CHANNEL_ID` | Where to ask, on Telegram, Slack or Discord |
+| `allowedApprovers` | `TELEGRAM_APPROVERS`, `SLACK_APPROVERS` or `DISCORD_APPROVERS` | User ids that may press the buttons |
+| `timeout` | `300` | Seconds to wait. Then the tool does not run |
+| `bot` | - | A [`Bot`](/js/bots) of this program that is running already |
+
+- A yes counts for this one call.
+- A question whose arguments are too long, or cannot be shown in full, has only the button "❌ Deny".
+- Without `bot`, use a token that no other program uses. Messages that wait for that bot, or arrive while a question is open, are lost.
+
+To let a bot ask the person who writes to it, see [Approve Tools in the Chat](/js/bots#approve-tools-in-the-chat).
 
 ### How long a yes counts
 

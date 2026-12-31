@@ -1,0 +1,268 @@
+---
+title: "Async DB Adapter"
+sidebarTitle: "Async DB Adapter"
+description: "Write a custom DB adapter with async def methods — works with chat(), start(), streams and achat()"
+icon: "database"
+---
+
+A custom DB adapter with `async def` methods stores and loads the conversation from `chat()`, streams and `achat()` alike.
+
+```python
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.db import DbMessage
+
+class MyAdapter:
+    messages = []  # your database goes here
+
+    async def on_agent_start(self, agent_name, session_id, user_id=None, metadata=None):
+        return [DbMessage(role=role, content=text) for sid, role, text in self.messages if sid == session_id]
+
+    async def on_user_message(self, session_id, content, metadata=None):
+        self.messages.append((session_id, "user", content))
+
+    async def on_agent_message(self, session_id, content, metadata=None):
+        self.messages.append((session_id, "assistant", content))
+
+def assistant():
+    return Agent(
+        name="Assistant",
+        instructions="Answer briefly.",
+        memory=MemoryConfig(db=MyAdapter(), session_id="s1"),
+    )
+
+assistant().chat("My name is Ana.")  # a sync call, with an async adapter
+```
+
+The user chats as usual; the agent calls your adapter to load earlier messages and store new ones.
+
+```mermaid
+graph LR
+    subgraph "Async DB Adapter"
+        Sync[💬 chat / start / run / iter_stream] --> Shared[🔄 Shared background loop]
+        Async[⚡ achat / arun / astart] --> Own[🔁 Your event loop]
+        Shared --> Adapter[🔌 Your async adapter]
+        Own --> Adapter
+        Adapter --> DB[✅ Database]
+    end
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Sync,Async agent
+    class Shared,Own process
+    class Adapter config
+    class DB result
+```
+
+<Note>
+Sync calls with `async def` methods need a release after PraisonAI 4.13.0 (`praisonaiagents` 1.13.0, [PR #8744](https://github.com/MervinPraison/PraisonAI/pull/8744)). Up to 4.13.0, only `achat()`, `arun()` and `astart()` await them; the other calls store and load nothing, and Python warns `coroutine ... was never awaited`.
+</Note>
+
+<Tip>
+For SQLite, PostgreSQL, MySQL and other [built-in backends](/features/persistence), you need no adapter of your own.
+</Tip>
+
+## Quick Start
+
+<Steps>
+<Step title="Simple Usage">
+Write the three `async def` methods above and pass the adapter as `db`; no base class is needed. A new agent with the same `session_id` knows the earlier messages. Add this to the code above:
+
+```python
+print(assistant().chat("What is my name?"))
+```
+</Step>
+
+<Step title="In Async Code">
+The same adapter works with `achat()`, without changes. Add this to the code above:
+
+```python
+import asyncio
+
+async def main():
+    await assistant().achat("My name is Ana.")
+    print(await assistant().achat("What is my name?"))
+
+asyncio.run(main())
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+A sync call hands each `async def` method to one background event loop and waits for the result.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant BgLoop as Background loop
+    participant Adapter as Your adapter
+
+    User->>Agent: chat("Hello")
+    Agent->>BgLoop: on_agent_start (first turn only)
+    BgLoop->>Adapter: await
+    Adapter-->>Agent: Earlier messages
+    Agent->>BgLoop: on_user_message
+    BgLoop->>Adapter: await
+    Agent->>Agent: Ask the model
+    Agent->>BgLoop: on_agent_message
+    BgLoop->>Adapter: await
+    Agent-->>User: Answer
+```
+
+| You call | `async def` methods run on | Calls `on_run_start` / `on_run_end` |
+|----------|----------------------------|-------------------------------------|
+| `chat()`, `run()` | The background loop | ✅ |
+| `start()` | The background loop | ✅, but not when it streams (`stream=True` or `output="stream"`) |
+| `iter_stream()` | The background loop | ❌ |
+| `achat()`, `arun()`, `astart()` | Your own event loop | ✅ |
+
+All sync calls in a process share this one loop, so connections stay open between turns and threads.
+
+### Methods the Agent calls
+
+Three methods are required; without them `MemoryConfig` raises `TypeError`.
+
+| Method | When | Required |
+|--------|------|----------|
+| `on_agent_start(agent_name, session_id, user_id, metadata)` | First turn; returns the earlier messages as a list of `DbMessage` | ✅ |
+| `on_user_message(session_id, content)` | The user sends a message | ✅ |
+| `on_agent_message(session_id, content)` | The agent answers | ✅ |
+| `on_assistant_message(session_id, content, tool_calls)` | The agent asks for tools; without it, `on_agent_message` gets the text only | Optional |
+| `on_tool_message(session_id, content, tool_call_id)` | A tool returns a result; without it, the result is not stored | Optional |
+| `on_run_start(session_id, run_id, input_content, metadata)` | A turn starts | Optional |
+| `on_run_end(session_id, run_id, output_content, status, metrics, metadata)` | A turn ends; `status` is `completed`, `error` or `cancelled` | Optional |
+
+Keep the parameter names, because the Agent passes most of them by name.
+
+To resume tool calls as well, write both `on_assistant_message` and `on_tool_message`, store `tool_calls` and `tool_call_id`, and return them from `on_agent_start`:
+
+```python
+DbMessage(role="assistant", content=text, tool_calls=tool_calls)
+DbMessage(role="tool", content=result, tool_call_id=tool_call_id)
+```
+
+The Agent does not call `on_tool_call`, `on_agent_end` or `close`; call them from your own code if you need them.
+
+---
+
+## Configuration Options
+
+Pass the adapter with `MemoryConfig(db=..., session_id=...)`.
+
+<Card title="MemoryConfig" icon="code" href="/sdk/reference/praisonaiagents/classes/MemoryConfig">
+  All memory options
+</Card>
+
+---
+
+## Common Patterns
+
+### PostgreSQL with a connection pool
+
+An `asyncpg` pool belongs to the event loop that opened it, so keep one pool per loop. This adapter then works with `chat()` and `achat()` in the same program.
+
+Run `pip install asyncpg` and create the table once:
+
+```sql
+CREATE TABLE chat (id SERIAL, session TEXT, role TEXT, content TEXT);
+```
+
+```python
+import asyncio
+import asyncpg
+from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents.db import DbMessage
+
+class PostgresAdapter:
+    def __init__(self, dsn):
+        self.dsn, self.pools, self.locks = dsn, {}, {}
+
+    async def pool(self):
+        loop = asyncio.get_running_loop()
+        async with self.locks.setdefault(loop, asyncio.Lock()):
+            if loop not in self.pools:
+                self.pools[loop] = await asyncpg.create_pool(self.dsn, min_size=1)
+        return self.pools[loop]
+
+    async def add(self, session_id, role, content):
+        pool = await self.pool()
+        await pool.execute("INSERT INTO chat (session, role, content) VALUES ($1, $2, $3)", session_id, role, content)
+
+    async def on_agent_start(self, agent_name, session_id, user_id=None, metadata=None):
+        pool = await self.pool()
+        rows = await pool.fetch("SELECT role, content FROM chat WHERE session = $1 ORDER BY id", session_id)
+        return [DbMessage(role=row["role"], content=row["content"]) for row in rows]
+
+    async def on_user_message(self, session_id, content, metadata=None):
+        await self.add(session_id, "user", content)
+
+    async def on_agent_message(self, session_id, content, metadata=None):
+        await self.add(session_id, "assistant", content)
+
+agent = Agent(
+    name="Assistant",
+    instructions="Answer briefly.",
+    memory=MemoryConfig(db=PostgresAdapter("postgresql://localhost/mydb"), session_id="s1"),
+)
+agent.chat("Hello")
+```
+
+### Sync and async methods in one adapter
+
+Each method may be `def` or `async def`; the Agent runs each one the right way.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Do not share one connection between chat() and achat()">
+<Warning>
+The two run on different event loops. A connection opened on one fails on the other, and you only see a log warning and missing messages.
+</Warning>
+
+To use both, keep one pool per loop, as in the [PostgreSQL example](#postgresql-with-a-connection-pool).
+
+Call `asyncio.run(main())` once for the whole program, not once per message. Each call starts a new loop, and the pool of a finished loop stays open until the database has no free connections.
+</Accordion>
+
+<Accordion title="In async code, use achat()">
+`chat()` also works inside a running event loop, but it blocks that loop until the turn is done. Use `await agent.achat(...)` there.
+</Accordion>
+
+<Accordion title="Return DbMessage objects, not rows">
+`on_agent_start` returns a list of `DbMessage`, or `[]` for a new session. Plain dicts or tuples give the warning `Failed to initialize DB session`, and the earlier messages are not loaded.
+</Accordion>
+
+<Accordion title="Use a different session_id for each conversation">
+Everyone with the same `session_id` shares the history. In a web app, check that the id belongs to the signed-in user.
+</Accordion>
+
+<Accordion title="Plan for a slow or failing database">
+A method that raises does not stop the agent: the user gets the answer, and the log shows a warning such as `Failed to persist message to DB`. A method that never returns blocks the caller, so limit the wait. In the PostgreSQL adapter:
+
+```python
+async def on_user_message(self, session_id, content, metadata=None):
+    await asyncio.wait_for(self.add(session_id, "user", content), timeout=5)
+```
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Async DB Hooks" icon="webhook" href="/features/async-db-hooks">
+  The built-in PraisonAIDB adapter and its aon_* methods
+</Card>
+<Card title="Persistence" icon="floppy-disk" href="/features/persistence">
+  Built-in storage backends
+</Card>
+</CardGroup>

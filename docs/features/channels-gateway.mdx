@@ -51,7 +51,8 @@ sequenceDiagram
 
     User->>Agent: Request
     Agent->>Feature: Process request
-    Feature-->>Agent: Result    Agent-->>User: Response
+    Feature-->>Agent: Result
+    Agent-->>User: Response
 ```
 
 <Note>
@@ -165,7 +166,11 @@ export SLACK_APP_TOKEN="xapp-your-app-token"
 ```bash
 export WHATSAPP_ACCESS_TOKEN="your_access_token"
 export WHATSAPP_PHONE_NUMBER_ID="your_phone_number_id"
+export WHATSAPP_VERIFY_TOKEN="your_verify_token"
+export WHATSAPP_APP_SECRET="your_app_secret"
 ```
+
+After `praisonai-bot` 0.3.16, WhatsApp also runs from `gateway.yaml` and uses this Cloud API by default. Write `mode: web` or `whatsapp_mode: web` to scan a QR code instead. See [Run from Gateway YAML](/features/whatsapp-bot#run-from-gateway-yaml).
 
 ### Signal Setup
 
@@ -199,15 +204,17 @@ channels:
 
 ### Webhook Setup
 
-Route any third-party HTTP webhook (GitHub, Stripe, CI) to an agent with a `type: webhook` channel and declarative routes — no adapter code.
+Route any third-party HTTP webhook (GitHub, Stripe, CI) to an agent with a `platform: webhook` channel and declarative routes — no adapter code.
 
 ```yaml
 channels:
   github:
-    type: webhook
+    platform: webhook
     path: /hooks/github
     verify:
-      hmac: { header: X-Hub-Signature-256, secret: ${GITHUB_WEBHOOK_SECRET} }
+      hmac:
+        header: X-Hub-Signature-256
+        secret: ${GITHUB_WEBHOOK_SECRET}
     routes:
       - when: { field: headers.X-GitHub-Event, equals: issues }
         prompt: "New issue #{{ payload.issue.number }}: {{ payload.issue.title }}"
@@ -227,6 +234,8 @@ channels:
 ```
 
 Or drop a single-file adapter into `~/.praisonai/channels/*.py`. See [Custom Gateway Channel (Zero-Code)](/features/gateway-custom-channel) for both surfaces, the precedence ladder, and the trust model.
+
+A `base_url` directly on a channel names its chat server, so the [model-address check](/features/yaml-model-address-trust#channel-addresses-are-not-model-addresses) skips it.
 
 ---
 
@@ -305,21 +314,19 @@ Use `BotOS` for advanced multi-platform management:
 <Tip>Pass `reliability="production"` to enable graceful drain + inbound admission control in one line. See [Gateway Reliability](/features/gateway-reliability).</Tip>
 
 ```python
+from praisonaiagents import Agent
 from praisonai.bots import BotOS
 
-# Initialize BotOS with all available platforms
-bot_os = BotOS(reliability="production")  # or "default" / "off"
+# Each platform reads its token from the environment,
+# for example TELEGRAM_BOT_TOKEN and DISCORD_BOT_TOKEN
+bot_os = BotOS(
+    agent=Agent(name="assistant", instructions="Be helpful."),
+    platforms=["telegram", "discord"],
+    reliability="production",  # or "default" / "off"
+)
 
-# Platforms auto-detected from environment variables
-available_platforms = bot_os.get_available_platforms()
-# ['telegram', 'discord'] # Based on set environment variables
-
-# Start specific platforms
-await bot_os.start_platform('telegram')
-await bot_os.start_platform('discord')
-
-# Or start all available
-await bot_os.start_all()
+# Start all of them
+bot_os.run()
 ```
 
 ---
@@ -559,31 +566,29 @@ if __name__ == "__main__":
 
 ## Reachable Targets
 
-Give the agent a named directory of channels it can deliver to. When a message arrives, the agent's system prompt lists which channels are reachable by friendly name.
+Give the agent the `send_message` tool and a named directory of channels it can deliver to. The agent asks the tool which channels are reachable and sends to them by friendly name.
 
 ```python
-from praisonai.bots import TelegramBot
-from praisonai.bots.delivery import ChannelDirectory
+from praisonai.bots import BotOS
 from praisonaiagents import Agent
-
-directory = ChannelDirectory()
-directory.set_home_channel("slack", "C0123456")   # default slack target
-directory.add_alias("team", "slack", "C0123456")  # friendly alias
-directory.add_alias("ops", "discord", "987654321")
 
 agent = Agent(
     name="gateway",
     instructions="Help users. Deliver to team or ops channels when asked.",
+    tools=["send_message"],
 )
 
-bot = TelegramBot(
-    token="your-telegram-token",
-    agent=agent,
-    channel_directory=directory,
-)
+botos = BotOS(agent=agent, platforms=["telegram", "slack", "discord"])
+
+directory = botos.delivery_router.directory
+directory.set_home_channel("slack", "C0123456")   # default slack target
+directory.add_alias("team", "slack", "C0123456")  # friendly alias
+directory.add_alias("ops", "discord", "987654321")
+
+botos.run()
 ```
 
-`describe_targets()` compiles the list that appears in the agent prompt:
+`describe_targets()` compiles the list that the tool returns for `action="list"`:
 
 | Entry Type | How to Configure | Appears As |
 |---|---|---|
@@ -695,17 +700,17 @@ token = "123456:hardcoded_token"  # Security risk
 </Accordion>
 
 <Accordion title="Handle rate limits gracefully">
-Different platforms have different rate limits:
+Different platforms have different rate limits. The bots know them and slow down by themselves, so there is nothing to set. To limit how many turns one user may start, use `per_user_per_minute`:
 
 ```python
-# Built-in rate limiting
+from praisonaiagents import Agent
 from praisonai.bots import BotOS
 
-bot_os = BotOS(rate_limit_config={
-    'telegram': {'requests_per_second': 30},
-    'discord': {'requests_per_minute': 50},
-    'slack': {'requests_per_minute': 100}
-})
+bot_os = BotOS(
+    agent=Agent(name="assistant", instructions="Be helpful."),
+    platforms=["telegram", "discord"],
+    per_user_per_minute=20,
+)
 ```
 </Accordion>
 
@@ -716,8 +721,11 @@ Set up monitoring for production deployments:
 # Health check endpoint
 @app.get("/health")
 async def health_check():
-    bot_status = await bot_os.get_platform_status()
-    return {"status": "healthy", "bots": bot_status}
+    results = await bot_os.health()
+    return {
+        "status": "healthy" if all(r.ok for r in results.values()) else "unhealthy",
+        "bots": {name: r.ok for name, r in results.items()},
+    }
 ```
 </Accordion>
 

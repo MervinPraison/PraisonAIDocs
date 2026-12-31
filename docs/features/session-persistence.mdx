@@ -268,7 +268,7 @@ Each turn saves everything a later turn needs, so the agent can refer to the too
 Models that run through LiteLLM, such as `anthropic/...`, save their tool calls and results since PraisonAI PR [#8116](https://github.com/MervinPraison/PraisonAI/pull/8116). Before that, only the final text was saved.
 
 <Warning>
-Tool arguments and results are stored as plain text and sent to the model again on later turns. Use [`EncryptedSessionStore`](/features/encrypted-session-store) to encrypt them on disk, or an `AFTER_TOOL` hook to rewrite a result before it is stored.
+Tool arguments and results are stored as plain text and sent to the model again on later turns. Use [`EncryptedSessionStore`](/features/encrypted-session-store) to encrypt them on disk, or an `AFTER_TOOL` hook to rewrite a result before it is stored. A late [deferred result](/features/deferred-and-progress-tools) does not pass through `AFTER_TOOL`, so remove secrets before you call `resolve_deferred(...)`.
 </Warning>
 
 <AccordionGroup>
@@ -280,7 +280,7 @@ Tool arguments and results are stored as plain text and sent to the model again 
     On models that run through LiteLLM, these are left out too:
 
     - Calls with malformed arguments, and calls that timed out or were cancelled
-    - Calls that returned a deferred result (`defer(...)`)
+    - Calls that returned a deferred result (`defer(...)`). In a release newer than 4.13.0, `auto_save` saves a call whose [result has arrived](/features/session-store#late-deferred-results)
     - Calls in a stream that you stop reading early
     - Calls in a run with `ExecutionConfig(durable=True)`
     - All tool calls of Ollama models
@@ -346,7 +346,13 @@ As of PraisonAI PR [#7058](https://github.com/MervinPraison/PraisonAI/pull/7058)
 <Note>
 A non-empty streamed reply is stored once when `auto_save` names the agent's own session, as in `MemoryConfig(session_id="s", auto_save="s")` or `MemoryConfig(history=True, auto_save="s")`. If the session store refuses a reply from `agent.iter_stream()`, auto-save writes it instead. Up to PraisonAI 4.12.0 (before [PR #8543](https://github.com/MervinPraison/PraisonAI/pull/8543), merged 2026-12-26), `agent.iter_stream()` could store its reply twice, and after `agent.start(..., stream=True)` the next `start()` or `iter_stream()` could store messages twice. A resumed agent then sent both copies to the model.
 
-Sessions that already hold doubled replies are not repaired. Saving to a different session, such as `auto_save="other"`, was not affected. A streamed turn that overlaps another turn on the same agent can still store a message twice.
+Sessions that already hold doubled replies are not repaired. A streamed turn that overlaps another turn on the same agent can still store a message twice.
+</Note>
+
+<Note>
+**Saving to a different session.** With `MemoryConfig(session_id="live", auto_save="live-copy")`, the agent writes the copy when the turn ends, for a stream after the last chunk. If you stop reading early or the turn fails, nothing is added to the copy at that point, and later turns may not add the missing messages. A restarted agent adds only the restored turns that the copy lacks. Give each agent its own copy: agents that share one can still repeat turns in it.
+
+Up to PraisonAI 4.13.0, `agent.start(..., stream=True)` [left the last turn out of the copy](/features/sessions#auto-save-sessions), and a restarted agent added all restored turns to it again. Later releases fix both ([PR #8772](https://github.com/MervinPraison/PraisonAI/pull/8772)), but do not repair copies that already hold repeated turns.
 </Note>
 
 Custom session stores that do not implement `set_chat_history` fall back to `add_message()` with a logged warning — those stores may produce duplicates on repeated `save_state()` calls until they add `set_chat_history`.
@@ -401,7 +407,7 @@ Multiple processes (a gateway worker and a bot worker, several uvicorn workers, 
 When a session store cannot write a turn, it saves the turn to a salvage folder and puts it back the next time the session is used.
 
 <Note>
-This describes releases after PraisonAI 4.12.0 (PR [#8581](https://github.com/MervinPraison/PraisonAI/pull/8581)). Up to 4.12.0, `SqliteTranscriptStore` and `HierarchicalSessionStore` dropped a refused turn without firing the hook. The other stores saved it, but it could come back after a clear or delete, and the folder had no limits.
+This describes PraisonAI 4.13.0 and later (PR [#8581](https://github.com/MervinPraison/PraisonAI/pull/8581)). Up to 4.12.0, `SqliteTranscriptStore` and `HierarchicalSessionStore` dropped a refused turn without firing the hook. The other stores saved it, but it could come back after a clear or delete, and the folder had no limits.
 </Note>
 
 ```mermaid
@@ -683,7 +689,7 @@ agent = Agent(
 ```
 
 <Note>
-The optional `on_assistant_message` / `on_tool_message` hooks (PraisonAI PR [#5082](https://github.com/MervinPraison/PraisonAI/pull/5082)) persist assistant `tool_calls` and `role="tool"` results so a resumed DB session replays the same tool transcript. See [Custom DB Adapter](/features/persistence#custom-db-adapter).
+The optional `on_assistant_message` / `on_tool_message` hooks (PraisonAI PR [#5082](https://github.com/MervinPraison/PraisonAI/pull/5082)) persist assistant `tool_calls` and `role="tool"` results so a resumed DB session replays the same tool transcript. See [Custom DB Adapter](/features/async-db-adapter).
 </Note>
 
 <Note>
@@ -712,12 +718,17 @@ On Anthropic models this injects `cache_control` breakpoints on the system block
 
 Bots use the **same session store** as agents. Each user gets a persistent session that survives bot restarts.
 
-Configure via `bot.yaml`:
+Configure via `gateway.yaml` (needs a release after PraisonAI 4.13.0, [PR #8733](https://github.com/MervinPraison/PraisonAI/pull/8733); up to 4.13.0 the `session:` block is not applied, [use Python](/features/bot-session-reset)):
 
 ```yaml
+agents:
+  assistant:
+    instructions: "Help users."
+
 channels:
   telegram:
     token: ${TELEGRAM_TOKEN}
+    allowed_users: ["12345"]   # who may write to the bot
     session:
       max_history: 50
       reset:
@@ -727,15 +738,8 @@ channels:
 
 Run your bot:
 
-```python
-from praisonaiagents import Agent, MemoryConfig
-from praisonai.bots import TelegramBot
-
-bot = TelegramBot(
-    token="YOUR_BOT_TOKEN",
-    agent=Agent(name="Assistant", instructions="Help users."),
-)
-bot.run()
+```bash
+praisonai gateway start --config gateway.yaml
 ```
 
 ### max_history Resolution
@@ -769,11 +773,11 @@ graph TB
 
 ### Bot Session Configuration
 
-Configure these settings in your `bot.yaml` under each channel:
+Configure these settings in your `gateway.yaml` under each channel:
 
 | Setting | YAML key | Type | Default | Description |
 |---|---|---|---|---|
-| Per-channel history limit | `max_history` | `int` | `100` | Highest precedence. Caps messages kept per user. |
+| Per-channel history limit | `max_history` | `int` | `100` | Highest precedence, but only read when the channel also has a `session:` block. Caps messages kept per conversation. |
 | Session-scoped history limit | `session.max_history` | `int` | `100` | Used when `max_history` is not set. |
 | Session reset mode | `session.reset.mode` | `string` | `"none"` | `none`, `idle`, `daily`, or `both`. |
 | Idle reset threshold | `session.reset.idle_minutes` | `int` | `60` | Minutes of inactivity before reset (when mode includes `idle`). |
@@ -789,7 +793,7 @@ When compaction is enabled, `max_history` becomes a hard upper bound (`max_histo
 </Note>
 
 <Note>
-`max_history` at the channel level takes precedence over `session.max_history`. Use `session.max_history` for new configs — it is the preferred form.
+`max_history` at the channel level takes precedence over `session.max_history`, but is ignored when the channel has no `session:` block. Use `session.max_history` for new configs — it is the preferred form.
 </Note>
 
 ### Session Reset Policies

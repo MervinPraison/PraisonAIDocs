@@ -1,0 +1,287 @@
+---
+title: "Chat with Your Own Context"
+sidebarTitle: "Chat with Context"
+description: "Give an agent retrieved documents for one turn, without filling its chat history"
+icon: "message"
+---
+
+`chat_with_context()` answers a question from documents you have already retrieved, and the documents go to the model for that turn only.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Policy Assistant",
+    instructions="Answer from the retrieved policy excerpts only.",
+    knowledge=["policies.pdf"],
+)
+
+question = "What is the refund window?"
+context = agent.retrieve(question)
+print(agent.chat_with_context(question, context))
+```
+
+The user asks a question; you choose which documents the agent sees, and the agent answers from them and lists its sources.
+
+<Note>
+Reading files needs `pip install "praisonaiagents[knowledge]"`. Without it, the agent answers without your documents.
+</Note>
+
+```mermaid
+graph LR
+    Q[💬 Question] --> P[🧠 Prompt for this turn]
+    D[📄 Retrieved documents] --> P
+    P --> A[✅ Answer]
+    Q --> H[🗂️ Chat history]
+    A --> H
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Q,D input
+    class P process
+    class A output
+    class H store
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Simple Usage">
+
+Turn off automatic search with `auto_retrieve=False`, then decide yourself when to search:
+
+```python
+from praisonaiagents import Agent, KnowledgeConfig
+
+agent = Agent(
+    name="Policy Assistant",
+    instructions="Answer from the retrieved policy excerpts only.",
+    knowledge=KnowledgeConfig(sources=["policies.pdf"], auto_retrieve=False),
+)
+
+context = agent.retrieve("refund window")
+print(agent.chat_with_context("What is the refund window?", context))
+print(agent.chat("Thanks!"))  # no search, no documents sent
+```
+
+</Step>
+
+<Step title="With Your Own Documents">
+
+Text from any search system works: put it in a `ContextPack`.
+
+```python
+from praisonaiagents import Agent, Citation, ContextPack
+
+agent = Agent(
+    name="Policy Assistant",
+    instructions="Answer from the retrieved policy excerpts only.",
+)
+
+excerpt = "Refunds are accepted within 30 days of purchase."
+context = ContextPack(
+    context=excerpt,
+    citations=[Citation(id="1", source="policies.pdf", text=excerpt)],
+)
+
+print(agent.chat_with_context("What is the refund window?", context))
+```
+
+The sources follow the [answer](/features/output#spaces-and-line-breaks-in-the-answer) after one blank line:
+
+```text
+Sources:
+  [1] policies.pdf
+```
+
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+The model sees the question and the documents, but the chat history does not keep the documents.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant RAG
+    participant LLM
+    participant History
+
+    User->>Agent: Question
+    Agent->>RAG: retrieve(question)
+    RAG-->>Agent: Documents
+    Agent->>LLM: Earlier turns + question + documents
+    LLM-->>Agent: Answer
+    Agent->>History: Question and answer, not the documents
+    Agent-->>User: Answer + sources
+```
+
+| On this turn | On later turns |
+|---|---|
+| The documents you pass go to the model with your question | They are not sent again |
+| The agent does not search its own `knowledge` | `chat()` searches as usual |
+
+If a follow-up question needs the same documents, pass `context` again.
+
+This keeps the history short, not the documents secret. An answer or tool call that quotes them stays in the history, and traces or an external backend may keep them too.
+
+<Note>
+Since PraisonAI PR [#8766](https://github.com/MervinPraison/PraisonAI/pull/8766). Earlier versions kept the documents in the chat history and sent them again on every turn. They also searched the agent's own `knowledge`, did not use `context_template` for your documents, and listed sources under a blocked reply.
+</Note>
+
+---
+
+## Guardrails check the documents too
+
+A guardrail with `validate_input` checks the documents first, then the question, and can block or rewrite either one.
+
+```mermaid
+graph LR
+    D[📄 Documents] --> G1{🛡️ Check documents}
+    G1 -->|allowed| G2{🛡️ Check question}
+    G2 -->|allowed| L[🤖 LLM]
+    G1 -->|blocked| B[🔒 Blocked reply]
+    G2 -->|blocked| B
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef blocked fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class D input
+    class G1,G2 check
+    class L ok
+    class B blocked
+```
+
+```python
+from praisonaiagents import Agent, ContextPack
+
+class ProtectData:
+    def validate_input(self, content, **kwargs):
+        if "CONFIDENTIAL" in content:
+            return False, "confidential document"
+        return True, content.replace("555-0100", "[phone]")
+
+agent = Agent(
+    name="Policy Assistant",
+    instructions="Answer from the retrieved policy excerpts only.",
+    guardrails=ProtectData(),
+)
+
+context = ContextPack(context="CONFIDENTIAL: refund limits per customer")
+print(agent.chat_with_context("What is the refund limit?", context))
+print(agent.last_guardrail_error)  # confidential document
+```
+
+- A blocked turn never reaches the model. It returns the [fixed blocked reply](/features/guardrail-blocked-response) with no sources.
+- If the guardrail empties the documents, the agent answers from the question alone, with no sources.
+- Guardrails written as a plain function or a string check only the answer. See [Input-side validation](/features/guardrails#input-side-validation).
+- Only the document text you pass is checked, not the source names. Documents that `chat()` finds by its own search are not checked.
+
+---
+
+## Turns started inside yours do not get the documents
+
+A turn that a hook, a guardrail or a tool starts inside yours does not receive your documents.
+
+This is not a security boundary: `before_llm` and `after_llm` hooks see the whole request, and the model can pass document text to a tool.
+
+```mermaid
+graph TB
+    C[📄 Documents] --> O[🧠 Your turn]
+    O -->|starts| N[🔧 Turn started by a hook or tool]
+    N --> X[Works without your documents]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class C input
+    class O,N process
+    class X output
+```
+
+---
+
+## Configuration Options
+
+`chat_with_context()` takes these arguments:
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `message` | `str` | required | The question. This is what the history keeps |
+| `context` | `ContextPack` | required | The documents, from `agent.retrieve()`, `rag.retrieve()` or built by you |
+| `citations_mode` | `str` | `"append"` | `"append"` lists the sources under the answer. `"hidden"` and `"none"` leave them out |
+| `**kwargs` | | | Any other argument of `agent.chat()` |
+
+### Change how the documents are wrapped
+
+By default the documents are placed between `<retrieved_context>` tags. Set `context_template` to use your own wording:
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(
+    name="Policy Assistant",
+    instructions="Answer from the retrieved policy excerpts only.",
+    knowledge=["policies.pdf"],
+    retrieval_config={"context_template": "Policy excerpts:\n{context}"},
+)
+```
+
+`{context}` is replaced by the documents. The same template is used when the agent searches by itself. See [every `RetrievalConfig` field](/features/rag#every-retrievalconfig-field).
+
+---
+
+## Which one should I use?
+
+```mermaid
+graph TB
+    Q{When should<br/>the agent search?}
+    Q -->|On every question| K["Agent(knowledge=...)"]
+    Q -->|Only when a question needs it| A[AutoRagAgent]
+    Q -->|When my code says so| C[chat_with_context]
+
+    classDef q fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef pick fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Q q
+    class K,A,C pick
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Retrieve again when the topic changes">
+Documents found for one question may not answer the next one. Call `agent.retrieve()` with the new question.
+</Accordion>
+<Accordion title="Pass the plain question as the message">
+Do not paste the documents into `message`. Everything in `message` stays in the history.
+</Accordion>
+<Accordion title="Keep the sources visible">
+The default `citations_mode="append"` lets users check an answer. Use `"none"` when you show `context.citations` in your own interface.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="RAG" icon="database" href="/features/rag">
+  Let the agent search your documents by itself
+</Card>
+<Card title="AutoRagAgent" icon="robot" href="/sdk/praisonaiagents/agents/auto_rag_agent">
+  Search only when a question needs it
+</Card>
+</CardGroup>

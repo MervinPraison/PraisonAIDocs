@@ -127,6 +127,8 @@ A call that gives [the same argument twice](/features/tool-call-self-repair#a-ca
 
 `RetryPolicy.retry_on` still matches error text. An error like `"429 too many requests"` is classed as `rate_limit` and retried by default. A tool whose *raised* message only looks like a rate limit is not mistaken for a model error.
 
+The text must contain a whole phrase, such as `rate limit`, `connection refused` or `network error`. See [the list of phrases](/features/tool-retry-policy#how-it-works). Up to PraisonAI 4.13.0, [similar words were enough](/features/tool-retry-policy#similar-words-are-not-retried).
+
 ### Sync and async
 
 `chat()`, `achat()`, `start()` and `astart()` behave the same way, and the model gets the same error text from each.
@@ -134,6 +136,82 @@ A call that gives [the same argument twice](/features/tool-call-self-repair#a-ca
 ### External tool errors keep their shape
 
 An external tool that returns `{"error": "..."}` keeps that dict shape instead of being flattened to a text block ([PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016)). The error text is still wrapped in the `<external_tool_result>` fence (prompt-injection protection), but the top-level `error` key and the framework flags — `timeout`, `circuit_open`, `permission_denied`, `loop_blocked`, `guardrail_denied`, `approval_denied`, `approval_error`, `mcp_error`, `policy_denied`, `tool_pool_exhausted`, `_praison_raised`, `_praison_retryable` — stay readable, so retry, circuit-breaker, and loop-guard checks still recognise the error. The same holds for an external tool that raises.
+
+Only a non-empty `error` is treated as an error. See [An empty `error` field is a success](#an-empty-error-field-is-a-success).
+
+### An empty `error` field is a success
+
+A tool can include an `error` field in every result and leave it empty when all went well ([PR #8844](https://github.com/MervinPraison/PraisonAI/pull/8844)).
+
+```python
+from praisonaiagents import Agent
+
+def save_report(text: str) -> dict:
+    """Save the report to a file."""
+    try:
+        with open("report.txt", "w") as f:
+            f.write(text)
+        return {"path": "report.txt", "error": ""}   # success
+    except OSError as e:
+        return {"path": "", "error": str(e)}         # failure
+
+agent = Agent(name="Reporter", tools=[save_report])
+agent.start("Write a two-line status report and save it")
+```
+
+```mermaid
+graph LR
+    T[🔧 Tool returns<br/>a dict] --> C{Is error<br/>empty?}
+    C -->|Empty or missing| R[✅ Model reads<br/>the result]
+    C -->|Has a value| E[📨 Model reads<br/>the error]
+
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef mid fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef err fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class T tool
+    class C mid
+    class R success
+    class E err
+```
+
+| Your model | `"error": ""` | `"error": "disk full"` |
+|---|---|---|
+| OpenAI, such as `gpt-6-luna` | The dict as JSON | The dict as JSON |
+| Other providers through LiteLLM, such as `anthropic/claude-sonnet-5-5` | The dict as JSON | `Error: disk full. Please inform the user that the operation could not be completed.` |
+| Ollama, such as `ollama/llama3.2` | The dict, inside a short message | `disk full`, inside a message that asks the model to say it could not be done, without repeating the raw error |
+
+- **Empty values:** `""`, `None`, `False` and `0` all count as empty.
+- **Only `error` decides what the model reads:** `{"success": False, "error": ""}` reaches it as a normal result, so put the reason in `error`.
+- **Lists:** on LiteLLM and Ollama, a list from your own tool counts as an error when its first entry is a dict with a non-empty `error`.
+
+Up to PraisonAI 4.13.0, LiteLLM and Ollama models read an empty `error` field as a failure, also from the built-in `download_file` tool. There, leave the field out on success in your own tools.
+
+### Truncated tool errors keep their retry category
+
+An error too long for the tool's [token budget](/features/context-per-tool-budgets) or output limit is shortened for the model, but it still counts as the same failure ([PR #8754](https://github.com/MervinPraison/PraisonAI/pull/8754)).
+
+```mermaid
+graph LR
+    T[🔧 Tool returns<br/>a long error] --> C[🏷️ Original error<br/>is classified]
+    C --> S[✂️ Error text<br/>is shortened]
+    S --> M[🤖 Model reads<br/>the short error]
+    C --> R[🔁 Retry policy uses<br/>the original category]
+
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef mid fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef success fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class T tool
+    class C,S mid
+    class M agent
+    class R success
+```
+
+- **Retry category:** `timeout`, `rate_limit`, `connection_error` or `unknown` comes from the original error, not from the shortened text.
+- **Framework flags:** the flags listed above stay readable, so circuit-breaker and loop-guard checks still recognise the failure.
 
 ### Raised errors pass the result guardrail
 
@@ -181,7 +259,7 @@ graph LR
 
 ### Durable runs
 
-The error is recorded as the tool's result and the run carries on — it is not finalized `failed` because a tool raised. See [Durable Tool Runs](/features/durable-tool-runs).
+The error is recorded as the tool's result and the run carries on — it is not finalized `failed` because a tool raised. If the error was shortened, its original retry category is recorded too, so a resumed run keeps it. See [Durable Tool Runs](/features/durable-tool-runs).
 
 ---
 

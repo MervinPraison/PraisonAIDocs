@@ -7,7 +7,7 @@ icon: "webhook"
 Memory lifecycle hooks let your memory backend react when the agent compresses context, switches sessions, writes to memory, or delegates to a subagent.
 
 <Note>
-This page is about lifecycle callbacks on a `Memory` subclass. For the standalone `.praisonai/hooks.json`-driven utility see [Memory HooksManager](/features/memory-hooks-manager). For hooks that fire around agent tool/LLM calls see [Hooks](/features/hooks).
+This page is about lifecycle callbacks on your memory class. For the standalone `.praisonai/hooks.json`-driven utility see [Memory HooksManager](/features/memory-hooks-manager). For hooks that fire around agent tool/LLM calls see [Hooks](/features/hooks).
 </Note>
 
 <Note>
@@ -15,22 +15,23 @@ This page's callbacks are on the `Memory` **backend** — they run when the runt
 </Note>
 
 ```python
-from praisonaiagents import Agent, Memory
+from praisonaiagents import Agent, ExecutionConfig
 
-class MyMemory(Memory):
+class MyMemory:
     def on_pre_compress(self, messages):
-        return "User prefers concise answers"
+        print(f"Save these {len(messages)} messages")
 
 agent = Agent(
     name="Assistant",
     instructions="Help the user.",
     memory=MyMemory(),
+    execution=ExecutionConfig(context_compaction=True),
 )
 
 agent.start("Tell me about Mars")
 ```
 
-The user chats normally; lifecycle hooks fire on compression, session changes, and delegation so memory stays in sync.
+The user chats normally. When the chat gets too long, your memory gets the older messages before they are dropped.
 
 ```mermaid
 graph LR
@@ -57,43 +58,87 @@ graph LR
 
 ## Quick Start
 
+<Note>
+Needs a release after PraisonAI 4.13.0. Up to 4.13.0, only context management calls `on_pre_compress`. It then sends the whole chat each time, also inside `agent.ephemeral()`.
+</Note>
+
 <Steps>
 <Step title="Simplest">
-Override just one hook to get started:
+One hook is enough. The limit of 100 tokens is only there to show the effect in a short chat with the default model.
 
+<Tabs>
+<Tab title="Sync">
 ```python
-from praisonaiagents import Agent
-from praisonaiagents import Memory
+from praisonaiagents import Agent, ExecutionConfig
 
-class MyMemory(Memory):
+class NotebookMemory:
+    def __init__(self):
+        self.saved = []
+
     def on_pre_compress(self, messages):
-        print(f"About to discard {len(messages)} messages")
-        return "User prefers concise answers"
+        self.saved.extend(m["content"] for m in messages if m["role"] == "user")
 
+memory = NotebookMemory()
 agent = Agent(
     name="Assistant",
-    instructions="Help the user",
-    memory=MyMemory(),
+    instructions="Help the user.",
+    memory=memory,
+    execution=ExecutionConfig(context_compaction=True, max_context_tokens=100),
 )
 
-agent.start("Tell me about Mars")
+for prompt in ("My name is Ada.", "I like coffee.", "What is 2+2?"):
+    agent.chat(prompt)
+
+print(memory.saved)  # ['My name is Ada.', 'I like coffee.']
 ```
+</Tab>
+<Tab title="Async">
+```python
+import asyncio
+from praisonaiagents import Agent, ExecutionConfig
+
+class AsyncNotebookMemory:
+    def __init__(self):
+        self.saved = []
+
+    async def aon_pre_compress(self, messages):
+        self.saved.extend(m["content"] for m in messages if m["role"] == "user")
+
+async def main():
+    memory = AsyncNotebookMemory()
+    agent = Agent(
+        name="Assistant",
+        instructions="Help the user.",
+        memory=memory,
+        execution=ExecutionConfig(context_compaction=True, max_context_tokens=100),
+    )
+    for prompt in ("My name is Ada.", "I like coffee.", "What is 2+2?"):
+        await agent.achat(prompt)
+    print(memory.saved)  # ['My name is Ada.', 'I like coffee.']
+
+asyncio.run(main())
+```
+</Tab>
+</Tabs>
+
+<Note>
+Pass your own object with `memory=`. A backend [registered by name](/features/custom-memory-adapters) does not get these calls.
+</Note>
 </Step>
 
 <Step title="All Four Hooks">
 Implement all lifecycle hooks for full control:
 
 ```python
-from praisonaiagents import Agent
-from praisonaiagents import Memory
+from praisonaiagents import Agent, ExecutionConfig, Memory
 
 class FullHooksMemory(Memory):
     def on_pre_compress(self, messages):
         # Extract facts before compression
-        facts = [msg['content'] for msg in messages if 'fact:' in msg.get('content', '')]
+        facts = [msg['content'] for msg in messages
+                 if msg.get('role') == 'user' and 'fact:' in (msg.get('content') or '')]
         for fact in facts:
             self.store_long_term(fact)
-        return f"Preserved {len(facts)} facts"
 
     def on_session_switch(self, new_session_id, *, parent_session_id="", reset=False):
         if reset:
@@ -108,7 +153,11 @@ class FullHooksMemory(Memory):
         # Store subagent results in knowledge base
         self.store_long_term(f"Task: {task} | Result: {result} | Agent: {agent_name}")
 
-agent = Agent(name="Assistant", memory=FullHooksMemory())
+agent = Agent(
+    name="Assistant",
+    memory=FullHooksMemory(),
+    execution=ExecutionConfig(context_compaction=True),
+)
 ```
 </Step>
 </Steps>
@@ -125,11 +174,12 @@ sequenceDiagram
     participant Memory
     
     User->>Agent: Long conversation
-    Agent->>Agent: Context utilization >= threshold?
-    Agent->>Hook: on_pre_compress(messages)
+    Agent->>Agent: Too long?
+    Agent->>Hook: on_pre_compress(older messages)
     Hook->>Memory: Extract & persist facts
-    Hook-->>Agent: Summary string
-    Agent->>User: Continues with compressed context
+    Agent->>Agent: Drop older messages
+    Agent->>User: Answer
+    Note over Agent,Hook: Next turn: messages already given are skipped
     
     User->>Agent: Delegate task
     Agent->>Agent: Execute subagent
@@ -139,7 +189,7 @@ sequenceDiagram
 
 | Event | Call Site | When It Fires |
 |-------|-----------|---------------|
-| `on_pre_compress` | `chat_mixin.py:_apply_context_management` | Context utilization ≥ `compact_threshold` |
+| `on_pre_compress` | `chat()` and `achat()` with compaction or context management | Before older messages may be dropped |
 | `on_memory_write` | `agent.py:store_memory` | After successful memory storage |
 | `on_delegation` | `handoff.py` (3 paths) | After subagent task completion |
 | `on_session_switch` | *Not yet wired* | Reserved for future session rotation |
@@ -163,7 +213,24 @@ async def aon_pre_compress(self, messages: list[dict]) -> str:
     pass
 ```
 
-**When does this fire?** When context utilization exceeds `compact_threshold` and the agent needs to discard older messages.
+**When does this fire?** Each time one of these is about to shorten the chat:
+
+| Feature | How to turn it on | Your hook gets |
+|---------|-------------------|----------------|
+| [Context compaction](/features/context-compaction) | `execution=ExecutionConfig(context_compaction=True)` | The older messages that may be dropped |
+| [Context management](/features/context-management) | `context=True`. Already on for agents with tools. | The whole chat, once it reaches `compact_threshold` |
+
+The messages can include tool results, such as file contents. Check `role` before you save.
+
+**What you can rely on:**
+
+- **No repeats.** You get each message once, so you can store what you receive. A later message with the same text counts as a repeat. After a restart, messages are offered again.
+- **Repeats are counted per user.** This needs [linked memory](/features/gateway-linked-memory) or `memory_user_scope(...)`. Without them, people who share an agent are not told apart.
+- **Errors do not stop the chat.** A warning is logged. You get the same messages again next time, if they are still in the chat history.
+- **Not called in private turns.** The hook does not run inside [`agent.ephemeral()`](/features/ephemeral-turns).
+- **The turn waits for the hook.** Keep it fast.
+
+The return value is not used. Save what you want to keep inside the hook.
 
 **Example:**
 ```python
@@ -171,14 +238,12 @@ def on_pre_compress(self, messages):
     # Extract structured facts before compression
     facts = []
     for msg in messages:
-        if msg.get('role') == 'user' and 'preference:' in msg.get('content', ''):
+        if msg.get('role') == 'user' and 'preference:' in (msg.get('content') or ''):
             facts.append(msg['content'])
     
     # Store in external graph database
     for fact in facts:
         self.graph_db.store(fact)
-    
-    return f"Extracted {len(facts)} preferences"
 ```
 
 ### on_session_switch
@@ -274,24 +339,40 @@ def on_delegation(self, task, result, *, agent_name="", metadata=None):
 
 ## Sync vs Async Selection
 
+For compaction, write `on_pre_compress` or `aon_pre_compress`. You do not need both.
+
 ```mermaid
 graph TB
-    A[Hook Called] --> B{Running in async context?}
-    B -->|Yes| C{Provider has aon_* method?}
-    B -->|No| E[Call sync on_* method]
-    C -->|Yes| D[Schedule async aon_* as fire-and-forget task]
-    C -->|No| E[Call sync on_* method]
+    A[Compaction] --> B{Which call?}
+    B -->|"chat()"| C{Has on_pre_compress?}
+    B -->|"achat()"| D{Has aon_pre_compress?}
+    C -->|Yes| S[Call on_pre_compress]
+    C -->|No| R[Run aon_pre_compress and wait]
+    D -->|Yes| W[Await aon_pre_compress]
+    D -->|No| T[Call on_pre_compress in a worker thread]
 
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
     classDef sync fill:#189AB4,stroke:#7C90A0,color:#fff
     classDef async fill:#10B981,stroke:#7C90A0,color:#fff
 
-    class A,B,C decision
-    class E sync
-    class D async
+    class A input
+    class B,C,D decision
+    class S,T sync
+    class R,W async
 ```
 
-The agent automatically detects the execution context. If you're in an async context and provide both sync and async versions, the async version runs as a fire-and-forget task for better performance.
+Context management uses `on_pre_compress` first, also in `achat()`.
+
+The other hooks work differently:
+
+| Hook | In async code |
+|------|---------------|
+| `on_memory_write` | `aon_memory_write` runs in the background if you have it, otherwise `on_memory_write` is called |
+| `on_delegation` | Always `on_delegation`. `aon_delegation` is not called yet. |
+| `on_session_switch` | Neither version is called yet |
+
+In sync code, only `on_memory_write` is called, not `aon_memory_write`.
 
 ---
 
@@ -326,7 +407,7 @@ All four hooks are optional with no-op defaults. The protocol uses `runtime_chec
 
 | Hook | Arguments | Return Type | When It Fires |
 |------|-----------|-------------|---------------|
-| `on_pre_compress` | `messages: list[dict]` | `str` | Context utilization ≥ threshold |
+| `on_pre_compress` | `messages: list[dict]` | `str` (not used) | Before older messages may be dropped |
 | `on_session_switch` | `new_session_id: str`, `parent_session_id: str`, `reset: bool` | `None` | Session ID changes (not yet called) |
 | `on_memory_write` | `action: str`, `target: str`, `content: str`, `metadata: dict` | `None` | After `store_memory()` success |
 | `on_delegation` | `task: str`, `result: str`, `agent_name: str`, `metadata: dict` | `None` | After subagent completion |
@@ -365,7 +446,6 @@ def on_pre_compress(self, messages):
     turns = [msg for msg in messages if msg.get('role') in ['user', 'assistant']]
     summary = self.summarizer.summarize(turns)
     self.store_long_term(f"Conversation summary: {summary}")
-    return "Key points preserved"
 ```
 
 ---
@@ -374,15 +454,15 @@ def on_pre_compress(self, messages):
 
 <AccordionGroup>
 <Accordion title="Keep hooks fast">
-Hooks run on the agent thread and can block execution. Keep operations lightweight or delegate to background workers for heavy processing like vector embeddings or API calls.
+The agent waits for most hooks. Keep operations lightweight or delegate to background workers for heavy processing like vector embeddings or API calls. In `on_pre_compress`, save the messages before you return.
 </Accordion>
 
-<Accordion title="Never raise from hooks">
-Hook failures are caught and logged at warning level. They should never break the agent loop. Always wrap your hook logic in try-catch and log errors appropriately.
+<Accordion title="Plan for a store that is down">
+Hook errors are logged as a warning and never stop the agent. If `on_pre_compress` raises an error, you usually get the same messages again. If you catch the error, they count as saved. With model names that include a provider, such as `anthropic/claude-sonnet-4-5`, the messages may already be gone. If you cannot lose them, retry inside the hook.
 </Accordion>
 
 <Accordion title="Use async variants for I/O">
-If your memory provider does network I/O (database calls, API requests), implement the `aon_*` async variants. The agent will automatically schedule them as fire-and-forget tasks in async contexts.
+If your store has an async client, write `aon_pre_compress` and `aon_memory_write`. See [Sync vs Async Selection](#sync-vs-async-selection) for when each one is called.
 </Accordion>
 
 <Accordion title="Implement only what you need">
@@ -401,8 +481,8 @@ All hooks are optional. Only implement the lifecycle events that matter for your
 <Card title="Advanced Memory" icon="database" href="/features/advanced-memory">
   Custom backends and advanced patterns
 </Card>
-<Card title="Context Compression" icon="compress" href="/features/context-compression">
-  How context compression triggers hooks
+<Card title="Context Compaction" icon="compress" href="/features/context-compaction">
+  Shorten long chats, which calls `on_pre_compress`
 </Card>
 <Card title="Handoffs" icon="handshake" href="/features/handoffs">
   Agent delegation and subagent patterns

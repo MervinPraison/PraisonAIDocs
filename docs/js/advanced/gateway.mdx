@@ -307,15 +307,33 @@ await operator.connect();
 </Steps>
 
 - The first answer counts. The other operators get `server_reply_ack`.
-- No answer within `approvalTimeout`, a cancelled turn and a stopped gateway refuse the tool.
+- No answer within `approvalTimeout`, a cancelled turn and a stopped gateway refuse the tool. An approval store helps [after a crash or a restart](#keep-open-approvals).
 - To answer later, for example after a click, return nothing from `onApproval` and call `operator.approve(requestId, true)`.
+- From version 1.15.0, the operator is also asked about arguments with a `BigInt`, `Map` or `Set`. A call with a function, a `Buffer` or a circular object in its arguments is refused without asking. Other objects, such as a `RegExp`, can appear as `{}`, so give tools that need approval plain JSON values.
 - An operator who connects later is asked about everything that is still open.
 - Without `authScopes`, every client that may connect is asked and may answer.
 - `setApprovalBackend()` is for the whole program, so it also covers agents outside the gateway.
 
-### Watch a Session
+### Watch or Co-write a Session
 
-`sessionVisibility: 'read_only'` lets other clients follow a session. They see the questions, the words and the tool calls, and cannot write. The default is `'private'`.
+`sessionVisibility` says what the other tokens in `authScopes` may do in a session. The default is `'private'`: nothing.
+
+```mermaid
+graph TB
+    Start{What do you want<br/>to do in the session?} -->|Start my own| Owner[Owner<br/>no role]
+    Start -->|Write in somebody else's| Member["role: 'member'<br/>gateway: 'shared'"]
+    Start -->|Only follow it| Viewer["role: 'viewer'<br/>gateway: 'read_only' or 'shared'"]
+
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Start check
+    class Owner,Member,Viewer tool
+```
+
+#### Watch
+
+With `'read_only'` or `'shared'`, others can follow the questions, the words and the tool calls of a session, but not write.
 
 ```typescript
 import { GatewayClient } from 'praisonai/gateway/client';
@@ -336,6 +354,125 @@ await viewer.connect();
 ```
 
 This needs the scope `read`. A token without `write` can only watch the sessions of others, also without `role`.
+
+#### Several People in One Session
+
+With `'shared'`, from version 1.15.0, several people write in one session with one agent, like a group chat.
+
+```mermaid
+graph LR
+    Owner[Owner<br/>started it] <--> Session[One session]
+    Members[Members<br/>read and write] <--> Session
+    Session --> Viewers[Viewers<br/>only read]
+    Session <--> Agent[One agent]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef owner fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+
+    class Agent agent
+    class Owner owner
+    class Members,Session,Viewers tool
+```
+
+<Steps>
+
+<Step title="Share the sessions">
+```typescript title="server.ts" no-check
+import { Agent } from 'praisonai';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const gateway = new WebSocketGateway({
+  sessionVisibility: 'shared',
+  authScopes: {
+    [process.env.ALICE_TOKEN!]: ['read', 'write'],
+    [process.env.BOB_TOKEN!]: ['read', 'write']
+  },
+  agents: {
+    helper: new Agent({ instructions: 'You help a small team think out loud.' })
+  }
+});
+
+await gateway.start();
+```
+</Step>
+
+<Step title="Alice starts a session">
+```typescript title="alice.ts"
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const alice = new GatewayClient({
+  url: 'ws://127.0.0.1:8765/ws',
+  agentId: 'helper',
+  token: process.env.ALICE_TOKEN
+});
+
+await alice.connect();
+console.log('Session:', alice.sessionId); // Bob needs it
+console.log(await alice.send('Give me three names for our new coffee blend.'));
+```
+</Step>
+
+<Step title="Bob joins and asks too">
+```typescript title="bob.ts" no-check
+import { GatewayClient } from 'praisonai/gateway/client';
+
+const bob = new GatewayClient({
+  url: 'ws://127.0.0.1:8765/ws',
+  agentId: 'helper',
+  token: process.env.BOB_TOKEN,
+  sessionId: process.env.SESSION_ID, // the one Alice's program printed
+  role: 'member',
+  onFrame: (frame) => {
+    if (frame.type === 'message') console.log(`${frame.data.sender}: ${frame.data.content}`);
+    if (frame.type === 'response' && frame.status === 'final') console.log(`helper: ${frame.content}`);
+  }
+});
+
+await bob.connect();
+await bob.send('Which of them is the shortest?');
+```
+
+Bob also sees what was said before joining:
+
+```text
+owner: Give me three names for our new coffee blend.
+helper: Morning Ember, Slow Harbor, Velvet Peak.
+member-2: Which of them is the shortest?
+helper: Slow Harbor.
+```
+</Step>
+
+</Steps>
+
+Everybody gets every question and every answer.
+
+```mermaid
+sequenceDiagram
+    participant Owner
+    participant Member
+    participant Gateway
+    participant Agent
+
+    Owner->>Gateway: message
+    Member->>Gateway: message (waits)
+    Gateway-->>Owner: message (sender: owner)
+    Gateway-->>Member: message (sender: owner)
+    Gateway->>Agent: question of the owner
+    Agent-->>Gateway: answer
+    Gateway-->>Owner: response (final)
+    Gateway-->>Member: response (final)
+    Gateway->>Agent: question of the member, and so on
+```
+
+- A member's token needs `read` and `write`. Otherwise `connect()` fails with the code `auth_unauthorized`.
+- `sender` is `owner` for the person who started the session, and `member-2`, `member-3` and so on for the others. `client.sender` is your own name. The agent is not told who asks.
+- Give each person a token of their own in `authScopes`. With one `authToken` for all, or none, everybody who has the session id can take the session over as its owner, whatever `sessionVisibility` says.
+- The session id is the invitation: every token with `read` and `write` for this agent can join with it. Members can make the agent use all its tools.
+- Messages are answered in the order they came in. Up to 50 of each person may wait.
+- 50 members can be connected to one session. The gateway remembers 200 of them, so who comes back with a token of their own gets the same name.
+- A member may stop the answer that is being written. `abort(true)` also cancels the waiting messages: a member's own, or everybody's for the owner.
+- The session stays with the person who started it, also while they are away. Members can go on writing.
 
 ---
 
@@ -430,11 +567,11 @@ await gateway.start();
 
 | Section | Fields |
 |---------|--------|
-| `gateway` | `host`, `port`, `auth_token`, `auth_scopes`, `allowed_origins`, `max_connections`, `heartbeat_interval`, `session.timeout`, `hooks` |
+| `gateway` | `host`, `port`, `auth_token`, `auth_scopes`, `allowed_origins`, `max_connections`, `heartbeat_interval`, `session.timeout`, `hooks`, and from version 1.15.0 `approval_store` |
 | `gateway.auth.tokens` | Tokens with their rights, as a list. See below |
 | `provider.model` | The model of every agent that names none |
 | `agents.<id>` | `name`, `instructions`, `model`, `temperature`, `base_url`, `api_key`, `role`, `goal`, `backstory`, `memory`, `reflection`, `tools`, `max_budget`, `max_execution_time`, `max_steps` |
-| `channels.<name>` | `platform`, `enabled`, `token`, `app_token`, `signing_secret`, `verify_token`, `app_secret`, `phone_number_id`, `mode`, `webhook_url`, `routes`, `group_policy`, `allowed_users`, `blocklist`, `allowed_channels`, `unknown_user_policy`, `owner_user_id`, `allow_silence`, `silence_token`, `session.session_scope` |
+| `channels.<name>` | `platform`, `enabled`, `token`, `app_token`, `signing_secret`, `verify_token`, `app_secret`, `phone_number_id`, `mode`, `webhook_url`, `routes`, `group_policy`, `allowed_users`, `blocklist`, `allowed_channels`, `unknown_user_policy`, `owner_user_id`, `allow_silence`, `silence_token`, `session.session_scope`, [`auto_approve_tools`, `approval_users`, `approval_channel`](#ask-in-the-chat) |
 | `access_groups.<name>` | A list of user ids. `allowed_users: ["group:<name>"]` uses it |
 | `guardrails.registry.<id>` | `description`, `agent_name` |
 | `hooks` | The [hook options](#start-an-agent-over-http) with underscores, such as `deliver_to` |
@@ -444,7 +581,7 @@ await gateway.start();
 - A channel whose token is empty, because its variable is not set, is left out. The others start.
 - `tools` takes [built-in tools](/js/tools) by name. The command also finds tools saved with `praisonai-ts tools add`. An agent without `tools` has none.
 - In a group each person has their own conversation. `session: { session_scope: per_chat }` shares one.
-- Changes to the file count after a restart.
+- Changes to the file count after a restart. From version 1.15.0, a running `gateway start` takes them over when you save the file.
 - `sessionVisibility` and `approvalTimeout` can only be set in code.
 
 Give each token its own rights:
@@ -460,6 +597,97 @@ gateway:
         agents: [support]
 ```
 
+### Changes While It Runs
+
+From version 1.15.0, your own program can take over a saved `gateway.yaml` too:
+
+```typescript no-check
+import { gatewayFromConfig, readGatewayConfig } from 'praisonai/gateway/config';
+import { watchGatewayConfig } from 'praisonai/gateway/watch';
+
+const gateway = await gatewayFromConfig('gateway.yaml');
+await gateway.start();
+
+const watcher = watchGatewayConfig(['gateway.yaml'], async () => {
+  const { last_result, changed_paths, error } = await gateway.reload(() => readGatewayConfig('gateway.yaml'));
+  console.log(last_result, changed_paths, error); // ok [ 'agents.support.instructions' ] null
+});
+
+// Before your program ends: watcher.close() and await gateway.stop()
+```
+
+| `last_result` | Meaning |
+|---------------|---------|
+| `ok` | The changes in `changed_paths` are in use |
+| `no_changes` | The file says what it said before |
+| `failed` | `error` says why. A file that cannot be read changes nothing. A field under `gateway`, such as `port`, needs a restart; what else changed is still taken over, and is in `changed_paths` |
+
+- `kill -HUP <pid>` makes `gateway start` read the file again (not on Windows). With `--no-watch`, it does so only then.
+- Agents that did not change keep their conversations. An answer that is being written ends with the agent that began it.
+- When the platform refuses a changed bot, the old one runs on, but only for people whom the new file lets in too.
+- `reload()` does not throw for a wrong file, so look at `error`. `gateway.health().reload` has the same fields later.
+- List the files of `$include` too: `watchGatewayConfig()` watches only the files you name.
+- `await gateway.removeChannel('telegram')` takes one bot offline and leaves the rest running. Answers that it is writing are cancelled.
+- `await bot.stop({ answers: 'finish' })` on a bot takes it offline and still sends the answers it is writing.
+
+### Keep Open Approvals
+
+From version 1.15.0, an approval store writes down each question to the [operators](#approve-tools) and what they decided.
+
+{/* check-samples: ignore (TypeScript only: the check reads gateway YAML with the Python schema) */}
+```yaml
+gateway:
+  approval_store: approvals.sqlite # next to gateway.yaml
+```
+
+In code, set the backend too, or the tools ask on the terminal:
+
+```typescript no-check
+import { Agent, setApprovalBackend } from 'praisonai';
+import { ApprovalStore } from 'praisonai/approval/sqlite-store';
+import { WebSocketGateway } from 'praisonai/gateway/server';
+
+const deleteFile = (path: string) => `deleted ${path}`;
+
+const gateway = new WebSocketGateway({
+  approvalStore: new ApprovalStore(), // ~/.praisonai/state/approvals.sqlite
+  agents: { helper: new Agent({ instructions: 'You look after files.', tools: [deleteFile], approval: true }) }
+});
+
+await gateway.start();
+setApprovalBackend(gateway.approvals);
+```
+
+```mermaid
+graph TB
+    Q[🛡️ Open question] --> C[💥 Gateway crashes and starts again]
+    C --> K{onApproval of the agent}
+    K -->|wait| O[📝 Shown as orphaned.<br/>The answer is only recorded]
+    K -->|suspend| G[✅ After the answer<br/>the run goes on]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef wait fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q agent
+    class C,O wait
+    class K config
+    class G result
+```
+
+- With `onApproval: 'wait'`, the default, a question comes back only after a crash, and only until its `approvalTimeout` is over. A normal stop refuses it.
+- With [`onApproval: 'suspend'`](/js/approval#answer-days-later) a question stays open until somebody answers. The client first gets a `response` with `outcome.status: 'suspended'`, and `GatewayClient.send()` throws. The answer comes later as a `response` with the same `request_id`. Turns of bots and webhooks do not go on by themselves.
+- With a store, `gateway.approvals.answer()` returns a promise: `await` it.
+- Without [`authScopes`](#who-may-do-what), the client that asked can also approve its own call.
+- Decisions are kept for at least seven days. `new ApprovalStore(path, { ttlSeconds })` changes that.
+- Python gateways can use the same file. The first answer counts, but a no always refuses.
+- The file needs Node 22.13 or later. On older versions, install `better-sqlite3`.
+
+<Warning>
+The file holds tool arguments as plain text, and with `onApproval: 'suspend'` also what the client asked. Keep it out of git.
+</Warning>
+
 ### Fields Without Effect
 
 Fields of the Python gateway that do nothing here are named at the start and by `doctor`. Among them are `rooms`, `schedules`, `mcp_servers`, `streaming`, `allow_shell` and `drain_timeout`. Channels of platforms without a JavaScript bot, such as `email` and `signal`, are left out.
@@ -470,7 +698,23 @@ These stop the start, because the gateway would allow more than the file does:
 |-------|-------------|
 | `gateway.ssl_cert`, `gateway.ssl_key` | A proxy with the certificate in front of the gateway |
 | `channels.<name>.bindings` | `routes` with `dm`, `group` and `default` |
-| `channels.<name>.auto_approve_tools: false`, when an agent has tools | An agent without these tools |
+| `channels.<name>.auto_approve_tools: false`, when an agent has tools | An agent without these tools. From version 1.15.0 also `owner_user_id` or `approval_users`, on Telegram, Slack or Discord |
+
+### Ask in the Chat
+
+From version 1.15.0, a channel can ask with buttons [before a tool runs](/js/bots#approve-tools-in-the-chat).
+
+```yaml
+channels:
+  telegram:
+    token: ${TELEGRAM_BOT_TOKEN}
+    owner_user_id: "123456789"
+    auto_approve_tools: false        # ask about every tool
+    approval_users: ["123456789"]    # who may approve
+    approval_channel: "123456789"    # where to ask. Without it, the chat of the message
+```
+
+Without `approval_users`, the ids in `TELEGRAM_APPROVERS` (or `SLACK_APPROVERS`, `DISCORD_APPROVERS`) may approve, else the owner. With an [`approval_store`](#keep-open-approvals), set `approval_users`, or the operators of the gateway are asked instead of the chat.
 
 ---
 
@@ -634,15 +878,16 @@ Add your own with `gateway.metrics.inc('tickets_total', 1, { team: 'support' })`
 | `port` | `number` | `8765` | Port. `0` takes a free one |
 | `authToken` | `string` | `GATEWAY_AUTH_TOKEN` | Required for every other `host` |
 | `authScopes` | `Record<string, string[] \| { scopes, agents }>` | - | [What each token may do](#who-may-do-what) |
+| `approvalStore` | `ApprovalStore` | - | From version 1.15.0: [keep open approvals](#keep-open-approvals) |
 | `approvalTimeout` | `number` | `120` | Seconds a tool waits for [approval](#approve-tools) |
-| `sessionVisibility` | `'private'` or `'read_only'` | `'private'` | Whether others may [watch a session](#watch-a-session) |
+| `sessionVisibility` | `'private'`, `'read_only'` or `'shared'` | `'private'` | Whether others may [watch or co-write a session](#watch-or-co-write-a-session) |
 | `allowedOrigins` | `string[]` | own address | Web pages of other sites that may connect |
 | `maxConnections` | `number` | `1000` | Clients at the same time |
 | `maxPayload` | `number` | `1048576` | Largest message in bytes |
 | `heartbeatInterval` | `number` | `30` | Seconds between checks that a client is still there |
 | `sessionTimeout` | `number` | `3600` | Seconds a session is kept after its client left |
 
-Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`, `listAgents()`, `addChannel(bot, agentId, name)`, `registerHook(hook)`, `unregisterHook(path)`, `listHooks()`, `health()`. `approvals` is the backend for `setApprovalBackend()`.
+Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`, `listAgents()`, `addChannel(bot, agentId, name)`, `removeChannel(name)`, `reload(config)`, `registerHook(hook)`, `unregisterHook(path)`, `listHooks()`, `health()`. `approvals` is the backend for `setApprovalBackend()`.
 
 ## Client Options
 
@@ -652,14 +897,14 @@ Methods: `start()`, `stop()`, `registerAgent(agent, id)`, `unregisterAgent(id)`,
 | `agentId` | `string` | required | The agent to talk to |
 | `token` | `string` | - | Token of the gateway |
 | `sessionId` | `string` | new session | Continue this session |
-| `role` | `'viewer'` | - | Only watch the session `sessionId` |
+| `role` | `'viewer'` or `'member'` | - | How to join the session `sessionId` of somebody else: `'viewer'` only watches, `'member'` [writes too](#several-people-in-one-session) |
 | `onApproval` | `(request) => boolean` | - | A tool asks: `true` allows it, `false` refuses it, nothing leaves it open |
 | `reconnect` | `boolean` | `true` | Connect again after a dropped connection |
 | `onFrame` | `(frame) => void` | - | Sees every message of the gateway |
 
 Methods: `connect()`, `send(text, onToken)`, `stream(text)`, `abort()` to cancel the answer, `abort(true)` to cancel waiting messages too, `approve(requestId, allow)`, `close()`.
 
-The client runs in Node.js and in a browser. The Python `GatewayClient` works with this server too.
+The client runs in Node.js and in a browser. The Python `GatewayClient` works with this server too, but cannot join the session of somebody else.
 
 ---
 
@@ -744,5 +989,8 @@ With `capabilities: ['streaming']` you also get `token_stream`, `tool_call_strea
   </Card>
   <Card title="AgentOS" icon="server" href="/js/agentos">
     Agents over HTTP
+  </Card>
+  <Card title="Session Sharing" icon="users" href="/features/gateway-session-sharing">
+    The same feature in Python and TypeScript
   </Card>
 </CardGroup>

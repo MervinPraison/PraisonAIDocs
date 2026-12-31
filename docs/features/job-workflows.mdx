@@ -75,6 +75,7 @@ steps:
 ```
 
 ```bash
+export PRAISONAI_ALLOW_JOB_WORKFLOWS=true   # this file can run commands: only set it for files you trust
 praisonai workflow run deploy.yaml
 ```
 
@@ -83,7 +84,7 @@ praisonai workflow run deploy.yaml
 <Step title="With Configuration">
 
 ```bash
-praisonai workflow run deploy.yaml --dry-run
+praisonai workflow run deploy.yaml --dry-run   # shows the steps, runs nothing
 ```
 
 Add agent, judge, and approve steps — see [Agent-Centric Steps](#agent-centric-steps) below.
@@ -93,16 +94,10 @@ Add agent, judge, and approve steps — see [Agent-Centric Steps](#agent-centric
 <Step title="Run programmatically">
 
 ```python
-from praisonai.agents_generator import AgentsGenerator
+from praisonai.cli.features.workflow import WorkflowHandler
 
-gen = AgentsGenerator(agent_file="deploy.yaml")
-gen.generate_crew_and_kickoff()
-```
-
-```python Async
-import asyncio
-
-asyncio.run(AgentsGenerator(agent_file="deploy.yaml").agenerate_crew_and_kickoff())
+result = WorkflowHandler().action_run(["deploy.yaml"])
+print("done" if result and result["ok"] else "failed")
 ```
 
 </Step>
@@ -112,26 +107,42 @@ asyncio.run(AgentsGenerator(agent_file="deploy.yaml").agenerate_crew_and_kickoff
 > [!TIP]
 > A YAML file is a job workflow when it has **`type: job`** at the root. Without it, PraisonAI treats it as an agent workflow.
 
-**No extra flag needed** — the wrapper detects `type: job` and routes automatically. Previously only the `praisonai workflow run` CLI did this; the programmatic API now matches.
+`praisonai workflow run` and the Python call above run the steps. `praisonai deploy.yaml` and `AgentsGenerator` do not.
+
+<Note>
+Running job files with `praisonai workflow run`, and the checks on this page, need a release after PraisonAI 4.13.0 ([PR #8731](https://github.com/MervinPraison/PraisonAI/pull/8731)). Up to 4.13.0 the command does not run these steps: it reports success and exits `0`, or stops with a Python error. Use the Python call there.
+</Note>
 
 ---
 
 ## How It Works
 
-```mermaid
-flowchart TD
-    A["praisonai workflow run file.yaml"] --> B{"type field?"}
-    B -->|"type: job"| C["JobWorkflowExecutor"]
-    B -->|"type: hybrid"| H["HybridWorkflowExecutor"]
-    B -->|"no type"| D["Agent Workflow Engine"]
-    C --> E["Deterministic + Agent steps"]
-    H --> F["Job + Multi-agent steps"]
-    D --> G["LLM agents only"]
+The form of every step is checked before the first one runs, so a wrong key or a bad `if:` in the last step stops the run before anything happens. A missing script or an unknown action is found only when its step runs.
 
-    style C fill:#10B981,color:#fff
-    style H fill:#8B5CF6,color:#fff
-    style D fill:#6366F1,color:#fff
+```mermaid
+graph TB
+    A["praisonai workflow run file.yaml"] --> B{"type field?"}
+    B -->|"no type"| G["Agent workflow engine"]
+    B -->|"job or hybrid"| V{"All steps valid?"}
+    V -->|"no"| E["Failed, exit 1"]
+    V -->|"yes"| D{"--dry-run?"}
+    D -->|"yes"| P["Steps shown, nothing runs"]
+    D -->|"no"| X["Run the steps"]
+    X -->|"no step failed"| S["Completed, exit 0"]
+    X -->|"a step failed"| E
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,E input
+    class B,V,D check
+    class G,X process
+    class P,S result
 ```
+
+`praisonai workflow validate file.yaml` checks the steps in the same way without running anything. It does not check [model addresses](/features/yaml-model-address-trust).
 
 ---
 
@@ -311,14 +322,17 @@ The `script:` step is an in-process **guard rail**, not an isolation boundary. F
   script: |
     MyClass = type('MyClass', (), {})  # TypeError: only one argument accepted
 
-# ✅ Pass dates via vars instead
-# In workflow.yml:
+```
+
+Pass a date in `vars` instead:
+
+```yaml
 vars:
-  today: "2024-01-15"
-# In script:
-- name: Right way  
-  script: |
-    result = "Date: " + vars['today']
+  today: "2026-01-15"
+steps:
+  - name: Right way
+    script: |
+      result = "Date: " + vars['today']
 ```
 
 ### Action Steps
@@ -439,12 +453,18 @@ Human or automatic approval gate:
 | `risk_level` | `"medium"` | Risk level: `low`, `medium`, `high` |
 | `auto_approve` | `false` | Skip human approval (`true` for CI/CD) |
 
-When `auto_approve: false`, the workflow pauses and prompts in the console. Use flag expressions for dynamic control:
+When `auto_approve: false`, the workflow pauses and prompts in the console. To skip the prompt with a flag, put an `if:` on the step:
 
 ```yaml
-approve:
-  auto_approve: "{{ flags.skip_approval }}"
+- name: Approve release
+  if: "{{ not flags.skip_approval }}"
+  approve:
+    description: Review and approve the release
 ```
+
+<Warning>
+Write only `true` or `false` in `auto_approve`. A `{{ }}` expression is not filled in there, so decide with an `if:` on the step, as above.
+</Warning>
 
 ---
 
@@ -522,7 +542,7 @@ flags:
   major: { description: "Bump major version" }
   minor: { description: "Bump minor version" }
   no-bump: { description: "Skip version bump" }
-  skip-approval: { description: "Auto-approve" }
+  skip-approval: { description: "Skip the approval" }
 
 steps:
   - name: Bump
@@ -530,14 +550,17 @@ steps:
     if: "{{ not flags.no_bump }}"
 
   - name: Approve
+    if: "{{ not flags.skip_approval }}"
     approve:
-      auto_approve: "{{ flags.skip_approval }}"
+      description: Approve the release
 ```
 
 ```bash
 praisonai workflow run release.yaml --major
 praisonai workflow run release.yaml --no-bump --skip-approval
 ```
+
+Put your flags after the file name. Do not use the name of a `praisonai` option, or the start of one, such as `--verbose`, `--save` or `--auto`. The command takes it, and your flag stays off or the command fails. `--auto` even swallows a `--dry-run` after it, so the steps run. When a flag works, the `Flags:` line of the run shows it.
 
 ---
 
@@ -553,7 +576,83 @@ praisonai workflow run release.yaml --no-bump --skip-approval
   if: "{{ flags.major or flags.minor }}"
 ```
 
-Python expressions with `flags` (dot access) and `env` (`os.environ`) in scope.
+A step whose `if:` is false is skipped, which does not count as a failure. The `{{ }}` is optional.
+
+| Expression | Result |
+|---|---|
+| `if: "flags.major or flags.minor"` | Runs when you pass either flag |
+| `if: "'CI' in env"` | Runs when the environment variable `CI` is set |
+| `if: "True"` or `if: "False"` | Always or never runs |
+| `if: true` | ❌ Not text. Write `if: "True"` |
+| `if: "true"` | ❌ Unknown name. Write `"True"` with a capital |
+| `if: "env.CI"` | ❌ Write `"'CI' in env"` |
+| `if: "len(flags) > 0"` | ❌ Function calls are not allowed |
+
+You can use:
+- **Names:** `flags.<name>` for a flag listed under `flags:`, and `env` with `in` or `not in`
+- **Logic:** `and`, `or`, `not`
+- **Comparisons:** `==`, `!=`, `<`, `<=`, `>`, `>=`, `is`, `is not`, `in`, `not in`
+- **Arithmetic:** `+`, `-`, `*`, `/`, `%`, `**`, but no negative numbers
+
+A condition that cannot be worked out while running fails its step. This happens with a flag that is missing under `flags:`, which `validate` does not notice.
+
+---
+
+## Error Messages
+
+A mistake in the file exits `1`, and only the first one is shown. Fix it and check again:
+
+```yaml build.yaml
+type: job
+name: build
+steps:
+  - name: Make folder
+    run: mkdir -p dist
+    if: true
+```
+
+```text
+$ praisonai workflow validate build.yaml
+Validating: build.yaml
+✗ Validation failed: Step 1: if condition must be a string.
+```
+
+`praisonai workflow run` starts the same message with `Workflow failed:`. Messages with `<file>` start with `ERROR:` in both commands.
+
+**The file**
+
+| Message | Fix |
+|---|---|
+| ``<file> has no steps to run. Add `steps:` to the file.`` | Add at least one step |
+| ``<file> has no steps to run. Move `steps:` and `agents:` out of `workflow:` to the top level of the file.`` | Remove the `workflow:` key around them |
+| ``<file> has no steps to run. Add `steps:`, or run the agents without steps: praisonai <file>`` | The file has agents and no `type: job`. Do either one |
+| `Workflow has no steps to run. Add a non-empty steps list.` | Add `steps:` at the top level, and start each step with `-` |
+| `Security: Job/hybrid workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true` | [Set the variable](/features/security-environment-variables#praisonai_allow_job_workflows) to `true`, or use `--dry-run` |
+
+**A step**, numbered from 1. `Step 2.1` is the first step inside a `parallel:` step
+
+| Message | Fix |
+|---|---|
+| `Step N must be a mapping.` | Write `- run: ...`, not only text |
+| `Step N has an unknown step type.` | Use a key from [Step Types](#step-types). `workflow:` and `parallel:` need `type: hybrid`, and `parallel:` cannot be inside `parallel:` |
+| `Step N shell must be a string.` | Write `run:` as one line of text, not a list. `python`, `script` and `action` have the same message |
+| `Step N run command must not be blank.` | Add a command to `run:` |
+| `Step N agent must be a string or mapping.` | Add text or settings to `agent:`. `judge` and `approve` have the same message |
+| `Step N parallel steps must be a list.` | Start each step under `parallel:` with `-` |
+| `Step N: Workflow step requires 'agent' reference` | Name an agent: `workflow: researcher` |
+| `Step N: Agent not found: <name>` | Add the agent under the top-level `agents:` |
+
+**A condition**
+
+| Message | Fix |
+|---|---|
+| `Step N: if condition must be a string.` | Add quotes: `if: "True"` |
+| `Step N: invalid if condition syntax.` | Complete the expression |
+| `Step N: unknown if condition name '<name>'.` | Use only `flags` and `env` |
+| `Step N: use membership to check if an environment variable is set.` | Write `"'CI' in env"` |
+| `Step N: unsupported if condition expression.` | Use only what [Conditional Steps](#conditional-steps) lists |
+| `Step N: unsupported if condition attribute.` | Remove the name that starts with `__` |
+| `<step name>: if condition could not be evaluated.` | List the flag under `flags:`, or correct the calculation. This one appears during the run |
 
 ---
 
@@ -577,6 +676,12 @@ praisonai workflow run deploy.yaml --dry-run
 ⚡ Dry run complete — 5 steps planned
 ```
 
+A dry run does not need `PRAISONAI_ALLOW_JOB_WORKFLOWS`. It checks the steps and works out each `if:` with the flags you pass. Skipped steps are included in the number. After an error it exits `1` without the last line.
+
+<Warning>
+A dry run shows `${{ env.X }}` filled in, so keep secrets out of commands. It also shortens long commands: read the whole file before you run one from someone else. On a file without `type: job` or `type: hybrid`, `--dry-run` has no effect and the agents run.
+</Warning>
+
 ## Execution Output
 
 ```
@@ -593,6 +698,8 @@ praisonai workflow run deploy.yaml --dry-run
 ✓ Workflow completed — 5 steps
 ```
 
+Add `--save` to keep a [replay trace](/features/replay) of the run. For a job file it records the start, the end and the result, `completed` or `failed`, but not each step.
+
 ---
 
 ## Error Handling
@@ -603,7 +710,11 @@ praisonai workflow run deploy.yaml --dry-run
   continue_on_error: true
 ```
 
-By default, workflows stop on the first failure. Agent steps show helpful errors for missing API keys.
+By default, workflows stop on the first failure. With `continue_on_error: true` the next steps still run, also when the `if:` of the step cannot be worked out.
+
+A failed step always makes the run end with `✗ Workflow failed` and exit code `1`, with or without `continue_on_error`. Do not set it on an `approve:` step: the next steps would run even when you say no.
+
+Agent steps show helpful errors for missing API keys.
 
 ---
 
@@ -617,7 +728,7 @@ description: AI-powered release workflow
 flags:
   major: { description: "Major version" }
   minor: { description: "Minor version" }
-  skip-approval: { description: "Auto-approve" }
+  skip-approval: { description: "Skip the approval" }
 
 steps:
   # Deterministic: bump version
@@ -646,10 +757,10 @@ steps:
 
   # Approve: human sign-off
   - name: Approve release
+    if: "{{ not flags.skip_approval }}"
     approve:
       description: Review and approve the release
       risk_level: medium
-      auto_approve: "{{ flags.skip_approval }}"
 
   # Deterministic: build and publish
   - name: Build
@@ -736,7 +847,7 @@ steps:                           # Required: ordered step list
     cwd: string                  # Working directory
     timeout: integer             # Seconds, for run/python (default: 300)
     env: { KEY: value }          # Extra env vars
-    continue_on_error: boolean   # Don't stop on failure
+    continue_on_error: boolean   # Run the next steps after a failure
     output_file: string          # Save agent output to file
 ```
 
@@ -759,7 +870,7 @@ Structure workflows with deterministic steps first — build, test, publish — 
 </Accordion>
 
 <Accordion title="Set continue_on_error for cleanup">
-Use `continue_on_error: true` on optional cleanup steps so a failed lint does not block teardown.
+Use `continue_on_error: true` on optional cleanup steps so the steps after them still run. The run still exits `1` if one fails.
 </Accordion>
 
 </AccordionGroup>

@@ -111,6 +111,8 @@ agent = Agent(
 )
 agent.start("Search for the latest news about AI.")
 ```
+
+If a server takes its key only in the URL, `/sse?api_key=...` works in `praisonaiagents` releases after 1.13.0. Earlier releases take such a URL for Streamable HTTP. URLs often end up in logs, so prefer a server that accepts an `Authorization` header.
 </Step>
 
 <Note>
@@ -526,7 +528,7 @@ agent = Agent(
     tools=MCP("https://api.example.com/mcp"),
 )
 
-# A transient ConnectError or timeout is retried automatically
+# A timeout is retried automatically
 agent.start("What's the latest reading?")
 ```
 
@@ -553,7 +555,7 @@ Affected classes (see the SDK reference):
 | Failure | Before | Now |
 |---------|--------|-----|
 | Timeout | `"Error: "` string, treated as success | Timeout dict, retried as `timeout` |
-| `httpx.ConnectError` | `"Error: "` string, treated as success | Error dict, retried as `connection_error` |
+| `httpx.ConnectError` | `"Error: "` string, treated as success | Error dict, retried as `connection_error` unless the [session was lost](#remote-servers-reconnect-on-their-own) |
 | `httpx.ReadTimeout()` | `"Error: "` string, treated as success | `"MCP tool 'lookup' failed: ReadTimeout"` |
 
 Timed-out calls also cancel the pending future, so the abandoned request stops running.
@@ -585,6 +587,70 @@ stdio crashes and dead-runner errors are intentionally **not** retryable, since 
 
 See [Tool Retry Policy](/features/tool-retry-policy), [Tool Circuit Breaker](/features/tool-circuit-breaker), [Hook Events](/features/hook-events), and [MCP Transports](/mcp/transports).
 
+### Remote servers reconnect on their own
+
+When a remote MCP server restarts, the first tool call returns an error and opens a new session, and later calls work again without a new `MCP(...)`. This needs a `praisonaiagents` release after 1.13.0 ([PR #8750](https://github.com/MervinPraison/PraisonAI/pull/8750)).
+
+```python
+from praisonaiagents import Agent, MCP
+
+agent = Agent(
+    name="RemoteToolAgent",
+    instructions="Use the remote MCP tools to answer the user.",
+    tools=MCP("https://mcp.example.com/sse"),
+)
+
+agent.start("List the open orders.")
+# The server restarts here. The agent still works, with no extra code.
+agent.start("Which of them are late?")
+```
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Client as MCP client
+    participant Server as Remote MCP server
+
+    User->>Agent: Question
+    Agent->>Client: Call tool
+    Client->>Server: Request on the old session
+    Server--xClient: Session lost
+    Client->>Server: Open a new session, list tools
+    Server-->>Client: New session
+    Client-->>Agent: Error with interrupted=True
+    Agent->>Client: Model calls the tool again
+    Client->>Server: Request on the new session
+    Server-->>Client: Result
+    Client-->>Agent: Result
+    Agent-->>User: Answer
+```
+
+| Server | Reconnects? |
+|---|---|
+| Streamable HTTP, SSE, WebSocket | Yes, when a call finds the connection closed or the server no longer knows the session. A timeout does not count |
+| stdio | Restarts the local process instead, see [Auto-respawn on crash](/mcp/stdio#auto-respawn-on-crash) |
+
+After three failed reconnects in a row, the client tries at most once every 60 seconds, and only when a tool is called. Calls can therefore fail for up to a minute after the server is back. The reconnect runs inside the failing call, so that call can take longer than `timeout=`.
+
+<Warning>
+The server may already have run the call that was lost, so the agent does not retry it automatically. Its error says so:
+
+```python
+{"error": "MCP tool 'charge_card' failed: McpError: Session terminated", "mcp_error": True, "interrupted": True}
+```
+
+The model sees this error and can still decide to call the tool again. If the server marks a tool `readOnlyHint: true` or `idempotentHint: true`, `interrupted` is left out and the normal [retry policy](/features/tool-retry-policy) decides.
+
+**Timeouts are different.** A call that times out has no `interrupted` flag and is retried by default, although the server may have run it. For payments, emails and other actions that must not run twice, turn retries off in the [retry policy](/features/tool-retry-policy).
+</Warning>
+
+<Note>
+After a reconnect, each tool takes its description, arguments and [approval hints](/features/mcp-approval-annotations) from the new session. Use `approval="always"` for servers you do not control. Tools that the server has added since are not picked up: create a new `MCP(...)` for those.
+</Note>
+
+`MCP("ws://...")` needs the same release and works with version 12 or newer of the `websockets` package. In 1.13.0 it cannot connect, whichever version is installed.
+
 ### Async MCP safety
 
 Since [PR #8016](https://github.com/MervinPraison/PraisonAI/pull/8016), MCP tools get the same protection on `achat()` / `astart()` as any other tool:
@@ -599,11 +665,14 @@ See [Async Tool Safety](/features/async-tool-safety).
 
 ## MCP tools from `achat()`
 
-You can put MCP servers and your own functions in one `tools` list. The model is offered all of them, in `chat()`, `achat()` and streams, on plain OpenAI models and on `provider/model` agents. This holds for every server type, also for a WebSocket server (`MCP("wss://...")`). When two servers in the list have a tool with the same name, calls reach only the first server. Give each server its own names with [`with_tool_prefix("name")`](/features/mcp-resources-and-prompts):
+You can put MCP servers and your own functions in one `tools` list. The model is offered all of them, in `chat()`, `achat()` and streams, on plain OpenAI models and on `provider/model` agents. This holds for every server type, also for a WebSocket server (`MCP("wss://...")`).
+
+When two servers in the list have a tool with the same name, the model is offered only the first server's tool. One warning per agent and name in the log says which tool is left out, and suggests a prefix. If both tools have the same description and parameters, there is no warning, but the second is still left out. See [Duplicate Tool Names](/features/tool-names-and-duplicates#duplicate-tool-names) for every case.
+
+Give each server its own names with [`with_tool_prefix("name")`](/features/mcp-resources-and-prompts), and all tools can be called:
 
 ```python
-from praisonaiagents import Agent
-from praisonaiagents.mcp import MCP
+from praisonaiagents import Agent, MCP
 
 files = MCP("npx -y @modelcontextprotocol/server-filesystem /tmp").with_tool_prefix("files")
 
@@ -615,7 +684,11 @@ one_server.start("Which files are in /tmp?")
 ```
 
 <Note>
-Permission rules match the server's short name (`search`) and the offered name (`srv_search`) for `deny` and `ask`. An `allow` needs the offered name. See [MCP Tool Names in Rules](/features/mcp-tool-names-in-rules).
+Offering a shared name only once needs a PraisonAI release after 4.13.0 ([PR #8769](https://github.com/MervinPraison/PraisonAI/pull/8769)). Up to 4.13.0, the model was offered both tools, which some providers refuse, and there was no warning.
+</Note>
+
+<Note>
+Permission rules match the server's short name (`search`) and the offered name (`srv_search`) for `deny` and `ask`. An `allow` needs the offered name. On a stdio server, a prefix also takes tools such as `write_file` out of the built-in list of names that ask for approval, so write your own rules. See [MCP Tool Names in Rules](/features/mcp-tool-names-in-rules).
 </Note>
 
 <Warning>
@@ -647,7 +720,29 @@ An MCP tool that raises returns an error to the model, which can then try someth
 
 ## Your function and a server tool with the same name
 
-Give the server a prefix, and both tools can be called.
+The first of the two in `tools=[...]` is the one the model is offered, and the one that runs.
+
+```python
+from praisonaiagents import Agent, MCP
+
+def read_file(path: str) -> str:
+    """Read a file from the project notes."""
+    return f"Notes from {path}"
+
+files = MCP("npx -y @modelcontextprotocol/server-filesystem .")
+
+# Your read_file runs
+notes_agent = Agent(name="Notes", instructions="Read files", tools=[read_file, files])
+
+# The server's read_file runs
+files_agent = Agent(name="Files", instructions="Read files", tools=[files, read_file])
+
+notes_agent.start("Read todo.md")
+```
+
+A [warning in the log](/features/tool-names-and-duplicates#duplicate-tool-names) says which tool is left out. The same rule holds for a list you pass for one turn, `chat(tools=[...])`.
+
+Give the server a prefix, and both tools can be called:
 
 ```python
 from praisonaiagents import Agent, MCP
@@ -667,9 +762,19 @@ agent.start("Read todo.md from the notes")
 | `read_file` | Your function | Those of your function |
 | `srv_read_file` | The server's tool | Those of the server's tool. Rules and approvals for `read_file` restrict it too, because that is the server's own name for it. The `input_guardrails` of your function do not count |
 
-Without a prefix, the server's tool can run instead of your function. Up to PraisonAI 4.11.0 (before [PR #8355](https://github.com/MervinPraison/PraisonAI/pull/8355)), this could also happen with a prefix, when you put the server's tools in the list one by one.
+If the [availability check](/features/tool-availability#same-name-as-an-mcp-tool) of your function fails and the server itself is in the same list, the function is not offered, and the server's tool with the same name runs, in either order. With a prefix the names differ, so the server's tool does not stand in for your function.
 
-When the server itself is in the agent's `tools`, a failed [availability check](/features/tool-availability#same-name-as-an-mcp-tool) on your function does not block a server tool with exactly the same name. With a prefix the names differ, so the server's tool does not stand in for your function.
+<Warning>
+Without a prefix, the order decides only when the server itself is in the list:
+
+- `Agent(tools=[read_file, *files])` with a stdio server stops with a `DuplicateToolNameError`.
+- With `files.to_openai_tool()`, your function can run even when the server stands first.
+- In [code mode](/features/code-execution-with-tools), your function can run even when the server stands first or the function's availability check fails.
+</Warning>
+
+<Note>
+The order rule needs a PraisonAI release after 4.13.0 ([PR #8769](https://github.com/MervinPraison/PraisonAI/pull/8769)). Up to 4.13.0, the server's tool could run even when your function stood first. Up to 4.11.0 (before [PR #8355](https://github.com/MervinPraison/PraisonAI/pull/8355)), this could also happen with a prefix, when you put the server's tools in the list one by one.
+</Note>
 
 ---
 
@@ -749,7 +854,7 @@ See [MCP OAuth Authentication](/mcp/mcp-oauth) for discovery, client registratio
 
 ### Network egress policy
 
-Calls to remote MCP tools follow the `allow_hosts` / `deny_hosts` rules on `agent.policy`. This needs a `praisonaiagents` release after 1.12.0.
+Calls to remote MCP tools follow the `allow_hosts` / `deny_hosts` rules on `agent.policy`. This needs `praisonaiagents` 1.13.0 or later.
 
 If you use `allow_hosts`, list each remote MCP server's host, or calls to its tools are refused.
 
@@ -765,7 +870,7 @@ A stdio server that declares the experimental `claude/channel` or `praisonai/cha
 MCP("python ci_server.py", server_name="ci", on_channel_event=lambda e: agent.steer(e.content, source=e.source))
 ```
 
-This needs a `praisonaiagents` release after 1.12.0 ([PR #8496](https://github.com/MervinPraison/PraisonAI/pull/8496)). See [MCP Channel Events](/features/mcp-channel-events) for a complete example.
+This needs `praisonaiagents` 1.13.0 or later ([PR #8496](https://github.com/MervinPraison/PraisonAI/pull/8496)). See [MCP Channel Events](/features/mcp-channel-events) for a complete example.
 
 ---
 
@@ -822,7 +927,7 @@ agent.start("List the 5 most recent open issues in my repository.")
 
 ```python
 import logging
-from praisonaiagents.mcp import MCP
+from praisonaiagents import MCP
 
 logging.basicConfig()
 logging.getLogger("mcp-sse").setLevel(logging.DEBUG)

@@ -1,0 +1,299 @@
+---
+title: "E2B Sandbox"
+sidebarTitle: "E2B Sandbox"
+description: "Run agent code in E2B cloud VMs with a single config line"
+icon: "cloud"
+---
+
+E2B is a cloud sandbox backend that runs your agent's code in an isolated cloud VM, away from your own machine.
+
+```mermaid
+graph LR
+    A[🤖 Agent] --> C[⚙️ SandboxConfig.e2b]
+    C --> E[☁️ E2B Cloud]
+    E --> R[✅ Result]
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef cloud fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A agent
+    class C config
+    class E cloud
+    class R result
+```
+
+## Quick Start
+
+<Steps>
+<Step title="Install and set your key">
+
+```bash
+pip install -U "praisonai-sandbox[e2b]"
+export E2B_API_KEY="your-api-key"
+```
+
+<Warning>
+This page needs a `praisonai-sandbox` release newer than 0.3.16, which installs `e2b-code-interpreter` 2.0.0 or later. In 0.3.16 and earlier, the E2B sandbox does not start with E2B 2.x ([PR #8740](https://github.com/MervinPraison/PraisonAI/pull/8740)).
+</Warning>
+
+</Step>
+
+<Step title="Run code in E2B">
+
+```python
+from praisonaiagents import Agent, SandboxConfig
+
+agent = Agent(
+    name="Coder",
+    instructions="Run code safely",
+    sandbox=SandboxConfig.e2b(),
+)
+result = agent.execute_code_sync("print('Hello from E2B')")
+print(result.stdout)  # Hello from E2B
+```
+
+<Note>
+`sandbox=` sets where your own `execute_code_sync()` calls run. It does not give the model a tool to run code.
+</Note>
+
+</Step>
+
+<Step title="Let the agent run code">
+
+```python
+from praisonaiagents import Agent, SandboxConfig
+
+def run_python(code: str) -> str:
+    """Run Python code in an E2B sandbox and return its output."""
+    result = agent.execute_code_sync(code)
+    return result.output or result.error or "No output"
+
+agent = Agent(
+    name="Coder",
+    instructions="Use run_python to answer questions with code.",
+    sandbox=SandboxConfig.e2b(),
+    tools=[run_python],
+)
+agent.start("Run print(sum(range(101))) and tell me the output")
+```
+
+</Step>
+</Steps>
+
+The user asks for the output of some code; the agent runs it in E2B, reads the result and replies.
+
+---
+
+## How It Works
+
+Each `execute_code_sync()` call starts a new E2B VM, runs the code and stops the VM.
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant E2B as E2BSandbox
+    participant Cloud as E2B Cloud
+
+    Agent->>E2B: start()
+    E2B->>Cloud: create VM
+    Agent->>E2B: execute(code)
+    E2B->>Cloud: extend lifetime
+    E2B->>Cloud: run code
+    Cloud-->>E2B: output
+    E2B-->>Agent: SandboxResult
+    Agent->>E2B: stop()
+    E2B->>Cloud: kill VM
+```
+
+---
+
+## Python and Bash
+
+Code runs as Python unless you pass `language="bash"`.
+
+```python
+from praisonaiagents import Agent, SandboxConfig
+
+agent = Agent(name="Coder", instructions="Run code safely", sandbox=SandboxConfig.e2b())
+
+result = agent.execute_code_sync(
+    "echo $GREETING from $(pwd)",
+    language="bash",
+    env={"GREETING": "Hello"},
+    working_dir="/tmp",
+)
+print(result.stdout)  # Hello from /tmp
+```
+
+Pass `env` and `working_dir` with each call, for Python or bash. The E2B backend does not read them from `SandboxConfig`.
+
+### Share variables between calls
+
+Keep one sandbox open to reuse Python variables and files.
+
+```python
+import asyncio
+from praisonaiagents import Agent, SandboxConfig
+
+agent = Agent(name="Analyst", instructions="Analyze data", sandbox=SandboxConfig.e2b())
+
+async def main():
+    # One VM for the whole block; it stops at the end
+    async with agent.get_sandbox_manager() as sandbox:
+        await sandbox.execute("total = 40", working_dir="/tmp")
+        result = await sandbox.execute("print(total + 2)", working_dir="/tmp")
+        print(result.stdout)  # 42
+
+asyncio.run(main())
+```
+
+Python calls with the same `working_dir` share their variables; calls with a different one do not. Calls without `working_dir` share one default space. Every bash call starts a new shell.
+
+---
+
+## Results and Failures
+
+A failing run still returns what it printed.
+
+```python
+from praisonaiagents import Agent, SandboxConfig
+
+agent = Agent(name="Tester", instructions="Explain failures.", sandbox=SandboxConfig.e2b())
+
+result = agent.execute_code_sync("echo '2 tests failed'; exit 3", language="bash")
+print(result.exit_code, result.stdout)  # 3 2 tests failed
+
+agent.start(f"Explain this test output: {result.stdout}")
+```
+
+| `SandboxResult` | Success | Python error | Bash error code | Time limit reached |
+|--------|------|------|------|---------|
+| `status` | `COMPLETED` | `FAILED` | `FAILED` | `TIMEOUT` |
+| `exit_code` | `0` | `1` | The real exit code | `None` |
+| `stdout` | Printed text | Printed text | Printed text | Empty |
+| `stderr` | Warnings, if any | Traceback | What the command wrote | Empty |
+| `error` | `None` | `None` | `None` | The time limit message |
+
+If E2B itself fails during a run, `exit_code` is `None` and the reason is in `result.error`.
+
+In Python, the value of the last expression is added to `stdout` after the printed text.
+
+<Tip>
+Check `result.status`, not the text. A command that prints the word "timeout" and ends with an error code is `FAILED`, not `TIMEOUT`.
+</Tip>
+
+---
+
+## Files
+
+Work with files inside one open sandbox.
+
+```python
+import asyncio
+from pathlib import Path
+from praisonaiagents import Agent, SandboxConfig
+
+agent = Agent(name="Builder", instructions="Work with files", sandbox=SandboxConfig.e2b())
+Path("greet.py").write_text("import sys; print('Hello', sys.argv[1])")
+
+async def main():
+    async with agent.get_sandbox_manager() as sandbox:
+        # Run a script from your machine, with arguments
+        result = await sandbox.execute_file("greet.py", args=["Ada"])
+        print(result.stdout)  # Hello Ada
+
+        # Binary files keep every byte
+        await sandbox.write_file("/tmp/data.bin", b"\x89PNG\r\n\x00\xff")
+        data = await sandbox.read_file("/tmp/data.bin")
+        print(type(data))  # <class 'bytes'>
+
+asyncio.run(main())
+```
+
+`execute_file` runs `.sh` and `.bash` files with bash and everything else as Python. With `args`, it uploads the script to `/tmp` in the VM, returns the real exit code of the script and removes it afterwards.
+
+`read_file` returns `str` for UTF-8 text, `bytes` for anything else, and `None` if the read fails. `write_file` returns `False` if the write fails.
+
+---
+
+## Session Lifetime
+
+Every run extends the life of the VM, so a long session does not stop after 300 seconds.
+
+| When | Lifetime from that moment |
+|------|---------------------------|
+| Before each code run or command | 300 seconds, or `timeout_seconds + 60` if that is longer |
+| `read_file` or `write_file` | Not extended |
+
+A sandbox left unused for longer than that is switched off by E2B. Call `await sandbox.reset()` to start a new one; its files and variables are gone. The maximum length of a session depends on your E2B plan.
+
+---
+
+## Configuration
+
+Raise the time limit for code that runs longer than the default 60 seconds.
+
+```python
+from praisonaiagents import Agent, ResourceLimits, SandboxConfig
+
+agent = Agent(
+    name="DataAnalyst",
+    instructions="Analyze data with Python.",
+    sandbox=SandboxConfig(
+        sandbox_type="e2b",
+        resource_limits=ResourceLimits(timeout_seconds=300),
+    ),
+)
+result = agent.execute_code_sync("print(sum(range(1_000_000)))")
+print(result.stdout)
+```
+
+<Warning>
+`timeout_seconds` is the only limit the E2B backend applies. It ignores the memory, CPU and network limits, so code in the VM can reach the internet. A `SecurityPolicy` with limits is [refused with an error](/features/sandbox-backends#remote-sandboxes-refuse-unenforceable-policies). Do not pass secrets in `env` or upload private files when you run code you do not trust.
+</Warning>
+
+<CardGroup cols={2}>
+  <Card title="SandboxConfig Reference" icon="code" href="/sdk/reference/praisonaiagents/classes/SandboxConfig">
+    All sandbox options
+  </Card>
+  <Card title="ResourceLimits Reference" icon="code" href="/sdk/reference/praisonaiagents/classes/ResourceLimits">
+    All limit options
+  </Card>
+</CardGroup>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep the API key out of your code">
+Set `E2B_API_KEY` in your environment or CI secrets. Without it, the first run raises an error that tells you to set the key.
+</Accordion>
+
+<Accordion title="Use one open sandbox for work in several steps">
+Separate `execute_code_sync()` calls each wait for a new VM and share nothing. Use `async with agent.get_sandbox_manager()` when a step needs the variables of the step before. Inside the block, call `sandbox.execute()`, not `agent.execute_code_sync()`.
+</Accordion>
+
+<Accordion title="Set a time limit that fits the job">
+A run that reaches its limit returns `TIMEOUT` without its output. Raise `timeout_seconds` for long jobs.
+</Accordion>
+
+<Accordion title="Stop sandboxes you create yourself">
+A running VM can cost money. `execute_code_sync()` and the `async with` block stop it for you. If you create `E2BSandbox()` from `praisonai_sandbox` directly, call `await sandbox.stop()`; `cleanup()` does not stop the VM.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Sandbox Backends" icon="shield" href="/features/sandbox-backends">
+    All cloud and local backends and how to choose between them
+  </Card>
+  <Card title="praisonai-sandbox Package" icon="box" href="/features/praisonai-sandbox-package">
+    Standalone package and the full backend registry
+  </Card>
+</CardGroup>
