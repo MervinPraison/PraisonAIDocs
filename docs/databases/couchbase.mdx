@@ -1,110 +1,359 @@
 ---
 title: "Couchbase"
-description: "Couchbase vector store for PraisonAI"
+sidebarTitle: "Couchbase"
+description: "Couchbase vector store for knowledge/RAG with agents"
 icon: "database"
 ---
 
-# Couchbase
+Couchbase stores document embeddings so an agent can search its knowledge by meaning.
 
-Distributed NoSQL database with vector search capabilities.
+```mermaid
+graph LR
+    subgraph "Couchbase Knowledge Store"
+        A[📋 Agent Query] --> B[🧠 Vector Search]
+        B --> C[💾 Couchbase Bucket]
+        C --> D[✅ Ranked Docs]
+    end
 
-## Setup
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef store fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A input
+    class B process
+    class C store
+    class D output
+```
+
+<Note>
+You need a PraisonAI release newer than 4.14.0 (PR [#9046](https://github.com/MervinPraison/PraisonAI/pull/9046)). On 4.14.0, `create_knowledge_store("couchbase", ...)` raises `TypeError`.
+</Note>
+
+## Quick Start
+
+Complete the [server setup](#server-setup) first, then set `OPENAI_API_KEY`.
+
+<Steps>
+<Step title="Agent that searches Couchbase">
 
 ```bash
-pip install couchbase
+pip install praisonai couchbase
 ```
 
-## Docker
-
-```bash
-docker run -d --name couchbase \
-  -p 8091-8096:8091-8096 \
-  -p 11210-11211:11210-11211 \
-  couchbase:latest
-```
-
-## Quick Start (Agent with Knowledge)
-
-Use Couchbase as a knowledge store with an agent:
+Give the agent a search tool backed by the store:
 
 ```python
-from praisonaiagents import Agent
+import time
 
-agent = Agent(
-    name="Assistant",
-    instructions="You are a helpful assistant with access to documents.",
-    knowledge=["./docs/guide.pdf"]
-)
-
-agent.chat("What does the guide say?")
-```
-
-## Advanced Usage (Direct Store)
-
-```python
-from praisonai.persistence.factory import create_knowledge_store
+from praisonaiagents import Agent, embedding
+from praisonai.persistence import create_knowledge_store, KnowledgeDocument
 
 store = create_knowledge_store(
     "couchbase",
-    connection_string="couchbase://localhost",
+    url="couchbase://localhost",
     username="Administrator",
     password="password",
-    bucket_name="praisonai"
 )
+
+text = "Customers can return items within 30 days."
+store.upsert("vectors", [
+    KnowledgeDocument(id="returns", content=text, embedding=embedding(text).embeddings[0])
+])
+time.sleep(2)  # the search index updates in the background
+
+def search_docs(query: str) -> str:
+    """Search the company documents."""
+    hits = store.search("vectors", embedding(query).embeddings[0], limit=3)
+    return "\n".join(doc.content for doc in hits)
+
+agent = Agent(
+    name="Support",
+    instructions="Answer from the company documents. Use search_docs.",
+    tools=[search_docs],
+)
+
+agent.start("What is the return window?")
 ```
 
-This store cannot apply `filters`: after PraisonAI 4.13.0 (PR [#8788](https://github.com/MervinPraison/PraisonAI/pull/8788)), `search()` and `delete()` raise `NotImplementedError` when you pass them. See [Which stores can filter](/features/knowledge-backends#which-stores-can-filter).
+</Step>
 
-## Configuration
+<Step title="Direct store for custom pipelines">
 
-| Option | Description |
-|--------|-------------|
-| `connection_string` | Couchbase connection string |
-| `username` | Couchbase username |
-| `password` | Couchbase password |
-| `bucket_name` | Bucket name |
-| `scope_name` | Scope name (default: `_default`) |
-| `collection_name` | Collection name (default: `vectors`) |
-| `index_name` | Vector search index name |
-| `embedding_dim` | Embedding dimension (default: 1536) |
+```python
+from praisonaiagents import embedding
+from praisonai.persistence import create_knowledge_store, KnowledgeDocument
 
-## Vector Search Index
+store = create_knowledge_store(
+    "couchbase",
+    url="couchbase://localhost",
+    username="Administrator",
+    password="password",
+    bucket_name="praisonai",
+)
 
-Create a vector search index via Couchbase UI or API:
+texts = ["Shipping takes 3 days.", "Support is open on weekdays."]
+vectors = embedding(texts).embeddings
 
-```json
-{
+ids = store.upsert("vectors", [
+    KnowledgeDocument(id=i, content=t, embedding=v)
+    for i, t, v in zip(["shipping", "support"], texts, vectors)
+])
+
+print(ids)
+print(store.get("vectors", ids)[0].content)
+store.close()
+```
+
+</Step>
+</Steps>
+
+<Warning>
+`Agent(knowledge=[...])` does not use Couchbase. Connect Couchbase with a tool, as above.
+</Warning>
+
+---
+
+## How It Works
+
+The agent calls your tool, and the tool runs a vector search in Couchbase.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Store as CouchbaseKnowledgeStore
+    participant Couchbase
+
+    User->>Agent: What is the return window?
+    Agent->>Store: search(query embedding)
+    Store->>Couchbase: Vector search on index
+    Couchbase-->>Store: Matching IDs and scores
+    Store->>Couchbase: Fetch each document
+    Couchbase-->>Store: Content and metadata
+    Store-->>Agent: Documents with metadata["score"]
+    Agent-->>User: You have 30 days
+```
+
+| Flow | Behaviour |
+|------|-----------|
+| Write | `insert()` adds new IDs only. `upsert()` adds or replaces. Both return the IDs written. |
+| Read | `get()` returns content, metadata, `embedding`, `content_hash` and `created_at`. |
+| Search | Returns up to `limit` documents (default `5`), with the score in `metadata["score"]`. |
+
+---
+
+## Which Usage Mode Fits?
+
+Pick by who runs the search.
+
+```mermaid
+graph TB
+    Start{Who searches<br/>Couchbase?} -->|The agent, while chatting| Tool[🤖 Search tool on the Agent]
+    Start -->|Your app, set by config| Orchestrator[⚙️ PersistenceOrchestrator]
+    Start -->|Ingestion, tests, batch jobs| Direct[💾 create_knowledge_store]
+
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef option fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Start decision
+    class Tool,Orchestrator,Direct option
+```
+
+---
+
+## Configuration Options
+
+Pass these to `create_knowledge_store("couchbase", ...)`.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `connection_string` | `str` | `"couchbase://localhost"` | Cluster address. `url=` sets it too. |
+| `username` | `str` | `"Administrator"` | Couchbase username. |
+| `password` | `str` | `""` | Couchbase password. |
+| `bucket_name` | `str` | `"praisonai"` | Bucket name. Letters, digits and `_ . % -` only. |
+| `scope_name` | `str` | `"_default"` | Scope name. Same characters as `bucket_name`. |
+| `collection_name` | `str` | `"vectors"` | Collection name. Same characters as `bucket_name`. |
+| `index_name` | `str` | `"vector_index"` | Vector search index name. |
+| `vector_field` | `str` | `"embedding"` | Document field that holds the embedding. |
+| `text_field` | `str` | `"content"` | Document field that holds the text. |
+| `embedding_dim` | `int` | `1536` | Embedding size. Keep it equal to the index `dims`; the store does not check it. |
+
+<Card title="Persistence" icon="code" href="/features/persistence">
+  Configure conversation, knowledge and state stores together.
+</Card>
+
+---
+
+## Common Patterns
+
+### `url` or `connection_string`
+
+Both calls connect to the same cluster. If you pass both, `connection_string` wins.
+
+```python
+from praisonai.persistence import create_knowledge_store
+
+store = create_knowledge_store("couchbase", url="couchbase://localhost", password="password")
+store = create_knowledge_store("couchbase", connection_string="couchbase://localhost", password="password")
+```
+
+### `insert` or `upsert`
+
+`insert()` skips an ID that already exists: it logs a warning and leaves that ID out of the result.
+
+```python
+from praisonaiagents import embedding
+from praisonai.persistence import create_knowledge_store, KnowledgeDocument
+
+store = create_knowledge_store("couchbase", password="password")
+doc = KnowledgeDocument(id="hours", content="Open 9 to 5.", embedding=embedding("Open 9 to 5.").embeddings[0])
+
+store.upsert("vectors", [doc])          # ["hours"]
+print(store.insert("vectors", [doc]))   # [] because "hours" exists
+```
+
+### Drop weak matches
+
+Set `score_threshold` to keep only hits that score at least that high. It applies after `limit`, so you can get fewer than `limit` results.
+
+```python
+from praisonaiagents import embedding
+from praisonai.persistence import create_knowledge_store
+
+store = create_knowledge_store("couchbase", password="password")
+query = embedding("When are you open?").embeddings[0]
+
+for doc in store.search("vectors", query, limit=5, score_threshold=0.3):
+    print(doc.metadata["score"], doc.content)
+```
+
+### Choose the store by config
+
+`PersistenceOrchestrator` builds the store from `PersistenceConfig`.
+
+```python
+from praisonaiagents import embedding
+from praisonai.persistence import PersistenceConfig, PersistenceOrchestrator
+
+orchestrator = PersistenceOrchestrator(config=PersistenceConfig(
+    knowledge_store="couchbase",
+    knowledge_url="couchbase://localhost",
+    knowledge_options={"username": "Administrator", "password": "password"},
+))
+
+query = embedding("When are you open?").embeddings[0]
+print(orchestrator.retrieve_knowledge(query, limit=3))
+```
+
+---
+
+## Server Setup
+
+Couchbase 7.6 or newer needs a bucket, a collection and a vector index before the agent searches. These commands are for local use only.
+
+```bash
+docker run -d --name couchbase \
+  -p 127.0.0.1:8091-8096:8091-8096 \
+  -p 127.0.0.1:11210-11211:11210-11211 \
+  couchbase:latest
+```
+
+Wait until `http://localhost:8091` loads, then create the cluster, bucket and collection:
+
+```bash
+docker exec couchbase couchbase-cli cluster-init -c 127.0.0.1 \
+  --cluster-username Administrator --cluster-password password \
+  --services data,index,query,fts
+
+docker exec couchbase couchbase-cli bucket-create -c 127.0.0.1 -u Administrator -p password \
+  --bucket praisonai --bucket-type couchbase --bucket-ramsize 256
+
+docker exec couchbase couchbase-cli collection-manage -c 127.0.0.1 -u Administrator -p password \
+  --bucket praisonai --create-collection _default.vectors
+```
+
+Create the vector index once. `dims` must match your embedding size (`embedding_dim`). If you change `bucket_name`, `scope_name`, `collection_name`, `index_name` or `vector_field`, change the same name in this command.
+
+```bash
+curl -u Administrator:password -X PUT \
+  -H "Content-Type: application/json" \
+  http://localhost:8094/api/bucket/praisonai/scope/_default/index/vector_index \
+  -d '{
   "type": "fulltext-index",
   "name": "vector_index",
-  "sourceType": "couchbase",
+  "sourceType": "gocbcore",
   "sourceName": "praisonai",
-  "planParams": {
-    "indexPartitions": 1
-  },
+  "planParams": { "indexPartitions": 1 },
   "params": {
+    "doc_config": { "mode": "scope.collection.type_field", "type_field": "type" },
     "mapping": {
+      "default_mapping": { "enabled": false },
       "types": {
-        "vectors": {
+        "_default.vectors": {
+          "enabled": true,
+          "dynamic": false,
           "properties": {
             "embedding": {
               "enabled": true,
               "dynamic": false,
-              "fields": [{
-                "dims": 1536,
-                "similarity": "dot_product",
-                "type": "vector"
-              }]
+              "fields": [
+                { "name": "embedding", "type": "vector", "dims": 1536, "similarity": "dot_product", "index": true }
+              ]
             }
           }
         }
       }
     }
   }
-}
+}'
 ```
 
-## Best For
+---
 
-- High-performance distributed deployments
-- Multi-model database needs
-- Edge computing scenarios
+## What's Not Supported
+
+<Note>
+Couchbase cannot apply `filters` to `search()` or `delete()` — both raise `NotImplementedError` when you pass them. Keep separate data in separate collections, or use a store that filters, such as Chroma, Qdrant or LanceDB. See [Which stores can filter](/features/knowledge-backends#which-stores-can-filter).
+</Note>
+
+<Warning>
+The store always reads and writes `collection_name`. The collection argument of its read, write and delete methods does not switch collections, so `delete_collection("any-name")` empties `collection_name`. Open one store per collection.
+</Warning>
+
+`create_collection()` creates nothing: create the collection on the server.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Match the embedding size to the index">
+    The default model, `text-embedding-3-small`, returns 1536 values. If you change the model, set the index `dims` to the new size.
+  </Accordion>
+
+  <Accordion title="Prefer upsert for repeatable ingestion">
+    Give each document a stable `id` and use `upsert()`, so a second run replaces documents instead of skipping or duplicating them.
+  </Accordion>
+
+  <Accordion title="Check the returned IDs and the logs">
+    A document that fails to write is logged, not raised, so compare the returned IDs with what you sent. A failed search query, such as on a missing index, logs an error and returns `[]`. A failed first connection raises an error.
+  </Accordion>
+
+  <Accordion title="Tune score_threshold on your own data">
+    Read the score from `doc.metadata["score"]`, not `doc.score`. Print the scores for a few real questions before you pick a threshold.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Qdrant" icon="database" href="/databases/qdrant">
+    Vector database with filter support.
+  </Card>
+  <Card title="Knowledge Backends" icon="brain" href="/features/knowledge-backends">
+    Compare knowledge stores.
+  </Card>
+</CardGroup>
