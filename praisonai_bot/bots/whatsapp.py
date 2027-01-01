@@ -62,6 +62,11 @@ from ._channel_access import (
     split_ids, user_key, warn_if_nobody_matches, whatsapp_filter, with_numbers,
 )
 from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
+from ._webhook_lifecycle import (
+    drain_tasks,
+    make_app_runner,
+    stop_aiohttp_server,
+)
 from ._whatsapp_web_adapter import jid_text, undump_jid
 
 logger = logging.getLogger(__name__)
@@ -69,6 +74,7 @@ logger = logging.getLogger(__name__)
 # Meta Graph API version. Meta switches a version off about two years after the
 # next one is out (developers.facebook.com/docs/graph-api/changelog/versions).
 GRAPH_API_VERSION = "v26.0"
+GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"  # the name earlier code imports
 
 
 def graph_api_base(version: Any = "") -> str:
@@ -376,7 +382,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         app.router.add_post(self._webhook_path, self._handle_webhook)
         app.router.add_get("/health", self._handle_health)
 
-        self._runner = web.AppRunner(app)
+        self._runner = make_app_runner(app)
         await self._runner.setup()
         from praisonai_bot.bots.webhook_security import webhook_bind_host
 
@@ -675,29 +681,49 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             text: Message text.
         """
         if self._web_adapter and self._web_adapter.is_connected:
-            await self._web_adapter.send_message(to, text)
+            from contextlib import nullcontext
+
+            session_mgr = getattr(self, "_session_mgr", None)
+            sending = getattr(session_mgr, "sending", None)
+            ctx = sending() if callable(sending) else nullcontext()
+            if not hasattr(ctx, "__enter__"):
+                ctx = nullcontext()
+            with ctx:
+                await self._web_adapter.send_message(to, text)
+
+    async def drain(self, timeout: float) -> int:
+        """Stop accepting new webhook deliveries and let in-flight turns finish."""
+        if self._site is not None and self._site is not getattr(self, "_stopped_site", None):
+            site = self._site
+            await site.stop()
+            self._stopped_site = site
+        return await drain_tasks(
+            self._background_tasks, session_mgr=self._session_mgr, timeout=timeout
+        )
 
     async def stop(self) -> None:
         """Stop the bot (both Cloud and Web modes)."""
         self._is_running = False
-        # Cloud mode cleanup
-        if self._site:
-            await self._site.stop()
-        if self._runner:
-            await self._runner.cleanup()
+        self._debouncer.cancel_all()
+        for task in list(self._background_tasks):
+            task.cancel()
+        # Cloud mode cleanup: stop listening and finish cancelled tasks before
+        # runner.cleanup() so cleanup does not block on active requests.
+        site = self._site if self._site is not getattr(self, "_stopped_site", None) else None
+        runner = self._runner if self._runner is not getattr(self, "_cleaned_runner", None) else None
+        await stop_aiohttp_server(site, runner, tasks=self._background_tasks)
+        if site is not None:
+            self._stopped_site = site
+        if runner is not None:
+            self._cleaned_runner = runner
+        self._background_tasks.clear()
         # Web mode cleanup
         if self._web_adapter:
+            adapter, self._web_adapter = self._web_adapter, None
             try:
-                await self._web_adapter.disconnect()
+                await adapter.disconnect()
             except Exception as e:
                 logger.warning(f"Web adapter disconnect error: {e}")
-        self._debouncer.cancel_all()
-        # Cancel pending background tasks
-        for task in self._background_tasks:
-            task.cancel()
-        if self._background_tasks:
-            await asyncio.gather(*self._background_tasks, return_exceptions=True)
-        self._background_tasks.clear()
         if self._http_session:
             await self._http_session.close()
             self._http_session = None
@@ -1427,21 +1453,18 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         # Rate limit before sending
         await self._rate_limiter.acquire(to)
 
-        try:
-            async with self._http_session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    result = await resp.json()
-                    if "error" in result:
-                        logger.error(f"WhatsApp template error: {result['error']}")
-                    msg_id = result.get("messages", [{}])[0].get("id", "")
-                    return BotMessage(
-                        message_id=msg_id,
-                        content=f"[Template: {template_name}]",
-                        sender=self._bot_user,
-                        channel=BotChannel(channel_id=to, channel_type="dm"),
-                    )
-        except Exception as e:
-            logger.error(f"Failed to send template: {e}")
-            return BotMessage(content=f"[Template: {template_name}]")
+        async with self._http_session.post(url, headers=headers, json=payload,
+                                           timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            result = await resp.json()
+        if "error" in result:
+            # Raised like send_message(): a refused template never went out.
+            raise RuntimeError(f"WhatsApp template error: {result['error']}")
+        return BotMessage(
+            message_id=result.get("messages", [{}])[0].get("id", ""),
+            content=f"[Template: {template_name}]",
+            sender=self._bot_user,
+            channel=BotChannel(channel_id=to, channel_type="dm"),
+        )
 
     async def send_reaction(self, to: str, message_id: str, emoji: str) -> None:
         """Send a reaction to a message."""

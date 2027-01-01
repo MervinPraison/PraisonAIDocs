@@ -782,6 +782,10 @@ class RulesManager:
             if git_root and git_root != self.workspace_path:
                 add_rules_dir(git_root, rules_dir_name, f"gitroot_{dir_prefix}", 0)
         
+        # Praison's own rules of the Git root apply too, below the workspace's.
+        if git_root and git_root != self.workspace_path:
+            add_rules_dir(git_root, self.RULES_DIR_NAME, "gitroot", -25)
+
         # 6. Subdirectory rules (walk up from cwd to workspace/git root), with a
         # higher priority. Skipped when cwd is outside that tree, so ancestors
         # such as the user's home directory are never scanned.
@@ -806,6 +810,8 @@ class RulesManager:
                 rule.priority += bonus
                 found.setdefault(key, (place, rule))
         for key, (_, rule) in sorted(found.items(), key=lambda item: item[1][0]):
+            if key in self._rules:  # the Git root's AGENTS.md holds that name
+                key = f"{key}:rules"
             self._rules[key] = rule
         
         for path in self._extra_rule_files:
@@ -937,8 +943,15 @@ class RulesManager:
             if key in self._rules:
                 return self._rules[key]
         
-        # Also check without scope prefix; the workspace's rule before the Git root's
-        for _, rule in sorted(self._rules.items(), key=lambda item: item[0].startswith("gitroot_")):
+        # Also check without scope prefix; the workspace's rule before the Git root's,
+        # and a colliding Git-root .praisonai/rules/ file (":rules") before AGENTS.md.
+        def _fallback_rank(item: tuple[str, Rule]) -> tuple[int, int]:
+            key = item[0]
+            is_gitroot = key.startswith(("gitroot:", "gitroot_"))
+            is_shadowed_root_file = key == f"gitroot:{name}" and f"{key}:rules" in self._rules
+            return (1 if is_gitroot else 0, 1 if is_shadowed_root_file else 0)
+
+        for _, rule in sorted(self._rules.items(), key=_fallback_rank):
             if rule.name == name:
                 return rule
         

@@ -95,6 +95,9 @@ def _responses_error_should_fallback(error: Exception) -> bool:
     )
 
 
+# Models that OpenAI serves on the Responses API alone: the "pro" and codex ones.
+_RESPONSES_ONLY_MODEL = re.compile(r"(?:^|/)(?:o\d+-pro|gpt-[\d.]+-pro|[\w.-]*codex)(?![a-z])")
+
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being
 # hard-cut. Shared by both tool-execution loops for consistent behaviour.
@@ -237,15 +240,13 @@ _SDK_CLASS_GETTERS = (_get_openai, _get_openai_classes)
 
 
 def _native_flag():
-    """True when PRAISONAI_NATIVE turns the fast path on (unset: no import)."""
-    if not os.environ.get("PRAISONAI_NATIVE"):
-        return False
+    """True unless PRAISONAI_NATIVE turns the fast path off."""
     from ._fast_client import native_flag_on
     return native_flag_on()
 
 
 def _fast_or_sdk(settings, build, is_async):
-    """The opt-in fast client (PRAISONAI_NATIVE=1 with a transport), else ``build()``."""
+    """The fast client, or ``build()`` with PRAISONAI_NATIVE=0 or without a transport."""
     if not _native_flag():
         return build()
     from . import _fast_client
@@ -1501,10 +1502,11 @@ class OpenAIClient:
         Returns True if Responses API should be used for this call.
         Only returns True when:
         1. The model supports Responses API (OpenAI model)
-        2. No custom base_url is set (not a local server)
+        2. The server is OpenAI's own, or the model answers on no other API
+           (a custom server without /responses is then asked on Chat Completions)
         3. The openai SDK has the 'responses' attribute
         """
-        if self.base_url:
+        if not _is_openai_url(self.base_url) and not _RESPONSES_ONLY_MODEL.search(str(model).lower()):
             return False
         if not self._supports_responses_api(model):
             return False
@@ -1556,7 +1558,7 @@ class OpenAIClient:
                 if role == "assistant" and msg.get("tool_calls"):
                     content = msg.get("content")
                     if isinstance(content, list):
-                        converted = self._build_responses_content(content)
+                        converted = self._build_responses_content(content, role="assistant")
                         if converted:
                             input_items.append({"role": "assistant", "content": converted})
                     elif content and content.strip():
@@ -1594,7 +1596,7 @@ class OpenAIClient:
                     # Responses message items accept role/content, not that record.
                     item = {"role": role}
                     item["content"] = self._build_responses_content(
-                        msg.get("content", "")
+                        msg.get("content", ""), role=role
                     )
                     input_items.append(item)
 
@@ -1637,6 +1639,10 @@ class OpenAIClient:
         if temperature is not None:
             params["temperature"] = temperature
 
+        top_p = kwargs.get("top_p")
+        if top_p is not None:
+            params["top_p"] = top_p
+
         max_output_tokens = kwargs.get("max_output_tokens")
         if max_output_tokens is None:
             max_output_tokens = kwargs.get("max_completion_tokens")
@@ -1657,8 +1663,11 @@ class OpenAIClient:
 
         # Reasoning models reject sampling params (#6128), but for Luna with its reasoning off.
         from .model_capabilities import is_reasoning_model, luna_responses_sampling
-        if is_reasoning_model(model) and "temperature" not in luna_responses_sampling(params):
-            params.pop("temperature", None)
+        if is_reasoning_model(model):
+            keep_sampling = luna_responses_sampling(params)
+            for param in ("temperature", "top_p"):
+                if param not in keep_sampling:
+                    params.pop(param, None)
 
         # Chat Completions takes ``response_format``; the Responses API takes it
         # as ``text: {"format": ...}`` with the json_schema fields one level up.
@@ -1747,10 +1756,16 @@ class OpenAIClient:
         )
 
     @classmethod
-    def _build_responses_content(cls, content: Any) -> Any:
-        """Translate Chat Completions content parts to Responses API parts."""
+    def _build_responses_content(cls, content: Any, role: str = "user") -> Any:
+        """Translate Chat Completions content parts to Responses API parts.
+
+        Text in an assistant message is ``output_text``; the Responses API
+        rejects ``input_text`` there.
+        """
         if not isinstance(content, list):
             return content
+
+        text_type = "output_text" if role == "assistant" else "input_text"
 
         responses_content: List[Any] = []
         for part in content:
@@ -1760,7 +1775,7 @@ class OpenAIClient:
             part_type = part.get("type")
             if part_type == "text":
                 responses_content.append({
-                    "type": "input_text",
+                    "type": text_type,
                     "text": part.get("text", ""),
                 })
             elif part_type == "image_url":
@@ -2327,6 +2342,8 @@ class OpenAIClient:
         Returns:
             ChatCompletion object or None if error
         """
+        # The agent retries and falls back itself: it needs the error, not None.
+        raise_errors = kwargs.pop("_raise_errors", False)
         before_request = kwargs.pop("_before_request", None)
         in_turn = kwargs.pop("_in_turn", lambda create: create)
         wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
@@ -2591,7 +2608,7 @@ class OpenAIClient:
         except Exception as e:
             from .error_classifier import _is_billing_error, _is_fatal_model_error
             from .llm import LLMResponseError
-            if (isinstance(e, LLMResponseError) or response_failed(raw)
+            if (raise_errors or isinstance(e, LLMResponseError) or response_failed(raw)
                     or _is_fatal_model_error(e) or _is_billing_error(e)):
                 raise
             self.logger.error(f"Error in async stream processing: {redact_outbound(str(e))}")
@@ -2967,10 +2984,6 @@ class OpenAIClient:
                 return _async_single_chunk(result) if stream else result
             return send
 
-        if followup_backoff and stream:
-            # A stream that cannot be opened ends the turn here, so the agent's retries belong here too.
-            kwargs["_wrap_create"] = _wrap_followup
-
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
         if not stream:
@@ -3090,7 +3103,10 @@ class OpenAIClient:
                 break
             # Charge the previous round before the next request: a spent budget
             # ends the turn here, and a limiter counts its tokens first.
-            paid.settle()
+            try:
+                paid.settle()
+            except Exception as exc:
+                raise _with_tool_turns(exc)
 
             # G2: Mid-run steering - inject pending steering notes before next call.
             _steering_notes += inject_steering(messages, steering_drain)
@@ -3124,6 +3140,7 @@ class OpenAIClient:
                     reasoning_steps=reasoning_steps,
                     stream_callback=stream_callback,
                     emit_events=emit_events,
+                    **({"_raise_errors": True} if followup_backoff else {}),
                     **kwargs
                 )
             else:
@@ -3320,7 +3337,7 @@ class OpenAIClient:
                         raise
                     except Exception as tool_error:
                         logger.warning(f"Tool '{name}' failed: {tool_error}")
-                        return {"error": str(tool_error)}, time.perf_counter() - _t0, False
+                        return {"error": str(tool_error) or type(tool_error).__name__}, time.perf_counter() - _t0, False
 
                 if _native_batch_parallel_ok(parallel_tool_calls, _specs):
                     _sem = asyncio.Semaphore(_NATIVE_PARALLEL_TOOL_WORKERS)
@@ -3467,6 +3484,9 @@ class OpenAIClient:
                 _choice = final_response.choices[0]
                 _truncated = classify_finish_reason(getattr(_choice, "finish_reason", None)) == "length_truncated"
                 if _continuation.take(messages, _choice.message.content, _truncated):
+                    kwargs.pop("_single_try", None)
+                    if followup_backoff:  # as after a tool: the agent cannot start the turn again
+                        kwargs["_wrap_create"] = _wrap_followup
                     continue
                 if _continuation.text:
                     _choice.message.content = _continuation.stitch(_choice.message.content)
@@ -3671,7 +3691,7 @@ class OpenAIClient:
                             raise
                         except Exception as e:
                             _tool_success = False
-                            tool_result = {"error": str(e)}
+                            tool_result = {"error": str(e) or type(e).__name__}
                             if verbose:
                                 yield f"\n[Function error: {str(e)}]"
                         _tool_elapsed = time.perf_counter() - _tool_t0

@@ -41,6 +41,66 @@ _TEXT_REWRITE_EVENTS = {
     HookEvent.MESSAGE_SENDING: "content",
 }
 
+class _TurnStopped(Exception):
+    """The turn that waits for a hook was stopped."""
+
+
+def _before_hook_stop_controls(event: HookEvent):
+    """Return ``(token, left_behind)`` for gating (``before_*``) hooks, else ``(None, None)``.
+
+    Non-gating hooks (``after_*``, clean-up, audit) run to their end even after a
+    turn has stopped.
+    """
+    if not event.value.startswith("before_"):
+        return None, None
+    from ..agent.tool_execution import _active_turn_cancel
+    from ..utils.turn_limit import _left, left_behind
+
+    current = _active_turn_cancel.get()
+    token = current[1] if current else None
+    return token, (left_behind if _left.get() is not None else None)
+
+
+def _turn_is_stopped(token, left_behind) -> bool:
+    """Whether the active turn was stopped or its synchronous step was abandoned."""
+    return (token is not None and token.is_set()) or (
+        left_behind is not None and left_behind()
+    )
+
+
+async def _until_turn_stops(work, event):
+    """Await ``work``, the run of a hook that gates an action (``before_*``), but give it
+    up if the turn is stopped before it starts, while it runs, or as it finishes.
+    Non-gating hooks (``after_*``, clean-up, audit) run to their end."""
+    token, left_behind = _before_hook_stop_controls(event)
+    if token is None and left_behind is None:
+        return await work
+    if _turn_is_stopped(token, left_behind):
+        if inspect.iscoroutine(work):
+            work.close()
+        elif isinstance(work, asyncio.Future) and not work.done():
+            work.cancel()
+        raise _TurnStopped
+    task = asyncio.ensure_future(work)
+    try:
+        while not task.done():
+            # A synchronous turn that was stopped goes on without this thread.
+            if _turn_is_stopped(token, left_behind):
+                raise _TurnStopped
+            await asyncio.wait({task}, timeout=0.1)
+        if _turn_is_stopped(token, left_behind):
+            if not task.cancelled():
+                task.exception()
+            raise _TurnStopped
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=1.0)
+            if task.done() and not task.cancelled():
+                task.exception()
+
+
 class HookRunner:
     """
     Executes hooks from a registry.
@@ -373,6 +433,23 @@ class HookRunner:
     ) -> HookExecutionResult:
         """Execute a command hook."""
         timeout = hook.timeout or self._default_timeout
+
+        def _stopped_result() -> HookExecutionResult:
+            # Fail closed: what the hook did not allow is not done.
+            reason = f"Hook '{hook.name}' was cancelled: the turn was stopped"
+            return HookExecutionResult(
+                hook_id=hook.id,
+                hook_name=hook.name or "unknown",
+                event=event,
+                success=False,
+                error=reason,
+                duration_ms=(time.time() - start_time) * 1000,
+                output=HookResult(decision="deny", reason=reason),
+            )
+
+        token, left_behind = _before_hook_stop_controls(event)
+        if _turn_is_stopped(token, left_behind):
+            return _stopped_result()
         
         # Prepare environment
         env = os.environ.copy()
@@ -400,11 +477,16 @@ class HookRunner:
             
             # Send input as JSON
             try:
+                if _turn_is_stopped(token, left_behind):
+                    raise _TurnStopped
                 with ends_with_program(process):
                     stdout, stderr = await asyncio.wait_for(
-                        process.communicate(input=input_json),
+                        _until_turn_stops(process.communicate(input=input_json), event),
                         timeout=timeout
                     )
+            except _TurnStopped:
+                await end_async_process(process)
+                return _stopped_result()
             except asyncio.CancelledError:
                 # Caller cancelled (e.g. a shutdown deadline): don't orphan the child.
                 await end_async_process(process)
@@ -628,6 +710,11 @@ class HookRunner:
                 # Handle double-encoded JSON
                 if isinstance(data, str):
                     data = json.loads(data)
+
+                # Only a JSON object is a verdict. A bare number, boolean, null
+                # or list is plain output, handled by the exit code below.
+                if not isinstance(data, dict):
+                    raise json.JSONDecodeError("not a JSON object", stdout, 0)
                 
                 decision = data.get("decision", "allow")
                 # Fail closed: valid JSON with an ``allow`` decision must not

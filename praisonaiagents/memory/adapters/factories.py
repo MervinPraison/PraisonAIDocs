@@ -19,10 +19,12 @@ import logging
 import os
 import threading
 from asyncio import CancelledError
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 from ..protocols import MemoryProtocol
+from ...errors import PraisonAIError
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +279,27 @@ def create_dakera_memory_adapter(**kwargs) -> MemoryProtocol:
     return DakeraMemoryAdapter(dakera_config=kwargs)
 
 
+class _UnusedProjectError(ValueError, PraisonAIError):
+    """A mem0 organisation or project setting that the client cannot take."""
+
+
+def _refuse_unused_project(client, **settings) -> None:
+    """Refuse an organisation or project that this mem0 client cannot take.
+
+    mem0 2.x takes both from the API key. Dropping them silently could send the
+    memories to another project.
+    """
+    accepted = inspect.signature(client.__init__).parameters
+    if any(p.kind is p.VAR_KEYWORD for p in accepted.values()):
+        return
+    refused = [name for name, value in settings.items() if value and name not in accepted]
+    if refused:
+        raise _UnusedProjectError(
+            f"This version of mem0ai does not accept {' and '.join(refused)}: it takes the "
+            "project from the API key. Remove the setting and use the API key of that project."
+        )
+
+
 class Mem0MemoryAdapter:
     """
     Memory adapter that wraps mem0.Memory to implement MemoryProtocol.
@@ -311,6 +334,7 @@ class Mem0MemoryAdapter:
             self.graph_enabled = True
         else:
             # Use traditional MemoryClient
+            _refuse_unused_project(mem0.MemoryClient, org_id=org_id, project_id=proj_id)
             if org_id and proj_id:
                 self.mem0_client = mem0.MemoryClient(api_key=api_key, org_id=org_id, project_id=proj_id)
             else:
@@ -481,14 +505,51 @@ class ChromaMemoryAdapter:
             # The legacy collection can contain per-call overrides or unknown models.
             model_filter = {_CHROMA_RECORD_MODEL: self._embedding_model_for_call(options)}
             where = {"$and": [where, model_filter]} if where else model_filter
-        return self._search_vectors(query, limit, options, where=where)
+        return self._search_vectors(query, limit, options, where=where, use_cache=False)
 
-    def _search_vectors(self, query, limit, options, where=None):
+    _QUERY_EMBEDDING_CACHE_MAXSIZE = 64
+
+    def _get_cached_query_embedding(self, query: Any, embedding_model: Any):
+        cache_key = (
+            (embedding_model, query)
+            if isinstance(query, str) and (embedding_model is None or isinstance(embedding_model, str))
+            else None
+        )
+        lock = self.__dict__.setdefault("_query_embedding_lock", threading.Lock())
+        cache = self.__dict__.setdefault("_query_embedding_cache", OrderedDict())
+
+        if cache_key is not None:
+            with lock:
+                cached = cache.get(cache_key)
+                if cached is not None:
+                    cache.move_to_end(cache_key)
+                    return list(cached)
+
         from praisonaiagents.embedding import embedding
-        embedding_model = self._embedding_model_for_call(options)
-        
+
         result = embedding(query, model=embedding_model)
-        query_embedding = result.embeddings[0] if result.embeddings else None
+        raw_embedding = result.embeddings[0] if result.embeddings else None
+        query_embedding = raw_embedding if raw_embedding else None
+        if query_embedding is not None and cache_key is not None:
+            stored = list(query_embedding)
+            with lock:
+                cache[cache_key] = stored
+                cache.move_to_end(cache_key)
+                while len(cache) > self._QUERY_EMBEDDING_CACHE_MAXSIZE:
+                    cache.popitem(last=False)
+            return list(stored)
+        return query_embedding
+
+    def _search_vectors(self, query, limit, options, where=None, *, use_cache: bool = True):
+        embedding_model = self._embedding_model_for_call(options)
+        if use_cache:
+            query_embedding = self._get_cached_query_embedding(query, embedding_model)
+        else:
+            from praisonaiagents.embedding import embedding
+
+            result = embedding(query, model=embedding_model)
+            raw_embedding = result.embeddings[0] if result.embeddings else None
+            query_embedding = raw_embedding if raw_embedding else None
         
         if query_embedding is None:
             return []

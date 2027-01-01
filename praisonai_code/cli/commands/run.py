@@ -6,6 +6,7 @@ Provides agent execution commands.
 
 import logging
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, Dict, Optional, List
 
@@ -18,6 +19,17 @@ from ..configuration.resolver import resolve_config
 from ..utils.env_utils import scopes_no_plugins
 
 _JOB_COMMANDS = frozenset({"submit", "status", "result", "cancel", "list", "stream"})
+_force_direct_prompt = ContextVar("force_direct_prompt", default=False)
+
+
+@contextmanager
+def _direct_prompt_mode():
+    """Keep explicit prompt routing local to this invocation and its context."""
+    token = _force_direct_prompt.set(True)
+    try:
+        yield
+    finally:
+        _force_direct_prompt.reset(token)
 
 
 class _RunGroup(TyperGroup):
@@ -25,7 +37,7 @@ class _RunGroup(TyperGroup):
     jobs server. Every other argument is a prompt or a file for ``run_main``."""
 
     def parse_args(self, ctx, args):
-        if args and args[0] in _JOB_COMMANDS:
+        if args and args[0] in _JOB_COMMANDS and not _force_direct_prompt.get():
             from ..features.jobs import handle_run_command
 
             handle_run_command(list(args))
@@ -355,6 +367,8 @@ def _is_yaml_file(target: Optional[str]) -> bool:
     downstream file/prompt routing so both decisions stay in lockstep.
     """
     import os
+    if _force_direct_prompt.get():
+        return False
     return bool(
         target
         and os.path.exists(target)
@@ -588,17 +602,23 @@ def _wire_run_agent_config(
         # sets MemoryConfig for it).
         agent_config["memory"] = True
 
-    selected_tools = _resolve_tools_arg(tools, verbose=verbose)
+    selected_tools = _merge_tools_by_name([], _resolve_tools_arg(tools, verbose=verbose))
     if toolset:
         from praisonai_code.tool_resolver import resolve_toolsets as _resolve_toolsets
         toolset_names = [t.strip() for t in toolset.split(",") if t.strip()]
         if toolset_names:
-            selected_tools.extend(_resolve_toolsets(toolset_names))
-    selected_tools.extend(
-        _auto_discover_project_tools(selected_tools, verbose=verbose)
+            selected_tools = _merge_tools_by_name(
+                selected_tools, _resolve_toolsets(toolset_names)
+            )
+    selected_tools = _merge_tools_by_name(
+        selected_tools, _auto_discover_project_tools(selected_tools, verbose=verbose)
     )
     if selected_tools:
-        agent_config["tools"] = list(agent_config.get("tools", [])) + selected_tools
+        agent_config["tools"] = _merge_tools_by_name(
+            list(agent_config.get("tools", [])),
+            selected_tools,
+            prefer_incoming=True,
+        )
 
     # Last, so that an MCP tool never takes the name of another tool.
     if mcp or mcp_servers:
@@ -818,9 +838,71 @@ def _collect_mcp_servers_from_config(config) -> List[dict]:
 
 def _tool_name(tool) -> Optional[str]:
     """The name under which the model calls *tool*."""
+    if isinstance(tool, str):
+        return tool.strip() or None
     if getattr(tool, "__original_name__", None):
         return tool.__name__  # an MCP tool that was renamed; ``name`` is the one its server knows
     return getattr(tool, "name", None) or getattr(tool, "__name__", None)
+
+
+def _merge_tools_by_name(
+    existing: list,
+    incoming: list,
+    *,
+    prefer_incoming: bool = False,
+) -> list:
+    """Merge *incoming* tools into *existing* without duplicate advertised names.
+
+    Tools with a resolvable name (``_tool_name``) are deduplicated by name;
+    unnamed objects fall back to object identity. When *prefer_incoming* is
+    True, an incoming tool with the same name replaces the existing entry
+    in place so explicit ``--tools`` can override default tools without
+    triggering ``DuplicateToolNameError``.
+    """
+    merged: list = []
+    name_to_idx: Dict[str, int] = {}
+    seen_ids: set = set()
+
+    for tool in existing:
+        if getattr(tool, "_offered_by_server", None):
+            # Preserve saved MCP server tools so _rename_clashing_mcp_tools can
+            # offer them under their server-prefixed name if a user tool shares
+            # the bare name.
+            if id(tool) in seen_ids:
+                continue
+            seen_ids.add(id(tool))
+            merged.append(tool)
+            continue
+        name = _tool_name(tool)
+        if name:
+            if name in name_to_idx:
+                continue
+            name_to_idx[name] = len(merged)
+        else:
+            if id(tool) in seen_ids:
+                continue
+            seen_ids.add(id(tool))
+        merged.append(tool)
+
+    seen_incoming_names: set = set()
+    for tool in incoming:
+        name = _tool_name(tool)
+        if name:
+            if name in seen_incoming_names:
+                continue
+            seen_incoming_names.add(name)
+            if name in name_to_idx:
+                if prefer_incoming:
+                    merged[name_to_idx[name]] = tool
+                continue
+            name_to_idx[name] = len(merged)
+        else:
+            if id(tool) in seen_ids:
+                continue
+            seen_ids.add(id(tool))
+        merged.append(tool)
+
+    return merged
 
 
 def _rename_mcp_tool(tool, server: str, taken: set):
@@ -2364,6 +2446,7 @@ def run_main(
     preloaded_agent_config = None
     custom_agent_model = None
     custom_agent_base_url = None
+    max_tokens_explicit = max_tokens is not None
     if target or agent or command:  # Any execution surface may need model/budget resolution
         import sys
         from praisonai_code.llm.credentials import ensure_configured_or_onboard
@@ -2565,6 +2648,7 @@ def run_main(
             tools=tools,
             toolset=toolset,
             max_tokens=max_tokens,
+            max_tokens_explicit=max_tokens_explicit,
             output_mode=output_mode,
             approval=approval,
             approve_all_tools=approve_all_tools,
@@ -2784,6 +2868,7 @@ def run_main(
             tools=tools,
             toolset=toolset,
             max_tokens=max_tokens,
+            max_tokens_explicit=max_tokens_explicit,
             output_mode=output_mode,
             approval=approval,
             approve_all_tools=approve_all_tools,
@@ -2971,7 +3056,7 @@ def _run_from_file(
 
         praison = PraisonAI(
             agent_file=file_path,
-            framework=framework or "praisonai",
+            framework=framework,
         )
         
         # Set model if provided
@@ -3138,6 +3223,7 @@ def _run_prompt(
     *,
     create_session: bool = False,
     attached_text: Optional[str] = None,
+    max_tokens_explicit: Optional[bool] = None,
 ):
     """Run a direct prompt. ``attached_text`` is the part of it that came from ``--file``."""
     output = get_output_controller()
@@ -3288,13 +3374,18 @@ def _run_prompt(
         # The warm runtime saves each turn of a session, so --no-save with a
         # session runs here.
         stateful_attach = bool(session_id) and not fork and not no_save
+        has_explicit_max_tokens = (
+            max_tokens not in (None, DEFAULT_MAX_TOKENS)
+            if max_tokens_explicit is None
+            else max_tokens_explicit
+        )
         runtime_eligible = (
             ((no_save and not session_id) or stateful_attach)
             and thinking_budget is None
-            # The warm runtime API has no per-request output-budget field. A
-            # resolved non-default budget must stay in-process so it cannot be
-            # silently replaced by the runtime's own default.
-            and max_tokens == DEFAULT_MAX_TOKENS
+            # The warm runtime API has no per-request output-budget field, so an
+            # explicit --max-tokens override stays in-process. A model's own
+            # resolved default ceiling is not an override and remains eligible.
+            and not has_explicit_max_tokens
             and not isolated
             and not append_system_prompt
             and not _rules_disabled(no_rules)
@@ -3533,8 +3624,7 @@ def _run_prompt(
         args.tools = tools
         args.toolset = toolset
         args.max_tokens = max_tokens
-        # An omitted --max-tokens has become the default by now.
-        args._max_tokens_explicit = max_tokens not in (None, DEFAULT_MAX_TOKENS)
+        args._max_tokens_explicit = has_explicit_max_tokens
         args.web_search = False
         args.web_fetch = False
         args.prompt_caching = False
@@ -3816,7 +3906,7 @@ def _run_from_file_profiled(
     profiler.mark_init_start()
     praison = PraisonAI(
         agent_file=file_path,
-        framework=framework or "praisonai",
+        framework=framework,
     )
     if model:
         praison.config_list[0]['model'] = model

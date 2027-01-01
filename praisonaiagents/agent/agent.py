@@ -116,13 +116,71 @@ class _AgentAnswerModel:
         return self._agent._extract_llm_response_content(response) or ""
 
 
+@contextlib.contextmanager
+def _run_histories(find_agents, runs, fresh=True):
+    """Start a run of a team or workflow without the messages of its earlier runs.
+
+    ``runs`` belongs to the team or workflow. It holds, for each agent, the messages
+    that its runs added, so they stay readable until the next run. Only those are
+    removed then: a message that anything else put in the history stays.
+    With ``fresh=False`` (a resumed run) the agents still see them. An agent with a
+    session, a database or a memory keeps its history.
+    """
+    lasting = ("_session_id", "_owner_session_id", "_db", "auto_save", "_memory_instance")
+
+    def agents():
+        return {id(agent): agent for agent in find_agents()
+                if isinstance(agent, Agent) and isinstance(agent.chat_history, list)
+                and all(getattr(agent, name, None) in (None, False) for name in lasting)}
+
+    before = {}
+    for key, agent in agents().items():
+        owner, added = runs.get(key, (None, []))
+        if owner is not agent:
+            added = []
+        own = {id(message) for message in added}
+        state = agent._history_lock
+        with state.lock():
+            history = state.value
+            added = [message for message in history if id(message) in own]
+            if fresh and added:
+                state.value = history = [message for message in history if id(message) not in own]
+                added = []
+            before[key] = (added, list(history))  # the list keeps these ids in use
+    try:
+        yield
+    finally:
+        # Look again: the run may have created the agent of a task.
+        for key, agent in agents().items():
+            # A history of an inner scope ends with that scope.
+            if agent._history_lock is not agent._history_state_for(None):
+                continue
+            if key in before:
+                added, known = before[key]
+            elif getattr(agent, "_made_by_team", False):  # created by this run
+                added, known = [], []
+            else:  # given to a task during the run: what it already had stays
+                continue
+            history, known_ids = agent.chat_history, {id(message) for message in known}
+            # What compaction wrote in place of older messages stands before the last
+            # of them that is still there. Only what follows that one is the run's own.
+            start = max((i + 1 for i, m in enumerate(history) if id(m) in known_ids), default=0)
+            if known and not start:
+                start = len(history)
+            runs[key] = (agent, added + [m for m in history[start:] if id(m) not in known_ids])
+
+
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 
 @contextlib.contextmanager
-def _isolate_agent_histories(agents, branch_agents):
-    """Keep the original agents and isolate only their histories in this scope."""
-    scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
+def _isolate_agent_histories(agents, branch_agents, states=None):
+    """Keep the original agents and isolate only their histories in this scope.
+
+    ``states`` holds the histories by ``id(agent)``. Pass it again to go on with them.
+    """
+    states = {} if states is None else states
+    scope = ({id(agent) for agent in agents}, branch_agents or {}, states, _SCOPED_CHAT_HISTORY.get())
     token = _SCOPED_CHAT_HISTORY.set(scope)
     try:
         yield scope[0]  # an agent created in this scope joins it by its id
@@ -2082,8 +2140,11 @@ Your Role: {self.role}
         self._rules_config = None if isinstance(rules, bool) else rules
         self._rules_enabled = rules is not False
         
-        # Handle web_search fallback: inject DuckDuckGo tool for unsupported models
-        if web_search and not self._model_supports_web_search():
+        # Handle web_search fallback: inject a search tool whenever native web
+        # search will not run (either the model lacks native support, or this
+        # route stays on the built-in client which cannot send hosted tools,
+        # e.g. custom OPENAI_BASE_URL or LiteLLM unavailable).
+        if web_search and (not self._using_custom_llm or not self._model_supports_web_search()):
             tool_names = [getattr(t, '__name__', str(t)) for t in self.tools]
             # The preset's provider picks the tool (X-01). Only Tavily has a
             # built-in tool besides DuckDuckGo; anything else keeps DuckDuckGo
@@ -2180,15 +2241,18 @@ Your Role: {self.role}
         _operator_rules = get_operator_rules()  # an unusable policy stops the build here
         if self._approval_permissions or _operator_rules or get_user_permissions():
             try:
-                from ..permissions.manager import PermissionManager, PermissionRule, working_folder
+                from ..permissions.manager import PermissionManager, PermissionRule, _agent_workspace_root
                 if isinstance(self._approval_permissions, PermissionManager):
                     # Reuse the caller's manager as-is (no disk I/O side-effect).
                     _mgr = self._approval_permissions
                 else:
+                    _ws_root, _ws_defaulted = _agent_workspace_root(self)
                     _mgr = PermissionManager(
                         agent_name=self.name,
-                        workspace_root=working_folder(),
+                        workspace_root=_ws_root,
                     )
+                    if _ws_defaulted:
+                        _mgr._defaulted_workspace_root = _mgr.workspace_root
                     if isinstance(self._approval_permissions, (list, tuple)):
                         for _rule in self._approval_permissions:
                             if not isinstance(_rule, PermissionRule):
@@ -2635,6 +2699,8 @@ Your Role: {self.role}
                 fresh = type(mem_inst)(cfg)
                 if getattr(mem_inst, "owner_id", None):
                     fresh.owner_id = mem_inst.owner_id  # set on the instance, not in cfg
+                if getattr(mem_inst, "owner_session_id", None):
+                    fresh.owner_session_id = mem_inst.owner_session_id
                 return fresh
         except Exception:
             logger.debug("Could not build a fresh %s for the clone", type(mem_inst).__name__, exc_info=True)
@@ -2852,6 +2918,11 @@ Your Role: {self.role}
             from dataclasses import replace
             clone_kwargs['execution'] = replace(clone_kwargs['execution'], max_steps=max_steps)
 
+        if getattr(clone_kwargs['web'], 'fetch', None) and not self.web_fetch:
+            # A default that was turned off for this model is no explicit wish of the clone.
+            from dataclasses import replace
+            clone_kwargs['web'] = replace(clone_kwargs['web'], fetch=False)
+
         # Create new Agent instance. Plugin tools are shallow-copied above so
         # callable identity and their ownership metadata can be carried over;
         # otherwise the constructor's name-collision guard would treat a copied
@@ -2912,6 +2983,17 @@ Your Role: {self.role}
                 current_owners = dict(getattr(clone, "_plugin_tool_owners", {}) or {})
                 current_owners.update(inherited_owners)
                 clone._plugin_tool_owners = current_owners
+        # llm= as a dictionary, a panel or a model object is not a clone argument.
+        clone._using_custom_llm = self._using_custom_llm
+        clone._llm_init_params = copy.copy(self._llm_init_params)
+        if self._panel_descriptor is not None:
+            clone._panel_descriptor = self._panel_descriptor
+            clone._panel_llm_kwargs = self._panel_llm_kwargs
+        elif self._llm_init_params is None and self._llm_instance is not None:
+            model = self._llm_instance
+            if type(model).__module__.startswith("praisonaiagents.llm."):
+                model = copy.copy(model)  # each agent wires its own history callback onto it
+            clone.llm, clone._llm_instance = self.llm, model
         return clone
 
     def _clone_for_bound_channel(self, session_id: str, *, session_store_factory=None) -> "Agent":
@@ -4506,10 +4588,11 @@ Your Role: {self.role}
                 # Derive a REAL success signal instead of the old hard-coded True
                 # (which made the failure-streak detector impossible to fire).
                 iteration_success = not self._response_indicates_failure(response_str)
+                response_hash = hash(response_str)
                 self._record_action(
                     "chat",
-                    {"response_hash": hash(response_str[:500])},
-                    response_str[:200],
+                    {"response_hash": response_hash},
+                    str(response_hash),
                     iteration_success,
                 )
                 

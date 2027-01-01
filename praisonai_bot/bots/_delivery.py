@@ -15,10 +15,11 @@ if TYPE_CHECKING:
     from praisonaiagents.bots import BotProtocol, PlatformCapabilities
 
 from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
-from ._streaming import DraftStreamer, StreamingConfig, StreamingMode
 from ._rate_limit import RateLimiter
 from ._resilience import (
     BackoffPolicy,
+    DeliveryOutcome,
+    classify_send_outcome,
     compute_backoff,
     is_recoverable_error,
     server_retry_after,
@@ -29,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 # Constant for permanent error detection
 PERMANENT_ERROR_PREFIX = "Permanent error:"
+# Prefix for a send that may already have been delivered; callers must not
+# blindly re-send it without reconciliation.
+UNCERTAIN_ERROR_PREFIX = "Delivery uncertain:"
 
 # Prefix prepended to a crash-recovered outbound message that is re-sent without
 # positive reconciliation. Such a re-send may be a duplicate, so the copy the
@@ -67,6 +71,18 @@ class _TransientDeliveryError(Exception):
     """
 
 
+class _NoRetryDeliveryError(RuntimeError):
+    """Terminal delivery failure that must not be retried by OutboundQueue.
+
+    Used for both confirmed permanent errors and delivery-uncertain outcomes
+    so ``OutboundQueue.drain()`` records the row as terminal without re-queuing
+    or blindly re-sending it even when the error message contains substrings
+    such as ``timeout`` or ``bad gateway``.
+    """
+
+    _no_retry = True
+
+
 class MessageSender(Protocol):
     """Protocol for message sending implementations."""
     
@@ -96,7 +112,6 @@ class UnifiedDelivery:
         self.bot = bot
         self._capabilities: Optional["PlatformCapabilities"] = None
         self._rate_limiter: Optional[RateLimiter] = None
-        self._streamer: Optional[DraftStreamer] = None
         self._background_tasks: set[asyncio.Task] = set()
     
     @property
@@ -180,14 +195,6 @@ class UnifiedDelivery:
             List containing the final message
         """
         caps = self.capabilities
-        
-        if self._streamer is None:
-            config = StreamingConfig(
-                mode=StreamingMode.DRAFT,
-                min_interval=caps.edit_interval_ms / 1000.0,
-                min_delta=50,
-            )
-            self._streamer = DraftStreamer(self.bot, config)
         
         # Send initial placeholder
         message = await self.bot.send_message(
@@ -376,12 +383,20 @@ async def deliver_with_retry(
         except Exception as e:
             last_error = str(e)
             
-            # Check if error is permanent
-            if not is_recoverable_error(e, platform):
+            # Three-way classification: only never-sent errors are safe to retry.
+            outcome = classify_send_outcome(e, platform)
+            if outcome is DeliveryOutcome.FAILED:
                 logger.error(
                     f"[{platform}] Permanent delivery failure to {channel_id}: {e}"
                 )
                 return False, f"{PERMANENT_ERROR_PREFIX} {last_error}"
+            if outcome is DeliveryOutcome.UNCERTAIN:
+                logger.warning(
+                    "[%s] Delivery outcome uncertain to %s (may already be "
+                    "delivered): %s; not re-sending to avoid duplicate",
+                    platform, channel_id, e,
+                )
+                return False, f"{UNCERTAIN_ERROR_PREFIX} {last_error}"
             
             # Extract the platform hint before the final-attempt exit. A durable
             # caller receives only the error text and uses it to schedule retry.
@@ -625,8 +640,16 @@ class DurableDelivery:
         if success:
             await self.outbox.mark_sent(key)
         else:
-            # Check if permanent error
-            permanent = error and error.startswith(PERMANENT_ERROR_PREFIX)
+            # Treat both confirmed permanent errors and delivery-uncertain
+            # outcomes as terminal without blind retry so drain_pending() does
+            # not re-send a message that may already have been delivered.
+            permanent = bool(
+                error
+                and (
+                    error.startswith(PERMANENT_ERROR_PREFIX)
+                    or error.startswith(UNCERTAIN_ERROR_PREFIX)
+                )
+            )
             await self.outbox.mark_failed(key, error or "Unknown error", permanent=permanent)
         
         return success
@@ -776,9 +799,14 @@ class DurableDelivery:
                 **send_kwargs
             )
             
-            # Preserve permanent failure information
-            if not success and error and error.startswith(PERMANENT_ERROR_PREFIX):
-                raise RuntimeError(error)
+            # Preserve permanent and delivery-uncertain outcomes as terminal so
+            # the outbox does not re-queue or blindly re-send them on later
+            # drain cycles.
+            if not success and error and (
+                error.startswith(PERMANENT_ERROR_PREFIX)
+                or error.startswith(UNCERTAIN_ERROR_PREFIX)
+            ):
+                raise _NoRetryDeliveryError(error)
             
             # Surface a transient failure (with its underlying error text) so the
             # outbox records it and its retry gate can honour any server
@@ -805,4 +833,6 @@ __all__ = [
     "deliver_with_retry", 
     "deliver_chunked",
     "DurableDelivery",
+    "PERMANENT_ERROR_PREFIX",
+    "UNCERTAIN_ERROR_PREFIX",
 ]

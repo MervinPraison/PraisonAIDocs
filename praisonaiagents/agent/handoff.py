@@ -219,6 +219,52 @@ _handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = con
     "handoff_targets", default={}
 )
 
+# Targets (by id) whose handoff waits for the code that runs in this context. The value is a
+# set of owning task/thread places that is emptied when the handoff ends, because a copied
+# context may outlive it or be inherited by a detached background task.
+_handoff_waiting_var: "contextvars.ContextVar[Dict[int, set]]" = contextvars.ContextVar(
+    "handoff_waiting", default={}
+)
+
+
+def _is_waiting_here(mark) -> bool:
+    """True if an active waiting handoff owns the current task/thread."""
+    if not mark:
+        return False
+    from .turn_lock import _place
+    place = _place()
+    if place in mark:
+        return True
+    # Sync tool-pool and timeout worker threads inherit contextvars from their
+    # awaiting parent thread/task; detached asyncio tasks have a distinct Task.
+    return isinstance(place, threading.Thread)
+
+
+def _active_waiting_marks() -> List[set]:
+    """Return waiting marks owned by the current task/thread (captured before spawning a child)."""
+    return [mark for mark in _handoff_waiting_var.get().values() if _is_waiting_here(mark)]
+
+
+@contextmanager
+def _inherit_waiting(marks: Optional[List[set]] = None):
+    """Mark the current child task/thread as awaited by the caller's active handoffs."""
+    targets = _active_waiting_marks() if marks is None else marks
+    if not targets:
+        yield
+        return
+    from .turn_lock import _place
+    place = _place()
+    added = []
+    for mark in targets:
+        if mark and place not in mark:
+            mark.add(place)
+            added.append(mark)
+    try:
+        yield
+    finally:
+        for mark in added:
+            mark.discard(place)
+
 def _get_handoff_chain() -> List[str]:
     """Get current handoff chain for this task/thread."""
     chain = _handoff_chain_var.get()
@@ -563,12 +609,14 @@ async def _wait_for_handoff(run, timeout: float) -> Any:
     # Here it runs in a task: hand back the context variables it sets, such as answers to approvals.
     from ..hooks.middleware import _keep_changes
     before, after = contextvars.copy_context(), []
+    caller_marks = _active_waiting_marks()
 
     async def keep_context():
-        try:
-            return await run
-        finally:
-            after.append(contextvars.copy_context())
+        with _inherit_waiting(caller_marks):
+            try:
+                return await run
+            finally:
+                after.append(contextvars.copy_context())
 
     task = asyncio.ensure_future(keep_context())
     try:
@@ -838,6 +886,35 @@ class Handoff:
         if seeded:
             self.agent.chat_history = original
 
+    def _refuse_waiting_target(self, source_agent: 'Agent') -> None:
+        """Raise if the target waits for this handoff, which could then never start.
+
+        This is no choice, unlike ``detect_cycles``: the target's history is locked until its
+        own handoff ends.
+        """
+        if _is_waiting_here(_handoff_waiting_var.get().get(id(self.agent))):
+            source_name = getattr(source_agent, "name", "unknown")
+            raise HandoffCycleError(
+                f"{self.agent.name} is waiting for this handoff, so it cannot take it. "
+                "Continue without it.",
+                source_agent=source_name,
+                target_agent=self.agent.name,
+                agent_id=source_name,
+                cycle_path=_get_handoff_chain() + [self.agent.name],
+            )
+
+    @contextmanager
+    def _mark_waiting(self):
+        """Around the target's turn: a handoff back to it from in here is refused."""
+        from .turn_lock import _place
+        mark = {_place()}
+        token = _handoff_waiting_var.set({**_handoff_waiting_var.get(), id(self.agent): mark})
+        try:
+            yield
+        finally:
+            mark.clear()
+            _handoff_waiting_var.reset(token)
+
     @contextmanager
     def _seed_target_history(
         self, prior_messages: Optional[List[Any]], *, lock_timeout: Optional[float] = None
@@ -860,13 +937,21 @@ class Handoff:
         chat call are serialized per target agent via a ``DualLock`` so each
         seeded turn stays atomic. This is the synchronous variant.
         """
+        from .async_safety import _LockAcquireTimeout
+        from .turn_lock import holding_turn
+
         lock = _get_handoff_seed_lock(self.agent)
+        deadline = None if lock_timeout is None else time.monotonic() + lock_timeout
         with lock.sync(timeout=lock_timeout):
-            seeded, original = self._apply_seed(prior_messages)
-            try:
-                yield
-            finally:
-                self._restore_seed(seeded, original)
+            # The target's own turn first: a chat() that is running keeps its history.
+            with holding_turn(self.agent, _remaining(deadline)) as held:
+                if not held:
+                    raise _LockAcquireTimeout("The target's turn did not end in time")
+                seeded, original = self._apply_seed(prior_messages)
+                try:
+                    yield
+                finally:
+                    self._restore_seed(seeded, original)
 
     @asynccontextmanager
     async def _seed_target_history_async(self, prior_messages: Optional[List[Any]]):
@@ -884,14 +969,17 @@ class Handoff:
         nested ``sync()`` is treated as re-entrant on the same thread instead of
         self-deadlocking against the mutex the async side already holds.
         """
+        from .turn_lock import holding_aturn
+
         lock = _get_handoff_seed_lock(self.agent)
         async with lock.async_lock():
             with lock.sync():
-                seeded, original = self._apply_seed(prior_messages)
-                try:
-                    yield
-                finally:
-                    self._restore_seed(seeded, original)
+                async with holding_aturn(self.agent):
+                    seeded, original = self._apply_seed(prior_messages)
+                    try:
+                        yield
+                    finally:
+                        self._restore_seed(seeded, original)
 
     def _execute_with_runtime_resolution(
         self, 
@@ -946,7 +1034,7 @@ class Handoff:
                     )
                 except _LockAcquireTimeout as exc:
                     raise expired() from exc
-                with reports_begin(started, self.agent):
+                with reports_begin(started, self.agent), self._mark_waiting():
                     # Look after the report: a caller that leaves now sees one or the other.
                     if _remaining(deadline) == 0.0 or abandoned():
                         started.clear()
@@ -997,6 +1085,7 @@ class Handoff:
             with self._seed_target_history(prior_messages):
                 return call()
 
+        self._refuse_waiting_target(source_agent)
         semaphore = self._sync_semaphore
         # Reject expired waits before allocating a worker thread.
         if semaphore is not None and not semaphore.acquire(timeout=_remaining(deadline)):
@@ -1081,12 +1170,13 @@ class Handoff:
         from .chat_mixin import _achat_or_raise_if_cut
         from .turn_lock import reports_begin
 
+        self._refuse_waiting_target(source_agent)
         started = started or threading.Event()
         async_chat = getattr(self.agent, 'achat', None)
         if not (callable(async_chat) and inspect.iscoroutinefunction(async_chat)):
             return await self._run_chat_on_thread(prompt, effective_tools, prior_messages, started)
         async with self._seed_target_history_async(prior_messages):
-            with reports_begin(started, self.agent):
+            with reports_begin(started, self.agent), self._mark_waiting():
                 response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
             return self._raise_if_target_failed(response)
 
@@ -1103,9 +1193,11 @@ class Handoff:
         seeded history and its lock, and gives them back when the target really ends.
         """
         from .chat_mixin import _chat_or_raise_if_cut, _stop_scope
+        from .tool_execution import abandoned_stop
 
         timeout = self.config.timeout_seconds
         deadline = time.monotonic() + min(timeout, threading.TIMEOUT_MAX) if timeout > 0 else None
+        stop = abandoned_stop()
 
         def _call():
             return self._raise_if_target_failed(
@@ -1122,9 +1214,15 @@ class Handoff:
 
         # Handoffs of this loop queue here first, so that they do not fill the thread pool.
         async with _get_handoff_seed_lock(self.agent)._get_async_lock():
-            with _stop_scope() as stop:  # set once nobody waits for the thread any more
-                return await asyncio.get_running_loop().run_in_executor(
+            with _stop_scope(stop):  # set only if nobody waits for the thread any more
+                fut = asyncio.get_running_loop().run_in_executor(
                     None, _context_until(deadline).run, _worker)
+                try:
+                    return await fut
+                except BaseException:
+                    if not fut.done() or fut.cancelled():
+                        stop.set()
+                    raise
 
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
         """Record the hand-off on the replay trace (no-op when tracing is off)."""
@@ -1463,6 +1561,7 @@ class Handoff:
         
         try:
             if semaphore is not None:
+                self._refuse_waiting_target(source_agent)  # not after a wait for its own slot
                 async with semaphore:
                     result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:
@@ -1909,6 +2008,7 @@ async def parallel_handoffs(
     
     # Create semaphore for concurrency control (0 or negative = unlimited)
     semaphore = asyncio.Semaphore(effective_max_concurrent) if effective_max_concurrent > 0 else None
+    caller_marks = _active_waiting_marks()
     
     async def _run_one(agent, prompt):
         # Each gathered task shares a copied context, but a copied ContextVar
@@ -1936,9 +2036,11 @@ async def parallel_handoffs(
         
         if semaphore:
             async with semaphore:
-                return await _do_handoff()
+                with _inherit_waiting(caller_marks):
+                    return await _do_handoff()
         else:
-            return await _do_handoff()
+            with _inherit_waiting(caller_marks):
+                return await _do_handoff()
     
     # Execute all handoffs concurrently
     from .turn_lock import awaited

@@ -421,6 +421,7 @@ class BotHandler:
                 email_address=channel.email_address or "",
                 imap_server=channel.imap_server or "",
                 smtp_server=channel.smtp_server or "",
+                sender_auth_server=channel.sender_auth_server,
             )
         elif platform == "agentmail":
             self.start_agentmail(
@@ -968,6 +969,7 @@ class BotHandler:
         email_address: Optional[str] = None,
         imap_server: Optional[str] = None,
         smtp_server: Optional[str] = None,
+        sender_auth_server: Optional[str] = None,
     ) -> None:
         """Start an Email bot (IMAP/SMTP).
         
@@ -979,6 +981,7 @@ class BotHandler:
             email_address: Email address to use
             imap_server: IMAP server hostname
             smtp_server: SMTP server hostname
+            sender_auth_server: Mail server whose sender check counts
         """
         self._load_dotenv()
         token = token or os.environ.get("EMAIL_APP_PASSWORD")
@@ -1003,6 +1006,7 @@ class BotHandler:
             email_address=email_address or None,
             imap_server=imap_server or None,
             smtp_server=smtp_server or None,
+            sender_auth_server=sender_auth_server,
             config=self._policy_config(token, capabilities),
         )
         
@@ -1626,21 +1630,7 @@ Examples:
         )
         subparsers = parser.add_subparsers(dest="platform", help="Bot platform")
         
-        # Telegram
-        telegram_parser = subparsers.add_parser("telegram", help="Start a Telegram bot")
-        telegram_parser.add_argument("--token", help="Telegram bot token")
-        _add_capability_args(telegram_parser)
-        
-        # Discord
-        discord_parser = subparsers.add_parser("discord", help="Start a Discord bot")
-        discord_parser.add_argument("--token", help="Discord bot token")
-        _add_capability_args(discord_parser)
-        
-        # Slack
-        slack_parser = subparsers.add_parser("slack", help="Start a Slack bot")
-        slack_parser.add_argument("--token", help="Slack bot token")
-        slack_parser.add_argument("--app-token", dest="app_token", help="Slack app token for Socket Mode")
-        _add_capability_args(slack_parser)
+        _add_platform_parsers(subparsers)
         
         try:
             args = parser.parse_args(args)
@@ -1721,11 +1711,12 @@ def add_bot_parser(subparsers) -> None:
         help="Start a messaging bot with full agent capabilities",
     )
     
-    bot_subparsers = bot_parser.add_subparsers(
-        dest="platform",
-        help="Bot platform",
-    )
-    
+    _add_platform_parsers(bot_parser.add_subparsers(dest="platform", help="Bot platform"))
+    bot_parser.set_defaults(func=handle_bot_command)
+
+
+def _add_platform_parsers(bot_subparsers) -> None:
+    """Add one parser for each platform of the bot command."""
     # Telegram
     telegram_parser = bot_subparsers.add_parser(
         "telegram",
@@ -1807,5 +1798,3 @@ def add_bot_parser(subparsers) -> None:
         help="Respond to ALL messages (default: self-only)",
     )
     _add_capability_args(whatsapp_parser)
-    
-    bot_parser.set_defaults(func=handle_bot_command)

@@ -39,6 +39,24 @@ def _strict_validation_enabled() -> bool:
     return os.getenv("PRAISONAI_VALIDATE_STRICT", "false").lower() == "true"
 
 
+def _unique_key(key: str, existing: dict, index: int) -> str:
+    """``key`` itself when free, else the first unused ``key__dup_<n>``.
+
+    ``n`` starts at the entry's position, so an ordinary duplicate keeps the
+    name it has always had. It only moves past that when an earlier entry
+    already used that suffixed name itself (``a``, ``a__dup_2``, ``a``),
+    which a single suffix would silently overwrite.
+    """
+    if key not in existing:
+        return key
+    suffix = index
+    candidate = f"{key}__dup_{suffix}"
+    while candidate in existing:
+        suffix += 1
+        candidate = f"{key}__dup_{suffix}"
+    return candidate
+
+
 def _list_to_dict(entries: list, prefix: str, kind: str, strict: bool | None = None) -> dict:
     """Convert a list of named entries to a dict, preserving duplicates.
 
@@ -60,7 +78,7 @@ def _list_to_dict(entries: list, prefix: str, kind: str, strict: bool | None = N
         key = entry.get("name") or f"{prefix}_{i}"
         if key in normalized:
             duplicates.append(key)
-            key = f"{key}__dup_{i}"
+            key = _unique_key(key, normalized, i)
         normalized[key] = entry
     if duplicates:
         msg = f"Duplicate {kind} name(s) in YAML: {sorted(set(duplicates))}"
@@ -76,13 +94,16 @@ def _agent_with_defaults(agent_name: str, agent_config: Optional[dict]) -> dict:
     Used by the run and by ``praisonai validate``, so that both accept the same files.
     """
     filled = dict(agent_config) if agent_config else {}
-    if 'instructions' in filled and 'backstory' not in filled:
+    # An empty value (``backstory:`` with nothing under it loads as None)
+    # counts as missing, so it cannot block the instructions alias or the
+    # defaults below and leave a None goal/backstory behind.
+    if filled.get('instructions') and not filled.get('backstory'):
         filled['backstory'] = filled['instructions']
-    if 'role' not in filled:
+    if not filled.get('role'):
         filled['role'] = str(agent_name).replace('_', ' ').title()
-    if 'goal' not in filled:
-        filled['goal'] = filled.get('backstory', 'Complete the assigned task')
-    if 'backstory' not in filled:
+    if not filled.get('goal'):
+        filled['goal'] = filled.get('backstory') or 'Complete the assigned task'
+    if not filled.get('backstory'):
         filled['backstory'] = f'You are a {filled["role"]}'
     return filled
 
@@ -114,7 +135,7 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
         bucket = config.get(bucket_key)
         if isinstance(bucket, dict):
             for agent_config in bucket.values():
-                if isinstance(agent_config, dict) and "instructions" in agent_config and "backstory" not in agent_config:
+                if isinstance(agent_config, dict) and agent_config.get("instructions") and not agent_config.get("backstory"):
                     agent_config["backstory"] = agent_config["instructions"]
 
     tasks = config.get("tasks")
@@ -124,14 +145,28 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
         # with zero agents.
         existing_roles = config.get("roles") if isinstance(config.get("roles"), dict) else None
         bucket_from_roles = bool(existing_roles)
-        bucket = existing_roles or config.get("agents") or {}
-        if not isinstance(bucket, dict):
-            bucket = {}
+        # A task may name an agent defined only under ``agents:`` even when
+        # ``roles:`` is populated, so look in both buckets. A ``roles:``
+        # entry wins, except an empty one (``writer:`` / ``writer: {}``),
+        # which must not discard the full ``agents:`` entry for that name.
+        bucket = dict(config["agents"]) if isinstance(config.get("agents"), dict) else {}
+        for name, entry in (existing_roles or {}).items():
+            if entry is None or entry == {}:
+                if name in bucket:
+                    continue
+            bucket[name] = entry
+        grafted = set()
         for i, task in enumerate(tasks):
             if not isinstance(task, dict):
                 continue
             agent_key = task.get("agent")
-            if not agent_key or agent_key not in bucket or not isinstance(bucket[agent_key], dict):
+            # An agent with an empty body (``writer:`` loads as None) is a
+            # defined agent the defaults fill in later, not an unknown one.
+            if (
+                not agent_key
+                or agent_key not in bucket
+                or not (bucket[agent_key] is None or isinstance(bucket[agent_key], dict))
+            ):
                 msg = (
                     f"Task {task.get('name', f'task_{i}')!r} references "
                     f"unknown agent {agent_key!r}; skipping."
@@ -140,8 +175,15 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
                     raise ValueError(msg)
                 logger.warning(msg)
                 continue
-            entry = bucket[agent_key].setdefault("tasks", {})
-            task_name = task.get("name", f"task_{i}")
+            if bucket[agent_key] is None:
+                bucket[agent_key] = {}
+            # An empty ``tasks:`` section loads as None (or another falsy
+            # non-mapping such as ``[]``/``''``/``0``/``false``); read it as
+            # empty instead of crashing on ``task_name in entry``.
+            entry = bucket[agent_key].get("tasks")
+            if not isinstance(entry, dict) and not entry:
+                entry = bucket[agent_key]["tasks"] = {}
+            task_name = task.get("name") or f"task_{i}"
             if task_name in entry:
                 dup_msg = (
                     f"Duplicate task name {task_name!r} for agent {agent_key!r} in YAML"
@@ -149,14 +191,27 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
                 if strict:
                     raise ValueError(dup_msg)
                 logger.warning("%s — kept both by suffixing keys; rename to silence.", dup_msg)
-                task_name = f"{task_name}__dup_{i}"
+                task_name = _unique_key(task_name, entry, i)
             entry[task_name] = {
                 k: v for k, v in task.items() if k != "agent"
             }
+            grafted.add(agent_key)
+        # A grafted agent lands in ``roles``, where _prepare_for_run no
+        # longer applies the shorthand defaults; fill them here so an
+        # empty-bodied agent does not fail role/goal validation.
+        for agent_key in grafted:
+            bucket[agent_key] = _agent_with_defaults(agent_key, bucket[agent_key])
         # Always merge the grafted bucket back into ``roles`` so an initially
-        # empty ``roles: {}`` never leaves the run with zero agents.
-        if not bucket_from_roles and bucket:
+        # empty ``roles: {}`` never leaves the run with zero agents. When
+        # ``roles:`` was already populated, only the grafted agents move
+        # over; the rest of ``agents:`` is promoted (with defaults) later.
+        if bucket and not bucket_from_roles:
             config["roles"] = {**(existing_roles or {}), **bucket}
+        elif grafted:
+            config["roles"] = {
+                **(existing_roles or {}),
+                **{name: bucket[name] for name in grafted},
+            }
         config.pop("tasks", None)
 
     return config
@@ -429,9 +484,11 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
     the call runs in an instance-owned bounded thread pool obtained from
     ``executor_factory``; on timeout we best-effort cancel the future. Note: a
     synchronous call that has already started cannot be forcibly interrupted, so
-    background work may continue executing. When the cancel fails (the worker is
+    background work may continue executing. When it is still running (the worker is
     leaked), ``on_leaked`` is invoked so the owning generator can recycle its
-    pool before every worker is permanently starved.
+    pool before every worker is permanently starved. It receives the executor
+    that started the work. The counts it returns, if
+    any, are added to the logged warning.
 
     On timeout the wrapper raises :class:`ToolTimeoutError` rather than returning
     a JSON string, so a tool's declared return-type contract is never silently
@@ -546,21 +603,27 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
                     # A started sync call cannot be interrupted, so warn operators that
                     # the worker may keep running (and its side effects may still occur).
                     cancelled = future.cancel()
-                    if not cancelled and on_leaked is not None:
+                    # done(): a tool that raised its own TimeoutError lands here
+                    # too (same class since Python 3.11) but holds no worker.
+                    stuck = not cancelled and not future.done()
+                    message = "Tool %r exceeded %.1fs (cancel=%s)."
+                    log_args = [tool_name, timeout_seconds, cancelled]
+                    data = {"tool_name": tool_name, "timeout_seconds": timeout_seconds}
+                    if stuck:
+                        message += " Worker may continue executing in the background."
                         # The worker is stuck and OS-owned; let the generator recycle
                         # the pool so new submissions are not permanently queued behind
                         # leaked threads.
-                        on_leaked()
-                    logger.warning(
-                        "Tool %r exceeded %.1fs (cancel=%s); worker may continue "
-                        "executing in the background.",
-                        tool_name,
-                        timeout_seconds, cancelled,
-                    )
+                        counts = on_leaked(executor) if on_leaked is not None else None
+                        if counts:
+                            message += " Leaked workers: %d since the last pool recycle, %d in total."
+                            log_args += [counts["leaked_workers"], counts["leaked_workers_total"]]
+                            data.update(counts)
+                    logger.warning(message, *log_args, extra={"extra_data": data})
                     raise ToolTimeoutError(
                         tool_name=tool_name,
                         timeout_seconds=timeout_seconds,
-                        background_work_may_continue=not cancelled,
+                        background_work_may_continue=stuck,
                     )
                 except concurrent.futures.CancelledError:
                     # A concurrent pool recycle (shutdown(cancel_futures=True))
@@ -671,6 +734,10 @@ class _FailedWorkflowOutput(str):
 
 
 class AgentsGenerator:
+    # Workers this generator ever lost to a stuck sync tool, across pool
+    # recycles. Not lowered when such a tool returns after all.
+    _leaked_workers_total = 0
+
     def __init__(self, agent_file, framework, config_list, log_level=None, agent_callback=None, task_callback=None, agent_yaml=None, tools=None, cli_config=None, adapter_registry=None, tool_timeout_executor=None, tool_resolver=None, adapter=None, strict_validation=None, tool_timeout_workers=None):
         """
         Initialize the AgentsGenerator object.
@@ -831,6 +898,7 @@ class AgentsGenerator:
         """
         import concurrent.futures
 
+        recycled = None
         with self._tool_timeout_executor_lock:
             # Refuse to resurrect the pool after close(). Without this a tool
             # object still reachable past the `with ... as gen:` block (via a
@@ -854,6 +922,7 @@ class AgentsGenerator:
             if recycle:
                 self._tool_timeout_executor.shutdown(wait=False, cancel_futures=True)
                 self._tool_timeout_executor = None
+                recycled = self._leak_counts()
                 self._leaked_workers = 0
             if self._tool_timeout_executor is None:
                 # Resolve once so the pool size and the leak threshold that
@@ -868,12 +937,30 @@ class AgentsGenerator:
                 self._owns_tool_timeout_executor = True
             # Capture the reference inside the lock so a concurrent close() can
             # never null the attribute out between the check and the return.
-            return self._tool_timeout_executor
+            executor = self._tool_timeout_executor
+        if recycled:  # logged after the lock is released: a handler may block
+            logger.warning(
+                "Recycled the tool-timeout pool after %d leaked workers (%d in "
+                "total); any still stuck run until their tools return.",
+                recycled["leaked_workers"], recycled["leaked_workers_total"],
+                extra={"extra_data": recycled},
+            )
+        return executor
 
-    def _note_leaked_worker(self):
-        """Record a worker permanently held by a stuck sync tool."""
+    def _leak_counts(self) -> dict:
+        """Leak counts for log records; call with the executor lock held."""
+        return {
+            "leaked_workers": self._leaked_workers,
+            "leaked_workers_total": self._leaked_workers_total,
+        }
+
+    def _note_leaked_worker(self, executor) -> dict:
+        """Count a stuck sync tool without charging a retired pool to its replacement."""
         with self._tool_timeout_executor_lock:
-            self._leaked_workers += 1
+            if executor is self._tool_timeout_executor:
+                self._leaked_workers += 1
+            self._leaked_workers_total += 1
+            return self._leak_counts()
 
     def _wrap_tool_with_timeout(self, tool, timeout_seconds, native_delegates_to_core=None):
         """Wrap a tool with this generator's instance-owned timeout executor.
@@ -974,7 +1061,8 @@ class AgentsGenerator:
         
         # Handle global config overrides (acp, lsp)
         if 'acp' in cli_config or 'lsp' in cli_config:
-            if 'config' not in config:
+            # An empty ``config:`` section loads as None, like a missing one.
+            if not config.get('config'):
                 config['config'] = {}
             
             if 'acp' in cli_config:
@@ -1072,9 +1160,16 @@ class AgentsGenerator:
             agent_overrides['guardrails'] = cli_config['guardrail']
         
         if agent_overrides or approval:
-            # Apply to all agents in the config
-            roles = config.get('roles', {})
-            agents = config.get('agents', {})
+            # Apply to all agents in the config. An empty section
+            # (``roles:`` loads as None) has no agents to override, and an
+            # empty entry (``writer:``) is an agent the defaults fill in
+            # later, so read it as ``{}`` and write the override into it.
+            roles = config.get('roles') if isinstance(config.get('roles'), dict) else {}
+            agents = config.get('agents') if isinstance(config.get('agents'), dict) else {}
+            for section in (roles, agents):
+                for name, entry in section.items():
+                    if entry is None:
+                        section[name] = {}
             
             # CLI approval replaces the file's approval settings, not its rules.
             if approval:
@@ -1141,8 +1236,14 @@ class AgentsGenerator:
                 config['roles'] = {}
             for agent_name, agent_config in config['agents'].items():
                 # An entry already present under ``roles:`` is canonical and
-                # wins; only agents-only entries are promoted.
-                if agent_name in config['roles']:
+                # wins; only agents-only entries are promoted. An empty
+                # ``roles:`` entry is no entry at all, though: it must not
+                # discard the full ``agents:`` config for that name.
+                existing = config['roles'].get(agent_name)
+                if agent_name in config['roles'] and not (
+                    (existing is None or existing == {})
+                    and (agent_config is None or isinstance(agent_config, dict))
+                ):
                     continue
                 config['roles'][agent_name] = _agent_with_defaults(agent_name, agent_config)
             # Drop the shorthand bucket so validators and the executor agree.

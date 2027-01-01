@@ -36,6 +36,11 @@ from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
 from ._unknown_user import is_open_channel_sender_allowed
+from ._webhook_lifecycle import (
+    drain_tasks,
+    make_app_runner,
+    stop_aiohttp_server,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +121,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
-        self._register_builtins("_session_mgr", with_stop=False)
+        self._register_builtins("_session_mgr")
 
     # ── Properties ──────────────────────────────────────────────────
 
@@ -173,7 +178,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         app.router.add_post(self._webhook_path, self._handle_webhook)
         app.router.add_get(self._webhook_path, self._handle_webhook_verify)
         
-        self._runner = web.AppRunner(app)
+        self._runner = make_app_runner(app)
         await self._runner.setup()
         
         from praisonai_bot.bots.webhook_security import webhook_bind_host
@@ -192,27 +197,34 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         logger.info(f"Linear bot started on http://{host}:{self._webhook_port}{self._webhook_path}")
 
+    async def drain(self, timeout: float) -> int:
+        """Stop accepting new Linear webhooks and let in-flight turns finish."""
+        if self._site is not None:
+            site, self._site = self._site, None
+            await site.stop()
+        return await drain_tasks(
+            self._background_tasks, session_mgr=self._session_mgr, timeout=timeout
+        )
+
     async def stop(self) -> None:
         """Stop the Linear webhook server."""
-        if not self._is_running:
+        if (
+            not self._is_running
+            and self._site is None
+            and self._runner is None
+            and not self._background_tasks
+        ):
             return
 
         logger.info("Stopping Linear bot...")
-        
-        # Wait for background tasks to complete
-        if self._background_tasks:
-            logger.info(f"Waiting for {len(self._background_tasks)} background tasks...")
-            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        site, self._site = self._site, None
+        runner, self._runner = self._runner, None
+        await stop_aiohttp_server(site, runner, tasks=self._background_tasks)
 
-        # Stop HTTP server
-        if self._site:
-            await self._site.stop()
-        if self._runner:
-            await self._runner.cleanup()
-            
         # Close HTTP session
         if self._http_session:
             await self._http_session.close()
+            self._http_session = None
 
         self._is_running = False
         self._started_at = None
@@ -259,8 +271,8 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     logger.warning(f"Webhook timestamp too old: {time_diff}ms")
                     return web.Response(status=401, text="Timestamp too old")
             
-            # Get event type
-            event_type = request.headers.get("Linear-Event", "")
+            # Get event type (Linear sends Linear-Event header; fall back to body["type"])
+            event_type = request.headers.get("Linear-Event", "") or str(body.get("type") or "")
             
             # Process webhook in background to avoid blocking
             task = asyncio.create_task(self._process_webhook(event_type, body))
@@ -282,64 +294,153 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     async def _process_webhook(self, event_type: str, body: Dict[str, Any]) -> None:
         """Process webhook events."""
         try:
-            logger.debug(f"Processing {event_type} event")
+            resolved_type = event_type or str(body.get("type") or "")
+            logger.debug(f"Processing {resolved_type} event")
             
-            if event_type == "AgentSession":
+            if resolved_type in ("AgentSessionEvent", "AgentSession"):
                 await self._handle_agent_session(body)
-            elif event_type == "Comment":
+            elif resolved_type == "Comment":
                 await self._handle_comment(body)
-            elif event_type == "Issue":
+            elif resolved_type == "Issue":
                 await self._handle_issue(body)
             else:
-                logger.debug(f"Ignoring {event_type} event")
+                logger.debug(f"Ignoring {resolved_type} event")
                 
         except Exception as e:
             logger.error(f"Error processing {event_type} webhook: {e}")
 
+    @staticmethod
+    def _extract_session_sender(
+        action: str,
+        body: Dict[str, Any],
+        session_data: Dict[str, Any],
+        activity_data: Dict[str, Any],
+    ) -> tuple[str, str]:
+        """Return ``(user_id, display_name)`` for the triggering user.
+
+        For ``prompted`` follow-ups, prefer the ``agentActivity`` user/creator
+        so a follow-up from an unauthorized user on an existing session cannot
+        inherit the original session creator's admission.
+        """
+        def _from_dict(obj: Any, id_keys: tuple[str, ...], user_keys: tuple[str, ...]) -> tuple[str, str]:
+            if not isinstance(obj, dict):
+                return "", ""
+            for key in user_keys:
+                actor = obj.get(key)
+                if isinstance(actor, dict):
+                    uid = str(actor.get("id") or "")
+                    name = str(actor.get("name") or "")
+                    if uid or name:
+                        return uid, name
+            for key in id_keys:
+                uid = str(obj.get(key) or "")
+                if uid:
+                    return uid, ""
+            return "", ""
+
+        actor_obj = body.get("actor")
+        actor_pair = (
+            (str(actor_obj.get("id") or ""), str(actor_obj.get("name") or ""))
+            if isinstance(actor_obj, dict)
+            else ("", "")
+        )
+        session_pair = _from_dict(
+            session_data, ("creatorId", "userId"), ("creator", "user")
+        )
+        activity_pair = _from_dict(
+            activity_data, ("userId", "creatorId"), ("user", "creator")
+        )
+
+        candidates = (
+            (activity_pair, actor_pair, session_pair)
+            if action == "prompted"
+            else (session_pair, actor_pair, activity_pair)
+        )
+        for uid, name in candidates:
+            if uid:
+                return uid, name
+        return "", ""
+
     async def _handle_agent_session(self, body: Dict[str, Any]) -> None:
-        """Handle AgentSession events (mentions, assignments)."""
+        """Handle Linear AgentSessionEvent (and legacy AgentSession) webhooks."""
         action = body.get("action")
-        data = body.get("data", {})
-        
-        if action == "create":
-            # New agent session created (mention or assignment)
-            session_id = data.get("id")
-            issue_data = data.get("issue", {})
-            
-            if not session_id or not issue_data:
-                logger.warning("Missing session or issue data")
-                return
+        if action not in ("created", "create", "prompted"):
+            return
 
-            # Unset when an automation or another agent opened the session.
-            creator = data.get("creator") or {}
-            user_id = str(data.get("creatorId") or creator.get("id") or "")
-            if not self._is_admitted(user_id, issue_data):
-                logger.warning(
-                    "Linear: no answer to user %s: the access settings of this channel do not admit them.",
-                    user_id or "(unknown)")
-                return
+        session_data = body.get("agentSession")
+        if not isinstance(session_data, dict):
+            session_data = body.get("data")
+        if not isinstance(session_data, dict):
+            logger.warning("Missing session or issue data")
+            return
 
-            # Create bot message from issue
-            issue_id = issue_data.get("id", "")
+        session_id = session_data.get("id")
+        issue_data = session_data.get("issue")
+        if not isinstance(issue_data, dict):
+            issue_data = {}
+        if not issue_data and session_data.get("issueId"):
+            issue_data = {"id": session_data["issueId"]}
+
+        if not session_id or not issue_data:
+            logger.warning("Missing session or issue data")
+            return
+
+        activity_data = (
+            body.get("agentActivity")
+            if isinstance(body.get("agentActivity"), dict)
+            else {}
+        )
+
+        # Unset when an automation or another agent opened the session.
+        user_id, sender_name = self._extract_session_sender(
+            action, body, session_data, activity_data
+        )
+        if not self._is_admitted(user_id, issue_data):
+            logger.warning(
+                "Linear: no answer to user %s: the access settings of this channel do not admit them.",
+                user_id or "(unknown)")
+            return
+
+        issue_id = issue_data.get("id", "")
+        if action == "prompted":
+            content = activity_data.get("content")
+            if isinstance(content, dict):
+                message_text = str(content.get("body") or content.get("text") or "").strip()
+            elif isinstance(content, str):
+                message_text = content.strip()
+            else:
+                message_text = str(
+                    activity_data.get("body") or body.get("promptContext") or ""
+                ).strip()
+            if not message_text:
+                logger.warning("Missing prompt text in Linear prompted event")
+                return
+            message_id = str(activity_data.get("id") or session_id)
+        else:
             issue_title = issue_data.get("title", "")
             issue_description = issue_data.get("description", "")
-            
+
             message_text = f"Issue: {issue_title}"
             if issue_description:
                 message_text += f"\n\n{issue_description}"
-                
-            bot_message = BotMessage(
-                message_id=session_id,
-                content=message_text,
-                message_type=MessageType.TEXT,
-                channel=BotChannel(channel_id=issue_id, name=f"Issue {issue_data.get('identifier', '')}"),
-                sender=BotUser(user_id=user_id or "linear-system", display_name=creator.get("name") or "Linear"),
-                timestamp=time.time(),
-                metadata={"issue": issue_data, "session_id": session_id}
-            )
-            
-            # Process with agent
-            await self._handle_agent_message(bot_message)
+            comment = session_data.get("comment")
+            comment_body = comment.get("body", "") if isinstance(comment, dict) else ""
+            if comment_body:
+                message_text += f"\n\n{comment_body}"
+            message_id = str(session_id)
+
+        bot_message = BotMessage(
+            message_id=message_id,
+            content=message_text,
+            message_type=MessageType.TEXT,
+            channel=BotChannel(channel_id=issue_id, name=f"Issue {issue_data.get('identifier', '')}"),
+            sender=BotUser(user_id=user_id or "linear-system", display_name=sender_name or "Linear"),
+            timestamp=time.time(),
+            metadata={"issue": issue_data, "session_id": session_id, "action": action}
+        )
+
+        # Process with agent
+        await self._handle_agent_message(bot_message)
 
     def _is_admitted(self, user_id: str, issue: Dict[str, Any]) -> bool:
         """Whether the access settings admit the user. ``allowed_channels`` lists issues or teams."""

@@ -1,12 +1,13 @@
-"""Default transport for the opt-in fast path (``PRAISONAI_NATIVE=1``).
+"""Default transport for the fast path (``PRAISONAI_NATIVE=0`` turns it off).
 
 Sync requests use ``http.client`` and async requests generally use aiohttp.
 A lone sync caller on the sync bridge (``agent.start()``) also uses
 ``http.client``, sharing the sync connection pool: its socket is connected on
 the event loop and shut down if the call is cancelled. Both follow redirects and keep idle connections the way the openai
 SDK's httpx client does, verify TLS against the same roots, and report
-failures as :class:`LLMTransportError` kinds. Imported only when the flag is
-set; ``http.client``, ``ssl`` and aiohttp load on first use.
+failures as :class:`LLMTransportError` kinds. Imported lazily when the fast
+path is active (the default unless ``PRAISONAI_NATIVE=0``); ``http.client``,
+``ssl`` and aiohttp load on first use.
 
 Proxies (``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY``/``NO_PROXY``, upper or
 lower case) and CA overrides (``SSL_CERT_FILE``/``SSL_CERT_DIR``) are honoured
@@ -15,9 +16,12 @@ supported subset so the caller can use the SDK instead.
 """
 
 import asyncio
+import errno
+import io
 import ipaddress
 import itertools
 import os
+import select
 import socket
 import sys
 import threading
@@ -35,6 +39,8 @@ _MAX_REDIRECTS = 20  # httpx default
 _HAPPY_EYEBALLS_DELAY = 0.25  # seconds before the next address is tried, as in aiohttp and RFC 8305
 _KEEPALIVE_EXPIRY = 5.0  # httpx default, seconds
 _MAX_IDLE = 100  # openai's max_keepalive_connections
+_WAKE_POLL_SECONDS = 0.05  # Windows select slice so stop/shutdown wakes a blocked stream read
+_USE_INTERRUPTIBLE_READ = sys.platform == "win32"
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _USER_AGENT = "praisonaiagents"
 # Sent on every request. Unlike the SDK there are no X-Stainless-* headers and the
@@ -223,6 +229,7 @@ class FastTransport:
         self._ssl = {}  # (SSL_CERT_FILE, SSL_CERT_DIR) -> context
         self._ssl_lock = threading.Lock()
         self._proxy_cache = (None, None)
+        self._proxy_keys_cache = (None, ())
         self._sessions = {}  # event loop -> (aiohttp session, closing generator, thread, process)
 
     def __del__(self, _discard=_discard):  # module names may be gone when the interpreter exits
@@ -253,9 +260,22 @@ class FastTransport:
 
     def _proxies(self):
         """``(proxies by scheme, no-proxy rules, unsupported reason)`` from the environment, cached."""
-        # Runs on every request: read only the matching values, as os.environ decodes each one it returns.
-        key = tuple(sorted((k, os.environ.get(k)) for k in os.environ if k[-6:].lower() == "_proxy")) \
-            + ("REQUEST_METHOD" in os.environ,)
+        # Runs on every request: compare the backing key set in C so large environments are not
+        # decoded on every call, while still reading proxy values and detecting any added/removed key.
+        raw = getattr(os.environ, "_data", None) if isinstance(os.environ, os._Environ) else None
+        if raw is not None:
+            raw_keys, proxy_names = self._proxy_keys_cache
+            if raw_keys is None or raw.keys() != raw_keys:
+                snapshot = tuple(raw)
+                raw_keys = frozenset(snapshot)
+                proxy_names = tuple(sorted(
+                    k for k in map(os.environ.decodekey, snapshot) if k[-6:].lower() == "_proxy"
+                ))
+                self._proxy_keys_cache = (raw_keys, proxy_names)
+            key = tuple((k, os.environ.get(k)) for k in proxy_names) + ("REQUEST_METHOD" in os.environ,)
+        else:
+            key = tuple(sorted((k, os.environ.get(k)) for k in os.environ if k[-6:].lower() == "_proxy")) \
+                + ("REQUEST_METHOD" in os.environ,)
         cached_key, value = self._proxy_cache
         if cached_key != key:
             value = _parse_proxy_env()
@@ -382,8 +402,25 @@ class FastTransport:
             conn._create_connection = dial  # a later reconnect dials normally
         return conn
 
+    def open_stream(self, method, url, headers, json_body, timeout):
+        """Like :meth:`send`, but return ``(status, headers, body)`` with the body still on the wire."""
+        body = json_body
+        headers = {**headers, "Accept-Encoding": "identity"}  # a compressed stream arrives in bursts
+        for _ in range(_MAX_REDIRECTS + 1):
+            status, response_headers, stream = self._send_once(method, url, headers, body, timeout, stream=True)
+            try:
+                nxt = _redirect(method, url, headers, body, status, response_headers)
+            except BaseException:
+                stream.close()
+                raise
+            if nxt is None:
+                return status, response_headers, stream
+            stream.close()
+            method, url, headers, body = nxt
+        raise LLMTransportError("protocol", "Exceeded maximum allowed redirects.")
+
     def _send_once(self, method, url, headers, body, timeout, key=None, inflight=None, conn=None, sock=None,
-                   deadline=None):
+                   deadline=None, stream=False):
         parts = urlsplit(url)
         if key is None:
             key = self._route_key(parts)
@@ -405,6 +442,16 @@ class FastTransport:
             target = url.split("#")[0]
             if proxy[2]:
                 send_headers["Proxy-Authorization"] = proxy[2]
+        if stream:
+            used = conn.sock  # http.client forgets it when the server will close the connection
+            if used is None:
+                conn.connect()
+                used = conn.sock
+                used.settimeout(read_timeout)
+            wake = threading.Event() if _USE_INTERRUPTIBLE_READ else None
+            response, _ = self._exchange(conn, method, target, send_headers, body, read_timeout, stream=True, wake=wake)
+            response_headers = response.getheaders()
+            return response.status, response_headers, _SyncBody(self, key, conn, conn.sock or used, response, wake=wake)
         response, data = self._exchange(conn, method, target, send_headers, body, read_timeout)
         if inflight is not None and not inflight.finish():  # cancelled meanwhile: socket was shut down
             conn.close()
@@ -417,7 +464,8 @@ class FastTransport:
         return response.status, response_headers, data
 
     @staticmethod
-    def _exchange(conn, method, target, send_headers, body, read_timeout):
+    def _exchange(conn, method, target, send_headers, body, read_timeout, stream=False, wake=None):
+        """``(response, body)``; with ``stream`` the body is left unread and is ``None``."""
         import http.client
         try:
             conn.sock.settimeout(read_timeout)
@@ -430,6 +478,15 @@ class FastTransport:
             except OSError as e:
                 raise LLMTransportError("write", str(e)) from e
             try:
+                if stream:
+                    if wake is None:
+                        return conn.getresponse(), None
+                    prev_response_class = conn.response_class
+                    conn.response_class = _interruptible_response_class(http.client.HTTPResponse, wake)
+                    try:
+                        return conn.getresponse(), None
+                    finally:
+                        conn.response_class = prev_response_class
                 with conn.getresponse() as response:
                     data = response.read()
             except TimeoutError as e:
@@ -602,6 +659,39 @@ class FastTransport:
             method, url, headers, body = nxt
         raise LLMTransportError("protocol", "Exceeded maximum allowed redirects.")
 
+    async def aopen_stream(self, method, url, headers, json_body, timeout):
+        """Async twin of :meth:`open_stream`."""
+        import aiohttp
+        session = await self._session(aiohttp)
+        connect_timeout, read_timeout = timeout
+        client_timeout = aiohttp.ClientTimeout(total=None, connect=connect_timeout, sock_connect=connect_timeout,
+                                               sock_read=read_timeout)
+        body = json_body
+        headers = {**headers, "Accept-Encoding": "identity"}
+        for _ in range(_MAX_REDIRECTS + 1):
+            kwargs = {"ssl": self._ssl_context()} if url.startswith("https:") else {}
+            proxy = self._proxy_for(urlsplit(url))
+            if proxy is not None:
+                kwargs["proxy"] = proxy[3]
+            try:
+                response = await session.request(method, url, data=body, headers=headers, allow_redirects=False,
+                                                 timeout=client_timeout, **kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - mapped to a kind, or re-raised
+                raise _aiohttp_error(aiohttp, e) from e
+            status, response_headers = response.status, list(response.headers.items())
+            try:
+                nxt = _redirect(method, url, headers, body, status, response_headers)
+            except BaseException:
+                response.close()
+                raise
+            if nxt is None:
+                return status, response_headers, _AsyncBody(aiohttp, response, response_headers)
+            response.close()
+            method, url, headers, body = nxt
+        raise LLMTransportError("protocol", "Exceeded maximum allowed redirects.")
+
     async def _session(self, aiohttp):
         """This event loop's session; closed when ``asyncio.run`` shuts the loop down."""
         loop = asyncio.get_running_loop()
@@ -625,6 +715,238 @@ class FastTransport:
                 return session
         await closer.aclose()  # another first call on this loop stored its session meanwhile
         return entry[0]
+
+
+def _inflater(headers):
+    """Undoes a compressed stream that the server sent although it was asked not to."""
+    encoding = (_header(headers, "content-encoding") or "").strip().lower()
+    if encoding not in ("gzip", "x-gzip", "deflate"):
+        return None
+    import zlib
+    return zlib.decompressobj(zlib.MAX_WBITS | 32)  # gzip or zlib, by the header of the data
+
+
+def _inflate(inflater, data):
+    if inflater is None:
+        return data
+    import zlib
+    try:
+        return inflater.decompress(data)
+    except zlib.error as e:
+        raise LLMTransportError("protocol", f"Error decoding the stream: {e}") from e
+
+
+_DRAIN_SECONDS = 1.0  # how long to wait for the end of a body after its last event
+
+
+class _InterruptibleRawIO(io.RawIOBase):
+    """Raw socket reader that polls with ``select`` so a wake event unblocks reads on Windows.
+
+    Avoids short socket timeouts on ``socket.SocketIO`` (which permanently poison the stream
+    with ``_timeout_occurred``), owns the original ``makefile`` wrapper so ``Connection: close``
+    keeps the descriptor open until the body closes, and uses non-blocking ``recv_into`` on TLS
+    sockets so a stalled partial TLS record still checks ``_wake``.
+    """
+
+    def __init__(self, sock, wake, poll=_WAKE_POLL_SECONDS, owner=None):
+        self._sock = sock
+        self._wake = wake
+        self._poll = poll
+        self._owner = owner
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if self._wake.is_set():
+            raise OSError(errno.EBADF, "stream closed")
+        timeout = self._sock.gettimeout()
+        pending = getattr(self._sock, "pending", None)
+        is_tls = pending is not None
+        if timeout == 0 or (is_tls and pending() > 0):
+            return self._sock.recv_into(b)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        want_read = None
+        if is_tls:
+            import ssl
+            want_read = ssl.SSLWantReadError
+        while True:
+            if self._wake.is_set():
+                raise OSError(errno.EBADF, "stream closed")
+            if deadline is None:
+                wait = self._poll
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out")
+                wait = min(self._poll, remaining)
+            try:
+                ready, _, err = select.select([self._sock], [], [self._sock], wait)
+            except (OSError, ValueError):
+                if self._wake.is_set():
+                    raise OSError(errno.EBADF, "stream closed") from None
+                raise
+            if ready or err:
+                if self._wake.is_set():
+                    raise OSError(errno.EBADF, "stream closed")
+                if is_tls:
+                    try:
+                        self._sock.settimeout(0.0)
+                        try:
+                            return self._sock.recv_into(b)
+                        finally:
+                            with suppress(OSError):
+                                self._sock.settimeout(timeout)
+                    except (BlockingIOError, want_read):
+                        continue
+                try:
+                    return self._sock.recv_into(b)
+                except BlockingIOError:
+                    continue
+
+    def close(self):
+        self._wake.set()
+        try:
+            super().close()
+        finally:
+            if self._owner is not None:
+                owner, self._owner = self._owner, None
+                owner.close()
+
+
+def _interruptible_response_class(base_cls, wake):
+    """Return an ``HTTPResponse`` subclass backed by :class:`_InterruptibleRawIO`."""
+
+    class _InterruptibleHTTPResponse(base_cls):
+        def __init__(self, sock, debuglevel=0, method=None, url=None):
+            super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+            self.fp = io.BufferedReader(
+                _InterruptibleRawIO(sock, wake, _WAKE_POLL_SECONDS, owner=self.fp)
+            )
+
+    return _InterruptibleHTTPResponse
+
+
+class _SyncBody:
+    """The unread body of a streamed answer; gives its connection back once read to the end."""
+
+    def __init__(self, transport, key, conn, sock, response, wake=None):
+        self.sock = sock
+        self._wake = wake
+        self._transport, self._key, self._conn, self._response = transport, key, conn, response
+        self._inflater = _inflater(response.getheaders())
+        self._done = False
+
+    def read_chunk(self):
+        """The next bytes as they arrive; ``b""`` at the end."""
+        import http.client
+        while not self._done:
+            try:
+                data = self._response.read1(65536)
+                if not data and self._response.length:  # read1() does not report a short body
+                    raise LLMTransportError("protocol", "The server closed the connection before the body ended")
+            except TimeoutError as e:
+                self.close()
+                raise LLMTransportError("read_timeout", str(e) or "timed out") from e
+            except http.client.HTTPException as e:
+                self.close()
+                raise LLMTransportError("protocol", str(e) or type(e).__name__) from e
+            except (OSError, ValueError, AttributeError) as e:  # the last two: closed while reading
+                self.close()
+                raise LLMTransportError("read", str(e)) from e
+            except LLMTransportError:
+                self.close()
+                raise
+            if not data:
+                self._release()
+                break
+            data = _inflate(self._inflater, data)
+            if data:
+                return data
+        return b""
+
+    def drain(self):
+        """Read what follows the last event, so that the connection can be used again."""
+        import http.client
+        deadline = time.monotonic() + _DRAIN_SECONDS  # for the whole rest, however it trickles in
+        try:
+            while not self._done:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.sock.settimeout(left)
+                if not self._response.read1(65536):
+                    if not self._response.length:
+                        self._release()
+                    break
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):  # as in read_chunk
+            logger.debug("A finished stream's connection is not reused", exc_info=True)
+        self.close()
+
+    def _release(self):
+        self._done = True
+        response, conn = self._response, self._conn
+        if response.will_close or not response.isclosed():
+            response.close()
+            conn.close()
+        else:
+            self._transport._checkin(self._key, conn)
+
+    def close(self):
+        """Drop the connection; does nothing once the body was read to the end."""
+        if self._done:
+            return
+        self._done = True
+        if self._wake is not None:
+            self._wake.set()
+        with suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)  # wakes a read in another thread
+        self._conn.close()
+        with suppress(OSError):
+            self._response.close()  # after ``Connection: close`` it holds the socket, not the connection
+        if self._key[0] == "https":
+            _clear_tls_errors()
+
+
+class _AsyncBody:
+    """Async twin of :class:`_SyncBody`, over an aiohttp response."""
+
+    def __init__(self, aiohttp, response, headers):
+        self._aiohttp, self._response = aiohttp, response
+        self._inflater = _inflater(headers)
+
+    async def read_chunk(self):
+        while True:
+            try:
+                data = await self._response.content.readany()
+            except asyncio.CancelledError:
+                self.close()
+                raise
+            except Exception as e:  # noqa: BLE001 - mapped to a kind
+                self.close()
+                raise _aiohttp_error(self._aiohttp, e) from e
+            if not data:
+                self._response.release()
+                return b""
+            data = _inflate(self._inflater, data)
+            if data:
+                return data
+
+    async def drain(self):
+        async def rest():
+            while await self.read_chunk():
+                pass
+        try:
+            await asyncio.wait_for(rest(), _DRAIN_SECONDS)
+        except (LLMTransportError, asyncio.TimeoutError):
+            logger.debug("A finished stream's connection is not reused", exc_info=True)
+        self.close()
+
+    def close(self):
+        if self._response.content.at_eof():
+            self._response.release()
+        else:
+            self._response.close()
 
 
 class _Inflight:

@@ -99,16 +99,15 @@ class StoreRegistry(PluginRegistry[Callable[..., Any]]):
 
 
 def _sqlite_path(url: Optional[str]) -> Optional[str]:
-    """Return the file path of a ``sqlite://`` URL; other values pass through.
+    """Return the file path of a SQLite URL; other values pass through.
 
-    ``sqlite3.connect`` takes a path, not a URL. Follows the usual convention:
-    ``sqlite:///data.db`` is relative, ``sqlite:////var/data.db`` is absolute
-    and ``sqlite://`` is in memory.
+    Delegates to :func:`praisonaiagents.storage.sqlite.sqlite_path_from_url` so
+    URL query options (e.g. ``?timeout=30``, ``?mode=ro``) and fragments are
+    never treated as part of the filename.
     """
-    if not url or not url.lower().startswith("sqlite://"):
-        return url
-    path = url[len("sqlite://"):]
-    return path.removeprefix("/") or ":memory:"
+    from praisonaiagents.storage.sqlite import sqlite_path_from_url
+
+    return sqlite_path_from_url(url)
 
 
 def _register_builtin_conversation_stores(registry: StoreRegistry):
@@ -242,7 +241,9 @@ def _register_builtin_knowledge_stores(registry: StoreRegistry):
         return MongoDBVectorKnowledgeStore(url=url, **kwargs)
     
     def _couchbase(url=None, **kwargs):
-        kwargs.pop("url", None)  # Couchbase doesn't use url parameter
+        kwargs.pop("url", None)
+        if url is not None and "connection_string" not in kwargs:
+            kwargs["connection_string"] = url
         from .knowledge.couchbase import CouchbaseKnowledgeStore
         return CouchbaseKnowledgeStore(**kwargs)
     

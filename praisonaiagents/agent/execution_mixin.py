@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .tool_execution import _answer_scope, approver_edits_scope
+from .tool_execution import _RETRY_ON_KINDS, _answer_scope, _AskedRetryError, approver_edits_scope
 from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn, serial_stream_turn
 from ..utils.turn_limit import acall as arun_limited, call as run_limited, tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
@@ -28,6 +28,8 @@ from ..errors import BudgetExceededError
 
 logger = get_logger(__name__)
 _PLANNING_FAILED = "planning_failed"
+# A provider/model agent reports a cut turn as text ("Task interrupted: ..."), with one of these.
+_CUT_REASONS = ("timeout", "cancelled")
 # The caller's schema describes the final answer of a plan, not each step.
 _NO_OUTPUT_SCHEMA = {"output_json": None, "output_pydantic": None}
 _planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
@@ -899,8 +901,12 @@ class ExecutionMixin:
 
     def _ask_planner_agent(self, planner, request):
         """Plan with the planner's own agent, which has the planning tools."""
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
         messages = self._custom_llm_hook_messages(request)
-        agent = planner._get_agent()
+        req_verbose = request.get("verbose")
+        effective_verbose = bool(self.verbose) if req_verbose is None else bool(req_verbose)
+        agent = planner._get_agent(verbose=effective_verbose)
         agent._charge_to(self)  # each time: the budget may have changed
 
         def middleware(**options):
@@ -909,9 +915,18 @@ class ExecutionMixin:
             return hooks and hooks.for_helper(options.get("model") or planner.llm_model)
 
         agent._model_middleware = middleware
-        reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages))
-        if reply is None and agent._last_error is not None:
-            raise agent._last_error  # a failed request or model hook, not a plan
+        try:
+            reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages))
+            last_error = agent._last_error
+            last_stop_reason = agent.last_stop_reason
+        finally:
+            if agent is not planner._agent and hasattr(agent, "close"):
+                agent.close()
+        if reply is None:
+            if last_error is not None:
+                raise last_error  # a failed request or model hook, not a plan
+            if last_stop_reason in PROVIDER_BLOCK_REASONS:
+                self._last_stop_reason = last_stop_reason
         return reply
 
     def _planning_text(self, request):
@@ -935,6 +950,8 @@ class ExecutionMixin:
         llm = planner._get_llm()
         # The request is planning, not the answer: print it only for a verbose agent.
         options = {"verbose": self.verbose, "markdown": self.markdown, "stream": False, **request}
+        if options["verbose"] is None:
+            options["verbose"] = bool(self.verbose)
         self._check_budget_before_request(self._custom_llm_hook_messages(request), model=planner.llm_model)
         with self._llm_usage_sink(llm), self._bind_model_middleware(), adopt(llm):
             return llm.get_response(**options)
@@ -1022,7 +1039,7 @@ class ExecutionMixin:
     def _finish_planned_turn(self, result, turn):
         from .run_outcome import PROVIDER_BLOCK_REASONS
 
-        if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
+        if self.last_stop_reason not in (*PROVIDER_BLOCK_REASONS, *_CUT_REASONS):
             if turn.blocked:
                 return self._fail_planning(result, "A planned turn was blocked by a guardrail or hook")
             if result is None:
@@ -1112,6 +1129,9 @@ class ExecutionMixin:
             response = self._extract_llm_response_content(completion)
         else:
             from .chat_mixin import _stop_scope
+            from .tool_execution import abandoned_stop
+
+            stop = abandoned_stop()
 
             def check_needed():
                 if stop.is_set():
@@ -1121,9 +1141,13 @@ class ExecutionMixin:
             try:
                 # The same request as in start(), off the event loop. Cancelling cannot stop a
                 # thread, so once nobody waits for the plan its worker leaves the request behind.
-                with self._track_planned_turn() as turn, _stop_scope() as stop:
-                    response = await arun_limited(check_cancelled, asyncio.to_thread(
-                        run_limited, check_needed, planner._completer, planner_prompt, verbose=False))
+                with self._track_planned_turn() as turn, _stop_scope(stop):
+                    try:
+                        response = await arun_limited(check_cancelled, asyncio.to_thread(
+                            run_limited, check_needed, planner._completer, planner_prompt, verbose=False))
+                    except BaseException:
+                        stop.set()
+                        raise
                 if response is None:  # chat() of the agent with the planning tools keeps its error
                     failure = getattr(planner._agent, "_last_error", None)
             except ImportError as error:
@@ -1134,6 +1158,8 @@ class ExecutionMixin:
                 return await execute_prompt(prompt)
             self._last_error = failure
             if not turn.blocked:
+                if self._last_stop_reason in PROVIDER_BLOCK_REASONS:
+                    return None
                 reason = (planner._agent.last_stop_reason if planner._agent is not None
                           else getattr(planner._llm, "_last_stop_reason", None))
                 if reason in PROVIDER_BLOCK_REASONS:
@@ -1149,7 +1175,7 @@ class ExecutionMixin:
         results = []
         for i, step in enumerate(plan.steps, start=1):
             result = await execute_prompt(self._plan_step_prompt(step, results), final=len(plan.steps) == 1)
-            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, *_CUT_REASONS, _PLANNING_FAILED):
                 return result
             results.append({"step": i, "description": step.description, "result": result})
 
@@ -1191,9 +1217,14 @@ class ExecutionMixin:
         allowed, planning_prompt = self._prepare_before_agent_prompt(planning_prompt, kwargs.get("tools"))
         if not allowed:
             return self._fail_planning(None, "The planning input was blocked by a BEFORE_AGENT hook")
+        from ..planning.planner import _accepts_verbose
+
         planner = self._get_planning_agent()
+        plan_kwargs = {"request": planning_prompt, "agents": [self]}
+        if _accepts_verbose(planner.create_plan_sync):
+            plan_kwargs["verbose"] = bool(self.verbose) and bool(show_progress)
         with self._track_planned_turn() as turn:
-            plan = planner.create_plan_sync(request=planning_prompt, agents=[self])
+            plan = planner.create_plan_sync(**plan_kwargs)
         if turn.blocked:
             return self._fail_planning(None, "The planning model call was blocked by a hook")
 
@@ -1228,7 +1259,7 @@ class ExecutionMixin:
             
             # Execute the step
             result = execute_prompt(self._plan_step_prompt(step, results), final=len(plan.steps) == 1)
-            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, *_CUT_REASONS, _PLANNING_FAILED):
                 show(f"   [red]❌ Step {i + 1} failed; stopping plan[/red]")
                 return result
             results.append({"step": i + 1, "description": step.description, "result": result})
@@ -1936,7 +1967,9 @@ Write the complete compiled report:"""
             work_clock.reset(clock_token)
             _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)
-        return _swap_in_model_facing(result, holder)
+        result = _swap_in_model_facing(result, holder)
+        # Small test classes use this mixin alone, without the sync tool methods.
+        return self._note_tool_result(result) if hasattr(self, "_note_tool_result") else result
 
     async def _gate_tool_async(self, function_name: str, arguments: Dict[str, Any], tools_override=None):
         """BEFORE_TOOL hook, loop detection and argument validation, once per call.
@@ -2054,9 +2087,12 @@ Write the complete compiled report:"""
         return None, blocked_result
 
     async def _after_tool_async(
-        self, function_name, arguments, result, duration_ms, *, loop_blocked=False
+        self, function_name, arguments, result, duration_ms, *, loop_blocked=False, show=None
     ):
-        """AFTER_TOOL hook and outcome recording for a finished async tool call."""
+        """AFTER_TOOL hook and outcome recording for a finished async tool call.
+
+        ``await show(result)`` runs once, with the result as the hook leaves it.
+        """
 
         def _record_async_loop_outcome(_result):
             # Back-fill the result hash so the result-aware detector can tell a
@@ -2110,14 +2146,18 @@ Write the complete compiled report:"""
                     reason = hook_runner.get_blocking_reason(after_results)
                     logger.warning(f"Tool {function_name} result blocked by AFTER_TOOL hook")
                     (_model_facing_holder.get() or {}).clear()  # the block wins over the view
-                    return _record_async_loop_outcome(
-                        reason or f"Result of {function_name} was blocked by security policy."
-                    )
+                    reason = reason or f"Result of {function_name} was blocked by security policy."
+                    if show is not None:
+                        await show(reason)
+                    return _record_async_loop_outcome(reason)
                 # Read back any rewritten/redacted tool_output so a plugin can
                 # scrub secrets before the result reaches the model.
                 if getattr(after_tool_input, "tool_output", result) is not result:
                     result = after_tool_input.tool_output
                     (_model_facing_holder.get() or {}).clear()  # made from the output the hook replaced
+                if show is not None:
+                    await show(result)
+                    show = None
                 extra_context = hook_runner.aggregate_context(after_results)
                 if extra_context:
                     from .tool_execution import _with_additional_context
@@ -2125,6 +2165,8 @@ Write the complete compiled report:"""
                     _holder = _model_facing_holder.get()
                     if _holder is not None:
                         _holder.setdefault("annotations", []).insert(0, extra_context)  # sync order: hook context first
+        if show is not None:
+            await show(result)
         return _record_async_loop_outcome(result)
 
     async def _execute_tool_async_dispatch(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
@@ -2260,6 +2302,24 @@ Write the complete compiled report:"""
         _stream_emitter = _get_stream_emitter() if _get_stream_emitter else None
         _stream_active = _stream_emitter is not None and _stream_emitter.has_callbacks
         _tool_start_time = time.time()
+        _trace_open = True
+        _end_event = None
+
+        async def _show(shown):
+            nonlocal _end_event
+            if _stream_active:
+                _a2ui = (_model_facing_holder.get() or {}).get("a2ui")
+                result_event = self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_RESULT, function_name, arguments, tool_call_id, shown, _duration_ms,
+                    a2ui=_a2ui,
+                )
+                # Build the end event before the hook's note can mutate the result.
+                _end_event = self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, shown, _duration_ms,
+                    a2ui=_a2ui,
+                )
+                await _stream_emitter.emit_async(result_event)
+
         try:
             if _stream_active:
                 await _stream_emitter.emit_async(self._tool_stream_event(
@@ -2275,13 +2335,26 @@ Write the complete compiled report:"""
             # The loop detector (a gate) and the loop guard (in the retry loop) both set it.
             loop_blocked = isinstance(result, dict) and result.get("loop_blocked") is True
             _duration_ms = (time.time() - _tool_start_time) * 1000
-            if _stream_active:
-                await _stream_emitter.emit_async(self._tool_stream_event(
-                    StreamEventType.TOOL_CALL_RESULT, function_name, arguments, tool_call_id, result, _duration_ms,
-                ))
+            _trace_open = False
+            if _trace_emitter.enabled:
+                # A tool that failed gives an error dict, not an exception.
+                _failure = result.get("error") if isinstance(result, dict) else None
+                _trace_emitter.tool_call_end(
+                    self.name, function_name, str(result) if result is not None else None, _duration_ms,
+                    str(_failure) if _failure else None,
+                )
+            if refusal is not None:
+                await _show(result)
+            elif not (work_clock.get() or {}).get("abandoned"):
+                # The stream gets the result after the hook, which may block or redact it.
+                with work_clock_paused():
+                    result = await self._after_tool_async(
+                        function_name, arguments, result, _duration_ms, loop_blocked=loop_blocked, show=_show
+                    )
         except BaseException as e:  # cancellation and other escapes still close the trace
             _duration_ms = (time.time() - _tool_start_time) * 1000
-            _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
+            if _trace_open:
+                _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
             if _stream_active:
                 try:
                     await _stream_emitter.emit_async(self._tool_stream_event(
@@ -2292,18 +2365,16 @@ Write the complete compiled report:"""
                     # A second cancellation during notification must not replace the original.
                     logger.debug("Tool stream end delivery was cancelled")
             raise
-        if _trace_emitter.enabled:
-            _trace_emitter.tool_call_end(self.name, function_name, str(result) if result is not None else None, _duration_ms)
         if _stream_active:
-            await _stream_emitter.emit_async(self._tool_stream_event(
-                StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, result, _duration_ms,
-            ))
-        if refusal is not None or (work_clock.get() or {}).get("abandoned"):
-            return result
-        with work_clock_paused():
-            return await self._after_tool_async(
-                function_name, arguments, result, _duration_ms, loop_blocked=loop_blocked
-            )
+            if _end_event is None:
+                _end_event = self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
+                    duration_ms=_duration_ms, error="Tool execution failed",
+                )
+            else:
+                _end_event.timestamp = time.perf_counter()
+            await _stream_emitter.emit_async(_end_event)
+        return result
 
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Async tool execution with retry policy (middleware-agnostic core)."""
@@ -2389,7 +2460,9 @@ Write the complete compiled report:"""
                     # contain "retryable" (common for HTTP-API wrappers) and must
                     # never steer our retry loop.
                     if (not retry_policy.should_retry(error_type, attempt)
-                            and result.get("_praison_retryable") is not True):
+                            and (result.get("_praison_retryable") is not True
+                                 or (error_type in _RETRY_ON_KINDS and not isinstance(result, _AskedRetryError))
+                                 or getattr(result, "kind", None) not in (None, *retry_policy.retry_on))):
                         return await _finish(result)
                     
                     # Don't retry on last attempt
@@ -2997,7 +3070,9 @@ Write the complete compiled report:"""
                 # truncation. Zero-cost for trusted tools. Multimodal results
                 # pass through untouched (their text parts are fenced when the
                 # tool message is built).
-                from .tool_execution import _normalize_multimodal_result, _with_loop_guard_notice
+                from .tool_execution import (
+                    _extract_a2ui_payload, _normalize_multimodal_result, _with_loop_guard_notice,
+                )
                 _is_multimodal_result = _normalize_multimodal_result(result) is not None
                 _resolve_view = getattr(self, "_resolve_model_facing_result", None)
                 if not _is_multimodal_result and _resolve_view is not None:
@@ -3026,6 +3101,7 @@ Write the complete compiled report:"""
                 # the loop guard). Multimodal results pass through untouched.
                 truncate_result = getattr(self, "_truncate_tool_result", None)
                 if truncate_result is not None and result and not _is_multimodal_result:
+                    _pre_trunc = result
                     if isinstance(result, dict) or getattr(self, "_artifact_store", None) is not None:
                         # Spilling to the artifact store / tool-output store
                         # (large dict fields) is file I/O; keep it off the loop.
@@ -3034,6 +3110,10 @@ Write the complete compiled report:"""
                         )
                     else:
                         result = truncate_result(function_name, result, tool_call_id)
+                    if result is not _pre_trunc and _holder is not None:
+                        _a2ui_payload = _extract_a2ui_payload(_pre_trunc)
+                        if _a2ui_payload is not None:
+                            _holder["a2ui"] = _a2ui_payload
                 if raw_error_type is not None and isinstance(result, dict):
                     result["_praison_error_type"] = raw_error_type
 
@@ -3096,10 +3176,8 @@ Write the complete compiled report:"""
                 error = self._raised_call_error(e, function_name, func, bind_target, call_arguments)
                 # The retry loop decides on this raw error; what the model gets of
                 # it goes through _raised_error_for_model_async.
-                return {
-                    **error,
-                    "_praison_raised": True,
-                }
+                error["_praison_raised"] = True  # kept as it is: its class says how it is retried
+                return error
 
         except ToolExecutionError:
             # A loop-guard HALT must propagate to stop the run, mirroring the sync

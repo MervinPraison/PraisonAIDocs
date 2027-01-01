@@ -511,6 +511,8 @@ class BotSessionManager:
         self._defer_journal_completion = defer_journal_completion
         # The other messages of a debounced burst, by the entry of its last one.
         self._burst_others: Dict[str, List[Dict[str, str]]] = {}
+        # Pre-claimed journal keys for queued messages adopted when their turn runs.
+        self._preclaimed_journal: Dict[Tuple[str, str, str, str], str] = {}
         # Run control for in-flight message handling
         self._run_control = run_control
         # Issue #3296: opt-in surfacing of *why* a turn ended. When True, a turn
@@ -2176,42 +2178,48 @@ class BotSessionManager:
 
         # Handle ingress journaling for durable message processing
         journal_key = None
+        preclaimed = False
         if self._ingress_journal is not None and message_id:
-            payload = {
-                "user_id": user_id,
-                "prompt": prompt,
-                "chat_id": chat_id,
-                "thread_id": thread_id,
-                "user_name": user_name,
-                "correlation_id": cid,
-            }
-            # Issue #7159: freeze the authority this turn is admitted under so a
-            # recovered redelivery re-applies it instead of the live config.
-            _authority = self._freeze_authority(agent, tool_policy)
-            if _authority is not None:
-                payload["authority"] = _authority
-            journal_key = self._ingress_journal.receive(
-                **self._journal_entry(user_id, chat_id, account, message_id),
-                payload=payload,
-            )
-            if journal_key is None:
-                # Duplicate message - restore the correlation id before the
-                # early return so the contextvar set for this turn never leaks
-                # into an unrelated subsequent call sharing the same task.
-                if cid_token is not None:
+            entry = self._journal_entry(user_id, chat_id, account, message_id)
+            journal_key = self._preclaimed_journal.pop(tuple(entry.values()), None)
+            if journal_key is not None:
+                preclaimed = True
+            else:
+                payload = {
+                    "user_id": user_id,
+                    "prompt": prompt,
+                    "chat_id": chat_id,
+                    "thread_id": thread_id,
+                    "user_name": user_name,
+                    "correlation_id": cid,
+                }
+                # Issue #7159: freeze the authority this turn is admitted under so a
+                # recovered redelivery re-applies it instead of the live config.
+                _authority = self._freeze_authority(agent, tool_policy)
+                if _authority is not None:
+                    payload["authority"] = _authority
+                journal_key = self._ingress_journal.receive(
+                    **entry,
+                    payload=payload,
+                )
+                if journal_key is None:
+                    # Duplicate message - restore the correlation id before the
+                    # early return so the contextvar set for this turn never leaks
+                    # into an unrelated subsequent call sharing the same task.
+                    if cid_token is not None:
+                        try:
+                            from ._correlation import reset_correlation_id
+                            reset_correlation_id(cid_token)
+                        except Exception as e:  # pragma: no cover — defensive
+                            logger.debug("Failed to reset correlation id: %s", e)
+                    # Reset the turn-local profile scope on this early return too so
+                    # a deduped duplicate never leaves a tenant namespace bound for a
+                    # later unrelated call sharing this task (Issue #4341).
                     try:
-                        from ._correlation import reset_correlation_id
-                        reset_correlation_id(cid_token)
+                        _ACTIVE_PROFILE_NS.reset(profile_token)
                     except Exception as e:  # pragma: no cover — defensive
-                        logger.debug("Failed to reset correlation id: %s", e)
-                # Reset the turn-local profile scope on this early return too so
-                # a deduped duplicate never leaves a tenant namespace bound for a
-                # later unrelated call sharing this task (Issue #4341).
-                try:
-                    _ACTIVE_PROFILE_NS.reset(profile_token)
-                except Exception as e:  # pragma: no cover — defensive
-                    logger.debug("Failed to reset profile namespace: %s", e)
-                return ""
+                        logger.debug("Failed to reset profile namespace: %s", e)
+                    return ""
             tool_policy = self._readmit_tool_policy(journal_key, agent, tool_policy)
 
         if message_id:  # a scheduled call has none, and never cancels a turn
@@ -2415,6 +2423,7 @@ class BotSessionManager:
         # Initialize result variable
         result: Optional[str] = None
         claim_ctx = None
+        _turn_record: list = []
         # Issue #2454: admission-gate context for this turn (released in the
         # finally below regardless of outcome). ``None`` when no gate is set.
         _admission_cm = None
@@ -2429,8 +2438,8 @@ class BotSessionManager:
         _inflight_key: Optional[str] = None
 
         try:
-            # Claim journal entry if we have one
-            if journal_key is not None:
+            # Claim journal entry if we have one (pre-claimed queued items already hold a claim)
+            if journal_key is not None and not preclaimed:
                 claim_ctx = self._ingress_journal.aclaim(journal_key)
                 await claim_ctx.__aenter__()
                 
@@ -2467,6 +2476,11 @@ class BotSessionManager:
                             )
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("Failed to release claim on shed: %s", e)
+                    elif preclaimed and journal_key is not None and self._ingress_journal is not None:
+                        try:
+                            self._ingress_journal._release_claim(journal_key)
+                        except Exception as e:  # pragma: no cover — defensive
+                            logger.debug("Failed to release preclaimed entry on shed: %s", e)
                     return _TurnNotice(_rej.message)
                 # The gate is held for the full turn; released in the outer
                 # finally below so a slot is never leaked on any exit path.
@@ -2520,6 +2534,11 @@ class BotSessionManager:
                                 )
                             except Exception as exc:  # pragma: no cover — defensive
                                 logger.debug("Failed to release claim on shed: %s", exc)
+                        elif preclaimed and journal_key is not None and self._ingress_journal is not None:
+                            try:
+                                self._ingress_journal._release_claim(journal_key)
+                            except Exception as exc:  # pragma: no cover — defensive
+                                logger.debug("Failed to release preclaimed entry on shed: %s", exc)
                         return _TurnNotice(rejection.message)
                     try:
                         if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
@@ -2628,6 +2647,12 @@ class BotSessionManager:
                                         own = _lent = agent.interrupt_controller = InterruptController()
                                     if hasattr(own, "is_protected"):
                                         controller.is_protected = own.is_protected
+                            # The turn now owns its durable claim, session lock,
+                            # and active-run registration: let any queued handler
+                            # waiting on ArrivalOrders enter chat() immediately so
+                            # durable ingress and busy_mode see it mid-turn.
+                            from ._debounce import release_turn_handoff
+                            release_turn_handoff()
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter
                             # whether this turn's cached prompt prefix drifted from
@@ -2692,11 +2717,9 @@ class BotSessionManager:
 
                                 stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
 
-                                record: list = []
-
                                 async def stream_call():
                                     with recorded_turn() as turns:
-                                        record.append(turns)
+                                        _turn_record.append(turns)
                                         return answer_or_raise(
                                             turns, agent, await agent.astart(turn_prompt, **astart_kwargs)
                                         )
@@ -2714,7 +2737,7 @@ class BotSessionManager:
                                         raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise _run_timed_out(self._run_timeout, record)
+                                    raise _run_timed_out(self._run_timeout, _turn_record)
                                 finally:
                                     _ACTIVE_STREAM_TURN.reset(stream_token)
                                     if emitter is not None and bridged_stream_callback is not None:
@@ -2759,11 +2782,9 @@ class BotSessionManager:
                                 ):
                                     _chat_kwargs['attachments'] = attachments
 
-                                record: list = []
-
                                 def chat_call():
                                     with recorded_turn() as turns:
-                                        record.append(turns)
+                                        _turn_record.append(turns)
                                         return answer_or_raise(
                                             turns, agent, agent.chat(turn_prompt, **_chat_kwargs)
                                         )
@@ -2790,7 +2811,7 @@ class BotSessionManager:
                                         raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise _run_timed_out(self._run_timeout, record)
+                                    raise _run_timed_out(self._run_timeout, _turn_record)
                                 except asyncio.CancelledError:
                                     if controller:
                                         controller.request("cancelled")
@@ -3056,13 +3077,28 @@ class BotSessionManager:
                     # Store response to return after cleanup
                     result = response
                     
-            except asyncio.CancelledError:
-                # Stopped on purpose, so the next start must not report it as lost.
-                if journal_key is not None:
+            except asyncio.CancelledError as exc:
+                used_tools = any(
+                    t["tools"] for turns in _turn_record for t in turns or ()
+                ) or not may_repeat(exc)
+                if used_tools:
                     try:
-                        self._ingress_journal.disown(journal_key)
-                    except Exception as e:  # must not replace the cancellation
-                        logger.warning("Could not release the claim of a cancelled turn: %s", e)
+                        exc._turn_used_tools = True
+                    except AttributeError:
+                        pass
+                if journal_key is not None:
+                    if used_tools:
+                        # Its tools may have run: a redelivery must not repeat them.
+                        try:
+                            self._complete_journal(journal_key)
+                        except Exception as e:  # must not replace the cancellation
+                            logger.warning("Failed to complete journal entry: %s", e)
+                    else:
+                        # Stopped on purpose, so the next start must not report it as lost.
+                        try:
+                            self._ingress_journal.disown(journal_key)
+                        except Exception as e:  # must not replace the cancellation
+                            logger.warning("Could not release the claim of a cancelled turn: %s", e)
                 raise
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
@@ -3074,6 +3110,11 @@ class BotSessionManager:
                         logger.warning("Failed to complete journal entry: %s", error)
                 if claim_ctx is not None:
                     await claim_ctx.__aexit__(type(e), e, e.__traceback__)
+                elif preclaimed and journal_key is not None and self._ingress_journal is not None and may_repeat(e):
+                    try:
+                        self._ingress_journal._release_claim(journal_key)
+                    except Exception as error:  # pragma: no cover — defensive
+                        logger.debug("Failed to release preclaimed entry on error: %s", error)
                 raise
             else:
                 # Clean exit - settle the inbound journal.
@@ -3155,6 +3196,8 @@ class BotSessionManager:
         thread_id: str = "",
         user_name: str = "",
         received_at: Optional[datetime] = None,
+        message_id: Optional[str] = None,
+        account: str = "default",
     ) -> Dict[str, Any]:
         """Run agent.chat() with run control for better UX during long operations.
         
@@ -3173,24 +3216,68 @@ class BotSessionManager:
             response = await self.chat(
                 agent, user_id, prompt, chat_id, thread_id, user_name,
                 received_at=received_at,
+                **({"message_id": message_id} if message_id else {}),
+                **({"account": account} if account != "default" else {}),
             )
             return {"response": response, "metadata": {"run_control": False}}
         
         try:
             # Import here to avoid circular dependency
-            from ._run_control import RunDecision
+            from ._run_control import RunDecision, submit_with_metadata
         except ImportError:
             # Fall back if run control not available
             response = await self.chat(
                 agent, user_id, prompt, chat_id, thread_id, user_name,
                 received_at=received_at,
+                **({"message_id": message_id} if message_id else {}),
+                **({"account": account} if account != "default" else {}),
             )
             return {"response": response, "metadata": {"run_control": False, "error": "run_control_unavailable"}}
-        
+
+        if self._draining:
+            return {"response": RESTART_NOTICE, "metadata": {"run_control": True, "draining": True}}
+
+        # Journal & claim before queueing so a crash while parked in run control
+        # still reports the lost message on restart.
+        initial_journal_key: Optional[str] = None
+        if self._ingress_journal is not None and message_id:
+            initial_journal_key = self.journal_queued_message(
+                user_id,
+                prompt,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                account=account,
+                message_id=message_id,
+            )
+            if initial_journal_key is None:
+                return {"response": "", "metadata": {"run_control": True, "duplicate": True}}
+
+        on_discard = (
+            (lambda k=initial_journal_key: self.settle_queued_journal([k], cancelled=True, complete_cancelled=True))
+            if initial_journal_key
+            else None
+        )
         # Submit message to run control
-        decision = await self._run_control.submit(user_id, prompt)
+        try:
+            decision = await submit_with_metadata(
+                self._run_control,
+                user_id,
+                prompt,
+                message_id=message_id,
+                journal_key=initial_journal_key,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                account=account,
+                on_discard=on_discard,
+            )
+        except Exception:
+            if initial_journal_key:
+                self.settle_queued_journal([initial_journal_key], cancelled=True, complete_cancelled=True)
+            raise
         
         if decision == RunDecision.STEERED:
+            if initial_journal_key:
+                self.settle_queued_journal([initial_journal_key], cancelled=False)
             # Message was injected into the live run via steering; the running
             # turn folds in the new guidance without a separate response here.
             ack_msg = await self._run_control.get_busy_ack_message(user_id, decision)
@@ -3217,12 +3304,19 @@ class BotSessionManager:
 
         # We're running now (RUN_NOW or INTERRUPTED)
         current_prompt = prompt
+        current_chat_id = chat_id
+        current_thread_id = thread_id
+        current_account = account
+        current_message_id = message_id
+        primary_journal_key: Optional[str] = initial_journal_key
+        current_journal_keys: List[str] = [initial_journal_key] if initial_journal_key else []
         # Only the original turn carries the platform's true arrival time; pending
         # follow-ups picked up below are later messages, so they fall back to now().
         current_received_at = received_at
         last_response = ""
         last_decision = decision
         pending_processed: List[str] = []
+        resume_pending_item = getattr(type(self._run_control), "_resume_pending_item", None)
         resume_pending = getattr(type(self._run_control), "_resume_pending", None)
 
         while True:
@@ -3246,19 +3340,52 @@ class BotSessionManager:
             status = self._run_control.get_run_status(user_id)
             run_generation = status.get("run_generation")
 
+            primary_entry_key: Optional[Tuple[str, str, str, str]] = None
+            extra_journal_keys: List[str] = []
+            if primary_journal_key and current_message_id and self._ingress_journal is not None:
+                primary_entry_key = tuple(
+                    self._journal_entry(
+                        user_id, current_chat_id, current_account, current_message_id
+                    ).values()
+                )
+                self._preclaimed_journal[primary_entry_key] = primary_journal_key
+                extra_journal_keys = [
+                    key for key in current_journal_keys if key != primary_journal_key
+                ]
+            elif current_journal_keys:
+                extra_journal_keys = list(current_journal_keys)
+
+            def _unconsumed_keys() -> List[str]:
+                keys = list(extra_journal_keys)
+                if primary_entry_key is not None:
+                    leftover = self._preclaimed_journal.pop(primary_entry_key, None)
+                    if leftover is not None:
+                        keys.append(leftover)
+                return keys
+
             try:
                 original_interrupt = None
                 if interrupt_controller and hasattr(agent, 'interrupt_controller'):
                     original_interrupt = getattr(agent, 'interrupt_controller', None)
                     agent.interrupt_controller = interrupt_controller
 
+                chat_kwargs: Dict[str, Any] = {"received_at": current_received_at}
+                if current_message_id:
+                    chat_kwargs["message_id"] = current_message_id
+                if current_account != "default":
+                    chat_kwargs["account"] = current_account
+
                 last_response = await self.chat(
-                    agent, user_id, current_prompt, chat_id, thread_id, user_name,
-                    received_at=current_received_at,
+                    agent, user_id, current_prompt, current_chat_id, current_thread_id, user_name,
+                    **chat_kwargs,
                 )
 
+            except asyncio.CancelledError:
+                self.settle_queued_journal(_unconsumed_keys(), cancelled=True)
+                raise
             except Exception as e:
                 if interrupt_controller and interrupt_controller.is_set():
+                    self.settle_queued_journal(_unconsumed_keys(), cancelled=True)
                     reason = interrupt_controller.reason or "unknown"
                     return {
                         "response": f"⚠️ Task cancelled: {reason}",
@@ -3270,7 +3397,32 @@ class BotSessionManager:
                             "run_generation": run_generation,
                         },
                     }
+                leftover = _unconsumed_keys()
+                if leftover:
+                    if not may_repeat(e):
+                        self.settle_queued_journal(leftover, cancelled=False)
+                    elif self._ingress_journal is not None:
+                        for key in leftover:
+                            try:
+                                self._ingress_journal._release_claim(key)
+                            except Exception:  # pragma: no cover — defensive
+                                logger.debug("Failed to release queued journal claim", exc_info=True)
                 raise
+            else:
+                leftover = _unconsumed_keys()
+                if leftover:
+                    if isinstance(last_response, _TurnNotice) and last_response != RESTART_NOTICE:
+                        if self._ingress_journal is not None:
+                            for key in leftover:
+                                try:
+                                    self._ingress_journal._release_claim(key)
+                                except Exception:  # pragma: no cover — defensive
+                                    logger.debug("Failed to release queued journal claim", exc_info=True)
+                    else:
+                        self.settle_queued_journal(
+                            leftover,
+                            cancelled=(last_response == RESTART_NOTICE),
+                        )
 
             finally:
                 if interrupt_controller and hasattr(agent, 'interrupt_controller'):
@@ -3282,7 +3434,15 @@ class BotSessionManager:
                 if run_generation is not None:
                     await self._run_control.finish_run(user_id, run_generation)
 
-            if resume_pending is not None:
+            pending_items: List[Any] = []
+            if resume_pending_item is not None:
+                resumed = await resume_pending_item(self._run_control, user_id)
+                if resumed is not None:
+                    pending, pending_items = resumed
+                else:
+                    pending = None
+                last_decision = RunDecision.RUN_NOW
+            elif resume_pending is not None:
                 pending = await resume_pending(self._run_control, user_id)
                 last_decision = RunDecision.RUN_NOW
             else:
@@ -3300,6 +3460,43 @@ class BotSessionManager:
             # A pending follow-up is a distinct, later message — drop the original
             # arrival time so it is stamped with its own (now()) receive time.
             current_received_at = None
+            current_message_id = None
+            primary_journal_key = None
+            current_journal_keys = [
+                item.journal_key for item in pending_items if item.journal_key
+            ]
+            current_chat_id = chat_id
+            current_thread_id = thread_id
+            current_account = account
+            # Select message_id and route atomically from a single pending item
+            # so merged items never synthesize a hybrid (chat_id, thread_id, account)
+            # route under per_chat sessions.
+            selected_item = next(
+                (
+                    item
+                    for item in reversed(pending_items)
+                    if item.chat_id
+                    or item.thread_id
+                    or (item.account and item.account != "default")
+                ),
+                None,
+            )
+            if selected_item is None:
+                selected_item = next(
+                    (item for item in reversed(pending_items) if item.message_id),
+                    None,
+                )
+            if selected_item is not None:
+                current_message_id = selected_item.message_id
+                primary_journal_key = selected_item.journal_key
+                if (
+                    selected_item.chat_id
+                    or selected_item.thread_id
+                    or (selected_item.account and selected_item.account != "default")
+                ):
+                    current_chat_id = selected_item.chat_id
+                    current_thread_id = selected_item.thread_id
+                    current_account = selected_item.account or "default"
 
         metadata: Dict[str, Any] = {
             "run_control": True,
@@ -3515,16 +3712,79 @@ class BotSessionManager:
             )
         return evicted
 
+    def _effective_bot_key(self) -> str:
+        """Return a stable per-bot key for isolating entries in a shared platform store."""
+        if self._bot_key:
+            return self._bot_key
+        account = str(self._account or "").strip()
+        if account and account.lower() not in ("default", (self._platform or "").strip().lower()):
+            return hashlib.sha256(f"account:{account}".encode()).hexdigest()[:12]
+        return ""
+
     def _journal_entry(
         self, user_id: str, chat_id: str, account: str, message_id: str
     ) -> Dict[str, str]:
         """What the ingress journal knows a message by."""
+        effective_account = (
+            account if account and account != "default" else (self._account or "default")
+        )
+        bot_key = self._effective_bot_key()
         return {
             "platform": self._platform or "unknown",
-            "account": ":".join(filter(None, (account or "default", self._bot_key))),
+            "account": ":".join(filter(None, (effective_account, bot_key))),
             "channel_id": chat_id or user_id,
             "message_id": message_id,
         }
+
+    def journal_queued_message(
+        self,
+        user_id: str,
+        prompt: str,
+        *,
+        chat_id: str = "",
+        thread_id: str = "",
+        account: str = "default",
+        message_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Record and claim a queued message so a crash before it runs notifies its chat."""
+        journal = self._ingress_journal
+        if journal is None or not message_id:
+            return None
+        key = journal.receive(
+            **self._journal_entry(user_id, chat_id, account, message_id),
+            payload={
+                "user_id": user_id,
+                "prompt": prompt,
+                "chat_id": chat_id,
+                "thread_id": thread_id,
+            },
+        )
+        if key is None:
+            return None
+        journal._claim_entry(key)
+        return key
+
+    def settle_queued_journal(
+        self,
+        journal_keys: List[str],
+        *,
+        cancelled: bool = False,
+        complete_cancelled: bool = False,
+    ) -> None:
+        """Complete or disown journal entries previously claimed by :meth:`journal_queued_message`."""
+        journal = self._ingress_journal
+        if journal is None:
+            return
+        for key in journal_keys:
+            try:
+                if cancelled:
+                    journal.disown(key)
+                    if complete_cancelled:
+                        self._complete_journal(key)
+                else:
+                    self._complete_journal(key)
+            except Exception as e:
+                logger.warning("Failed to settle queued journal entry: %s", e)
 
     def _note_burst(self, entry: Dict[str, str], others: List[str]) -> None:
         """Remember which messages the turn of *entry* answers besides its own."""
@@ -3590,10 +3850,15 @@ class BotSessionManager:
         entries, oldest first.
         """
         found: Dict[Tuple[str, str, str], List[Any]] = {}
+        bot_key = self._effective_bot_key()
         for entry in self._ingress_journal.lost() if self._ingress_journal else []:
-            # "name:key" for a bot with a token; a bot without one takes no other bot's entries.
-            mine = (entry.account.endswith(f":{self._bot_key}") if self._bot_key
-                    else ":" not in entry.account)
+            # "name:key" for an identified bot (token or stable account/config scope);
+            # an unscoped single tokenless bot only claims legacy unscoped "default" entries.
+            mine = (
+                entry.account.endswith(f":{bot_key}")
+                if bot_key
+                else entry.account == "default"
+            )
             if entry.platform != self._platform or not mine:
                 continue
             data = json.loads(entry.payload)
@@ -3833,7 +4098,7 @@ class BotSessionManager:
 
     def _remote_stop_scope(self, user_id: str) -> str:
         # Not the session key: the replica that gets /stop does not know the run's route.
-        return f"{self._platform}:{self._bot_key}:{user_id}"
+        return f"{self._platform}:{self._effective_bot_key()}:{user_id}"
 
     def _start_remote_stop_task(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -4199,13 +4464,10 @@ def resolve_durable_store_dir(platform: str = ""):
     consuming another platform's failed inbound events and avoids dedup-tuple
     collisions across platforms.
     """
-    from pathlib import Path
-    import os as _os
     import re as _re
+    from .._paths import praisonai_home
 
-    base = _os.environ.get("PRAISONAI_HOME")
-    root = Path(base).expanduser() if base else Path.home() / ".praisonai"
-    store_dir = root / "state"
+    store_dir = praisonai_home() / "state"
     # Scope by platform so each adapter gets an isolated journal + DLQ.
     safe_platform = _re.sub(r"[^A-Za-z0-9_.-]", "_", platform).strip("_") if platform else ""
     if safe_platform:
@@ -4247,8 +4509,11 @@ def _build_durable_components(config, platform: str):
         from ._ingress import InboundJournal
         from ._dlq import InboundDLQ
 
-        ingress_journal = InboundJournal(path=str(store_dir / "ingress.sqlite"))
         dlq = InboundDLQ(path=str(store_dir / "inbound_dlq.sqlite"))
+        ingress_journal = InboundJournal(
+            path=str(store_dir / "ingress.sqlite"),
+            dlq=dlq,
+        )
         logger.info(
             "Durable delivery enabled for %s (store=%s)",
             platform or "bot",
@@ -4262,6 +4527,37 @@ def _build_durable_components(config, platform: str):
             exc,
         )
         return None, None
+
+
+def _derive_bot_key(config: Any, platform: str = "") -> str:
+    """Derive a stable per-bot key for isolating entries in a shared platform store.
+
+    Bots with a token hash the token (preserving existing journal/stop keys).
+    Tokenless bots fall back to any stable non-default identity on ``config``.
+    Returns ``""`` for an unscoped single tokenless bot so legacy single-bot stores
+    remain backward compatible.
+    """
+    if token := str(getattr(config, "token", "") or ""):
+        return hashlib.sha256(token.encode()).hexdigest()[:12]
+    metadata = getattr(config, "metadata", None)
+    meta = metadata if isinstance(metadata, dict) else {}
+    platform_l = (platform or "").strip().lower()
+    for field in ("account", "channel_name", "name", "bot_name"):
+        raw = getattr(config, field, None) or meta.get(field)
+        val = str(raw or "").strip()
+        if val and val.lower() not in ("default", platform_l):
+            tag = "account" if field in ("account", "channel_name") else field
+            return hashlib.sha256(f"{tag}:{val}".encode()).hexdigest()[:12]
+    for field in ("email_address", "phone_number", "creds_dir", "webhook_url"):
+        raw = getattr(config, field, None) or meta.get(field)
+        val = str(raw or "").strip()
+        if val:
+            return hashlib.sha256(f"{field}:{val}".encode()).hexdigest()[:12]
+    raw_path = getattr(config, "webhook_path", None) or meta.get("webhook_path")
+    path_val = str(raw_path or "").strip()
+    if path_val and path_val != "/webhook":
+        return hashlib.sha256(f"webhook_path:{path_val}".encode()).hexdigest()[:12]
+    return ""
 
 
 def build_session_manager(
@@ -4392,8 +4688,8 @@ def build_session_manager(
         timestamps=timestamps,
         timestamp_template=timestamp_template,
     )
-    if token := str(getattr(config, "token", "") or ""):
-        manager._bot_key = hashlib.sha256(token.encode()).hexdigest()[:12]
+    if bot_key := _derive_bot_key(config, platform):
+        manager._bot_key = bot_key
     busy_mode = getattr(config, "busy_mode", "queue")
     if busy_mode == "interrupt":
         manager._busy_mode = busy_mode

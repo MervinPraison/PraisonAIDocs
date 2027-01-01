@@ -70,6 +70,10 @@ from praisonaiagents.gateway.protocols import (
 # The oldest supported core does not have this event yet.
 GATEWAY_DRAINING = getattr(EventType, "GATEWAY_DRAINING", "gateway_draining")
 
+# Upper bound for a single channel bot's stop() during reload or teardown so
+# one stuck adapter cannot keep all other channels down.
+_BOT_STOP_TIMEOUT: float = 5.0
+
 # Live deltas a full /ws client buffer may shed instead of evicting the
 # client (Issue #7727). Tool-call argument deltas stay reliable because
 # clients assemble them.
@@ -1916,6 +1920,7 @@ class WebSocketGateway:
         # Issue #8279: client_id -> verified proxy operator identity (raw) for
         # hot-reload revocation when a trusted-proxy grant changes or is removed.
         self._client_proxy_identities: Dict[str, str] = {}
+        self._client_proxy_peers: Dict[str, str] = {}
         # Issue #3467: in-flight turn registry so a running turn can be aborted
         # (by a WS ``abort`` frame or a portable ``/stop`` chat command) and so
         # a per-turn timeout can cancel a runaway turn. Maps session_id ->
@@ -2011,6 +2016,8 @@ class WebSocketGateway:
         
         # Scheduler tick background task
         self._scheduler_task: Optional[asyncio.Task] = None
+        # Lazily created kanban task dispatcher (when opted in)
+        self._kanban_dispatcher: Optional[Any] = None
         
         # Store last loaded config for diff-driven reload
         self._loaded_config: Optional[Dict[str, Any]] = None
@@ -3059,6 +3066,7 @@ class WebSocketGateway:
                     f"operator:{ws_proxy_principal.identity}"
                 )
                 self._client_proxy_identities[client_id] = ws_proxy_principal.identity
+                self._client_proxy_peers[client_id] = ws_peer
             else:
                 self._client_scopes[client_id] = self.config.resolve_scopes(operator_token)
                 _resolve_agents = getattr(self.config, "resolve_agents", None)  # older core: unconfined
@@ -5258,6 +5266,27 @@ class WebSocketGateway:
         except Exception as e:
             logger.debug("Drain notice not delivered to every client: %s", e)
 
+    async def _shutdown_kanban_dispatcher(self, timeout: Optional[float] = None) -> None:
+        """Shut down the gateway's lazy kanban dispatcher and global dispatcher if running."""
+        dispatcher = getattr(self, "_kanban_dispatcher", None)
+        self._kanban_dispatcher = None
+        if dispatcher is not None:
+            try:
+                shutdown_fn = dispatcher._shutdown
+                if timeout is not None and "timeout" in inspect.signature(shutdown_fn).parameters:
+                    await shutdown_fn(timeout=max(0.0, float(timeout)))
+                else:
+                    await shutdown_fn()
+            except Exception as e:
+                logger.warning("Error shutting down kanban dispatcher: %s", e)
+        try:
+            from .kanban_dispatcher import is_dispatcher_running, stop_kanban_dispatcher
+
+            if is_dispatcher_running():
+                await stop_kanban_dispatcher()
+        except Exception as e:
+            logger.warning("Error stopping global kanban dispatcher: %s", e)
+
     async def stop(self, drain_timeout: float = 10.0, grace: Optional[float] = None) -> None:
         """Stop the gateway server with graceful drain.
         
@@ -5270,6 +5299,8 @@ class WebSocketGateway:
                 configured; otherwise this is a plain no-op.
         """
         if not self._is_running:
+            if getattr(self, "_kanban_dispatcher", None) is not None:
+                await self._shutdown_kanban_dispatcher(timeout=drain_timeout)
             return
 
         # Issue #5079: arm a wall-clock shutdown deadline so a teardown step
@@ -5286,6 +5317,7 @@ class WebSocketGateway:
 
     async def _stop_inner(self, drain_timeout: float) -> None:
         """The ordered teardown, bounded by the shutdown deadline (#5079)."""
+        stop_start = time.monotonic()
         # Flip readiness to draining BEFORE draining so load balancers stop
         # routing new traffic while in-flight sessions finish. Keep _is_running
         # True so liveness (/live) still reports the process as alive during drain.
@@ -5308,6 +5340,11 @@ class WebSocketGateway:
             await self._hook_coalescer.aclose()
 
         await self._stop_outbound_hooks()
+
+        if self._scheduler_task is not None and hasattr(self._scheduler_task, "cancel"):
+            self._scheduler_task.cancel()
+        remaining_kanban = max(0.0, float(drain_timeout) - (time.monotonic() - stop_start))
+        await self._shutdown_kanban_dispatcher(timeout=remaining_kanban)
         
         self._is_running = False
         
@@ -5323,6 +5360,9 @@ class WebSocketGateway:
         self._client_sessions.clear()
         self._client_scopes.clear()
         self._client_agents.clear()
+        self._client_principals.clear()
+        self._client_proxy_identities.clear()
+        self._client_proxy_peers.clear()
         self._client_auth_generation.clear()
         
         for session_id in list(self._sessions.keys()):
@@ -6904,14 +6944,29 @@ class WebSocketGateway:
                                 session, agent, content, controller, timeout,
                                 **({"attachments": list(file_paths)} if files else {}),
                             )
+                except InterruptedError as e:
+                    logger.info("Agent turn interrupted in queue processor: %s", e)
+                    outcome_status = "error"
+                    try:
+                        turn_error = _turn_error_payload(e)
+                    except Exception:  # pragma: no cover - never mask the turn failure
+                        turn_error = None
+                    reason = (
+                        controller.reason
+                        or (
+                            "timeout"
+                            if turn_error is not None and turn_error.get("code") == "timeout"
+                            else "user"
+                        )
+                    )
+                    response = self._finalise_aborted_turn(controller, reason)
                 except Exception as e:
                     logger.error(f"Agent error in queue processor: {e}")
                     response = f"Error: {str(e)}"
                     outcome_status = "error"
                     try:
                         turn_error = _turn_error_payload(e)
-                        if not isinstance(e, InterruptedError):
-                            response = f"Error: {turn_error['message']}"
+                        response = f"Error: {turn_error['message']}"
                     except Exception:  # pragma: no cover - never mask the turn failure
                         turn_error = None
                 else:
@@ -7110,7 +7165,11 @@ class WebSocketGateway:
                 # WS UI can render live progress (thinking, tool progress) and
                 # streamed failures without sniffing message text. Unmapped
                 # events are dropped.
-                if event_type == StreamEventType.DELTA_TEXT:
+                if event_type in (StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT):
+                    # The first piece of an answer comes as FIRST_TOKEN. Some
+                    # senders use it without content, as a mere time mark.
+                    if event_type == StreamEventType.FIRST_TOKEN and not event.content:
+                        return
                     # A reasoning/thinking delta is surfaced under its own event
                     # so clients can show "thinking…" separately from the answer.
                     if getattr(event, 'is_reasoning', False):
@@ -8920,13 +8979,15 @@ class WebSocketGateway:
             # default only if the SQLite store cannot be constructed.
             dead_store = None
             try:
-                from pathlib import Path
+                from praisonai_bot._paths import resolve_home_path
                 from praisonai_bot.bots._delivery_control_store import (
                     DeliveryControlStore,
                 )
 
                 dead_store = DeliveryControlStore(
-                    Path.home() / ".praisonai" / "state" / "delivery_control.sqlite"
+                    resolve_home_path(
+                        "state", "delivery_control.sqlite", migrate_legacy=True
+                    )
                 )
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug(
@@ -9484,6 +9545,7 @@ class WebSocketGateway:
         if client_id not in self._client_scopes:  # ``leave`` keeps the socket signed in
             self._client_principals.pop(client_id, None)
             self._client_proxy_identities.pop(client_id, None)
+            self._client_proxy_peers.pop(client_id, None)
         for sid in [s for s, r in self._session_observers.items() if client_id in r]:
             self.detach(sid, client_id)
         session_id = self._client_sessions.pop(client_id, None)
@@ -12057,7 +12119,11 @@ class WebSocketGateway:
                 from praisonaiagents.tools.retry import retry_policy_from_yaml
 
                 try:
-                    tool_config = {"retry_policy": retry_policy_from_yaml(retry)}
+                    tool_config = {
+                        "retry_policy": retry_policy_from_yaml(
+                            retry, self._agent_max_retry_limit(agent_def)
+                        )
+                    }
                 except ValueError as exc:
                     raise ValueError(f"agents.{agent_id}: {exc}") from exc
 
@@ -12757,35 +12823,48 @@ class WebSocketGateway:
         send_message = getattr(bot, "send_message", None)
         if not callable(getattr(session, "lost_messages", None)) or not callable(send_message):
             return 0
+        from praisonai_bot.bots._dlq import LOST_MESSAGE_NOTICE
+
         has_parked = getattr(getattr(bot, "_outbound_dlq", None), "_has_parked", None)
-        notice = ("I was restarted before I could answer your message. Please send it again. "
-                  "Check first whether part of it was already done.")
+        notice = LOST_MESSAGE_NOTICE
+        journal = getattr(session, "_ingress_journal", None)
+        still_lost = getattr(journal, "still_lost", None)
+        lost_by_chat = session.lost_messages()
         told = 0
-        for key, entries in session.lost_messages().items():
+        for key, entries in lost_by_chat.items():
             chat_id, thread_id, _user = key
             # A redelivery may have taken one entry without clearing the group.
-            current = set(session.lost_messages().get(key, ()))
-            entries = [entry for entry in entries if entry in current]
+            if callable(still_lost):
+                entries = still_lost(entries)
             if not entries:
                 continue
             last = entries[-1]
-            try:
-                sent = await send_message(chat_id, notice, reply_to=last.message_id, thread_id=thread_id or None)
-                metadata = getattr(sent, "metadata", None)
-                if isinstance(metadata, dict) and "error" in metadata:
-                    raise RuntimeError(metadata["error"] or "the adapter could not send it")
-                if getattr(sent, "ok", True) is False:  # a SendResult that reports a failure
-                    raise RuntimeError(getattr(sent, "error", None) or "the adapter could not send it")
-            except Exception as exc:  # noqa: BLE001 — one chat must not stop the others
-                logger.warning("Lost-message notice to %s failed: %s", chat_id, exc)
+            already_parked = False
+            if callable(has_parked):
                 try:
-                    if not callable(has_parked) or not await asyncio.to_thread(
+                    already_parked = bool(await asyncio.to_thread(
                         has_parked, last.platform, chat_id, notice, thread_id, last.message_id,
-                    ):
+                    ))
+                except Exception as probe_error:  # noqa: BLE001 — fall back to sending
+                    logger.warning("Could not check for a parked notice to %s: %s", chat_id, probe_error)
+            if not already_parked:
+                try:
+                    sent = await send_message(chat_id, notice, reply_to=last.message_id, thread_id=thread_id or None)
+                    metadata = getattr(sent, "metadata", None)
+                    if isinstance(metadata, dict) and "error" in metadata:
+                        raise RuntimeError(metadata["error"] or "the adapter could not send it")
+                    if getattr(sent, "ok", True) is False:  # a SendResult that reports a failure
+                        raise RuntimeError(getattr(sent, "error", None) or "the adapter could not send it")
+                except Exception as exc:  # noqa: BLE001 — one chat must not stop the others
+                    logger.warning("Lost-message notice to %s failed: %s", chat_id, exc)
+                    try:
+                        if not callable(has_parked) or not await asyncio.to_thread(
+                            has_parked, last.platform, chat_id, notice, thread_id, last.message_id,
+                        ):
+                            continue
+                    except Exception as probe_error:  # noqa: BLE001 — retry when the queue is available
+                        logger.warning("Could not verify the parked notice to %s: %s", chat_id, probe_error)
                         continue
-                except Exception as probe_error:  # noqa: BLE001 — retry when the queue is available
-                    logger.warning("Could not verify the parked notice to %s: %s", chat_id, probe_error)
-                    continue
             settled = sum(session._ingress_journal.complete_lost(entry) for entry in entries)
             if settled:
                 told += 1
@@ -13777,13 +13856,16 @@ class WebSocketGateway:
         def in_turn_order(handler):
             @functools.wraps(handler)
             async def run(update: Update, context: Any):
-                with orders[getattr(update.message, "chat_id", None)].join() as place:
-                    await place.reached()
-                async with turn_lock:
-                    try:
+                track = getattr(bot, "_track_unanswered", None)
+                if callable(track):
+                    track(update)
+                try:
+                    with orders[getattr(update.message, "chat_id", None)].join() as place:
+                        await place.reached()
+                    async with turn_lock:
                         await handler(update, context)
-                    finally:
-                        unanswered.pop(id(update), None)
+                finally:
+                    unanswered.pop(id(update), None)
             return run
 
         async def _accept_inbound(update: Update, command: str = ""):
@@ -14107,6 +14189,11 @@ class WebSocketGateway:
                     # inbound message was a voice/audio memo. Without this the
                     # ``voice.mode: match_inbound`` policy could never fire for
                     # gateway-owned Telegram channels.
+                    _reply_thread_id = (
+                        int(message.thread_id)
+                        if message.thread_id and getattr(update.message, "is_topic_message", False)
+                        else None
+                    )
                     await bot._send_response_with_media(
                         update.message.chat_id,
                         response,
@@ -14115,6 +14202,7 @@ class WebSocketGateway:
                             update.message.voice or update.message.audio
                         ),
                         **({"send_text": send_text} if streamer is not None else {}),
+                        **({"message_thread_id": _reply_thread_id} if _reply_thread_id is not None else {}),
                     )
                 else:
                     await update.message.reply_text(str(response))
@@ -14154,16 +14242,20 @@ class WebSocketGateway:
             session_key = _session_key(message, chat_id, topic)
             generation = reset_generations.get(session_key, 0) + 1
             reset_generations[session_key] = generation
-            async with turn_lock:
-                # Same route chat() receives, so ``per_chat`` group sessions reset.
-                bot._session.reset(
-                    user_id,
-                    account=getattr(bot.config, "account", "default"),
-                    chat_id=chat_id,
-                    thread_id=topic,
-                )
-                resets_done[session_key] = generation
-            await update.message.reply_text("Session reset. Starting fresh conversation.")
+            unanswered[id(update)] = update.message
+            try:
+                async with turn_lock:
+                    # Same route chat() receives, so ``per_chat`` group sessions reset.
+                    bot._session.reset(
+                        user_id,
+                        account=getattr(bot.config, "account", "default"),
+                        chat_id=chat_id,
+                        thread_id=topic,
+                    )
+                    resets_done[session_key] = generation
+                await update.message.reply_text("Session reset. Starting fresh conversation.")
+            finally:
+                unanswered.pop(id(update), None)
 
         # The adapter registers its own handlers, so a channel has the same
         # commands, media and buttons here as in ``bot start``. Turns do not
@@ -14218,13 +14310,40 @@ class WebSocketGateway:
                 drain = getattr(self._channel_session(bot), "drain", None)
             if not callable(drain):
                 return
-            abandoned = await drain(timeout)
+            abandoned = await asyncio.wait_for(
+                drain(timeout), timeout=timeout + _BOT_STOP_TIMEOUT
+            )
             if abandoned:
                 logger.warning(
                     "Drain timeout for channel '%s': %d turn(s) abandoned", name, abandoned,
                 )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Drain for channel '%s' exceeded bound (%.1fs); continuing teardown",
+                name,
+                timeout,
+            )
         except Exception as e:
             logger.warning("Error draining channel '%s': %s", name, e)
+
+    async def _stop_channel_bot(self, name: str, bot: Any) -> None:
+        """Stop one channel bot with a bounded timeout so a stuck adapter
+        cannot keep other channels down during reload or shutdown.
+        """
+        stop = getattr(bot, "stop", None)
+        if not callable(stop):
+            return
+        try:
+            await asyncio.wait_for(stop(), timeout=_BOT_STOP_TIMEOUT)
+            logger.info("Stopped bot '%s'", name)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out stopping bot '%s' after %.1fs; continuing teardown",
+                name,
+                _BOT_STOP_TIMEOUT,
+            )
+        except Exception as e:
+            logger.error("Error stopping bot '%s': %s", name, e)
 
     async def stop_channels(self, drain_timeout: Optional[float] = None) -> None:
         """Gracefully stop all running channel bots.
@@ -14252,20 +14371,28 @@ class WebSocketGateway:
             task.cancel()
 
         if self._channel_tasks:
-            await asyncio.gather(*self._channel_tasks.values(), return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*self._channel_tasks.values(), return_exceptions=True),
+                    timeout=_BOT_STOP_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Timed out waiting for channel tasks to cancel after %.1fs",
+                    _BOT_STOP_TIMEOUT,
+                )
             self._channel_tasks.clear()
 
-        for name, bot in list(self._channel_bots.items()):
-            try:
-                if hasattr(bot, "stop"):
-                    await bot.stop()
-                logger.info(f"Stopped bot '{name}'")
-            except Exception as e:
-                logger.error(f"Error stopping bot '{name}': {e}")
-            # As in ``_restart_channel``: no job starts a turn in this session now.
-            old_session = self._channel_session(bot)
-            if hasattr(old_session, "_delivery_router"):
-                old_session._delivery_router = None
+        if self._channel_bots:
+            await asyncio.gather(*[
+                self._stop_channel_bot(name, bot)
+                for name, bot in list(self._channel_bots.items())
+            ])
+            for bot in list(self._channel_bots.values()):
+                # As in ``_restart_channel``: no job starts a turn in this session now.
+                old_session = self._channel_session(bot)
+                if hasattr(old_session, "_delivery_router"):
+                    old_session._delivery_router = None
 
         # Clean up supervisor state for all channels
         for name in list(self._channel_bots.keys()):
@@ -14644,11 +14771,7 @@ class WebSocketGateway:
         if channel_name in self._channel_bots:
             # Stop the bot
             bot = self._channel_bots[channel_name]
-            try:
-                if hasattr(bot, "stop"):
-                    await bot.stop()
-            except Exception as e:
-                logger.error(f"Error stopping bot '{channel_name}': {e}")
+            await self._stop_channel_bot(channel_name, bot)
             
             # A job launched before the restart must not start a turn in the old
             # session (#8562): its history, agent and access rules are outdated.
@@ -15051,6 +15174,23 @@ class WebSocketGateway:
             error=error,
         )
 
+    @staticmethod
+    def _agent_max_retry_limit(agent_def: Mapping[str, Any]) -> Any:
+        """Extract ``max_retry_limit`` from an agent YAML block (flat or ``execution``)."""
+        limit = agent_def.get("max_retry_limit")
+        if limit is None:
+            execution = agent_def.get("execution")
+            if isinstance(execution, Mapping):
+                limit = execution.get("max_retry_limit")
+            elif execution is not None:
+                from praisonaiagents.config.feature_configs import ExecutionConfig
+                from praisonaiagents.config.param_resolver import resolve_execution
+
+                limit = getattr(resolve_execution(execution, ExecutionConfig), "max_retry_limit", None)
+        if isinstance(limit, bool):
+            raise ValueError(f"Invalid max_retry_limit {limit!r}: expected an integer")
+        return limit
+
     async def _reload_config_locked(self, config_path: str) -> None:
         """Perform the actual hot-reload. Callers must hold ``_reload_lock``."""
         logger.info(f"Hot-reloading gateway config from {config_path}...")
@@ -15075,7 +15215,9 @@ class WebSocketGateway:
                     from praisonaiagents.tools.retry import retry_policy_from_yaml
 
                     try:
-                        retry_policy_from_yaml(agent_def["tool_retry_policy"])
+                        retry_policy_from_yaml(
+                            agent_def["tool_retry_policy"], self._agent_max_retry_limit(agent_def)
+                        )
                     except ValueError as e:
                         raise ValueError(f"agents.{agent_id}: {e}") from e
         except (FileNotFoundError, ValueError) as e:
@@ -15523,38 +15665,86 @@ class WebSocketGateway:
                 )
         return tp_cfg
 
+    def _peer_still_trusted(self, peer_ip: str, trusted_proxies: List[str]) -> bool:
+        """Return whether ``peer_ip`` still matches ``trusted_proxies``."""
+        if not peer_ip or not trusted_proxies:
+            return False
+        if self._tunnel_provider:
+            from .auth import is_loopback
+
+            if is_loopback(peer_ip):
+                return False
+        try:
+            from praisonaiagents.gateway.protocols import is_trusted_hop
+        except ImportError:
+            try:
+                from praisonaiagents.gateway.protocols import (
+                    _is_trusted_hop as is_trusted_hop,
+                )
+            except ImportError:
+                return False
+        return is_trusted_hop(peer_ip, trusted_proxies)
+
     async def _apply_trusted_proxy_policy(
         self, policy: Any, new_gw_cfg: Any
     ) -> int:
         """Adopt a reloaded ``gateway.auth.trusted_proxy`` policy and close affected WS sessions."""
-        if policy is None and not self._yaml_declares_trusted_proxy():
+        keep_python_policy = policy is None and not self._yaml_declares_trusted_proxy()
+        old_policy = getattr(self.config, "trusted_proxy_auth", None)
+        old_proxies = [
+            str(p).strip()
+            for p in (getattr(self.config, "trusted_proxies", None) or [])
+            if str(p).strip()
+        ]
+        new_gw = new_gw_cfg if isinstance(new_gw_cfg, dict) else {}
+        old_gw = (self._loaded_config or {}).get("gateway")
+        if not getattr(self, "_trusted_proxies_override", None):
+            if "trusted_proxies" in new_gw:
+                raw_tp = new_gw.get("trusted_proxies")
+                self.config.trusted_proxies = (
+                    [str(p).strip() for p in raw_tp if str(p).strip()]
+                    if isinstance(raw_tp, (list, tuple))
+                    else []
+                )
+            elif isinstance(old_gw, dict) and "trusted_proxies" in old_gw:
+                self.config.trusted_proxies = []
+        new_proxies = [
+            str(p).strip()
+            for p in (getattr(self.config, "trusted_proxies", None) or [])
+            if str(p).strip()
+        ]
+        proxies_changed = set(old_proxies) != set(new_proxies)
+
+        if keep_python_policy and not proxies_changed:
             return 0  # YAML never declared one; keep any policy set in Python
 
-        old_policy = getattr(self.config, "trusted_proxy_auth", None)
-        old_proxies = list(getattr(self.config, "trusted_proxies", None) or [])
-        new_gw = new_gw_cfg if isinstance(new_gw_cfg, dict) else {}
-        if not getattr(self, "_trusted_proxies_override", None) and "trusted_proxies" in new_gw:
-            raw_tp = new_gw.get("trusted_proxies")
-            self.config.trusted_proxies = (
-                [str(p).strip() for p in raw_tp if str(p).strip()]
-                if isinstance(raw_tp, (list, tuple))
-                else []
-            )
-        self.config.trusted_proxy_auth = policy
-        proxies_changed = old_proxies != list(self.config.trusted_proxies or [])
+        if not keep_python_policy:
+            self.config.trusted_proxy_auth = policy
+        effective_policy = old_policy if keep_python_policy else policy
 
         stale = []
-        if policy is not None and self._drop_generated_auth_token():
+        if not keep_python_policy and policy is not None and self._drop_generated_auth_token():
             stale = [c for c in self._client_scopes if c not in self._client_proxy_identities]
         for client_id, identity in list(self._client_proxy_identities.items()):
-            if policy is None or proxies_changed:
+            if effective_policy is None:
                 stale.append(client_id)
                 continue
+            if proxies_changed:
+                peer_ip = self._client_proxy_peers.get(client_id)
+                if not peer_ip:
+                    ws = self._clients.get(client_id)
+                    ws_client = getattr(ws, "client", None) if ws is not None else None
+                    peer_ip = getattr(ws_client, "host", None) or ""
+                if not self._peer_still_trusted(peer_ip, new_proxies):
+                    stale.append(client_id)
+                    continue
+            if keep_python_policy:
+                continue
             old_principal = old_policy.authenticate(identity) if old_policy is not None else None
-            new_principal = policy.authenticate(identity)
+            new_principal = effective_policy.authenticate(identity)
             header_changed = (
                 old_policy is not None
-                and old_policy.identity_header != policy.identity_header
+                and old_policy.identity_header != effective_policy.identity_header
             )
             if new_principal is None or new_principal != old_principal or header_changed:
                 stale.append(client_id)
@@ -16422,8 +16612,10 @@ class WebSocketGateway:
             )
         else:
             forensics_enabled = bool(forensics_enabled_raw)
-        diagnostic_dir = forensics_cfg.get("diagnostic_dir") or os.path.join(
-            os.path.expanduser("~"), ".praisonai", "gateway", "forensics"
+        from .._paths import resolve_home_path
+
+        diagnostic_dir = forensics_cfg.get("diagnostic_dir") or str(
+            resolve_home_path("gateway", "forensics")
         )
         forensics = None
         if forensics_enabled:
@@ -16558,6 +16750,7 @@ class WebSocketGateway:
             if drain_timeout_cfg and drain_timeout_cfg > 0:
                 drain_deadline += float(drain_timeout_cfg)
             self._arm_shutdown_deadline(drain_deadline)
+            drain_overall_start = time.monotonic()
             try:
                 if self._config_watch_task:
                     self._config_watch_task.cancel()
@@ -16579,7 +16772,6 @@ class WebSocketGateway:
                 # shutdown drain: track elapsed across both phases so channel
                 # bots + websocket sessions don't sum to 2 * drain_timeout.
                 # No-op when unset (today's behaviour).
-                drain_overall_start = time.monotonic()
                 await self.stop_channels(drain_timeout=drain_timeout_cfg)
                 if drain_timeout_cfg and drain_timeout_cfg > 0:
                     remaining = drain_timeout_cfg - (time.monotonic() - drain_overall_start)
@@ -16591,8 +16783,16 @@ class WebSocketGateway:
                         except Exception as e:
                             logger.warning("Error draining websocket sessions: %s", e)
             finally:
-                self._cancel_shutdown_deadline()
-                self._release_locks()
+                try:
+                    kanban_timeout = (
+                        max(0.0, float(drain_timeout_cfg) - (time.monotonic() - drain_overall_start))
+                        if drain_timeout_cfg and drain_timeout_cfg > 0
+                        else 0.0
+                    )
+                    await self._shutdown_kanban_dispatcher(timeout=kanban_timeout)
+                finally:
+                    self._cancel_shutdown_deadline()
+                    self._release_locks()
 
 
 class _OwnerAwareResolver:

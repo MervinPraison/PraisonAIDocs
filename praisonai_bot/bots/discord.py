@@ -47,10 +47,11 @@ from ._commands import (
     build_command_access_policy,
 )
 from ._failure import failure_reply_text
+from ._debounce import ArrivalOrders
 from ._media import sticker_label_part
 from ._group_policy import decide_group_admission, record_passive_group_message
 from praisonaiagents.bots.admission import MentionFacts
-from ._session import BotSessionManager
+from ._session import RESTART_NOTICE, BotSessionManager
 from ._streaming import (
     StreamingConfig,
     StreamingMode,
@@ -282,8 +283,15 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             except Exception as e:  # noqa: BLE001 — menu is best-effort, never fatal
                 logger.debug(f"Failed to publish Discord command menu (non-fatal): {e}")
         
+        # A text must not overtake the sender's voice note that is still being transcribed.
+        orders = ArrivalOrders()
+
         @self._client.event
         async def on_message(message):
+            with orders.join((message.author.id, message.channel.id)) as place:
+                await run_message(message, place)
+
+        async def run_message(message, place):
             _conversation_id = str(getattr(message.channel, "id", "") or "")
             if message.author.bot:
                 # Never react to ourselves. Other bots are dropped unless the
@@ -396,7 +404,15 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                     # Extract message text from command
                     parts = bot_message.text.split(maxsplit=1)
                     message_text = parts[1] if len(parts) > 1 else None
-                    response = handle_queue_command(self._session, user_id, message_text)
+                    response = handle_queue_command(
+                        self._session,
+                        user_id,
+                        message_text,
+                        chat_id=str(message.channel.id),
+                        thread_id=getattr(bot_message, "thread_id", None) or "",
+                        account=getattr(self.config, "account", "default"),
+                        message_id=str(message.id),
+                    )
                     await message.reply(response)
                     return
                 elif command == "learn":
@@ -435,6 +451,9 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                         await message.reply(
                             "ℹ️ Nothing to retry — no previous message found."
                         )
+                        return
+                    if getattr(self._session, "_draining", False):
+                        await message.reply(RESTART_NOTICE)
                         return
                     await message.reply("🔁 Retrying your last message…")
                     try:
@@ -566,6 +585,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                         # Control/empty/media-bearing message: never held in
                         # the debounce window, dispatch as its own turn.
 
+                        await place.reached()
                         # Streaming path: progressively edit a placeholder in
                         # place using the shared DraftStreamer, mirroring Telegram
                         # (Issue #5415). Only engaged when streaming is configured.
@@ -583,15 +603,16 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                             )
                             await streamer.start()
                             try:
-                                response = await self._session.chat(
-                                    self._agent, user_id, text_to_send,
-                                    chat_id=channel_id,
-                                    user_name=str(getattr(message.author, "name", "")),
-                                    message_id=str(message.id),
-                                    account=getattr(self.config, "account", "default"),
-                                    chat_type=bot_message.channel.channel_type,
-                                    stream_callback=streamer.on_event,
-                                )
+                                with place.handoff():
+                                    response = await self._session.chat(
+                                        self._agent, user_id, text_to_send,
+                                        chat_id=channel_id,
+                                        user_name=str(getattr(message.author, "name", "")),
+                                        message_id=str(message.id),
+                                        account=getattr(self.config, "account", "default"),
+                                        chat_type=bot_message.channel.channel_type,
+                                        stream_callback=streamer.on_event,
+                                    )
                                 send_result = await self.afire_message_sending(
                                     channel_id, str(response),
                                 )
@@ -617,14 +638,15 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                                 )
                             return
 
-                        response = await self._session.chat(
-                            self._agent, user_id, text_to_send,
-                            chat_id=channel_id,
-                            chat_type=bot_message.channel.channel_type,
-                            user_name=str(getattr(message.author, "name", "")),
-                            message_id=str(message.id),
-                            account=getattr(self.config, "account", "default"),
-                        )
+                        with place.handoff():
+                            response = await self._session.chat(
+                                self._agent, user_id, text_to_send,
+                                chat_id=channel_id,
+                                chat_type=bot_message.channel.channel_type,
+                                user_name=str(getattr(message.author, "name", "")),
+                                message_id=str(message.id),
+                                account=getattr(self.config, "account", "default"),
+                            )
                         send_result = await self.afire_message_sending(
                             channel_id, str(response),
                         )
@@ -966,9 +988,11 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
     async def send_typing(self, channel_id: str) -> None:
         """Send typing indicator."""
         if self._client:
-            channel = self._client.get_channel(int(channel_id))
-            if channel:
-                await channel.trigger_typing()
+            try:
+                channel = await self._resolve_channel(channel_id)
+                await channel.typing()
+            except Exception as e:  # a hint only, it must not end the turn
+                logger.debug(f"Failed to send typing indicator: {e}")
     
     async def add_reaction(self, channel_id: str, message_id: str, emoji: str) -> bool:
         """Add a reaction to a message."""
@@ -976,11 +1000,10 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             return False
         
         try:
-            channel = self._client.get_channel(int(channel_id))
-            if channel:
-                message = await channel.fetch_message(int(message_id))
-                await message.add_reaction(emoji)
-                return True
+            channel = await self._resolve_channel(channel_id)
+            message = await channel.fetch_message(int(message_id))
+            await message.add_reaction(emoji)
+            return True
         except Exception as e:
             logger.debug(f"Failed to add reaction: {e}")
         return False
@@ -991,11 +1014,10 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             return False
         
         try:
-            channel = self._client.get_channel(int(channel_id))
-            if channel:
-                message = await channel.fetch_message(int(message_id))
-                await message.remove_reaction(emoji, self._client.user)
-                return True
+            channel = await self._resolve_channel(channel_id)
+            message = await channel.fetch_message(int(message_id))
+            await message.remove_reaction(emoji, self._client.user)
+            return True
         except Exception as e:
             logger.debug(f"Failed to remove reaction: {e}")
         return False

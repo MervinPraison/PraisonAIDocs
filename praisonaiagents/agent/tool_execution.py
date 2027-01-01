@@ -271,6 +271,47 @@ def _command_workspace(agent, function_name):
     return folder() if callable(folder) else None
 
 
+def _resolve_command_run(agent, function_name, arguments):
+    """Resolve effective ``env``, expanded ``also`` targets, and ``cwd`` for ``execute_command``."""
+    from ..approval.utils import fold_argument_names
+    from ..permissions.command_parser import expand_nested_home
+    from ..tools import shell_tools
+
+    run = {}
+    elsewhere = None
+    call = fold_argument_names(arguments)
+    env = _coerce_value(call.get("env"), typing.Dict[str, str])
+    env = run["env"] = {
+        k: v for k, v in (env.items() if isinstance(env, dict) else ())
+        if isinstance(k, str) and isinstance(v, str)
+    }
+    command, cwd = call.get("command"), call.get("cwd")
+    if isinstance(command, str):
+        command = shell_tools._strip_command_quotes(command)
+        # A list such as PATH must not read as one path here.
+        values = {
+            k: v.replace("/", "") if shell_tools._is_path_list(v) else v
+            for k, v in env.items()
+        }
+        command = shell_tools._expandvars(command, values).strip()
+        run["also"] = [f"bash:{command}"]
+        if "~" in command and env.get("HOME"):
+            run["also"].append(f"bash:{expand_nested_home(command, env['HOME'])}")
+    folder = _reported_by_tool(agent, function_name, "command_folder")
+    if callable(folder):  # it starts there, not in the current directory
+        cwd = folder(cwd, env)
+    if cwd and isinstance(cwd, str):
+        process_env = shell_tools._build_subprocess_env(env)
+        given = shell_tools._expandvars(os.path.expanduser(cwd), process_env)
+        if os.path.isabs(given) and not os.path.isdir(given):
+            # Not here, but the command may run where it is, such as in a compute.
+            elsewhere = os.path.normpath(given)
+        cwd = shell_tools._resolve_cwd(cwd, process_env)
+        # Follow symlinks before ``..``, as the OS does.
+        run["cwd"] = os.path.realpath(cwd)
+    return run, elsewhere
+
+
 # Exceptions a tool body raises about its *input* (bad value, missing key or
 # path). They are terminal for the same arguments and say nothing about the
 # tool's health, so they are never retried and never count toward the per-tool
@@ -342,8 +383,25 @@ def _raised_retry_verdict(exc):
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
 
 
+# The kinds of failure that a RetryPolicy names in ``retry_on``: only it decides on them.
+_RETRY_ON_KINDS = frozenset({"timeout", "rate_limit", "connection_error"})
+
+
 class _FinalToolError(dict):
     """An error that is never retried, whatever its text says: the tool is unavailable, or its author said so."""
+
+
+class _TransientToolError(dict):
+    """The error of a timeout or a connection failure, which keeps its ``kind`` when its text does not say it."""
+
+    def __init__(self, error, kind):
+        super().__init__(error)
+        self.kind = kind
+
+
+class _AskedRetryError(dict):
+    """The error of a ``ToolExecutionError`` whose author asked for a retry: it gets
+    one whatever ``retry_on`` names."""
 
 
 def _raised_error(exc):
@@ -360,6 +418,14 @@ def _raised_error(exc):
         error["policy_denied"] = True
     if isinstance(exc, ToolExecutionError) and error["_praison_retryable"] is False:
         return _FinalToolError(error)
+    if isinstance(exc, ToolExecutionError) and not exc._from_agent and exc._asked_for_retry and exc.is_retryable:
+        return _AskedRetryError(error)
+    if error["_praison_retryable"] is True:
+        names = [c.__name__ for c in type(exc).__mro__]
+        if isinstance(exc, TimeoutError) or any("Timeout" in name for name in names):
+            return _TransientToolError(error, "timeout")
+        if isinstance(exc, ConnectionError) or any("Connection" in name for name in names):
+            return _TransientToolError(error, "connection_error")
     return error
 
 
@@ -974,6 +1040,58 @@ def _with_text(result: Any, text: str, classify_error: typing.Callable) -> Any:
     return _TruncatedToolError(flags, text or "Tool failed", classify_error(result, None))
 
 
+def _extract_a2ui_payload(result: Any) -> Optional[Dict[str, Any]]:
+    """Return the intact A2UI surface dict from a tool result, or None."""
+    if isinstance(result, dict) and result.get("mime_type"):
+        from ..ui.protocols import is_a2ui_mime_type
+        if is_a2ui_mime_type(result["mime_type"]):  # a surface is of no use cut short
+            payload = {key: result[key] for key in ("surface_id", "surfaceId") if key in result}
+            payload.update(mime_type=result["mime_type"], messages=result.get("messages", []))
+            return payload
+    return None
+
+
+def _serialized_char_len(text: str) -> int:
+    """Upper bound on *text*'s length inside a printed dict or JSON string."""
+    rep = repr(text)
+    rep_len = len(rep) - 2 + (text.count("'") if rep[0] == '"' else 0)
+    json_len = len(json.dumps(text, ensure_ascii=False)) - 2
+    return max(rep_len, json_len)
+
+
+def _fit_serialized_prefix(text: str, budget: int, *, from_end: bool = False) -> str:
+    """Return the longest prefix (or suffix) of *text* whose serialized length fits *budget*."""
+    if budget <= 0 or not text:
+        return ""
+    candidate = text[-budget:] if from_end else text[:budget]
+    if _serialized_char_len(candidate) <= budget:
+        return candidate
+    lo, hi = 0, len(candidate)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        piece = text[-mid:] if from_end else text[:mid]
+        if _serialized_char_len(piece) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[-lo:] if from_end else text[:lo]) if lo else ""
+
+
+def _slice_serialized_budget(text: str, budget: int, direction: str) -> tuple:
+    """Split *text* into (head, tail) fitting *budget* in serialized dict/JSON form."""
+    if budget <= 0:
+        return "", ""
+    if direction == "head":
+        return _fit_serialized_prefix(text, budget), ""
+    if direction == "tail":
+        return "", _fit_serialized_prefix(text, budget, from_end=True)
+    tail_budget = min(budget // 5, 2000)
+    return (
+        _fit_serialized_prefix(text, budget - tail_budget),
+        _fit_serialized_prefix(text, tail_budget, from_end=True),
+    )
+
+
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:
     """Normalize assorted part shapes (incl. MCP) into the canonical schema."""
     parts: List[Dict[str, Any]] = []
@@ -1233,13 +1351,16 @@ class ToolExecutionMixin:
         return None
 
     def _tool_stream_event(self, event_type, function_name, arguments,
-                           tool_call_id, result=None, duration_ms=None, *, error=None):
+                           tool_call_id, result=None, duration_ms=None, *, error=None, a2ui=None):
         """Build the same tool lifecycle event for sync and async consumers."""
         from ..streaming.events import StreamEvent, StreamEventType
         tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
         if event_type is not StreamEventType.TOOL_CALL_START:
             # Truncate result for stream event (keep it reasonable for UI display)
             tool_call["result"] = str(result)[:500] if result is not None else None
+            surface = a2ui if a2ui is not None else _extract_a2ui_payload(result)
+            if surface is not None:
+                tool_call["a2ui"] = surface
         return StreamEvent(
             type=event_type,
             tool_call=tool_call,
@@ -1771,6 +1892,72 @@ class ToolExecutionMixin:
             return None
         return lambda: not event.is_set()
 
+    def _note_tool_result(self, result):
+        """Keep ``result`` for the tools that run later in this turn, and return it."""
+        from .chat_mixin import _turn_results
+        results = _turn_results(self)
+        if results is not None:
+            results.append(result)
+        return result
+
+    def _last_messages(self):
+        """The newest user message, and the agent's last answer before it."""
+        asked = None
+        for message in reversed(list(getattr(self, 'chat_history', None) or ())):
+            role, content = message.get('role'), message.get('content')
+            if asked is None:
+                asked = content if role == 'user' else None
+            elif role == 'assistant' and content and not message.get('tool_calls'):
+                return asked, content
+        return asked, None
+
+    def _is_auto_history_session_id(self, session_id: Any) -> bool:
+        """Return True when *session_id* is an auto-generated ``history_...`` id."""
+        if not isinstance(session_id, str) or not session_id.startswith('history_'):
+            return False
+        if not getattr(self, '_history_enabled', False):
+            return False
+        if getattr(self, '_history_session_id', None) != session_id:
+            return False
+        memory_cfg = getattr(self, '_memory_config', None)
+        if getattr(memory_cfg, 'session_id', None):
+            return False
+        if getattr(self, 'auto_save', None):
+            return False
+        return True
+
+    class _HostSyncedMetadata(dict):
+        """Per-call metadata dict that propagates rebinds of host-shared keys."""
+
+        __slots__ = ("_host", "_shared_keys")
+
+        def __init__(self, host: Dict[str, Any], extras: Dict[str, Any]):
+            super().__init__(host)
+            super().update(extras)
+            self._host = host
+            self._shared_keys = frozenset(k for k in host if k not in extras)
+
+        def __setitem__(self, key: str, value: Any) -> None:
+            super().__setitem__(key, value)
+            if key in self._shared_keys:
+                self._host[key] = value
+
+        def update(self, *args: Any, **kwargs: Any) -> None:
+            other = dict(*args, **kwargs)
+            super().update(other)
+            for key, value in other.items():
+                if key in self._shared_keys:
+                    self._host[key] = value
+
+        def __ior__(self, other: Any):
+            self.update(other)
+            return self
+
+        def setdefault(self, key: str, default: Any = None) -> Any:
+            if key not in self:
+                self[key] = default
+            return self[key]
+
     def _build_agent_state(self, retry_key=None):
         """Construct the AgentState injected into tools for the current call.
 
@@ -1779,7 +1966,8 @@ class ToolExecutionMixin:
         injection context — including the cooperative ``cancel_event`` — avoiding
         drift where one path silently omits injected state.
         """
-        from ..tools.injected import AgentState, current_conversation_id
+        from ..tools.injected import AgentState, current_conversation_id, get_host_metadata
+        from .chat_mixin import _turn_results
         from .turn_lock import _current_turn_id
 
         run_id = getattr(self, '_current_run_id', None)
@@ -1793,17 +1981,32 @@ class ToolExecutionMixin:
         except ImportError:
             idempotency_key = None
         run_id = run_id or _current_turn_id(self)
+        asked, answered = self._last_messages()
+        own_session_id = getattr(self, '_session_id', None)
+        owner_session_id = getattr(self, '_owner_session_id', None)
+        conversation_id = current_conversation_id()
+        # Explicit agent/owner sessions take precedence; an auto-generated
+        # history_<hash> id yields to an active per-request conversation context.
+        if own_session_id and self._is_auto_history_session_id(own_session_id):
+            resolved_session_id = conversation_id or owner_session_id or own_session_id
+        else:
+            resolved_session_id = own_session_id or owner_session_id or conversation_id or 'default'
+        host = get_host_metadata()
+        extras = {
+            'agent_name': self.name,
+            'idempotency_key': idempotency_key or retry_key or uuid4().hex,
+        }
+        metadata = self._HostSyncedMetadata(host, extras) if host else extras
         return AgentState(
             agent_id=self.name,
             run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
-            # An agent without its own session still runs in one: its Session()
-            # object's, the chat a bot is answering, or that of the agent that called it.
-            session_id=(getattr(self, '_session_id', None) or getattr(self, '_owner_session_id', None)
-                        or current_conversation_id() or 'default'),
-            last_user_message=self.chat_history[-1].get('content') if self.chat_history else None,
+            session_id=resolved_session_id,
+            last_user_message=asked,
+            last_agent_message=answered,
+            previous_tool_results=list(_turn_results(self) or ()),
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
-            metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
+            metadata=metadata,
             cancel_event=self._current_cancel_event(),
             artifact_store=getattr(self, '_artifact_store', None),
         )
@@ -1846,7 +2049,8 @@ class ToolExecutionMixin:
         # into _execute_tool_with_context.
         manager = self._get_tool_middleware_manager()
         if manager is None:
-            return self._execute_tool_with_context(function_name, arguments, state, tool_call_id)
+            return self._note_tool_result(
+                self._execute_tool_with_context(function_name, arguments, state, tool_call_id))
 
         from ..hooks import ToolRequest, ToolResponse, InvocationContext
         request = ToolRequest(
@@ -1869,7 +2073,7 @@ class ToolExecutionMixin:
             return ToolResponse(tool_name=req.tool_name, result=result)
 
         response = manager.execute_tool_call(request, _final_handler)
-        return response.result if isinstance(response, ToolResponse) else response
+        return self._note_tool_result(response.result if isinstance(response, ToolResponse) else response)
 
     def _get_tool_middleware_manager(self):
         """Return a MiddlewareManager if user tool hooks are registered, else None.
@@ -2091,28 +2295,44 @@ class ToolExecutionMixin:
         and async tool paths so both send the model the same bounded result.
         Never raises: on any failure the result is returned unchanged.
         """
-        from ..tools.call_executor import DeferredToolResult
-        if isinstance(result, DeferredToolResult):
-            # Only the note goes to the model now; the handle brings the late result.
-            from ..tools.trust import EXTERNAL_CONTENT_FENCE_CLOSE, EXTERNAL_CONTENT_FENCE_OPEN
-            note = str(result.note)
-            start, end = f"{EXTERNAL_CONTENT_FENCE_OPEN}\n", f"\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
-            if not (result.external and note.startswith(start) and note.endswith(end)):
-                start = end = ""
-            # The limits are for the note itself: its two marker lines always stay.
-            text = note[len(start):len(note) - len(end)]
-            note = f"{start}{self._truncate_tool_result(function_name, text, tool_call_id)}{end}"
-            return result if note == result.note else dataclasses.replace(result, note=note)
         try:
-            result_str = str(result)
+            from ..tools.call_executor import DeferredToolResult
+            if isinstance(result, DeferredToolResult):
+                # Only the note goes to the model now; the handle brings the late result.
+                from ..tools.trust import EXTERNAL_CONTENT_FENCE_CLOSE, EXTERNAL_CONTENT_FENCE_OPEN
+                note = str(result.note)
+                start, end = f"{EXTERNAL_CONTENT_FENCE_OPEN}\n", f"\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
+                if not (result.external and note.startswith(start) and note.endswith(end)):
+                    start = end = ""
+                # The limits are for the note itself: its two marker lines always stay.
+                text = note[len(start):len(note) - len(end)]
+                note = f"{start}{self._truncate_tool_result(function_name, text, tool_call_id)}{end}"
+                return result if note == result.note else dataclasses.replace(result, note=note)
+            full_str = result_str = str(result)
             error = result.get("error") if isinstance(result, dict) else None
 
             # Get configured limit
             limit = getattr(self, 'tool_output_limit', DEFAULT_TOOL_OUTPUT_LIMIT)
             # A long error with only a few flags beside it: cut the text of the
             # error, not the printed dict around it. Other fields keep their own limits.
-            if isinstance(error, str) and len(error) > limit and len(result_str) - len(error) < 500:
+            error_unwrapped = (
+                isinstance(error, str)
+                and len(result_str) > limit
+                and len(result_str) - len(error) < 500
+            )
+            wrapper_overhead = 0
+            if error_unwrapped:
                 result_str = error
+                error_flags = {
+                    k: v for k, v in result.items()
+                    if v is None or isinstance(v, (bool, int, float))
+                }
+                wrapper_dict = {**error_flags, "error": ""}
+                wrapper_overhead = len(str(wrapper_dict))
+                if all(isinstance(k, str) for k in wrapper_dict):
+                    wrapper_overhead = max(
+                        wrapper_overhead, len(json.dumps(wrapper_dict, ensure_ascii=False))
+                    )
             
             # Initialize artifact reference before limit check so downstream
             # `if artifact_ref:` guards remain valid on short-result paths.
@@ -2138,8 +2358,12 @@ class ToolExecutionMixin:
                     marker = f"...[{len(lines):,} lines total, showing {max_lines:,}]..."
                     capped_str = "\n".join(kept_head + [marker] + kept_tail)
 
+            wrapped_len = (
+                wrapper_overhead + _serialized_char_len(capped_str)
+                if error_unwrapped else len(capped_str)
+            )
             # Check if we need to spill to artifact store
-            if len(capped_str) > limit or capped_str is not result_str:
+            if wrapped_len > limit or capped_str is not result_str or error_unwrapped:
                 # Try to use artifact store if available
                 if hasattr(self, '_artifact_store') and self._artifact_store is not None:
                     try:
@@ -2154,8 +2378,8 @@ class ToolExecutionMixin:
                         )
                         
                         # Store the full output
-                        artifact_ref = self._artifact_store.store(result_str, metadata)
-                        logger.debug(f"Stored {function_name} output ({len(result_str)} bytes) as artifact {artifact_ref.artifact_id}")
+                        artifact_ref = self._artifact_store.store(full_str, metadata)  # with the flags beside an error
+                        logger.debug(f"Stored {function_name} output ({len(full_str)} bytes) as artifact {artifact_ref.artifact_id}")
                         
                         # Register artifact retrieval tools if not already registered
                         if not hasattr(self, '_artifact_tools_registered'):
@@ -2164,21 +2388,33 @@ class ToolExecutionMixin:
                     except Exception as e:
                         logger.debug(f"Failed to store artifact: {e}")
                 
-                if len(capped_str) <= limit:
-                    # Only the line cap applied
+                if wrapped_len <= limit:
+                    # Only the line cap (or dropping non-scalar fields around an error) applied
                     truncated = capped_str
                 else:
-                    # Generate truncated preview
-                    if direction == "head":
-                        head, tail = capped_str[:limit], ""
-                    elif direction == "tail":
-                        head, tail = "", capped_str[-limit:]
-                    else:
-                        tail_size = min(limit // 5, 2000)
-                        head = capped_str[:limit - tail_size]
-                        tail = capped_str[-tail_size:] if tail_size > 0 else ""
                     total = "chars total" if artifact_ref else "chars"
-                    truncated = f"{head}\n...[{len(result_str):,} {total}, showing first/last portions]...\n{tail}"
+                    marker = f"\n...[{len(result_str):,} {total}, showing first/last portions]...\n"
+                    if error_unwrapped:
+                        budget = limit - wrapper_overhead - _serialized_char_len(marker)
+                        if budget > 0:
+                            head, tail = _slice_serialized_budget(capped_str, budget, direction)
+                            truncated = f"{head}{marker}{tail}"
+                        else:
+                            head, tail = _slice_serialized_budget(
+                                capped_str, max(0, limit - wrapper_overhead), direction
+                            )
+                            truncated = f"{head}{tail}"
+                    else:
+                        # Generate truncated preview
+                        if direction == "head":
+                            head, tail = capped_str[:limit], ""
+                        elif direction == "tail":
+                            head, tail = "", capped_str[-limit:]
+                        else:
+                            tail_size = min(limit // 5, 2000)
+                            head = capped_str[:limit - tail_size]
+                            tail = capped_str[-tail_size:] if tail_size > 0 else ""
+                        truncated = f"{head}{marker}{tail}"
 
                 # If we stored an artifact, include reference in the output
                 if artifact_ref:
@@ -2203,7 +2439,7 @@ class ToolExecutionMixin:
             # Line counts and token counts can fall even if marker text makes
             # the resulting preview as long as the original.
             line_capped = capped_str is not result_str
-            if line_capped or context_capped or len(truncated) < len(result_str):
+            if line_capped or context_capped or error_unwrapped or len(truncated) < len(result_str):
                 logger.debug(f"Truncated {function_name} output from {len(result_str)} to {len(truncated)} chars")
                 if isinstance(result, dict) and direction == "both" and not line_capped:
                     manager = self.context_manager
@@ -2285,16 +2521,28 @@ class ToolExecutionMixin:
                 _event.agent_id = self.name
                 _stream_emitter.emit(_event)
         
-        _stream_closed = False
+        _stream_closed, _duration_ms = False, None
 
         def _emit_end(_result):
-            """Close the trace span and the stream lifecycle, also for a refused call."""
-            nonlocal _stream_closed
-            _stream_closed = True
+            """Close the trace span and the stream lifecycle of a call without an AFTER_TOOL step."""
+            _end_trace(_result)
+            _end_stream(_result)
+
+        def _end_trace(_result):
+            nonlocal _duration_ms
             # Stringify only when tracing is on: the default emitter is a NoOp.
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
-                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result is not None else None, _duration_ms)
+                # A tool that failed gives an error dict, not an exception.
+                _failure = _result.get("error") if isinstance(_result, dict) else None
+                _trace_emitter.tool_call_end(
+                    self.name, function_name, str(_result) if _result is not None else None, _duration_ms,
+                    str(_failure) if _failure else None,
+                )
+
+        def _end_stream(_result, *, a2ui=None):
+            nonlocal _stream_closed
+            _stream_closed = True
             # A time limit or an open breaker ends the call as an error, for progress consumers too.
             _error = (_result.get("error") if isinstance(_result, dict)
                       and (_result.get("timeout") or _result.get("circuit_open")) else None)
@@ -2302,7 +2550,7 @@ class ToolExecutionMixin:
                 for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
                     _stream_emitter.emit(self._tool_stream_event(
                         _event_type, function_name, arguments, tool_call_id, _result, _duration_ms,
-                        error=_error,
+                        error=_error, a2ui=a2ui,
                     ))
 
         blocked_result = None
@@ -2525,6 +2773,13 @@ class ToolExecutionMixin:
                                     # earns an outer retry pass under the single budget.
                                     result = {"error": f"Tool timed out after {tool_timeout}s", "timeout": True, "_outer_timeout": True}
                                     self._retire_tool_executor(executor)
+                                except KeyboardInterrupt:
+                                    abandoned.set()  # first: a late approval must see it
+                                    if _progress_active is not None:
+                                        _progress_active.clear()
+                                    future.cancel()
+                                    self._retire_tool_executor(executor)
+                                    raise
                                 finally:
                                     # As without a limit, the same call is not asked about again.
                                     from ..approval import get_approval_registry
@@ -2578,7 +2833,11 @@ class ToolExecutionMixin:
                                 (result.get("_outer_timeout")
                                     and self._is_tool_idempotent(function_name))
                                 or (result.get("_praison_retryable") is True
-                                    and error_type not in inner_policy.retry_on
+                                    and error_type not in inner_policy.retry_on | (
+                                        frozenset() if isinstance(result, _AskedRetryError) else _RETRY_ON_KINDS)
+                                    # nor for a timeout or connection failure that
+                                    # retry_on does not name, whatever its text says
+                                    and getattr(result, "kind", None) in (None, *inner_policy.retry_on)
                                     # The body already ran and may have completed
                                     # its side effect before raising. Honour an
                                     # explicit non-idempotent declaration here, as
@@ -2739,13 +2998,18 @@ class ToolExecutionMixin:
                     logger.debug("Could not fence the model-facing view of %r", function_name, exc_info=True)
             
             # Apply tool output truncation to prevent context overflow
-            # Uses context manager budget if enabled, otherwise applies default limit
+            # Uses context manager budget if enabled, otherwise applies default limit.
+            # Preserve any intact A2UI surface before truncation cuts oversized dicts.
+            _a2ui_payload = None
             if result and not _is_multimodal_result:
+                _pre_trunc = result
                 result = self._truncate_tool_result(ran_name, result, tool_call_id)
+                if result is not _pre_trunc:
+                    _a2ui_payload = _extract_a2ui_payload(_pre_trunc)
             
-            _emit_end(result)
+            _end_trace(result)
 
-            # Trigger AFTER_TOOL hook
+            # Trigger AFTER_TOOL hook. The stream gets the result after it: a hook may block or redact it.
             from ..hooks import HookEvent, AfterToolInput
             
             # The failure an AFTER_TOOL hook is told about, as in execute_tool_async()
@@ -2786,7 +3050,9 @@ class ToolExecutionMixin:
                 if self._hook_runner.is_blocked(after_tool_results):
                     reason = self._hook_runner.get_blocking_reason(after_tool_results)
                     logger.warning(f"Tool {function_name} result blocked by AFTER_TOOL hook")
-                    return reason or f"Result of {function_name} was blocked by security policy."
+                    reason = reason or f"Result of {function_name} was blocked by security policy."
+                    _end_stream(reason)
+                    return reason
 
                 # Read back any rewritten/redacted tool_output so a plugin can
                 # scrub secrets before the result reaches the model. The bridge
@@ -2794,6 +3060,8 @@ class ToolExecutionMixin:
                 if getattr(after_tool_input, "tool_output", result) is not result:
                     result = after_tool_input.tool_output
                     _model_facing_override = None  # made from the output the hook replaced
+                    _a2ui_payload = None
+                _end_stream(result, a2ui=_a2ui_payload)
 
                 # Surface any additional_context returned by AFTER_TOOL hooks
                 # back to the model by appending it to the tool result (mirrors
@@ -2805,6 +3073,8 @@ class ToolExecutionMixin:
                     # Mirror any model-facing annotation onto the compact view so
                     # it survives the context-economy swap at the end.
                     _model_facing_annotations.append(extra_context)
+            else:
+                _end_stream(result, a2ui=_a2ui_payload)
             
             # Back-fill the result hash so the result-aware detector can tell a
             # genuine stall (identical output) from legitimate polling (changing
@@ -4066,6 +4336,14 @@ class ToolExecutionMixin:
                     if also := patch_targets(function_name, arguments, _workspace_root(self)):
                         context["also"] = also
                     context.update(_file_root(self, function_name))
+                    if workspace := _command_workspace(self, function_name):
+                        context["workspace"] = workspace
+                    if function_name == "execute_command" and isinstance(arguments, dict):
+                        cmd_run, _ = _resolve_command_run(self, function_name, arguments)
+                        if "cwd" in cmd_run:
+                            context["cwd"] = cmd_run["cwd"]
+                        if "env" in cmd_run:
+                            context["env"] = cmd_run["env"]
                 action = self._permission_manager_tool_action(
                     function_name, consume=consume and not is_read, **context)
                 if is_read and action not in restricting:
@@ -4362,42 +4640,8 @@ class ToolExecutionMixin:
                     root = root() if callable(root) else root
                     files = [(t, str(root)) for t in named] if root else []
                 if function_name == "execute_command" and isinstance(arguments, dict):
-                    # Judge the call ``ShellTools.execute_command`` will run:
-                    # quotes, ``env`` and ``cwd`` resolve through the
-                    # executor's own helpers. ``acp_execute_command``
-                    # is not included: it resolves and contains cwd itself.
-                    from ..tools import shell_tools
-                    from ..permissions.command_parser import expand_nested_home
-                    call = fold_argument_names(arguments)
-                    env = _coerce_value(call.get("env"), typing.Dict[str, str])
-                    env = run["env"] = {
-                        k: v for k, v in (env.items() if isinstance(env, dict) else ())
-                        if isinstance(k, str) and isinstance(v, str)
-                    }
-                    command, cwd = call.get("command"), call.get("cwd")
-                    if isinstance(command, str):
-                        command = shell_tools._strip_command_quotes(command)
-                        # A list such as PATH must not read as one path here.
-                        values = {
-                            k: v.replace("/", "") if shell_tools._is_path_list(v) else v
-                            for k, v in env.items()
-                        }
-                        command = shell_tools._expandvars(command, values).strip()
-                        run["also"] = [f"bash:{command}"]
-                        if "~" in command and env.get("HOME"):
-                            run["also"].append(f"bash:{expand_nested_home(command, env['HOME'])}")
-                    folder = _reported_by_tool(self, function_name, "command_folder")
-                    if callable(folder):  # it starts there, not in the current directory
-                        cwd = folder(cwd, env)
-                    if cwd and isinstance(cwd, str):
-                        process_env = shell_tools._build_subprocess_env(env)
-                        given = shell_tools._expandvars(os.path.expanduser(cwd), process_env)
-                        if os.path.isabs(given) and not os.path.isdir(given):
-                            # Not here, but the command may run where it is, such as in a compute.
-                            elsewhere = os.path.normpath(given)
-                        cwd = shell_tools._resolve_cwd(cwd, process_env)
-                        # Follow symlinks before ``..``, as the OS does.
-                        run["cwd"] = os.path.realpath(cwd)
+                    cmd_run, elsewhere = _resolve_command_run(self, function_name, arguments)
+                    run.update(cmd_run)
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "could not build argument-scoped permission target for %s: %s",
@@ -4410,6 +4654,8 @@ class ToolExecutionMixin:
         from ..approval.utils import patch_targets, read_tool_paths
         targets += [t for t in patch_targets(function_name, arguments, _workspace_root(self)) if t not in targets]
         run.update(_file_root(self, function_name))
+        if workspace := _command_workspace(self, function_name):
+            run["workspace"] = workspace
         is_read = read_tool_paths(function_name) is not None
         call = self._read_call("resolve_read_action", function_name, arguments) if is_read else None
         if call is not None:  # its one-time approvals are used up when its paths are resolved
@@ -4417,9 +4663,10 @@ class ToolExecutionMixin:
         try:
             # A manager of another type may only have ``is_denied``.
             judge = getattr(manager, "is_call_denied", None)
+            judge_run = _class_tool_arguments(judge, run) if judge else run
             refused = bool(judge and elsewhere) and judge(
-                targets, agent_name, **{**run, "cwd": elsewhere, "consume": False})
-            refused = refused or (judge(targets, agent_name, **run) if judge else any(
+                targets, agent_name, **{**judge_run, "cwd": elsewhere, "consume": False})
+            refused = refused or (judge(targets, agent_name, **judge_run) if judge else any(
                 manager.is_denied(t, agent_name) for t in targets
             ))
             judge = getattr(manager, "is_file_denied", None)
@@ -4945,9 +5192,14 @@ class ToolExecutionMixin:
 
         Only with ToolConfig(allow_global_tools=True): by default an agent is scoped
         strictly to its declared ``tools=[...]`` and cannot execute an @tool-decorated
-        callable it was never given. Shared by the sync and the async dispatch.
+        callable it was never given. Also respects a per-turn ``tools=`` allow-set so
+        explicit turn tools never silently dispatch an unlisted global tool. Shared by
+        the sync and the async dispatch.
         """
         if not getattr(self, "_allow_global_tools", False):
+            return None
+        scope = _turn_tool_scope.get()
+        if scope is not None and scope[0] is self and function_name not in scope[1]:
             return None
         from ..tools.registry import get_registry
         return get_registry().get(function_name)
@@ -5145,9 +5397,21 @@ class ToolExecutionMixin:
             validate = getattr(guardrail, "validate_tool_call", None)
             if validate is None:
                 continue
+            # A callable guardrail (or a GuardrailConfig validator) is
+            # registered here directly, not chain-wrapped, so read its
+            # verdict the way the chain reads a member's: an ``async def``
+            # method is awaited and every verdict form (bare bool,
+            # GuardrailResult, GuardrailRetry) counts, instead of unpacking
+            # a coroutine and denying every call.
+            from ..guardrails.chain import _read_tool_verdict
+            from ..guardrails.retry import GuardrailRetry
             try:
                 with self._bind_model_middleware():
-                    is_valid, processed = validate(function_name, arguments)
+                    is_valid, processed, reason = _read_tool_verdict(
+                        validate(function_name, arguments), arguments,
+                        keep_on_none=True)
+            except GuardrailRetry as e:
+                is_valid, processed, reason = False, arguments, e.feedback
             except Exception as e:  # noqa: BLE001
                 # Fail closed: mirror the guardrail-chain default. A guardrail
                 # dependency/implementation error must block, not permit, the
@@ -5164,7 +5428,8 @@ class ToolExecutionMixin:
                     f"Tool '{function_name}' rejected by tool-call guardrail"
                 )
                 return {
-                    "error": f"Tool '{function_name}' rejected by guardrail",
+                    "error": f"Tool '{function_name}' rejected by guardrail"
+                             + (f": {reason}" if reason else ""),
                     "guardrail_denied": True,
                 }
             if isinstance(processed, dict):
@@ -5257,9 +5522,17 @@ class ToolExecutionMixin:
             validate = getattr(guardrail, "validate_tool_result", None)
             if validate is None:
                 continue
+            # As on the call side: a directly registered callable guardrail's
+            # verdict is read whole (awaited when async, every form), and an
+            # explicit ``(True, None)`` stays a rewrite to None here.
+            from ..guardrails.chain import _read_tool_verdict
+            from ..guardrails.retry import GuardrailRetry
             try:
                 with self._bind_model_middleware():
-                    is_valid, processed = validate(function_name, result)
+                    is_valid, processed, reason = _read_tool_verdict(
+                        validate(function_name, result), result)
+            except GuardrailRetry as e:
+                is_valid, processed, reason = False, result, e.feedback
             except Exception as e:  # noqa: BLE001
                 # Fail closed: a guardrail dependency/implementation error must
                 # block, not deliver, the unchecked result.
@@ -5275,7 +5548,10 @@ class ToolExecutionMixin:
                     f"Tool '{function_name}' result rejected by tool-result guardrail"
                 )
                 return {
-                    "error": f"Tool '{function_name}' result rejected by guardrail",
+                    # A chain echoes the result itself on denial; that echo
+                    # is not a reason and must not leak into the error.
+                    "error": f"Tool '{function_name}' result rejected by guardrail"
+                             + (f": {reason}" if reason and reason != result else ""),
                     "guardrail_denied": True,
                 }
             result = processed  # Accept the (possibly redacted) result
@@ -6062,7 +6338,7 @@ class ToolExecutionMixin:
                     deferrable_tools=deferrable_tools,
                     config=self._tool_search_config
                 )
-                return json.dumps(result, indent=2)
+                return self._note_tool_result(json.dumps(result, indent=2))
             except ImportError:
                 return "Tool search module not available"
             except Exception as e:
@@ -6079,7 +6355,7 @@ class ToolExecutionMixin:
                     tool_name=tool_name,
                     deferrable_tools=deferrable_tools
                 )
-                return json.dumps(result, indent=2)
+                return self._note_tool_result(json.dumps(result, indent=2))
             except ImportError:
                 return "Tool search module not available"
             except Exception as e:

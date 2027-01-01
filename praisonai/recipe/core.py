@@ -4,8 +4,10 @@ Recipe Core API
 Provides the main recipe execution functions.
 """
 
+import contextvars
 import logging
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -156,6 +158,139 @@ def _data_policy_of(recipe_config: RecipeConfig) -> Dict[str, Any]:
     return policy
 
 
+def _load_runtime_policy(options: Dict[str, Any], name: str = "") -> Optional[Any]:
+    """Load and validate runtime PolicyPack from ``options['policy']`` / ``options['mode']``.
+
+    Fails closed with :class:`RecipePolicyError` if ``mode`` is unsupported or
+    if a specified policy file is missing, unreadable, or malformed.
+    """
+    mode = options.get("mode")
+    if mode is None:
+        mode = "dev"
+    if not isinstance(mode, str) or mode not in ("dev", "prod"):
+        raise RecipePolicyError(
+            f"Unsupported execution mode {mode!r}. Expected 'dev' or 'prod'.",
+            recipe=name or None,
+        )
+
+    policy_opt = options.get("policy")
+    if policy_opt is not None:
+        from .policy import PolicyError, PolicyPack
+
+        if isinstance(policy_opt, PolicyPack):
+            return policy_opt
+        if not isinstance(policy_opt, (str, Path)) or not str(policy_opt).strip():
+            raise RecipePolicyError(
+                f"Invalid policy specification: {policy_opt!r}",
+                recipe=name or None,
+            )
+        try:
+            return PolicyPack.load(policy_opt)
+        except (PolicyError, OSError, ValueError, TypeError) as e:
+            raise RecipePolicyError(
+                f"Failed to load policy '{policy_opt}': {e}",
+                recipe=name or None,
+            ) from e
+
+    if mode == "prod":
+        from .policy import get_default_policy
+        return get_default_policy("prod")
+
+    return None
+
+
+def _merge_data_policy(recipe_policy: Dict[str, Any], policy_pack: Any) -> Dict[str, Any]:
+    """Merge recipe ``data_policy`` with a runtime :class:`PolicyPack` (strictest wins)."""
+    merged = dict(recipe_policy)
+    if policy_pack is None:
+        return merged
+
+    pack_data = policy_pack.get_data_policy()
+    pack_pii = pack_data.get("pii") or {}
+    if pack_pii.get("mode") and pack_pii.get("mode") != "allow":
+        merged["pii"] = pack_pii
+    elif "pii" not in merged and pack_pii:
+        merged["pii"] = pack_pii
+
+    if "export_allowed" in pack_data:
+        merged["export_allowed"] = bool(merged.get("export_allowed", True)) and bool(
+            pack_data["export_allowed"]
+        )
+
+    pack_retention = pack_data.get("retention_days")
+    recipe_retention = merged.get("retention_days")
+    if pack_retention is not None:
+        merged["retention_days"] = (
+            min(recipe_retention, pack_retention)
+            if recipe_retention is not None
+            else pack_retention
+        )
+    return merged
+
+
+def _is_non_interactive(options: Dict[str, Any], policy_pack: Any = None) -> bool:
+    """Whether interactive prompts must be disabled for this run."""
+    if options.get("non_interactive", False):
+        return True
+    if policy_pack is not None:
+        mode = options.get("mode") or "dev"
+        if policy_pack.get_mode_config(mode).get("allow_interactive_prompts") is False:
+            return True
+    return False
+
+
+def _apply_non_interactive(agent: Any) -> None:
+    """Set ``PermissionMode.DONT_ASK`` on an agent without loosening ``PLAN``."""
+    try:
+        from praisonaiagents.permissions import PermissionMode
+    except ImportError:
+        return
+    if getattr(agent, "_permission_mode", None) != PermissionMode.PLAN:
+        agent._permission_mode = PermissionMode.DONT_ASK
+
+
+def _validate_timeout_sec(timeout_sec: Any) -> Optional[float]:
+    """Validate optional ``timeout_sec`` option."""
+    if timeout_sec is None:
+        return None
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or timeout_sec <= 0:
+        raise ValueError(f"timeout_sec must be a positive number, got {timeout_sec!r}")
+    return float(timeout_sec)
+
+
+def _run_with_timeout(
+    fn: Callable[[], Any],
+    timeout_sec: Optional[float],
+    recipe_name: str,
+) -> Any:
+    """Run ``fn`` enforcing ``timeout_sec`` when set, raising ``RecipeTimeoutError``."""
+    timeout = _validate_timeout_sec(timeout_sec)
+    if timeout is None:
+        return fn()
+
+    result_box: List[Any] = []
+    error_box: List[BaseException] = []
+    ctx = contextvars.copy_context()
+
+    def _worker() -> None:
+        try:
+            result_box.append(ctx.run(fn))
+        except BaseException as exc:
+            error_box.append(exc)
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        raise RecipeTimeoutError(
+            f"Recipe '{recipe_name}' timed out after {timeout_sec}s",
+            recipe=recipe_name,
+        )
+    if error_box:
+        raise error_box[0]
+    return result_box[0] if result_box else None
+
+
 def _persist_history(result: RecipeResult, input_data: Any, data_policy: Optional[Dict[str, Any]] = None) -> None:
     """Persist a RecipeResult to run history, as the recipe's data policy says. Never raises."""
     if not _history_enabled():
@@ -265,6 +400,24 @@ def _run_impl(
             recording.status = "failed"
 
     try:
+        # Validate timeout and load runtime policy first so invalid/unreadable
+        # policy files fail closed before any execution or dry-run.
+        try:
+            timeout_sec = _validate_timeout_sec(options.get("timeout_sec"))
+        except ValueError as e:
+            _replay_failed()
+            return RecipeResult(
+                run_id=run_id,
+                recipe=name,
+                version="unknown",
+                status=RecipeStatus.VALIDATION_ERROR,
+                error=str(e),
+                metrics={"duration_sec": time.time() - start_time},
+                trace=trace,
+            )
+
+        policy_pack = _load_runtime_policy(options, name=name)
+
         # Load template
         recipe_config = _load_recipe(name, offline=options.get("offline", False))
         
@@ -281,7 +434,7 @@ def _run_impl(
             )
         if data_policy is not None:
             data_policy["pii"] = {"mode": "deny"}  # when it cannot be read, the input is not stored
-            policy = _data_policy_of(recipe_config)
+            policy = _merge_data_policy(_data_policy_of(recipe_config), policy_pack)
             data_policy.clear()
             data_policy.update(policy)
         
@@ -301,20 +454,22 @@ def _run_impl(
                     trace=trace,
                 )
         
-        # Check tool permissions
-        if not options.get("allow_dangerous_tools", False):
+        # Check tool permissions (always run so explicit --policy rules cannot be bypassed)
+        if policy_pack is not None:
+            policy_error = _check_tool_policy(recipe_config, options, policy_pack=policy_pack)
+        else:
             policy_error = _check_tool_policy(recipe_config, options)
-            if policy_error:
-                _replay_failed()
-                return RecipeResult(
-                    run_id=run_id,
-                    recipe=recipe_config.name,
-                    version=recipe_config.version,
-                    status=RecipeStatus.POLICY_DENIED,
-                    error=policy_error,
-                    metrics={"duration_sec": time.time() - start_time},
-                    trace=trace,
-                )
+        if policy_error:
+            _replay_failed()
+            return RecipeResult(
+                run_id=run_id,
+                recipe=recipe_config.name,
+                version=recipe_config.version,
+                status=RecipeStatus.POLICY_DENIED,
+                error=policy_error,
+                metrics={"duration_sec": time.time() - start_time},
+                trace=trace,
+            )
         
         # Dry run mode
         if options.get("dry_run", False):
@@ -349,12 +504,19 @@ def _run_impl(
             merged_config = {**builtin_vars, **recipe_config.defaults, **input, **config}
         
         # Execute recipe (pass trace_emitter for event tracking)
-        output = _execute_recipe(
-            recipe_config,
-            merged_config,
-            session_id,
-            options,
-            trace_emitter=trace_emitter,
+        exec_kwargs: Dict[str, Any] = {"trace_emitter": trace_emitter}
+        if policy_pack is not None:
+            exec_kwargs["policy_pack"] = policy_pack
+        output = _run_with_timeout(
+            lambda: _execute_recipe(
+                recipe_config,
+                merged_config,
+                session_id,
+                options,
+                **exec_kwargs,
+            ),
+            timeout_sec,
+            recipe_config.name,
         )
         
         duration = time.time() - start_time
@@ -471,6 +633,7 @@ def run_stream(
     trace = {"run_id": run_id, "trace_id": trace_id, "session_id": session_id}
 
     recipe_config = None
+    stream_data_policy: Optional[Dict[str, Any]] = None
 
     def _record(recipe_name, version, status, error=None, output=None):
         _persist_history(
@@ -484,7 +647,7 @@ def run_stream(
                 trace=trace,
             ),
             input,
-            getattr(recipe_config, "data_policy", None),
+            stream_data_policy if stream_data_policy is not None else getattr(recipe_config, "data_policy", None),
         )
 
     # Started event
@@ -499,6 +662,9 @@ def run_stream(
     )
     
     try:
+        timeout_sec = _validate_timeout_sec(options.get("timeout_sec"))
+        policy_pack = _load_runtime_policy(options, name=name)
+
         # Load recipe
         yield RecipeEvent(
             event_type="progress",
@@ -514,7 +680,7 @@ def run_stream(
                 data={"code": "not_found", "message": f"Recipe not found: {name}"},
             )
             return
-        _data_policy_of(recipe_config)
+        stream_data_policy = _merge_data_policy(_data_policy_of(recipe_config), policy_pack)
         
         # Check dependencies
         yield RecipeEvent(
@@ -542,20 +708,19 @@ def run_stream(
                 )
                 return
 
-        if not options.get("allow_dangerous_tools", False):
-            policy_error = _check_tool_policy(recipe_config, options)
-            if policy_error:
-                _record(
-                    recipe_config.name,
-                    recipe_config.version,
-                    RecipeStatus.POLICY_DENIED,
-                    error=policy_error,
-                )
-                yield RecipeEvent(
-                    event_type="error",
-                    data={"code": "policy_denied", "message": policy_error},
-                )
-                return
+        policy_error = _check_tool_policy(recipe_config, options, policy_pack=policy_pack)
+        if policy_error:
+            _record(
+                recipe_config.name,
+                recipe_config.version,
+                RecipeStatus.POLICY_DENIED,
+                error=policy_error,
+            )
+            yield RecipeEvent(
+                event_type="error",
+                data={"code": "policy_denied", "message": policy_error},
+            )
+            return
         
         # Dry run
         if options.get("dry_run", False):
@@ -583,7 +748,17 @@ def run_stream(
             merged_config = {**recipe_config.defaults, **input, **config}
         
         start_time = time.time()
-        output = _execute_recipe(recipe_config, merged_config, session_id, options)
+        output = _run_with_timeout(
+            lambda: _execute_recipe(
+                recipe_config,
+                merged_config,
+                session_id,
+                options,
+                policy_pack=policy_pack,
+            ),
+            timeout_sec,
+            recipe_config.name,
+        )
         duration = time.time() - start_time
         
         _record(
@@ -615,6 +790,12 @@ def run_stream(
         yield RecipeEvent(
             event_type="error",
             data={"code": "policy_denied", "message": str(e)},
+        )
+    except RecipeTimeoutError as e:
+        _record(name, "unknown", RecipeStatus.TIMEOUT, error=str(e))
+        yield RecipeEvent(
+            event_type="error",
+            data={"code": "timeout", "message": str(e)},
         )
     except Exception as e:
         output = e.details.get("output") if isinstance(e, RecipeExecutionError) else None
@@ -970,12 +1151,20 @@ def _collect_workflow_declared_tools(recipe_config: RecipeConfig) -> set:
     tools: set = set(recipe_config.get_required_tools())
     if not recipe_config.path:
         return tools
+    from praisonaiagents.tools.path_safety import resolve_within_root
+
     base = Path(recipe_config.path)
     workflow_raw = recipe_config.raw.get("workflow", "workflow.yaml")
     agents_raw = recipe_config.raw.get("agents", "agents.yaml")
     workflow_file = workflow_raw if isinstance(workflow_raw, str) else "workflow.yaml"
+    agents_file = agents_raw if isinstance(agents_raw, str) else "agents.yaml"
     inline = workflow_raw if isinstance(workflow_raw, dict) else None
-    files = (_load_yaml_file(base / f) for f in (workflow_file, "agents.yaml", "workflow.yaml"))
+    candidate_names = dict.fromkeys((workflow_file, agents_file, "agents.yaml", "workflow.yaml"))
+    files = []
+    for rel in candidate_names:
+        resolved = resolve_within_root(rel, str(base))
+        if resolved is not None:
+            files.append(_load_yaml_file(Path(resolved)))
     for data in (inline, *files):
         if not data:
             continue
@@ -1036,6 +1225,7 @@ def _check_tool_policy(
     options: Optional[Dict[str, Any]] = None,
     workflow_config: Optional[Dict[str, Any]] = None,
     default_denied: Any = tuple(DEFAULT_DENIED_TOOLS),
+    policy_pack: Optional[Any] = None,
 ) -> Optional[str]:
     """Check if recipe uses denied tools. Returns error message or None.
 
@@ -1044,25 +1234,51 @@ def _check_tool_policy(
     recipe's files.
     """
     options = options or {}
-    if options.get("allow_dangerous_tools", False):
+    allow_dangerous = bool(options.get("allow_dangerous_tools", False))
+    if policy_pack is None and allow_dangerous:
         return None
     allowed = {_tool_name_key(t) for t in recipe_config.get_allowed_tools()}
     denied = {_tool_name_key(t) for t in recipe_config.get_denied_tools()}
     denied_by_default = {_tool_name_key(t) for t in default_denied}
+
+    policy_explicit_denied: set = set()
+    policy_allowed: set = set()
+    strict_allowed: set = set()
+    strict_mode = False
+    if policy_pack is not None:
+        from .policy import DEFAULT_ALLOWED_TOOLS
+
+        pack_tools_cfg = policy_pack.config.get("tools") or {}
+        policy_explicit_denied = {
+            _tool_name_key(t) for t in (pack_tools_cfg.get("deny") or [])
+        }
+        policy_allowed = {_tool_name_key(t) for t in policy_pack.allowed_tools}
+        mode = options.get("mode") or "dev"
+        mode_cfg = policy_pack.get_mode_config(mode)
+        strict_mode = bool(mode_cfg.get("strict_tool_enforcement", mode == "prod"))
+        if strict_mode:
+            strict_allowed = policy_allowed | {_tool_name_key(t) for t in DEFAULT_ALLOWED_TOOLS}
+
     if workflow_config is None:
         declared = _collect_workflow_declared_tools(recipe_config)
     else:
         declared = _agent_tool_names(workflow_config)
     
+    effective_allowed = allowed | policy_allowed
     for tool in declared:
         # Every tool this name can resolve to, as in ToolResolver: also with
         # another case or dash, or as the short form of `name_tool` / `nameTool`.
         key = _tool_name_key(tool)
         names = {key, f"{key}_tool", f"{key}tool"}
-        if (refused := names & denied_by_default) and key not in allowed and not refused <= allowed:
-            return f"Tool '{tool}' is denied by default. Use allow_dangerous_tools=True to override."
-        if names & denied:
-            return f"Tool '{tool}' is explicitly denied by recipe policy."
+        if policy_pack is not None and (names & policy_explicit_denied):
+            return f"Tool '{tool}' is denied by policy '{policy_pack.name}'."
+        if not allow_dangerous:
+            if (refused := names & denied_by_default) and key not in effective_allowed and not refused <= effective_allowed:
+                return f"Tool '{tool}' is denied by default. Use allow_dangerous_tools=True to override."
+            if names & denied:
+                return f"Tool '{tool}' is explicitly denied by recipe policy."
+        if strict_mode and key not in strict_allowed and not (names & strict_allowed):
+            return f"Tool '{tool}' is not in allowlist for policy '{policy_pack.name}' (strict mode)."
     
     return None
 
@@ -1073,6 +1289,7 @@ def _execute_recipe(
     session_id: str,
     options: Dict[str, Any],
     trace_emitter: Any = None,
+    policy_pack: Any = None,
 ) -> Any:
     """Execute the recipe workflow."""
     try:
@@ -1087,20 +1304,22 @@ def _execute_recipe(
         # Create a TemplateConfig compatible with loader
         template_path = Path(recipe_config.path) if recipe_config.path else None
         
-        # Determine workflow file - check for agents.yaml if workflow.yaml not specified
+        # Determine workflow file - check for configured agents file if workflow not specified
         workflow_raw = recipe_config.raw.get("workflow", "workflow.yaml")
         agents_raw = recipe_config.raw.get("agents", "agents.yaml")
-        
-        # Handle case where "workflow" or "agents" is a dict (inline definition) vs string (file path)
-        workflow_file = workflow_raw if isinstance(workflow_raw, str) else "workflow.yaml"
-        agents_file = "agents.yaml"  # Always use agents.yaml as the file path
-        
-        # If workflow.yaml doesn't exist but agents.yaml does, use agents.yaml as workflow
+
+        # Handle case where "workflow" or "agents" is a dict/list (inline definition) vs string (file path)
+        workflow_file = workflow_raw if isinstance(workflow_raw, (str, dict)) else "workflow.yaml"
+        agents_file = agents_raw if isinstance(agents_raw, str) else "agents.yaml"
+
+        # Resolve paths safely inside the recipe directory and fall back to agents_file when workflow is absent
         if template_path:
-            workflow_path = template_path / workflow_file
-            agents_path = template_path / agents_file
-            if not workflow_path.exists() and agents_path.exists():
-                workflow_file = agents_file
+            from praisonaiagents.tools.path_safety import resolve_inside
+            agents_path = Path(resolve_inside(str(template_path), agents_file))
+            if isinstance(workflow_file, str):
+                workflow_path = Path(resolve_inside(str(template_path), workflow_file))
+                if not workflow_path.exists() and "workflow" not in recipe_config.raw and agents_path.exists():
+                    workflow_file = agents_file
         
         loader_config = LoaderTemplateConfig(
             name=recipe_config.name,
@@ -1121,9 +1340,16 @@ def _execute_recipe(
         )
         
         workflow_config = loader.load_workflow_config(loader_config)
-        policy_error = _check_tool_policy(recipe_config, options, workflow_config)
+        policy_error = _check_tool_policy(
+            recipe_config, options, workflow_config, policy_pack=policy_pack
+        )
         if policy_error:
             raise RecipePolicyError(policy_error, recipe=recipe_config.name)
+
+        effective_options = {
+            **options,
+            "non_interactive": _is_non_interactive(options, policy_pack),
+        }
         
         # Build tool registry
         tool_registry = create_tool_registry_with_overrides(
@@ -1134,19 +1360,28 @@ def _execute_recipe(
         # Execute based on workflow type
         if "agents" in workflow_config and "tasks" in workflow_config:
             return _execute_praisonai_workflow(
-                workflow_config, merged_config, tool_registry, options
+                workflow_config, merged_config, tool_registry, effective_options
             )
         elif "steps" in workflow_config:
-            # Pass the workflow file path for proper execution
-            workflow_file_path = template_path / workflow_file if template_path else None
-            merged_config["_workflow_file"] = str(workflow_file_path) if workflow_file_path else None
+            # Pass the workflow file path only when it is a real file on disk
+            workflow_file_path = (
+                template_path / workflow_file
+                if template_path and isinstance(workflow_file, str)
+                else None
+            )
+            merged_config["_workflow_file"] = (
+                str(workflow_file_path)
+                if workflow_file_path and workflow_file_path.is_file()
+                else None
+            )
             return _execute_steps_workflow(
-                workflow_config, merged_config, tool_registry, options
+                workflow_config, merged_config, tool_registry, effective_options
             )
         else:
             # Simple agent execution
             return _execute_simple_agent(
-                workflow_config, merged_config, tool_registry, options
+                workflow_config, merged_config, tool_registry, effective_options,
+                template_dir=recipe_config.path,
             )
             
     except (RecipeExecutionError, RecipePolicyError):
@@ -1167,6 +1402,224 @@ def _checked(output: Any, error: Optional[str]) -> Any:
     return output
 
 
+_AGENT_DIRECT_FIELDS = (
+    "toolsets",
+    "base_url",
+    "api_key",
+    "auth",
+    "memory",
+    "knowledge",
+    "planning",
+    "rules",
+    "context",
+    "skills",
+    "self_improve",
+    "learn",
+    "run_on",
+    "tools_run_on",
+    "tool_search",
+    "sandbox",
+    "retry",
+    "reasoning_effort",
+)
+
+_TASK_DIRECT_FIELDS = (
+    "output_json",
+    "output_pydantic",
+    "output",
+    "async_execution",
+    "max_retries",
+    "skip_on_failure",
+    "retry_delay",
+    "on_error",
+    "human_input",
+    "human_review_prompt",
+    "retain_full_context",
+    "quality_check",
+    "rerun",
+    "input_file",
+    "images",
+    "next_tasks",
+    "condition",
+    "routing",
+    "when",
+    "then_task",
+    "else_task",
+    "output_variable",
+    "memory",
+    "knowledge",
+    "web",
+    "reflection",
+    "planning",
+    "caching",
+    "autonomy",
+    "config",
+    "variables",
+    "task_type",
+    "is_start",
+)
+
+
+def _build_agent_from_config(
+    agent_cfg: Dict[str, Any],
+    *,
+    tool_registry: Any,
+    output_mode: Any,
+    workflow_config: Dict[str, Any],
+    template_dir: Optional[str] = None,
+    default_name: str = "Agent",
+    default_role: str = "",
+    default_goal: str = "",
+    ignore_mapping_tools: bool = False,
+) -> tuple:
+    """Build a single ``Agent`` from a YAML agent mapping, keeping all supported fields."""
+    from praisonaiagents import Agent
+    from praisonai._approval_spec import apply_file_approval, attach_file_permissions
+    from praisonai.framework_adapters.base import yaml_guardrail
+    from praisonai.framework_adapters.praisonai_adapter import PraisonAIAdapter
+    from praisonai.templates.tool_override import resolve_tools
+
+    raw_tools = agent_cfg.get("tools")
+    if ignore_mapping_tools and isinstance(raw_tools, dict):
+        listed: list = []
+    else:
+        listed = _tool_list(raw_tools)
+
+    agent_kwargs: Dict[str, Any] = {
+        "name": agent_cfg.get("name", default_name),
+        "role": agent_cfg.get("role", default_role),
+        "goal": agent_cfg.get("goal", default_goal),
+        "backstory": agent_cfg.get("backstory", ""),
+        "tools": resolve_tools(listed, registry=tool_registry, template_dir=template_dir) or None,
+        "llm": agent_cfg.get("llm") if agent_cfg.get("llm") is not None else agent_cfg.get("model"),
+        "output": output_mode,
+    }
+    if agent_cfg.get("instructions") is not None:
+        agent_kwargs["instructions"] = agent_cfg["instructions"]
+
+    for field in _AGENT_DIRECT_FIELDS:
+        if agent_cfg.get(field) is not None:
+            agent_kwargs[field] = agent_cfg[field]
+
+    guardrail = yaml_guardrail(agent_cfg)
+    if guardrail not in (None, ""):
+        agent_kwargs["guardrails"] = guardrail
+
+    autonomy = PraisonAIAdapter._normalize_autonomy(agent_cfg.get("autonomy"))
+    if autonomy is not None:
+        agent_kwargs["autonomy"] = autonomy
+
+    # Execution limits (flat YAML keys -> execution=)
+    PraisonAIAdapter._translate_execution(agent_cfg, agent_kwargs)
+    if agent_cfg.get("allow_code_execution") is not None or agent_cfg.get("code_execution_mode") is not None:
+        exec_cfg = agent_kwargs.get("execution")
+        if isinstance(exec_cfg, dict):
+            exec_dict = dict(exec_cfg)
+        elif exec_cfg is None:
+            exec_dict = {}
+        else:
+            import dataclasses
+            exec_dict = dataclasses.asdict(exec_cfg) if dataclasses.is_dataclass(exec_cfg) else {}
+        if agent_cfg.get("allow_code_execution") is not None:
+            exec_dict["code_execution"] = agent_cfg["allow_code_execution"]
+        if agent_cfg.get("code_execution_mode") is not None:
+            exec_dict["code_mode"] = agent_cfg["code_execution_mode"]
+        agent_kwargs["execution"] = exec_dict
+
+    # Caching (flat cache / prompt_caching -> caching=)
+    caching = agent_cfg.get("caching")
+    if caching is None:
+        cache_val = agent_cfg.get("cache")
+        prompt_caching = agent_cfg.get("prompt_caching")
+        if prompt_caching is not None:
+            caching = {
+                "enabled": True if cache_val is None else bool(cache_val),
+                "prompt_caching": prompt_caching,
+            }
+        elif cache_val is not None:
+            caching = cache_val
+    if caching is not None:
+        agent_kwargs["caching"] = caching
+
+    # Reflection (flat self_reflect / min_reflect / max_reflect / reflect_llm -> reflection=)
+    reflection = agent_cfg.get("reflection")
+    if reflection is None:
+        self_reflect = agent_cfg.get("self_reflect")
+        reflect_opts: Dict[str, Any] = {}
+        if agent_cfg.get("reflect_llm") is not None:
+            reflect_opts["llm"] = agent_cfg["reflect_llm"]
+        if agent_cfg.get("min_reflect") is not None:
+            reflect_opts["min_iterations"] = agent_cfg["min_reflect"]
+        if agent_cfg.get("max_reflect") is not None:
+            reflect_opts["max_iterations"] = agent_cfg["max_reflect"]
+        if reflect_opts:
+            reflection = False if self_reflect is False else reflect_opts
+        elif self_reflect is not None:
+            reflection = bool(self_reflect)
+    if reflection is not None:
+        agent_kwargs["reflection"] = reflection
+
+    # Templates (flat system_template / prompt_template / response_template -> templates=)
+    templates_cfg = agent_cfg.get("templates")
+    flat_templates = {
+        dst: agent_cfg[src]
+        for src, dst in (
+            ("system_template", "system"),
+            ("prompt_template", "prompt"),
+            ("response_template", "response"),
+        )
+        if agent_cfg.get(src) is not None
+    }
+    if flat_templates:
+        templates_cfg = {**(templates_cfg if isinstance(templates_cfg, dict) else {}), **flat_templates}
+    if templates_cfg is not None:
+        agent_kwargs["templates"] = templates_cfg
+
+    # Web (flat web_search / web_fetch -> web=)
+    web_cfg = agent_cfg.get("web")
+    if web_cfg is None and (agent_cfg.get("web_search") is not None or agent_cfg.get("web_fetch") is not None):
+        web_cfg = {}
+        if agent_cfg.get("web_search") is not None:
+            web_cfg["search"] = bool(agent_cfg["web_search"])
+        if agent_cfg.get("web_fetch") is not None:
+            web_cfg["fetch"] = bool(agent_cfg["web_fetch"])
+    if web_cfg is not None:
+        agent_kwargs["web"] = web_cfg
+
+    # Tool config (tool_config + flat tool_retry_policy / tool_timeout)
+    tool_config = dict(agent_cfg["tool_config"]) if isinstance(agent_cfg.get("tool_config"), dict) else agent_cfg.get("tool_config")
+    retry = agent_cfg.get("tool_retry_policy")
+    if retry is not None:
+        from praisonaiagents.config.feature_configs import ExecutionConfig
+        from praisonaiagents.config.param_resolver import resolve_execution
+        from praisonaiagents.tools.retry import retry_policy_from_yaml
+        execution = agent_kwargs.get("execution")
+        if execution is not None:
+            execution = resolve_execution(execution, ExecutionConfig)
+        if tool_config is None:
+            tool_config = {}
+        if isinstance(tool_config, dict):
+            tool_config["retry_policy"] = retry_policy_from_yaml(
+                retry, getattr(execution, "max_retry_limit", None)
+            )
+    tool_timeout = agent_cfg.get("tool_timeout")
+    if isinstance(tool_timeout, (int, float)) and not isinstance(tool_timeout, bool) and tool_timeout > 0:
+        if tool_config is None:
+            tool_config = {}
+        if isinstance(tool_config, dict):
+            tool_config["timeout"] = tool_timeout
+    if tool_config is not None:
+        agent_kwargs["tool_config"] = tool_config
+
+    if agent_cfg.get("allow_delegation"):
+        agent_kwargs["allow_delegation"] = True
+
+    agent = Agent(**agent_kwargs)
+    attach_file_permissions(agent, agent_cfg, workflow_config)
+    apply_file_approval(agent, agent_cfg.get("approval"))
+    return agent, listed
+
+
 def _build_agents_team(
     workflow_config: Dict[str, Any],
     tool_registry: Any,
@@ -1182,8 +1635,8 @@ def _build_agents_team(
     ``variables``, they are filled into the task descriptions. Returns
     ``(team, tasks)``; the team is not started.
     """
-    from praisonaiagents import Agent, Task, AgentTeam
-    from praisonai._approval_spec import apply_file_approval, attach_file_permissions
+    from praisonaiagents import Task, AgentTeam
+    from praisonai.framework_adapters.base import yaml_guardrail
     from praisonai.templates.tool_override import resolve_tools
 
     def resolve(names: list) -> Optional[list]:
@@ -1197,30 +1650,30 @@ def _build_agents_team(
     agents = []
     agent_map = {}  # name -> (agent, the tools it lists)
     for agent_cfg in agents_cfg:
-        listed = _tool_list(agent_cfg.get("tools"))
-        retry = agent_cfg.get("tool_retry_policy")
-        tool_config = None
-        if retry is not None:
-            from praisonaiagents.tools.retry import retry_policy_from_yaml
-            tool_config = {"retry_policy": retry_policy_from_yaml(retry)}
-        agent = Agent(
-            name=agent_cfg.get("name", "Agent"),
-            role=agent_cfg.get("role", ""),
-            goal=agent_cfg.get("goal", ""),
-            backstory=agent_cfg.get("backstory", ""),
-            tools=resolve(listed),
-            llm=agent_cfg.get("llm"),
-            output=agent_output(agent_cfg),
-            tool_config=tool_config,
+        agent, listed = _build_agent_from_config(
+            agent_cfg,
+            tool_registry=tool_registry,
+            output_mode=agent_output(agent_cfg),
+            workflow_config=workflow_config,
+            template_dir=template_dir,
         )
-        attach_file_permissions(agent, agent_cfg, workflow_config)
-        apply_file_approval(agent, agent_cfg.get("approval"))
         agents.append((agent, listed))
         agent_map[agent_cfg.get("name") or "Agent"] = agents[-1]
 
     tasks = []
+    pending_contexts = []
     for task_cfg in workflow_config.get("tasks", []):
-        agent, listed = agent_map.get(task_cfg.get("agent"), agents[0] if agents else (None, []))
+        agent_name = task_cfg.get("agent")
+        if agent_name is not None:
+            if agent_name not in agent_map:
+                available = ", ".join(repr(k) for k in agent_map) or "none"
+                raise ValueError(
+                    f"Task {task_cfg.get('name', 'Task')!r} references unknown agent "
+                    f"{agent_name!r} (available agents: {available})"
+                )
+            agent, listed = agent_map[agent_name]
+        else:
+            agent, listed = agents[0] if agents else (None, [])
 
         description = task_cfg.get("description", "")
         if variables is not None:
@@ -1229,14 +1682,56 @@ def _build_agents_team(
             except (KeyError, IndexError, ValueError):  # other braces, such as JSON
                 pass
 
-        tasks.append(Task(
-            name=task_cfg.get("name", "Task"),
-            description=description,
-            expected_output=task_cfg.get("expected_output", ""),
-            agent=agent,
+        task_kwargs: Dict[str, Any] = {
+            "name": task_cfg.get("name", "Task"),
+            "description": description,
+            "expected_output": task_cfg.get("expected_output", ""),
+            "agent": agent,
             # A task gets its agent's tools too: do not offer one of them twice
-            tools=resolve([t for t in _tool_list(task_cfg.get("tools")) if t not in listed]),
-        ))
+            "tools": resolve([t for t in _tool_list(task_cfg.get("tools")) if t not in listed]),
+        }
+        output_file = task_cfg.get("output_file")
+        if output_file is not None:
+            task_kwargs["output_file"] = output_file
+            if task_cfg.get("create_directory") is not None:
+                task_kwargs["create_directory"] = bool(task_cfg["create_directory"])
+            elif isinstance(output_file, str) and os.path.dirname(output_file):
+                task_kwargs["create_directory"] = True
+        elif task_cfg.get("create_directory") is not None:
+            task_kwargs["create_directory"] = bool(task_cfg["create_directory"])
+
+        task_guardrail = yaml_guardrail(task_cfg)
+        if task_guardrail not in (None, ""):
+            task_kwargs["guardrails"] = task_guardrail
+
+        for field in _TASK_DIRECT_FIELDS:
+            if task_cfg.get(field) is not None:
+                task_kwargs[field] = task_cfg[field]
+
+        task = Task(**task_kwargs)
+        tasks.append(task)
+        raw_ctx = task_cfg.get("depends_on") if task_cfg.get("depends_on") is not None else task_cfg.get("context")
+        if raw_ctx is not None:
+            pending_contexts.append((task, raw_ctx))
+
+    if pending_contexts:
+        task_map = {t.name: t for t in tasks if t.name}
+        for task, raw_ctx in pending_contexts:
+            items = [raw_ctx] if isinstance(raw_ctx, str) else list(raw_ctx)
+            resolved_ctx = []
+            for item in items:
+                if isinstance(item, str):
+                    if item not in task_map:
+                        available = ", ".join(repr(k) for k in task_map) or "none"
+                        raise ValueError(
+                            f"Task {task.name!r} references unknown task "
+                            f"{item!r} in context/depends_on (available tasks: {available})"
+                        )
+                    resolved_ctx.append(task_map[item])
+                else:
+                    resolved_ctx.append(item)
+            task.context = resolved_ctx
+            task._depends_on = resolved_ctx
 
     team = AgentTeam(
         agents=[agent for agent, _ in agents],
@@ -1266,6 +1761,9 @@ def _execute_praisonai_workflow(
         workflow_config, tool_registry,
         agent_output=lambda _: output_mode, variables=config,
     )
+    if options.get("non_interactive", False):
+        for agent in getattr(team, "agents", ()) or ():
+            _apply_non_interactive(agent)
     output = team.start()
     error = PraisonAIAdapter._run_failure(output, tasks, ())
     if error and isinstance(output, dict):
@@ -1298,10 +1796,11 @@ def _execute_steps_workflow(
     - include steps (modular recipes)
     - loop steps (parallel/sequential)
     - output_variable
-    - agent execution
+    - agent & tool resolution (for both file-backed and inline workflows)
     - CLI variable overrides via --var
     """
     from praisonaiagents.workflows import YAMLWorkflowParser
+    from praisonai._approval_spec import apply_workflow_approvals
     
     # Get the workflow file path from config if available
     workflow_file = config.get("_workflow_file")
@@ -1309,33 +1808,32 @@ def _execute_steps_workflow(
     # Extract CLI variable overrides (everything except internal keys)
     extra_vars = {k: v for k, v in config.items() if not k.startswith("_")}
     
-    if workflow_file:
-        # Use YAMLWorkflowParser to properly parse and execute the workflow
-        # This handles include steps, loops, variables, tools, etc.
-        parser = YAMLWorkflowParser(tool_registry=tool_registry)
+    def _enforce_workflow_non_interactive(wf: Any) -> None:
+        if not options.get("non_interactive", False):
+            return
+        if hasattr(wf, "_collect_agents"):
+            for agent in wf._collect_agents():
+                _apply_non_interactive(agent)
+        prev_prepare = getattr(wf, "_prepare_step_agent", None)
+
+        def _prepare(agent: Any, *args: Any, **kwargs: Any) -> None:
+            if prev_prepare is not None:
+                prev_prepare(agent, *args, **kwargs)
+            _apply_non_interactive(agent)
+
+        wf._prepare_step_agent = _prepare
+
+    parser = YAMLWorkflowParser(tool_registry=tool_registry)
+    if workflow_file and Path(workflow_file).is_file():
         workflow = parser.parse_file(workflow_file, extra_vars=extra_vars)
-        from praisonai._approval_spec import apply_workflow_approvals
-        apply_workflow_approvals(workflow)
-        workflow.allow_dangerous_tools = options.get("allow_dangerous_tools", False)
-        # The input goes in as the run's input: start() sets ``{{input}}`` from
-        # its argument, over a variable of that name.
-        output = workflow.start(_input_text(workflow.variables))
-        return _checked(output, _workflow_failure(output))
-    
-    # Fallback: Create workflow from config dict using parser
-    from praisonai._approval_spec import workflow_with_permissions
-    
-    # Merge YAML variables with CLI overrides (CLI takes precedence)
-    yaml_vars = workflow_config.get("variables", {})
-    merged_vars = {**yaml_vars, **extra_vars}
-    
-    workflow = workflow_with_permissions(
-        name=workflow_config.get("name", "RecipeWorkflow"),
-        steps=workflow_config.get("steps", []),
-        variables=merged_vars,
-        permissions=workflow_config.get("permissions"),
-    )
-    output = workflow.start(_input_text(merged_vars))
+    else:
+        workflow = parser.parse_dict(workflow_config, extra_vars=extra_vars)
+    apply_workflow_approvals(workflow)
+    _enforce_workflow_non_interactive(workflow)
+    workflow.allow_dangerous_tools = options.get("allow_dangerous_tools", False)
+    # The input goes in as the run's input: start() sets ``{{input}}`` from
+    # its argument, over a variable of that name.
+    output = workflow.start(_input_text(workflow.variables))
     return _checked(output, _workflow_failure(output))
 
 
@@ -1352,34 +1850,27 @@ def _execute_simple_agent(
     config: Dict[str, Any],
     tool_registry: Any,
     options: Dict[str, Any],
+    template_dir: Optional[str] = None,
 ) -> Any:
     """Execute a simple single-agent workflow."""
-    from praisonaiagents import Agent
-    from praisonai._approval_spec import apply_file_approval, attach_file_permissions
-    
     # Use output= instead of verbose= (DRY: same as Workflow)
     output_mode = options.get("output")
     if not output_mode and options.get("verbose"):
         output_mode = "verbose"
     
-    from praisonai.templates.tool_override import resolve_tools
-    tools = workflow_config.get("tools")
-    if isinstance(tools, str):
-        tools = [tools]
-    elif not isinstance(tools, list):  # a mapping holds the recipe's tool permissions
-        tools = []
-    agent = Agent(
-        name=workflow_config.get("name", "RecipeAgent"),
-        role=workflow_config.get("role", "AI Assistant"),
-        goal=workflow_config.get("goal", "Complete the task"),
-        backstory=workflow_config.get("backstory", ""),
-        instructions=workflow_config.get("instructions"),
-        tools=resolve_tools(tools, registry=tool_registry) or None,
-        llm=workflow_config.get("llm"),
-        output=output_mode,  # Use output= instead of deprecated verbose=
+    agent, _ = _build_agent_from_config(
+        workflow_config,
+        tool_registry=tool_registry,
+        output_mode=output_mode,
+        workflow_config=workflow_config,
+        template_dir=template_dir,
+        default_name="RecipeAgent",
+        default_role="AI Assistant",
+        default_goal="Complete the task",
+        ignore_mapping_tools=True,
     )
-    attach_file_permissions(agent, workflow_config, workflow_config)
-    apply_file_approval(agent, workflow_config.get("approval"))
+    if options.get("non_interactive", False):
+        _apply_non_interactive(agent)
     
     prompt = config.get("input", config.get("prompt", ""))
     if prompt:

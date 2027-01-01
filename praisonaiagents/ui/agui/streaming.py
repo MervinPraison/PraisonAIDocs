@@ -32,6 +32,7 @@ from praisonaiagents.ui.agui.types import (
 from praisonaiagents._logging import get_logger
 from praisonaiagents.ui.protocols import is_a2ui_mime_type
 from praisonaiagents.streaming.events import StreamEventType as _SE
+from praisonaiagents.tools.injected import get_host_metadata, set_host_metadata
 
 logger = get_logger(__name__)
 
@@ -441,14 +442,15 @@ def stream_event_to_agui_events(
             *buffer.close_tool_call(tool_call_id),
             create_tool_result_event(buffer.wire_id(tool_call_id), str(content)),
         ]
-        if isinstance(raw_result, dict) and is_a2ui_mime_type(raw_result.get("mime_type")):
+        surface = event.tool_call.get("a2ui") or raw_result  # an agent's event cuts the result
+        if isinstance(surface, dict) and is_a2ui_mime_type(surface.get("mime_type")):
             events.append(
                 CustomEvent(
                     name="a2ui",
                     value={
-                        "mime_type": raw_result["mime_type"],
-                        "messages": raw_result.get("messages", []),
-                        "surface_id": _infer_a2ui_surface_id(raw_result),
+                        "mime_type": surface["mime_type"],
+                        "messages": surface.get("messages", []),
+                        "surface_id": _infer_a2ui_surface_id(surface),
                     },
                 )
             )
@@ -526,6 +528,35 @@ def stream_event_to_agui_events(
     )
 
 
+class _SharedState:
+    """The ``state`` of a run: tools change it, the client gets it back."""
+
+    def __init__(self, state: Optional[Dict[str, Any]], forwarded_props: Any = None):
+        self.metadata: Dict[str, Any] = {"state": dict(state or {})}
+        if forwarded_props is not None:
+            self.metadata["forwarded_props"] = forwarded_props
+        self._sent = self._dump()
+
+    @property
+    def state(self) -> Dict[str, Any]:
+        current = self.metadata.get("state")
+        return current if isinstance(current, dict) else {}
+
+    @state.setter
+    def state(self, value: Optional[Dict[str, Any]]) -> None:
+        self.metadata["state"] = dict(value) if isinstance(value, Mapping) else {}
+
+    def _dump(self) -> str:
+        return json.dumps(self.state, sort_keys=True, default=str)
+
+    def changes(self) -> Iterator[BaseEvent]:
+        """A snapshot, when the state changed since the last one."""
+        now = self._dump()
+        if now != self._sent:
+            self._sent = now
+            yield create_state_snapshot_event(json.loads(now))
+
+
 def _infer_a2ui_surface_id(result: Dict[str, Any]) -> str:
     """Infer surface id from send_a2ui_messages result (inline, no UI-layer deps)."""
     for msg in result.get("messages") or []:
@@ -545,7 +576,8 @@ async def async_stream_agent_response(
     thread_id: str,
     run_id: str,
     session_state: Optional[Dict[str, Any]] = None,
-    messages: Optional[List[Dict[str, Any]]] = None
+    messages: Optional[List[Dict[str, Any]]] = None,
+    forwarded_props: Any = None,
 ) -> AsyncIterator[BaseEvent]:
     """
     Stream an agent's response as AG-UI events.
@@ -574,6 +606,7 @@ async def async_stream_agent_response(
     errored = False
     original_emitter = getattr(agent, "stream_emitter", None)
     owner = object()
+    shared = _SharedState(session_state, forwarded_props)
 
     def on_stream_event(event: Any) -> None:
         # Drop events emitted by another concurrent run on the same agent.
@@ -588,6 +621,7 @@ async def async_stream_agent_response(
         # Tasks run in a copy of the creator's context, so this set is local
         # to the chat task and never leaks into the caller's context.
         _RUN_OWNER.set(owner)
+        set_host_metadata(shared.metadata)
         try:
             # chat()/achat() return None when the model call fails; these raise the cause.
             from praisonaiagents.agent.chat_mixin import _achat_or_raise, _chat_or_raise
@@ -613,10 +647,16 @@ async def async_stream_agent_response(
             if errored:  # RUN_ERROR is the last event of a run
                 continue
             for agui_event in stream_event_to_agui_events(payload, message_id, buffer):
-                errored = errored or isinstance(agui_event, RunErrorEvent)
+                if isinstance(agui_event, RunErrorEvent):
+                    errored = True
+                    for state_event in shared.changes():
+                        yield state_event
                 if isinstance(agui_event, TextMessageStartEvent):
                     text_started = True
                 yield agui_event
+                if isinstance(agui_event, ToolCallResultEvent):
+                    for state_event in shared.changes():
+                        yield state_event
 
         response = await chat_task
         if errored:
@@ -632,10 +672,14 @@ async def async_stream_agent_response(
             for agui_event in create_text_message_events(str(response)):
                 yield agui_event
 
+        for agui_event in shared.changes():
+            yield agui_event
         yield create_run_finished_event(thread_id, run_id)
 
     except Exception as e:
         if not errored:
+            for state_event in shared.changes():
+                yield state_event
             yield _run_failed_event(e, run_id)
     finally:
         if original_emitter is not None:
@@ -647,7 +691,8 @@ async def async_stream_agents_response(
     user_input: str,
     thread_id: str,
     run_id: str,
-    session_state: Optional[Dict[str, Any]] = None
+    session_state: Optional[Dict[str, Any]] = None,
+    forwarded_props: Any = None,
 ) -> AsyncIterator[BaseEvent]:
     """
     Stream a Agents workflow response as AG-UI events.
@@ -666,15 +711,21 @@ async def async_stream_agents_response(
     yield create_run_started_event(thread_id, run_id)
     
     message_id = str(uuid.uuid4())
+    shared = _SharedState(session_state, forwarded_props)
+    prev_metadata = get_host_metadata()
+    set_host_metadata(shared.metadata)
     
     try:
         # Check if agents has async start method
         if hasattr(agents, 'astart'):
             result = await agents.astart(user_input)
         elif hasattr(agents, 'start'):
-            # Run sync start in executor
+            # run_in_executor does not copy ContextVars; carry the host metadata.
             loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(None, agents.start, user_input)
+            ctx = contextvars.copy_context()
+            result = await loop.run_in_executor(
+                None, lambda: ctx.run(agents.start, user_input)
+            )
         else:
             raise ValueError("Agents must have 'start' or 'astart' method")
         
@@ -682,6 +733,8 @@ async def async_stream_agents_response(
         if isinstance(result, dict):
             task_status = result.get("task_status")
             if isinstance(task_status, Mapping) and "failed" in task_status.values():
+                for state_event in shared.changes():
+                    yield state_event
                 yield _run_failed_event(result.get("task_errors") or "a task failed", run_id)
                 return
         
@@ -700,9 +753,15 @@ async def async_stream_agents_response(
             yield TextMessageContentEvent(message_id=message_id, delta=content)
         
         yield TextMessageEndEvent(message_id=message_id)
+        for state_event in shared.changes():
+            yield state_event
         
         # Emit run finished
         yield create_run_finished_event(thread_id, run_id)
         
     except Exception as e:
+        for state_event in shared.changes():
+            yield state_event
         yield _run_failed_event(e, run_id)
+    finally:
+        set_host_metadata(prev_metadata)

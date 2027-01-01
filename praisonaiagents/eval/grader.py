@@ -14,9 +14,9 @@ import re
 from praisonaiagents._logging import get_logger
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, is_direct_openai_model, resolve_provider
 
 logger = get_logger(__name__)
 
@@ -36,6 +36,113 @@ def _normalize_litellm_params(params: Dict[str, Any]) -> Dict[str, Any]:
             # A LiteLLM whose model list predates Luna refuses any temperature.
             params.setdefault("drop_params", True)
     return params
+
+
+def _import_litellm(
+    message: str = (
+        "litellm is required for LLM grading. "
+        "Install with: pip install litellm"
+    ),
+):
+    """Lazy import litellm with a caller-specific install message."""
+    try:
+        import litellm
+        return litellm
+    except ImportError:
+        raise ImportError(message)
+
+
+def _use_direct_openai_eval(model: Optional[str], base_url: Optional[str]) -> bool:
+    """True when eval/judge calls should go directly through ``OpenAIClient``."""
+    if is_direct_openai_model(model):
+        return True
+    if not base_url or not isinstance(model, str) or not model:
+        return False
+    if "/" in model:
+        return model.startswith("openai/")
+    provider = resolve_provider(model)
+    # A native provider can also use an explicitly configured endpoint.
+    return provider != "anthropic" and not (
+        provider == "google" and model.lower().startswith("gemini")
+    )
+
+
+def _complete_eval(
+    params: Dict[str, Any],
+    *,
+    get_litellm: Optional[Callable[[], Any]] = None,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> Any:
+    """Run a sync scoring completion via OpenAIClient for bare/compatible OpenAI models, else LiteLLM."""
+    if _use_direct_openai_eval(params.get("model"), base_url):
+        from ..llm.openai_client import OpenAIClient, get_openai_client
+
+        private = bool(api_key or base_url)
+        client = OpenAIClient(api_key=api_key, base_url=base_url) if private else get_openai_client()
+        call_params = dict(params)
+        messages = call_params.pop("messages")
+        model_name = call_params.pop("model")
+        if isinstance(model_name, str) and model_name.startswith("openai/"):
+            model_name = model_name[len("openai/"):]
+        temperature = call_params.pop("temperature", None)
+        try:
+            return client.create_completion(
+                messages=messages,
+                model=model_name,
+                temperature=temperature,
+                stream=False,
+                **call_params,
+            )
+        finally:
+            if private:
+                client.close()
+    litellm = get_litellm() if get_litellm is not None else _import_litellm()
+    litellm_params = _normalize_litellm_params(dict(params))
+    if api_key is not None:
+        litellm_params.setdefault("api_key", api_key)
+    if base_url is not None:
+        litellm_params.setdefault("api_base", base_url)
+    return litellm.completion(**litellm_params)
+
+
+async def _acomplete_eval(
+    params: Dict[str, Any],
+    *,
+    get_litellm: Optional[Callable[[], Any]] = None,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> Any:
+    """Run an async scoring completion via OpenAIClient for bare/compatible OpenAI models, else LiteLLM."""
+    if _use_direct_openai_eval(params.get("model"), base_url):
+        from ..llm.openai_client import OpenAIClient, get_openai_client
+
+        private = bool(api_key or base_url)
+        client = OpenAIClient(api_key=api_key, base_url=base_url) if private else get_openai_client()
+        call_params = dict(params)
+        messages = call_params.pop("messages")
+        model_name = call_params.pop("model")
+        if isinstance(model_name, str) and model_name.startswith("openai/"):
+            model_name = model_name[len("openai/"):]
+        temperature = call_params.pop("temperature", None)
+        try:
+            return await client.acreate_completion(
+                messages=messages,
+                model=model_name,
+                temperature=temperature,
+                stream=False,
+                **call_params,
+            )
+        finally:
+            if private:
+                await client.aclose()
+    litellm = get_litellm() if get_litellm is not None else _import_litellm()
+    litellm_params = _normalize_litellm_params(dict(params))
+    if api_key is not None:
+        litellm_params.setdefault("api_key", api_key)
+    if base_url is not None:
+        litellm_params.setdefault("api_base", base_url)
+    return await litellm.acompletion(**litellm_params)
 
 # Tolerant matcher for judge field labels. Handles markdown bolding (**SCORE:**),
 # leading bullets/whitespace, and case variations - the default output style of
@@ -260,14 +367,32 @@ EXPECTED OUTPUT (ideal response):
                 "Install with: pip install litellm"
             )
     
-    def _completion_params(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
-        """Build the litellm completion arguments for ``messages``."""
-        return _normalize_litellm_params({
+    def _raw_completion_params(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+        """Build un-normalized completion arguments for ``messages``."""
+        return {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
-        })
+        }
+
+    def _completion_params(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+        """Build the litellm completion arguments for ``messages``."""
+        return _normalize_litellm_params(self._raw_completion_params(messages))
+
+    def _complete(self, messages: List[Dict[str, str]]) -> Any:
+        """Send a sync grading completion via OpenAIClient (bare OpenAI) or LiteLLM."""
+        return _complete_eval(
+            self._raw_completion_params(messages),
+            get_litellm=self._get_litellm,
+        )
+
+    async def _acomplete(self, messages: List[Dict[str, str]]) -> Any:
+        """Send an async grading completion via OpenAIClient (bare OpenAI) or LiteLLM."""
+        return await _acomplete_eval(
+            self._raw_completion_params(messages),
+            get_litellm=self._get_litellm,
+        )
     
     @staticmethod
     def _grading_error(
@@ -304,15 +429,9 @@ EXPECTED OUTPUT (ideal response):
         Raises:
             Exception: If the LLM call fails
         """
-        litellm = self._get_litellm()
-        
         try:
-            response = litellm.completion(
-                **self._completion_params(messages)
-            )
-            
+            response = self._complete(messages)
             return response.choices[0].message.content or ""
-            
         except Exception as e:
             logger.error(f"LLM call failed: {e}")
             raise
@@ -334,18 +453,15 @@ EXPECTED OUTPUT (ideal response):
         Returns:
             GradeResult with score, reasoning, and suggestions
         """
-        litellm = self._get_litellm()
-        
         prompt = self._build_prompt(input_text, output, expected_output)
         
         try:
-            response = litellm.completion(
-                **self._completion_params([{"role": "user", "content": prompt}])
-            )
+            response = self._complete([{"role": "user", "content": prompt}])
             
             response_text = response.choices[0].message.content or ""
             return self._parse_response(response_text, input_text, output, expected_output)
-            
+        except ImportError:
+            raise
         except Exception as e:
             logger.warning(f"Grading failed: {e}")
             return self._grading_error(e, input_text, output, expected_output)
@@ -367,18 +483,15 @@ EXPECTED OUTPUT (ideal response):
         Returns:
             GradeResult with score, reasoning, and suggestions
         """
-        litellm = self._get_litellm()
-        
         prompt = self._build_prompt(input_text, output, expected_output)
         
         try:
-            response = await litellm.acompletion(
-                **self._completion_params([{"role": "user", "content": prompt}])
-            )
+            response = await self._acomplete([{"role": "user", "content": prompt}])
             
             response_text = response.choices[0].message.content or ""
             return self._parse_response(response_text, input_text, output, expected_output)
-            
+        except ImportError:
+            raise
         except Exception as e:
             logger.warning(f"Async grading failed: {e}")
             return self._grading_error(e, input_text, output, expected_output)
