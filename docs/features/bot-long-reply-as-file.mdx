@@ -1,0 +1,366 @@
+---
+title: "Long Reply As File"
+sidebarTitle: "Long Reply As File"
+description: "Deliver an over-long agent reply as one reply.md file instead of a wall of chat messages"
+icon: "file-arrow-up"
+---
+
+When an answer would take more than 8 chat messages, PraisonAI can upload the whole thing as a single `reply.md` file instead.
+
+```python
+from praisonaiagents import Agent
+from praisonai.bots import Bot
+
+agent = Agent(name="assistant", instructions="Explain stack traces frame by frame.")
+bot = Bot("slack", agent=agent)
+bot.run()
+```
+
+Telegram, Discord, and Slack ship with this limit, but not every reply path uses it — see [When you get a file](#when-you-get-a-file).
+
+```mermaid
+graph LR
+    Reply[🤖 Agent reply] --> Count{✂️ More than<br/>8 messages?}
+    Count -->|No| Messages[💬 Chat messages]
+    Count -->|Yes| File[📎 One reply.md]
+    Messages --> User[✅ User]
+    File --> User
+
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Reply agent
+    class Count process
+    class Messages,File,User result
+```
+
+<Note>
+This needs a release after PraisonAI 4.14.0 ([PR #9149](https://github.com/MervinPraison/PraisonAI/pull/9149)).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Slack: on by default">
+
+A long Slack answer arrives as a file with no configuration.
+
+```python
+from praisonaiagents import Agent
+from praisonai.bots import Bot
+
+agent = Agent(name="reviewer", instructions="Review code in detail.")
+bot = Bot("slack", agent=agent)
+bot.run()
+```
+
+The Slack app needs the `files:write` scope to upload.
+
+</Step>
+
+<Step title="Telegram: turn streaming on">
+
+Telegram chat answers become a file only while streaming.
+
+```python
+from praisonaiagents import Agent
+from praisonai.bots import Bot
+
+agent = Agent(name="analyst", instructions="Write long Markdown reports.")
+bot = Bot("telegram", agent=agent, streaming={"mode": "draft"})
+bot.run()
+```
+
+</Step>
+
+<Step title="Change the limit">
+
+Subclass the adapter and register it to allow 20 messages before the file.
+
+```python
+from dataclasses import replace
+
+from praisonaiagents import Agent
+from praisonai.bots import Bot, SlackBot
+from praisonai.bots._registry import register_platform
+
+class RoomySlackBot(SlackBot):
+    @property
+    def platform_capabilities(self):
+        return replace(super().platform_capabilities, max_split_messages=20)
+
+register_platform("slack", RoomySlackBot)
+
+agent = Agent(name="reviewer", instructions="Review code in detail.")
+bot = Bot("slack", agent=agent)
+bot.run()
+```
+
+</Step>
+
+<Step title="Turn it off">
+
+Set the limit to `0` to always send chat messages.
+
+```python
+from dataclasses import replace
+
+from praisonaiagents import Agent
+from praisonai.bots import Bot, SlackBot
+from praisonai.bots._registry import register_platform
+
+class ChatOnlySlackBot(SlackBot):
+    @property
+    def platform_capabilities(self):
+        return replace(super().platform_capabilities, max_split_messages=0)
+
+register_platform("slack", ChatOnlySlackBot)
+
+agent = Agent(name="reviewer", instructions="Review code in detail.")
+bot = Bot("slack", agent=agent)
+bot.run()
+```
+
+</Step>
+</Steps>
+
+<Info>
+There is no YAML or CLI setting for the limit; it is a [platform capability](/features/bot-platform-capabilities).
+</Info>
+
+---
+
+## How It Works
+
+The reply is split as usual, then counted before anything is sent.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Bot as Bot adapter
+    participant Chat as Platform
+
+    User->>Agent: Paste a 300-line stack trace, explain each frame
+    Agent-->>Bot: ~50,000 characters of Markdown
+    Bot->>Bot: Split into 13 parts (limit is 8)
+    Bot->>Chat: Upload reply.md
+    alt Upload accepted
+        Chat-->>User: One file: "Full reply attached (13 parts)."
+    else Upload failed
+        Bot->>Chat: Send all 13 messages
+        Chat-->>User: The same answer as chat messages
+    end
+```
+
+### When you get a file
+
+On the built-in bots, a reply that quotes the user's message stays as chat messages.
+
+| Where the answer comes from | Telegram | Discord | Slack |
+|-----------------------------|----------|---------|-------|
+| Chat answer, streaming off (default) | Messages | Messages | **File** |
+| Chat answer, streaming on | **File** | Messages | **File** (see below) |
+| Telegram bot run by `praisonai gateway start` | Messages | — | — |
+| Gateway scheduled results ([durable outbox](/features/durable-delivery)) | **File** | **File** | **File** |
+
+Telegram `/retry` and command answers also quote the user, so they stay as messages. Calling `send_message` yourself makes a file on Discord only.
+
+<Note>
+**Slack streaming:** an answer streamed at the top level of a channel is split every 40,000 characters, so it takes over 320,000 characters to become a file. Threaded Slack replies are not streamed and use the usual limit.
+</Note>
+
+### Roughly how long is too long
+
+The limit counts messages, so the length depends on the platform.
+
+| Platform | Size of each message | File above roughly |
+|----------|---------------------:|-------------------:|
+| Telegram | 4,096 | 32,000 characters |
+| Discord | 2,000 | 16,000 characters |
+| Slack | 4,000 | 32,000 characters |
+
+### Decision flow
+
+Every check must pass, or the reply goes out as chat messages.
+
+```mermaid
+graph TB
+    Start[📝 Long reply] --> Limit{More parts than<br/>max_split_messages?}
+    Limit -->|No or limit is 0| Text[💬 Chat messages]
+    Limit -->|Yes| Media{Adapter can<br/>upload files?}
+    Media -->|No| Text
+    Media -->|Yes| Quote{Quote that the<br/>upload would lose?}
+    Quote -->|Yes| Text
+    Quote -->|No| Size{Within<br/>max_file_size_mb?}
+    Size -->|No| Text
+    Size -->|Yes| Upload{Upload<br/>accepted?}
+    Upload -->|No| Text
+    Upload -->|Yes| File[📎 reply.md]
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef fallback fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start input
+    class Limit,Media,Quote,Size,Upload check
+    class Text fallback
+    class File result
+```
+
+### Which setting to pick
+
+Most bots keep the default.
+
+```mermaid
+graph TB
+    Q{What do your<br/>users want?} -->|Short chats| Default[✅ Keep 8]
+    Q -->|Read answers inline| Raise[⚙️ Raise to 20]
+    Q -->|Never attachments| Off[⚙️ Set 0]
+
+    classDef question fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef config fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q question
+    class Raise,Off config
+    class Default result
+```
+
+---
+
+## Configuration Options
+
+One field on `PlatformCapabilities` sets the limit.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `max_split_messages` | `int` | `0` (no limit); `8` on the Telegram, Discord, and Slack adapters | Most chat messages one reply may use. Above this, the reply is uploaded as one `reply.md` file when `supports_media=True`. `0` turns the limit off. |
+
+| Adapter | `max_split_messages` | `supports_media` | `max_file_size_mb` |
+|---------|---------------------:|------------------|-------------------:|
+| `TelegramBot` | `8` | `True` | `50` |
+| `DiscordBot` | `8` | `True` | `8` |
+| `SlackBot` | `8` | `True` | `10` |
+| Custom adapter | `0` | `False` | `10` |
+
+<Card title="PlatformCapabilities Reference" icon="code" href="/sdk/reference/praisonaiagents/classes/PlatformCapabilities">
+  All platform capability fields
+</Card>
+
+---
+
+## Common Patterns
+
+### Long code reviews
+
+Large diffs arrive as one searchable file in Slack.
+
+```python
+from praisonaiagents import Agent
+from praisonai.bots import Bot
+
+agent = Agent(
+    name="reviewer",
+    instructions="Review the code and show every suggested change in a code block.",
+)
+bot = Bot("slack", agent=agent)
+bot.run()
+```
+
+### Verbose analysis
+
+A streamed Telegram report ends as one file.
+
+```python
+from praisonaiagents import Agent
+from praisonai.bots import Bot
+
+agent = Agent(name="analyst", instructions="Write a full Markdown report with headings.")
+bot = Bot("telegram", agent=agent, streaming={"mode": "draft"})
+bot.run()
+```
+
+The live preview stays until the upload is confirmed, then it is deleted. If the upload fails, the answer is delivered as chat messages.
+
+### Your own adapter
+
+A custom adapter opts in by declaring the limit and providing `send_media`.
+
+```python
+import asyncio
+
+from praisonaiagents import Agent
+from praisonaiagents.bots import BasePlatformAdapter, PlatformCapabilities, SendResult
+
+class ConsoleAdapter(BasePlatformAdapter):
+    capabilities = PlatformCapabilities(
+        max_message_length=2000,
+        max_split_messages=20,
+        supports_media=True,
+        max_file_size_mb=10,
+    )
+
+    async def connect(self, *, is_reconnect=False):
+        return True
+
+    async def disconnect(self):
+        pass
+
+    async def send(self, chat_id, content, **kwargs):
+        print(content)
+        return SendResult(ok=True)
+
+    async def send_media(self, chat_id, path, caption=None, thread_id=None):
+        print(thread_id, caption, path)
+
+    async def get_chat_info(self, chat_id):
+        return {}
+
+agent = Agent(name="assistant", instructions="Write very detailed answers.")
+answer = agent.start("Explain how TCP works.")
+
+asyncio.run(ConsoleAdapter().deliver("console", str(answer)))
+```
+
+The temporary file is removed after `send_media` returns, so read or upload it inside that method. Accept `thread_id` to keep the file in its thread, and `reply_to` to get a file for quoted replies too.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep the limit realistic">
+A long run of messages is tiring to read and can hit platform rate limits. `8` is a sensible default.
+</Accordion>
+<Accordion title="Give the bot permission to upload">
+Slack needs the `files:write` scope and Discord needs the Attach Files permission. Without it, the upload fails and the answer arrives as messages.
+</Accordion>
+<Accordion title="Watch for the fallback warning">
+A failed upload is tried once and then sends the usual chat messages; an upload that raises also logs a warning. A file over `max_file_size_mb` skips the upload and logs at debug level only.
+</Accordion>
+<Accordion title="Leave the streaming preview alone">
+The preview is removed only after the file is confirmed, so don't delete it yourself.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Bot Platform Capabilities" icon="sliders" href="/features/bot-platform-capabilities">
+  Per-platform limits and flags
+</Card>
+<Card title="Reply Delivery" icon="paper-plane" href="/features/bot-reply-delivery-reliability">
+  How long replies are split
+</Card>
+<Card title="Outbound Media Delivery" icon="photo-film" href="/features/outbound-media-delivery">
+  Send images and files from agents
+</Card>
+<Card title="Durable Outbound Delivery" icon="shield-check" href="/features/durable-delivery">
+  Retry and resume outbound replies
+</Card>
+</CardGroup>
