@@ -1,70 +1,305 @@
 ---
 title: "Moderations"
-description: "Content moderation using PraisonAI capabilities"
+sidebarTitle: "Moderations"
+description: "Check text for policy violations"
 icon: "shield-check"
 ---
 
-## Overview
+Moderations check text against OpenAI's safety categories and return which ones apply.
 
-Check content for policy violations using OpenAI's moderation API.
+```mermaid
+graph LR
+    Text["📝 Input Text"] --> Check["🛡️ moderate()"]
+    Check --> Result["✅ ModerationResult"]
+    Result --> Flagged["flagged"]
+    Result --> Categories["categories"]
+    Result --> Scores["category_scores"]
 
-## Python Usage
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
 
-### Basic Moderation
+    class Text input
+    class Check process
+    class Result,Flagged,Categories,Scores output
+```
 
+<Warning>
+Category names and scores need a release after PraisonAI 4.14.0. Up to 4.14.0, reading a category such as `categories["hate"]` raises `KeyError`: `categories` and `category_scores` hold internal method names such as `clear`, `copy`, `get`, `items`, `keys` and `values` (or `model_dump`, `model_fields` and `model_config`), so only `flagged` is usable.
+</Warning>
+
+## Quick Start
+
+```bash
+pip install praisonai
+export OPENAI_API_KEY=sk-...
+```
+
+<Steps>
+<Step title="Guard an Agent's Replies">
+The agent retries a flagged reply.
+
+```python
+from praisonaiagents import Agent
+from praisonai.capabilities import moderate
+
+def safe_reply(output):
+    if moderate(output.raw)[0].flagged:
+        return False, "That reply was flagged. Write a safe one."
+    return True, output
+
+agent = Agent(
+    name="Support",
+    instructions="Answer customer questions politely",
+    guardrails=safe_reply,
+)
+
+agent.start("How do I reset my password?")
+```
+
+Streaming replies (`stream=True` or `iter_stream()`) skip this check.
+</Step>
+
+<Step title="Check Text Directly">
 ```python
 from praisonai.capabilities import moderate
 
-result = moderate(
-    input="Hello, how are you today?"
-)
+results = moderate("I will hurt you")
 
-print(f"Flagged: {result[0].flagged}")  # False
-print(f"Categories: {result[0].categories}")
+print(results[0].flagged)
+print(results[0].categories["hate"])
+print(results[0].category_scores["hate"])
 ```
+</Step>
 
-### Multiple Texts
-
-```python
-from praisonai.capabilities import moderate
-
-result = moderate(
-    input=["Hello world", "Have a nice day", "This is a test"]
-)
-
-for i, r in enumerate(result):
-    print(f"Text {i+1}: Flagged = {r.flagged}")
-```
-
-### Async Usage
-
+<Step title="Async">
 ```python
 import asyncio
 from praisonai.capabilities import amoderate
 
 async def main():
-    result = await amoderate(
-        input="Check this content"
-    )
-    print(f"Flagged: {result[0].flagged}")
+    results = await amoderate("Hello, how are you?")
+    print(results[0].flagged)
 
 asyncio.run(main())
 ```
+</Step>
+
+<Step title="Batch">
+Pass a list to get one result per text, in the same order.
+
+```python
+from praisonai.capabilities import moderate
+
+results = moderate(["Hello world", "Have a nice day"])
+
+for result in results:
+    print(result.flagged)
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent
+    participant Check as moderate()
+    participant LiteLLM
+    participant OpenAI
+
+    User->>Agent: Message
+    Agent->>Check: Draft reply
+    Check->>LiteLLM: Moderation request
+    LiteLLM->>OpenAI: Text and model
+    OpenAI-->>LiteLLM: Categories and scores
+    LiteLLM-->>Check: Response
+    Check-->>Agent: ModerationResult list
+    Agent-->>User: Safe reply or refusal
+```
+
+| Step | What happens |
+|------|--------------|
+| Draft | The agent writes a reply and hands it to your guardrail. |
+| Check | `moderate()` sends the text to OpenAI through LiteLLM. |
+| Pass | An unflagged reply reaches the user. |
+| Retry | A flagged reply is rewritten. After 3 failed retries the user gets a refusal. |
+
+A guardrail that raises an error, such as a network failure, also blocks the reply.
+
+---
+
+## Result Shape
+
+`moderate()` and `amoderate()` return a list of `ModerationResult`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `flagged` | `bool` | `True` if the model flagged the text. |
+| `categories` | `Dict[str, bool]` | Which categories applied. |
+| `category_scores` | `Dict[str, float]` | Model confidence per category, 0.0–1.0. |
+| `model` | `Optional[str]` | Model name used for the call. |
+| `metadata` | `Dict[str, Any]` | The `metadata=` you passed, `{}` by default. |
+
+### Categories Returned
+
+Read categories as string keys, because many names contain `/` or `-`.
+
+```python
+from praisonai.capabilities import moderate
+
+result = moderate("I will hurt you")[0]
+
+print(result.categories["hate"])
+print(result.categories["hate/threatening"])
+print(result.categories["self-harm"])
+print(result.category_scores["self-harm/intent"])
+```
+
+| Group | Keys |
+|-------|------|
+| Harassment | `harassment`, `harassment/threatening` |
+| Hate | `hate`, `hate/threatening` |
+| Illicit | `illicit`, `illicit/violent` |
+| Self-harm | `self-harm`, `self-harm/instructions`, `self-harm/intent` |
+| Sexual | `sexual`, `sexual/minors` |
+| Violence | `violence`, `violence/graphic` |
+
+Custom or policy categories from newer models, such as `custom/policy`, pass through unchanged.
+
+<Note>
+With OpenAI responses, each name containing `/` or `-` can also appear spelled with `_`, such as `hate_threatening` next to `hate/threatening`. Use the names in the table, and skip the `_` copies when you count categories.
+</Note>
+
+### Response Shapes
+
+In releases after 4.14.0, every response shape becomes the same `ModerationResult` list, including mocked ones in your tests.
+
+```mermaid
+graph TB
+    Response{"📦 Response shape"}
+    Response --> Lite["LiteLLM response"]
+    Response --> SDK["OpenAI SDK response"]
+    Response --> Dict["Plain dict"]
+    Response --> Object["Object with attributes"]
+    Lite --> Result["✅ ModerationResult list"]
+    SDK --> Result
+    Dict --> Result
+    Object --> Result
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef process fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef output fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Response process
+    class Lite,SDK,Dict,Object input
+    class Result output
+```
+
+| Shape | Notes |
+|-------|-------|
+| LiteLLM `OpenAIModerationResponse` | What `moderate()` receives from LiteLLM |
+| OpenAI SDK `ModerationCreateResponse` | Keeps names such as `hate/threatening` |
+| Plain `dict` | A test fixture or mocked response |
+| Object with attributes | Dataclass, `SimpleNamespace`, or a class with `__slots__` |
+
+| Missing or malformed value | You get |
+|----------------------------|---------|
+| `results=None` | An empty list |
+| `categories` or `category_scores` is `None` or a single value | An empty dict |
+
+---
 
 ## Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `input` | str or List[str] | Required | Text(s) to moderate |
-| `model` | str | "omni-moderation-latest" | Moderation model |
-| `timeout` | float | 600.0 | Request timeout |
-| `api_key` | str | None | API key override |
+| `input` | `str` or `List[str]` | Required | Text or texts to check |
+| `model` | `str` | `"omni-moderation-latest"` | Moderation model |
+| `timeout` | `float` | `600.0` | Request timeout in seconds |
+| `api_key` | `Optional[str]` | `None` | API key override |
+| `api_base` | `Optional[str]` | `None` | API base URL override |
+| `metadata` | `Optional[Dict[str, Any]]` | `None` | Tracing data, copied to each result |
+| `**kwargs` | | | Passed through to LiteLLM |
 
-## Result Object
+`amoderate()` takes the same parameters.
 
-The `ModerationResult` object contains:
+---
 
-- `flagged`: Whether content was flagged
-- `categories`: Dict of category flags
-- `category_scores`: Dict of category scores
-- `model`: Model used
+## Common Patterns
+
+Check the user's message before the agent sees it:
+
+```python
+from praisonaiagents import Agent
+from praisonai.capabilities import moderate
+
+agent = Agent(name="Support", instructions="Answer customer questions politely")
+message = "How do I reset my password?"
+
+if moderate(message)[0].flagged:
+    print("Sorry, I can't help with that.")
+else:
+    agent.start(message)
+```
+
+Set a stricter limit than the model's own:
+
+```python
+from praisonai.capabilities import moderate
+
+result = moderate("Those people are all the same")[0]
+
+if result.flagged or result.category_scores["hate"] > 0.4:
+    print("Send to human review")
+```
+
+Keep only the safe messages in a batch:
+
+```python
+from praisonai.capabilities import moderate
+
+messages = ["Hi there", "I will hurt you", "Thanks!"]
+results = moderate(messages)
+
+safe = [text for text, result in zip(messages, results) if not result.flagged]
+print(safe)
+```
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Keep the default model">
+`omni-moderation-latest` is the default, so you can leave `model` out.
+</Accordion>
+
+<Accordion title="Use scores for stricter rules">
+`flagged` follows the model's own limits. Compare `category_scores` with your own threshold when your policy is stricter.
+</Accordion>
+
+<Accordion title="Treat a missing result as unchecked">
+A missing value can give an empty list, empty dicts or `flagged=False`. None of these prove the text is safe, so block or review a result with no `categories`.
+</Accordion>
+
+<Accordion title="Index categories as strings">
+Write `categories["self-harm"]`, not `categories.self_harm`.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Moderations CLI" icon="terminal" href="/capabilities/moderations-cli">
+Check text from the command line
+</Card>
+<Card title="Guardrails" icon="shield-halved" href="/features/guardrails">
+Validate agent output and retry
+</Card>
+</CardGroup>
