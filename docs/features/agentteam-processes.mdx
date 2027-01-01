@@ -228,10 +228,151 @@ graph LR
 | `next_tasks` on a loop task, a decision task without a `condition`, or another task with a `condition` | Lists the candidates; only one is followed |
 | `next_tasks` on a decision task with a `condition` | Not followed; only the `condition` starts a task |
 | `task_type="decision"` | The agent picks one of the `condition` keys; the matching task runs next |
-| No match, `"exit"` or `""` | The decision ends the workflow |
+| `"exit"`, `""` or `[]` | The decision ends the **whole** workflow, [including pending branches](#exit-conditions-end-the-whole-workflow) |
+| A reply that matches no `condition` key | The task is retried, then [fails](/features/conditional-branching#when-a-decision-fails). With your own `output_pydantic`, it ends the whole workflow like `"exit"` |
 | `[""]` or a name that no task has | The decision starts no task; the run ends when no branch is left |
 | `task_type="loop"` | Runs once per row of `input_file` (CSV or text) |
 | End | A task with no `next_tasks`, `condition`, `then_task` or `else_task` ends its branch; the run ends when no branch is left |
+
+### Exit conditions end the whole workflow
+
+A decision that routes to `"exit"` stops the whole team run, including fan-out branches that have not started.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Team as AgentTeam (workflow)
+    participant Check as check (decision)
+    participant Other as other (branch)
+    participant Join as join
+
+    User->>Team: team.start()
+    Team->>Team: run start, queue other
+    Team->>Check: run check
+    Check-->>Team: "stop" → "exit"
+    Team--xOther: never runs
+    Team--xJoin: never runs
+    Team-->>User: results so far
+```
+
+```python
+from praisonaiagents import Agent, Task, AgentTeam
+
+writer = Agent(name="Writer", instructions="Write one short line.")
+gate = Agent(name="Gate", instructions="Reply stop or go.")
+
+start = Task(name="start", description="Begin.", agent=writer,
+             is_start=True, next_tasks=["check", "other"])
+check = Task(name="check", description="Stop or go?", agent=gate,
+             task_type="decision",
+             condition={"stop": "exit", "go": ["after_check"]})
+after_check = Task(name="after_check", description="Continue.", agent=writer, next_tasks=["join"])
+other = Task(name="other", description="Write a side note.", agent=writer, next_tasks=["join"])
+join = Task(name="join", description="Combine the results.", agent=writer)
+
+team = AgentTeam(agents=[writer, gate],
+                 tasks=[start, check, after_check, other, join],
+                 process="workflow")
+team.start()  # "stop": only start and check run
+```
+
+The INFO log names the queued branches it skipped:
+
+```text
+Workflow exit condition met on decision: stop (ending whole workflow; skipping pending branches: ['other'])
+```
+
+| Condition value | Other pending branches |
+|---|---|
+| `"exit"`, `["exit"]`, `""`, `[]` | Skipped, the run ends |
+| `[""]` or a name that no task has | Still run |
+
+Branches run in `next_tasks` order, so a branch listed before `check` has already run when the decision is made.
+
+<Note>
+The skipped-branches log needs a `praisonaiagents` release newer than 1.14.0 ([PraisonAI #9066](https://github.com/MervinPraison/PraisonAI/pull/9066)); the exit behaviour is the same without it.
+</Note>
+
+### Unconditional cycles are warned
+
+A loop with no `decision` or `when` task to leave it logs a warning when the workflow starts.
+
+```mermaid
+graph LR
+    A[🅰️ a] -->|next_tasks| B[🅱️ b]
+    B -->|next_tasks| A
+    A -.-> W[⚠️ Warning at start]
+
+    classDef task fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class A,B task
+    class W warn
+```
+
+```python
+from praisonaiagents import Agent, Task, AgentTeam
+
+writer = Agent(name="Writer", instructions="Write one short line.")
+
+a = Task(name="a", description="Write a line.", agent=writer, is_start=True, next_tasks=["b"])
+b = Task(name="b", description="Improve the line.", agent=writer, next_tasks=["a"])
+
+team = AgentTeam(agents=[writer], tasks=[a, b], process="workflow")
+team.start()
+```
+
+```text
+Workflow cycle a -> b -> a has no decision or when-condition to exit; it will run until the iteration limit (12). Add a decision task with a condition (or a 'when' condition) to break the loop.
+```
+
+The loop still runs, up to `max_iter` (default 10) plus the number of tasks. Add a decision task to leave it:
+
+```mermaid
+graph LR
+    A[🅰️ a] --> B[🅱️ b]
+    B --> G{🔀 gate}
+    G -->|retry| A
+    G -->|done| E[✅ exit]
+
+    classDef task fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef gate fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class A,B task
+    class G gate
+    class E ok
+```
+
+```python
+from praisonaiagents import Agent, Task, AgentTeam
+
+writer = Agent(name="Writer", instructions="Write one short line.")
+judge = Agent(name="Judge", instructions="Say done or retry.")
+
+a = Task(name="a", description="Write a line.", agent=writer, is_start=True, next_tasks=["b"])
+b = Task(name="b", description="Improve the line.", agent=writer, next_tasks=["gate"])
+gate = Task(name="gate", description="Done or retry?", agent=judge,
+            task_type="decision",
+            condition={"retry": ["a"], "done": "exit"})
+
+team = AgentTeam(agents=[writer, judge], tasks=[a, b, gate], process="workflow")
+team.start()  # no warning
+```
+
+| Loop shape | Warning? |
+|---|---|
+| Plain `next_tasks`, or `then_task` without `when` | Yes |
+| Goes through a `decision` task with a `condition`, or a `when` task | No |
+| A second or later `next_tasks` name that leads back to the same task | No, that name is not followed |
+
+<Warning>
+No warning does not prove that a loop ends. A decision whose every answer leads back, or a `when` task whose both routes lead back, still runs to the iteration limit.
+</Warning>
+
+<Note>
+The cycle warning needs a `praisonaiagents` release newer than 1.14.0 ([PraisonAI #9066](https://github.com/MervinPraison/PraisonAI/pull/9066)).
+</Note>
 
 ---
 
