@@ -129,9 +129,10 @@ Needs a release newer than PraisonAI 4.14.0 (`praisonaiagents` 1.14.0).
 </Step>
 
 <Step title="Setting Up Push Notifications">
-Configure webhook notifications for automatic task status updates.
+Store a webhook for each task. The server sends nothing by itself, so see the [Complete Implementation Example](#complete-implementation-example) for delivery.
 
 ```python
+from fastapi.responses import JSONResponse
 from praisonaiagents import Agent, A2A
 from praisonaiagents.ui.a2a import TaskPushNotificationConfig, AuthenticationInfo
 
@@ -210,7 +211,7 @@ Configure webhook delivery for task status updates.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `id` | `str` | `None` | Configuration identifier |
-| `task_id` | `str` | Required | Task to monitor for updates |
+| `task_id` | `str` | `None` | Task to monitor for updates |
 | `url` | `str` | Required | Webhook endpoint URL |
 | `token` | `str` | `None` | Verification token |
 | `authentication` | `AuthenticationInfo` | `None` | Auth configuration |
@@ -402,6 +403,26 @@ class WebhookA2A(A2A):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._push_configs = {}
+        self._deliveries = set()
+        
+        # The server never calls a webhook itself, so watch task updates
+        update_status = self.task_store.update_status
+        
+        def update_and_notify(task_id, state, message=None):
+            before = self.task_store.get_task(task_id)
+            task = update_status(task_id, state, message)
+            if task is not before:
+                self._deliver_if_done(task)
+            return task
+        
+        self.task_store.update_status = update_and_notify
+    
+    def _deliver_if_done(self, task):
+        if task and task.status.state.value in ("completed", "failed", "cancelled"):
+            data = task.model_dump(mode="json", by_alias=True, exclude_none=True)
+            delivery = asyncio.create_task(self._notify_webhook(task.id, data))
+            self._deliveries.add(delivery)
+            delivery.add_done_callback(self._deliveries.discard)
     
     def get_agent_card(self):
         """Override to advertise push notification support."""
@@ -440,6 +461,8 @@ class WebhookA2A(A2A):
         }
         
         self._push_configs[task_id] = config
+        # The task may have finished before the webhook was set
+        self._deliver_if_done(self.task_store.get_task(task_id))
         
         return JSONResponse(content={
             "jsonrpc": "2.0",
@@ -509,7 +532,7 @@ class WebhookA2A(A2A):
         payload = {
             "taskId": task_id,
             "status": task_data.get("status"),
-            "timestamp": task_data.get("timestamp")
+            "timestamp": task_data["status"].get("timestamp")
         }
         
         try:
@@ -533,29 +556,32 @@ a2a.serve(port=8000)
 
 ### Webhook Client Configuration
 
+`A2AClient` has no method for webhooks, so post the request yourself. The server names each task, so submit first and register the webhook with the returned ID.
+
 ```python
 import asyncio
-from praisonaiagents.ui.a2a import A2AClient
+import aiohttp
 
-async def configure_webhook():
-    async with A2AClient("http://localhost:8000") as client:
-        # Set webhook for task notifications
-        config_response = await client.call_method(
-            "tasks/pushNotificationConfig/set",
-            {
-                "taskId": "task-123",
-                "url": "https://my-app.com/webhooks/a2a",
-                "token": "webhook-secret",
-                "authentication": {
-                    "scheme": "Bearer",
-                    "credentials": "my-auth-token"
-                }
-            }
-        )
-        
-        print("Webhook configured:", config_response)
+async def set_webhook(task_id, webhook_url, url="http://localhost:8000"):
+    request = {
+        "jsonrpc": "2.0",
+        "id": "1",
+        "method": "tasks/pushNotificationConfig/set",
+        "params": {"taskId": task_id, "url": webhook_url, "token": "webhook-secret"},
+    }
+    async with aiohttp.ClientSession() as session:
+        async with session.post(f"{url}/a2a", json=request) as response:
+            response.raise_for_status()
+            reply = await response.json()
+    if "error" in reply:
+        raise RuntimeError(reply["error"]["message"])
+    return reply["result"]
 
-asyncio.run(configure_webhook())
+async def main():
+    task_id = await send_in_background("Long running analysis")  # see Quick Start
+    await set_webhook(task_id, "https://my-app.com/webhooks/a2a")
+
+asyncio.run(main())
 ```
 
 ---
@@ -627,45 +653,27 @@ async def handle_a2a_webhook(request: Request):
     
     return {"received": True}
 
-# Client-side configuration
+# Client side: submit, then register (set_webhook is in Webhook Client Configuration)
 async def setup_webhook_task():
-    async with A2AClient("http://localhost:8000") as client:
-        # Configure webhook first
-        await client.call_method("tasks/pushNotificationConfig/set", {
-            "taskId": "future-task-id",
-            "url": "https://my-app.com/webhooks/a2a"
-        })
-        
-        # Submit task with webhook configured
-        task_id = await send_in_background("Long running analysis")  # see Quick Start
+    task_id = await send_in_background("Long running analysis")  # see Quick Start
+    await set_webhook(task_id, "https://my-app.com/webhooks/a2a")
 ```
 </Tab>
 
 <Tab title="Webhook Security">
 ```python
 import hmac
-import hashlib
 from fastapi import HTTPException
 
-async def verify_webhook_signature(request: Request, secret: str):
-    """Verify webhook signature for security."""
-    signature = request.headers.get("X-Webhook-Signature")
-    if not signature:
-        raise HTTPException(401, "Missing signature")
-    
-    body = await request.body()
-    expected = hmac.new(
-        secret.encode(),
-        body,
-        hashlib.sha256
-    ).hexdigest()
-    
-    if not hmac.compare_digest(f"sha256={expected}", signature):
-        raise HTTPException(401, "Invalid signature")
+def verify_webhook_token(request: Request, secret: str):
+    """Check the token the server sends back with each notification."""
+    token = request.headers.get("X-Webhook-Token", "")
+    if not hmac.compare_digest(token.encode(), secret.encode()):
+        raise HTTPException(401, "Invalid webhook token")
 
 @app.post("/webhooks/a2a")
 async def secure_webhook(request: Request):
-    await verify_webhook_signature(request, "webhook-secret")
+    verify_webhook_token(request, "webhook-secret")
     # Process webhook...
 ```
 </Tab>
@@ -725,6 +733,8 @@ async def task_with_timeout(client, message, timeout=600):
 Always validate webhook authenticity and implement proper error handling.
 
 ```python
+import hmac
+
 class SecureWebhookHandler:
     def __init__(self, secret_token: str):
         self.secret_token = secret_token
@@ -746,35 +756,22 @@ class SecureWebhookHandler:
 </Accordion>
 
 <Accordion title="Graceful Degradation">
-Design your application to work with or without push notifications.
+Read the Agent Card to choose between webhooks and polling.
 
 ```python
-class AdaptiveA2AClient:
-    def __init__(self, url: str):
-        self.client = A2AClient(url)
-        self.supports_push = None
-    
-    async def check_push_support(self):
-        try:
-            # Try to set a test webhook config
-            await self.client.call_method("tasks/pushNotificationConfig/set", {
-                "taskId": "test",
-                "url": "https://test.example.com"
-            })
-            self.supports_push = True
-        except:
-            self.supports_push = False
-    
-    async def submit_task(self, message: str):
-        if self.supports_push is None:
-            await self.check_push_support()
+from praisonaiagents.ui.a2a import A2AClient
+
+async def submit_task(message, url="http://localhost:8000"):
+    async with A2AClient(url) as client:
+        card = await client.get_agent_card()
+        task_id = await send_in_background(message, url)  # see Quick Start
         
-        if self.supports_push:
-            # Use webhooks for notification
-            return await self._submit_with_webhook(message)
-        else:
-            # Fall back to polling
-            return await self._submit_with_polling(message)
+        if card.capabilities.push_notifications:
+            # set_webhook is in Webhook Client Configuration
+            await set_webhook(task_id, "https://my-app.com/webhooks/a2a", url)
+            return task_id
+        
+        return await wait_for_completion(client, task_id)  # see Polling Pattern
 ```
 </Accordion>
 </AccordionGroup>
