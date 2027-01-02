@@ -413,6 +413,73 @@ def _request_stop_reason(method):
     return sync_call
 
 
+class _TextToolStreamBuffer:
+    """Buffer streamed text while a text-encoded tool call may be forming.
+
+    Shared by ``get_response(stream=True)`` and ``get_response_async(stream=True)``.
+    Passes text through immediately when hiding is disabled or once native
+    ``tool_calls`` appear; otherwise holds any suffix that may start a text tool
+    call until either it proves harmless or stream end runs ``recover_fn``.
+    """
+
+    def __init__(self, enabled: bool, *, json_answer: bool = False):
+        self.enabled = bool(enabled)
+        self.json_answer = bool(json_answer)
+        self.waiting = ""
+        self.sent_any = False
+        self.emitted_text = ""
+
+    def feed(self, content: Optional[str], *, has_native_tool_calls: bool = False) -> str:
+        """Accept a content delta and return the safe prefix ready to emit."""
+        if not content:
+            if self.waiting and has_native_tool_calls:
+                text, self.waiting = self.waiting, ""
+                self.sent_any = True
+                self.emitted_text += text
+                return text
+            return ""
+        if not self.enabled:
+            self.sent_any = True
+            self.emitted_text += content
+            return content
+        self.waiting += content
+        if has_native_tool_calls:
+            ready = len(self.waiting)
+        elif not self.json_answer and not self.sent_any and self.waiting.lstrip()[:1] in ("{", "["):
+            ready = 0
+        else:
+            from .adapters import _possible_call_at
+            ready = _possible_call_at(self.waiting)
+        if not ready:
+            return ""
+        text, self.waiting = self.waiting[:ready], self.waiting[ready:]
+        self.sent_any = True
+        self.emitted_text += text
+        return text
+
+    def flush(
+        self,
+        response_text: str,
+        *,
+        has_native_tool_calls: bool = False,
+        recover_fn: Optional[Callable[[], Any]] = None,
+    ) -> str:
+        """Flush any remaining safe prose at stream end."""
+        if not self.waiting:
+            return ""
+        waiting = self.waiting
+        self.waiting = ""
+        if not has_native_tool_calls and recover_fn is not None and recover_fn():
+            from .adapters import _text_without_tool_calls
+            sent = response_text[:-len(waiting)].lstrip()
+            kept = _text_without_tool_calls(response_text)
+            waiting = kept[len(sent):] if kept.startswith(sent) else ""
+        if waiting:
+            self.sent_any = True
+            self.emitted_text += waiting
+        return waiting
+
+
 class _ChatStreamEvents:
     """The stream events of one Chat Completions reply, as the plain OpenAI client sends them."""
 
@@ -420,6 +487,7 @@ class _ChatStreamEvents:
         """``callback`` is None when nobody listens; every method is a no-op then."""
         self._callback, self._model = callback, model
         self.answer_sent = False
+        self.tool_call_sent = False
 
     def _send(self, kind, **fields):
         if self._callback is not None:
@@ -429,25 +497,32 @@ class _ChatStreamEvents:
     def start(self):
         self._send("REQUEST_START", metadata={"model": self._model, "provider": "litellm"})
 
-    def delta(self, delta):
+    def text(self, content):
+        """Send answer text (FIRST_TOKEN on first piece, DELTA_TEXT thereafter)."""
+        if self._callback is not None and content:
+            self._send("DELTA_TEXT" if self.answer_sent else "FIRST_TOKEN", content=content)
+            self.answer_sent = True
+
+    def delta(self, delta, *, content_override=None):
         """Send what one chunk brought: reasoning, answer text and pieces of tool calls."""
         if self._callback is None:
             return
         reasoning = getattr(delta, "reasoning_content", None)
         if reasoning:
             self._send("DELTA_TEXT", content=reasoning, is_reasoning=True)
-        if delta.content:
-            self._send("DELTA_TEXT" if self.answer_sent else "FIRST_TOKEN", content=delta.content)
-            self.answer_sent = True
+        content = delta.content if content_override is None else content_override
+        if content:
+            self.text(content)
         for call in getattr(delta, "tool_calls", None) or ():
             self._send("DELTA_TOOL_CALL", tool_call={
                 "index": call.index, "id": call.id,
                 "name": call.function.name, "arguments": call.function.arguments})
+            self.tool_call_sent = True
 
     @property
     def answer_heard(self) -> bool:
-        """True when answer text reached a real stream listener (not a metrics-only emitter)."""
-        return self.answer_sent and getattr(
+        """True when answer text or tool-call deltas reached a real stream listener (not a metrics-only emitter)."""
+        return (self.answer_sent or self.tool_call_sent) and getattr(
             getattr(self._callback, "__self__", None), "has_callbacks", True
         )
 
@@ -630,6 +705,10 @@ _usage_sink = contextvars.ContextVar("praisonai_llm_usage_sink", default=None)
 _stop_reason_sink = contextvars.ContextVar("praisonai_llm_stop_reason_sink", default=None)
 _outer_stop_reason_sink = contextvars.ContextVar("praisonai_llm_outer_stop_reason_sink", default=None)
 _agent_request_limiter = contextvars.ContextVar("praisonai_llm_agent_request_limiter", default=None)
+# The LLM instance answering for an Agent that will display the approved reply
+# itself, and the LLM currently rendering a display_interaction call.
+_agent_display_llm = contextvars.ContextVar("praisonai_llm_agent_display_llm", default=None)
+_active_display_llm = contextvars.ContextVar("praisonai_llm_active_display_llm", default=None)
 _deferred_history_sink = contextvars.ContextVar("praisonai_llm_deferred_history_sink", default=None)
 # ``(llm, takes_over)`` bound by the owning Agent for one request. ``takes_over(error)`` is true
 # while the Agent would hand the request to its next fallback model for this error.
@@ -684,12 +763,32 @@ def _bind_agent_request_limiter(llm, limiter, cancel_token=None):
         _agent_request_limiter.reset(token)
 
 
+@contextmanager
+def _bind_agent_display_llm(llm):
+    """Mark ``llm`` as answering for an Agent that will display the approved reply itself."""
+    token = _agent_display_llm.set(llm)
+    try:
+        yield
+    finally:
+        _agent_display_llm.reset(token)
+
+
+@contextmanager
+def _bind_active_display_llm(llm):
+    """Record which LLM instance is currently executing a response method."""
+    token = _active_display_llm.set(llm)
+    try:
+        yield
+    finally:
+        _active_display_llm.reset(token)
+
+
 def _display_interaction(message, response, *, console=None, **options):
     """Show a question and its answer, unless an agent asked: it shows both itself, once the answer is approved."""
     from ..main import display_interaction
-    asked_by = _agent_request_limiter.get()
+    asked_by = _agent_display_llm.get()
     # A tool can use an LLM object of its own inside the agent's request. That one still shows its answers.
-    by_agent = asked_by is not None and getattr(asked_by[0], "console", None) is console
+    by_agent = asked_by is not None and _active_display_llm.get() is asked_by
     display_interaction(message, response, console=console, _answer_follows=by_agent, **options)
 
 
@@ -732,12 +831,12 @@ def _obey_passed_token(method):
     elif inspect.iscoroutinefunction(method):
         @wraps(method)
         async def call(self, *args, **kwargs):
-            with binding(self, kwargs.get("cancel_token"))():
+            with binding(self, kwargs.get("cancel_token"))(), _bind_active_display_llm(self):
                 return await method(self, *args, **kwargs)
     else:
         @wraps(method)
         def call(self, *args, **kwargs):
-            with binding(self, kwargs.get("cancel_token"))():
+            with binding(self, kwargs.get("cancel_token"))(), _bind_active_display_llm(self):
                 return method(self, *args, **kwargs)
     return call
 
@@ -5026,9 +5125,28 @@ Respond with ONLY a valid JSON tool call in this format:
                             tool_calls = []
                             response_text = ""
                             streaming_success = False
-                            
+                            _hide_text_tools = bool(formatted_tools and execute_tool_fn)
+                            _json_answer = bool(output_json or output_pydantic)
+
+                            def _emit_stream_text(text_piece: str) -> None:
+                                nonlocal _first_token_emitted, _last_content_time
+                                if _emit and text_piece:
+                                    now = time.perf_counter()
+                                    stream_callback(StreamEvent(
+                                        type=(
+                                            StreamEventType.FIRST_TOKEN
+                                            if not _first_token_emitted
+                                            else StreamEventType.DELTA_TEXT
+                                        ),
+                                        timestamp=now,
+                                        content=text_piece,
+                                    ))
+                                    _first_token_emitted = True
+                                    _last_content_time = now
+
                             # Wrap streaming with error handling for LiteLLM JSON parsing errors
                             try:
+                                _text_buf = _TextToolStreamBuffer(_hide_text_tools, json_answer=_json_answer)
                                 if verbose:
                                     # Verbose streaming: show display_generating during streaming
                                     with _get_live()(_get_display_functions()['display_generating']("", current_time), console=self.console, refresh_per_second=4) as live:
@@ -5049,19 +5167,21 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 response_text, tool_calls = self._process_stream_delta(
                                                     delta, response_text, tool_calls, formatted_tools
                                                 )
-                                                if _emit and getattr(delta, "content", None):
-                                                    stream_callback(StreamEvent(
-                                                        type=(
-                                                            StreamEventType.FIRST_TOKEN
-                                                            if not _first_token_emitted
-                                                            else StreamEventType.DELTA_TEXT
-                                                        ),
-                                                        timestamp=time.perf_counter(),
-                                                        content=delta.content,
-                                                    ))
-                                                    _first_token_emitted = True
-                                                    _last_content_time = time.perf_counter()
-                                                live.update(_get_display_functions()['display_generating'](response_text, current_time))
+                                                ready = _text_buf.feed(
+                                                    getattr(delta, "content", None),
+                                                    has_native_tool_calls=bool(tool_calls),
+                                                )
+                                                if ready:
+                                                    _emit_stream_text(ready)
+                                                    live.update(_get_display_functions()['display_generating'](_text_buf.emitted_text, current_time))
+                                        tail = _text_buf.flush(
+                                            response_text,
+                                            has_native_tool_calls=bool(tool_calls),
+                                            recover_fn=lambda: self._recover_text_tool_calls(response_text, formatted_tools),
+                                        )
+                                        if tail:
+                                            _emit_stream_text(tail)
+                                            live.update(_get_display_functions()['display_generating'](_text_buf.emitted_text, current_time))
                                 else:
                                     # Non-verbose streaming: no display_generating during streaming
                                     for chunk in self._completion_with_retry(
@@ -5081,18 +5201,19 @@ Respond with ONLY a valid JSON tool call in this format:
                                             response_text, tool_calls = self._process_stream_delta(
                                                 delta, response_text, tool_calls, formatted_tools
                                             )
-                                            if _emit and getattr(delta, "content", None):
-                                                stream_callback(StreamEvent(
-                                                    type=(
-                                                        StreamEventType.FIRST_TOKEN
-                                                        if not _first_token_emitted
-                                                        else StreamEventType.DELTA_TEXT
-                                                    ),
-                                                    timestamp=time.perf_counter(),
-                                                    content=delta.content,
-                                                ))
-                                                _first_token_emitted = True
-                                                _last_content_time = time.perf_counter()
+                                            ready = _text_buf.feed(
+                                                getattr(delta, "content", None),
+                                                has_native_tool_calls=bool(tool_calls),
+                                            )
+                                            if ready:
+                                                _emit_stream_text(ready)
+                                    tail = _text_buf.flush(
+                                        response_text,
+                                        has_native_tool_calls=bool(tool_calls),
+                                        recover_fn=lambda: self._recover_text_tool_calls(response_text, formatted_tools),
+                                    )
+                                    if tail:
+                                        _emit_stream_text(tail)
                                 streaming_success = True
                             except Exception as streaming_error:
                                 # Handle streaming errors with recovery logic
@@ -5107,6 +5228,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                             with _get_live()(_get_display_functions()['display_generating']("", current_time), console=self.console, refresh_per_second=4, transient=True) as live:
                                                 response_text = ""
                                                 tool_calls = []
+                                                _fb_buf = _TextToolStreamBuffer(_hide_text_tools, json_answer=_json_answer)
                                                 # Use streaming when verbose for progressive display
                                                 for chunk in self._completion_with_retry(
                                                     **self._build_completion_params(
@@ -5125,7 +5247,19 @@ Respond with ONLY a valid JSON tool call in this format:
                                                         response_text, tool_calls = self._process_stream_delta(
                                                             delta, response_text, tool_calls, formatted_tools
                                                         )
-                                                        live.update(_get_display_functions()['display_generating'](response_text, current_time))
+                                                        ready = _fb_buf.feed(
+                                                            getattr(delta, "content", None),
+                                                            has_native_tool_calls=bool(tool_calls),
+                                                        )
+                                                        if ready:
+                                                            live.update(_get_display_functions()['display_generating'](_fb_buf.emitted_text, current_time))
+                                                tail = _fb_buf.flush(
+                                                    response_text,
+                                                    has_native_tool_calls=bool(tool_calls),
+                                                    recover_fn=lambda: self._recover_text_tool_calls(response_text, formatted_tools),
+                                                )
+                                                if tail:
+                                                    live.update(_get_display_functions()['display_generating'](_fb_buf.emitted_text, current_time))
                                             
                                             # Clear the live display after completion
                                             self.console.print()
@@ -5260,6 +5394,10 @@ Respond with ONLY a valid JSON tool call in this format:
                                 with _get_live()(_get_display_functions()['display_generating']("", current_time), console=self.console, refresh_per_second=4, transient=True) as live:
                                     response_text = ""
                                     tool_calls = []
+                                    _live_buf = _TextToolStreamBuffer(
+                                        bool(formatted_tools and execute_tool_fn),
+                                        json_answer=bool(output_json or output_pydantic),
+                                    )
                                     # Use streaming when verbose for progressive display
                                     for chunk in self._completion_with_retry(
                                         **self._build_completion_params(
@@ -5278,7 +5416,19 @@ Respond with ONLY a valid JSON tool call in this format:
                                             response_text, tool_calls = self._process_stream_delta(
                                                 delta, response_text, tool_calls, formatted_tools
                                             )
-                                            live.update(_get_display_functions()['display_generating'](response_text, current_time))
+                                            ready = _live_buf.feed(
+                                                getattr(delta, "content", None),
+                                                has_native_tool_calls=bool(tool_calls),
+                                            )
+                                            if ready:
+                                                live.update(_get_display_functions()['display_generating'](_live_buf.emitted_text, current_time))
+                                    tail = _live_buf.flush(
+                                        response_text,
+                                        has_native_tool_calls=bool(tool_calls),
+                                        recover_fn=lambda: self._recover_text_tool_calls(response_text, formatted_tools),
+                                    )
+                                    if tail:
+                                        live.update(_get_display_functions()['display_generating'](_live_buf.emitted_text, current_time))
                                 
                                 # Clear the live display after completion
                                 self.console.print()
@@ -7704,6 +7854,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         events = _ChatStreamEvents(
                             kwargs.get("stream_callback") if kwargs.get("emit_events") else None, self.model)
                         events.start()
+                        _text_buf = _TextToolStreamBuffer(
+                            bool(formatted_tools and execute_tool_fn),
+                            json_answer=bool(output_json or output_pydantic),
+                        )
                         try:
                             async for chunk in await self._acompletion_with_retry(
                                 **self._build_completion_params(
@@ -7722,16 +7876,31 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     response_text, tool_calls = self._process_stream_delta(
                                         delta, response_text, tool_calls, formatted_tools
                                     )
-                                    events.delta(delta)
-                                    if verbose and delta.content:
+                                    ready = _text_buf.feed(
+                                        getattr(delta, "content", None),
+                                        has_native_tool_calls=bool(tool_calls),
+                                    )
+                                    events.delta(delta, content_override=ready)
+                                    if verbose and ready:
                                         print("\033[K", end="\r")
                                         print(f"Generating... {time.time() - start_time:.1f}s", end="\r")
+                            tail = _text_buf.flush(
+                                response_text,
+                                has_native_tool_calls=bool(tool_calls),
+                                recover_fn=lambda: self._recover_text_tool_calls(response_text, formatted_tools),
+                            )
+                            if tail:
+                                events.text(tail)
+                                if verbose:
+                                    print("\033[K", end="\r")
+                                    print(f"Generating... {time.time() - start_time:.1f}s", end="\r")
                             events.end()
                         except (BudgetExceededError, InterruptedError):
                             raise
                         except Exception as streaming_error:
                             # As get_response(): ask once more without streaming when a chunk
-                            # cannot be read. Not after a listener got text, it would come twice.
+                            # cannot be read. Not after a listener got text or tool-call deltas,
+                            # they would come twice or conflict with the retried call.
                             if events.answer_heard or not self._is_streaming_error_recoverable(streaming_error):
                                 raise
                             logger.warning(f"The stream broke, asking again without streaming: {streaming_error}")
@@ -10415,19 +10584,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 response_text = response.choices[0].message.content.strip() if response.choices[0].message.content else ""
 
             if verbose:
-                _get_display_functions()['display_interaction'](
-                    prompt if isinstance(prompt, str) else prompt[0].get("text", ""),
-                    response_text,
-                    markdown=markdown,
-                    generation_time=time.time() - start_time,
-                    console=console or self.console,
-                    agent_name=agent_name,
-                    agent_role=agent_role,
-                    agent_tools=agent_tools,
-                    task_name=task_name,
-                    task_description=task_description,
-                    task_id=task_id
-                )
+                with _bind_active_display_llm(self):
+                    _get_display_functions()['display_interaction'](
+                        prompt if isinstance(prompt, str) else prompt[0].get("text", ""),
+                        response_text,
+                        markdown=markdown,
+                        generation_time=time.time() - start_time,
+                        console=console or self.console,
+                        agent_name=agent_name,
+                        agent_role=agent_role,
+                        agent_tools=agent_tools,
+                        task_name=task_name,
+                        task_description=task_description,
+                        task_id=task_id
+                    )
             
             return response_text.strip() if response_text else ""
 
@@ -10511,19 +10681,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 response_text = response.choices[0].message.content.strip() if response.choices[0].message.content else ""
 
             if verbose:
-                _get_display_functions()['display_interaction'](
-                    prompt if isinstance(prompt, str) else prompt[0].get("text", ""),
-                    response_text,
-                    markdown=markdown,
-                    generation_time=time.time() - start_time,
-                    console=console or self.console,
-                    agent_name=agent_name,
-                    agent_role=agent_role,
-                    agent_tools=agent_tools,
-                    task_name=task_name,
-                    task_description=task_description,
-                    task_id=task_id
-                )
+                with _bind_active_display_llm(self):
+                    _get_display_functions()['display_interaction'](
+                        prompt if isinstance(prompt, str) else prompt[0].get("text", ""),
+                        response_text,
+                        markdown=markdown,
+                        generation_time=time.time() - start_time,
+                        console=console or self.console,
+                        agent_name=agent_name,
+                        agent_role=agent_role,
+                        agent_tools=agent_tools,
+                        task_name=task_name,
+                        task_description=task_description,
+                        task_id=task_id
+                    )
             
             return response_text.strip() if response_text else ""
 

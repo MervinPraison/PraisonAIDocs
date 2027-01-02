@@ -623,6 +623,7 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
         from ..agent.tools_placement import ensure_tools_placed
 
         ensure_tools_placed(executor_agent)
+    getattr(executor_agent, "_ensure_skills_ready", lambda: None)()  # adds the skill tools
 
     # Ensure tools are available from both task and agent (create copy to avoid mutation)
     tools = list(task.tools or [])
@@ -1744,6 +1745,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         # the helper from falling back to the *synchronous* initialize_memory()
         # (which would block the event loop and duplicate a failed backend attempt)
         # when the async init above did not populate task.memory.
+        pending = getattr(task.agent, '_skills_pending', None)
+        if pending is not None and pending() is True:  # reads skill files, so not on the event loop
+            await asyncio.to_thread(task.agent._ensure_skills_ready)
         context = _build_execution_context(self, task_id, skip_memory_init=True)
         if task_id in self._task_forks:  # see _run_async_batch; a retry keeps its fork
             if self._task_forks[task_id] is None:
@@ -1759,11 +1763,12 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         with _record_turns():
             async with get_concurrency_registry().throttle(context.executor_agent.name):
-                agent_output = await _execute_with_agent_async(
-                    context.executor_agent, context.task_prompt, context.task,
-                    context.tools, stream=self.stream,
-                    task_description=context.task_description
-                )
+                with self._track_task_history(context.executor_agent):
+                    agent_output = await _execute_with_agent_async(
+                        context.executor_agent, context.task_prompt, context.task,
+                        context.tools, stream=self.stream,
+                        task_description=context.task_description
+                    )
 
             # Process result using DRY helper
             task_result = _process_task_result(self, context, agent_output)
@@ -2168,7 +2173,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             forks, self._task_forks = self._task_forks, {}
             for agent, ids, known in shared:
                 for fork in filter(None, map(forks.get, ids)):
-                    agent._adopt_fork(fork, known)
+                    with self._track_task_history(agent):
+                        agent._adopt_fork(fork, known)
 
     async def _gather_with_isolation(self, coros):
         """Gather async tasks with exception isolation.
@@ -2929,11 +2935,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         from ..agent.chat_mixin import _record_turns
 
         with _record_turns():
-            agent_output = _execute_with_agent_sync(
-                context.executor_agent, context.task_prompt, context.task,
-                context.tools, stream=self.stream,
-                task_description=context.task_description
-            )
+            with self._track_task_history(context.executor_agent):
+                agent_output = _execute_with_agent_sync(
+                    context.executor_agent, context.task_prompt, context.task,
+                    context.tools, stream=self.stream,
+                    task_description=context.task_description
+                )
 
             # Process result using DRY helper
             task_result = _process_task_result(self, context, agent_output)
@@ -3534,12 +3541,32 @@ class AgentTeam(SpawnAnnounceProtocol):
                 else:
                     variables[name] = previous
 
+    @contextlib.contextmanager
     def _agent_histories(self, fresh):
         """Scope of one run: a fresh one starts without the messages of earlier runs."""
         from ..agent.agent import _run_histories
-        return _run_histories(
+        prev = getattr(self, "_active_run_history", None)
+        with _run_histories(
             lambda: [*(self.agents or []), *(task.agent for task in self.tasks.values())],
-            self.__dict__.setdefault("_histories_of_last_run", {}), fresh)
+            self.__dict__.setdefault("_histories_of_last_run", {}),
+            fresh,
+            per_step=True,
+        ) as tracker:
+            self._active_run_history = tracker
+            try:
+                yield tracker
+            finally:
+                self._active_run_history = prev
+
+    @contextlib.contextmanager
+    def _track_task_history(self, agent):
+        """Attribute only messages added during this task execution to the active run."""
+        tracker = getattr(self, "_active_run_history", None)
+        if tracker is None:
+            yield
+            return
+        with tracker.step(agent):
+            yield
 
     def _reset_if_previous_run_finished(self):
         """Make a repeated ``start()``/``astart()`` a fresh run.

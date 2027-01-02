@@ -125,7 +125,8 @@ class _AdmittedTurn:
                 return value
 
             allow = raw.get("allow_tools")
-            fields = {k: _names(raw.get(k) or []) for k in ("deny_tools", "deny_substrings")}
+            fields = {k: _names([] if raw.get(k) is None else raw[k])
+                      for k in ("deny_tools", "deny_substrings")}
             allow_names = None if allow is None else _names(allow)
             if None in fields.values() or (allow is not None and allow_names is None):
                 return None
@@ -458,6 +459,27 @@ class InboundJournal:
             return None
         authority = payload.get("authority") if isinstance(payload, dict) else None
         return authority if isinstance(authority, dict) else None
+
+    def _account_for_redelivery(
+        self, platform: str, account: str, legacy_account: str,
+        channel_id: str, message_id: str,
+    ) -> str:
+        """Keep a persisted message on its pre-normalization journal identity."""
+        cutoff = time.time() - self.ttl_seconds
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT account FROM ingress_journal
+                WHERE platform = ? AND account IN (?, ?) AND channel_id = ? AND message_id = ?
+                  AND (status != 'completed' OR completed_at > ? OR completed_at IS NULL)
+                  AND (status != 'quarantined' OR ts > ?)
+                """,
+                (platform, account, legacy_account, channel_id, message_id, cutoff, cutoff),
+            ).fetchall()
+        accounts = {row[0] for row in rows}
+        if account not in accounts and legacy_account in accounts:
+            return legacy_account
+        return account
 
     def is_handled(
         self, platform: str, account: str, channel_id: str, message_id: str

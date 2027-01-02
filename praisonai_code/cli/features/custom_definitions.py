@@ -30,11 +30,11 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import yaml
 
-from ...cli.utils.project import get_git_root
+from ...cli.utils.project import check_in_project, get_git_root, project_root
 
 
 @dataclass
@@ -65,6 +65,9 @@ MODE_RULES: Dict[str, Dict[str, str]] = {
         "read:*": "allow",
         "edit:*": "deny",
         "write:*": "deny",
+        "delete:*": "deny",
+        "move:*": "deny",
+        "copy:*": "deny",
         "bash:*": "deny",
         "execute:*": "deny",
     },
@@ -73,6 +76,9 @@ MODE_RULES: Dict[str, Dict[str, str]] = {
         "read:*": "allow",
         "edit:*": "deny",
         "write:*": "deny",
+        "delete:*": "deny",
+        "move:*": "deny",
+        "copy:*": "deny",
         "bash:*": "deny",
         "execute:*": "deny",
     },
@@ -81,6 +87,9 @@ MODE_RULES: Dict[str, Dict[str, str]] = {
         "read:*": "allow",
         "edit:*": "deny",
         "write:*": "deny",
+        "delete:*": "deny",
+        "move:*": "deny",
+        "copy:*": "deny",
         "bash:*": "ask",
         "execute:*": "deny",
     },
@@ -180,6 +189,28 @@ def _permission_block(data: Dict[str, Any]) -> Any:
     return data.get("permission")
 
 
+def _rules_by_name(rules: Dict[str, str]) -> Dict[str, str]:
+    """Rules for the tools that change files or run code but have no path or command to match.
+
+    Each follows the rule for all of its kind in *rules*, such as ``execute:*``.
+    """
+    try:
+        from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
+        from praisonaiagents.approval.utils import FILE_EDIT_TOOLS, target_prefixes
+    except ImportError:  # an older core has no such lists
+        return {}
+    critical = {name for name, risk in DEFAULT_DANGEROUS_TOOLS.items() if risk == "critical"}
+    named = {}
+    # The files of a patch are checked by the edit, write and delete rules.
+    for name in sorted((FILE_EDIT_TOOLS | critical) - {"apply_patch"}):
+        kinds = ("edit", "write") if name in FILE_EDIT_TOOLS else (
+            ("bash",) if name.endswith("execute_command") else ("execute",))
+        actions = {rules.get(f"{kind}:*") for kind in kinds}
+        if not target_prefixes(name) and "allow" not in actions:
+            named[f"tool:{name}"] = "ask" if "ask" in actions else "deny"
+    return named
+
+
 def resolve_permission_config(
     permission: Optional[Dict[str, Any]] = None,
     mode: Optional[str] = None,
@@ -192,7 +223,8 @@ def resolve_permission_config(
     (``{"shell": {"git *": "ask", "*": "deny"}}``). Bare capability keys
     (e.g. ``read``) are normalised to glob patterns (``read:*``).
 
-    Precedence: explicit ``permission`` rules override ``mode`` defaults.
+    Precedence: explicit ``permission`` rules override ``mode`` defaults. The
+    first match decides, so they stand before the rule of the mode for their kind.
 
     Returns:
         A flat dict suitable for ``ApprovalConfig(permissions=...)``, or
@@ -205,6 +237,7 @@ def resolve_permission_config(
             an unrestricted agent.
     """
     config: Dict[str, str] = {}
+    mode_rules: Dict[str, str] = {}
 
     if mode:
         mode_key = str(mode).strip().lower()
@@ -213,7 +246,7 @@ def resolve_permission_config(
                 f"Unknown agent permission mode: {mode!r}. "
                 f"Valid modes: {sorted(MODE_RULES)}"
             )
-        config.update(MODE_RULES[mode_key])
+        mode_rules = MODE_RULES[mode_key]
 
     if permission:
         for capability, value in permission.items():
@@ -238,6 +271,17 @@ def resolve_permission_config(
                 # Flat capability → action. Normalise bare capability to glob.
                 pattern = capability if ":" in capability else f"{capability}:*"
                 config[pattern] = action
+
+    if mode_rules:
+        own, config = config, {}
+        for pattern, action in mode_rules.items():
+            config.update((p, a) for p, a in own.items() if p.startswith(pattern[:-1]))
+            config.setdefault(pattern, action)
+        for pattern, action in _rules_by_name({**mode_rules, **own}).items():
+            name = pattern[len("tool:"):]
+            if not {pattern, f"{pattern}:*", f"{name}:*"} & own.keys():  # its own rule in the block
+                config[pattern] = action
+        config.update(own)
 
     return config if config else None
 
@@ -376,22 +420,16 @@ class CustomDefinitionsDiscovery:
     def _discover_from_dir(self, base_dir: Path, source: str) -> None:
         """Discover definitions from a specific directory."""
         # Discover agents
-        agents_dir = base_dir / "agents"
-        if agents_dir.exists() and agents_dir.is_dir():
-            for file_path in agents_dir.iterdir():
-                if file_path.suffix in [".md", ".yaml", ".yml"]:
-                    agent = self._load_agent(file_path, source)
-                    if agent:
-                        self._agents[agent.name] = agent
+        for file_path in self._definition_files(base_dir / "agents", (".md", ".yaml", ".yml"), source):
+            agent = self._load_agent(file_path, source)
+            if agent:
+                self._agents[agent.name] = agent
         
         # Discover commands
-        commands_dir = base_dir / "commands"
-        if commands_dir.exists() and commands_dir.is_dir():
-            for file_path in commands_dir.iterdir():
-                if file_path.suffix == ".md":
-                    command = self._load_command(file_path, source)
-                    if command:
-                        self._commands[command.name] = command
+        for file_path in self._definition_files(base_dir / "commands", (".md",), source):
+            command = self._load_command(file_path, source)
+            if command:
+                self._commands[command.name] = command
 
         # Discover tools (project-local Python modules). Loading executes
         # user code, so it is gated by the same PRAISONAI_ALLOW_LOCAL_TOOLS
@@ -410,6 +448,25 @@ class CustomDefinitionsDiscovery:
                     for tool in self._load_tools(file_path, source):
                         self._tools[tool.name] = tool
     
+    def _definition_files(self, folder: Path, suffixes: Tuple[str, ...], source: str) -> Iterator[Path]:
+        """Yield the definition files of *folder*, for a project only those inside it."""
+        if not folder.is_dir():
+            return
+        root = project_root(folder.parent.parent) if source == "project" else None
+
+        def usable(path: Path) -> bool:
+            try:
+                if root:
+                    check_in_project(path, root)
+                return True
+            except ValueError as e:
+                import logging
+                logging.warning(f"Left out {path}: {e}")
+                return False
+
+        if usable(folder):
+            yield from (p for p in folder.iterdir() if p.suffix in suffixes and usable(p))
+
     def _load_agent(self, file_path: Path, source: str) -> Optional[CustomAgent]:
         """Load an agent definition from a file."""
         name = file_path.stem

@@ -30,15 +30,62 @@ from functools import partial, wraps
 from urllib.parse import urlsplit
 from pathlib import Path
 
+import praisonaiagents.llm._cost as _cost
+import praisonaiagents.main as _main
+import praisonaiagents.telemetry.token_collector as _token_collector
 from .._lazy import LazyModule as _LazyModule, create_lazy_getattr as _create_lazy_getattr
+from ..agent.run_outcome import classify_finish_reason as _classify_finish_reason
 from ..errors import BudgetExceededError, ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
+from ._continuation import OutputContinuation as _OutputContinuation, is_structured as _is_structured
 from .error_classifier import _is_billing_response, is_hook_failure
 from .model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
+
+_DEFAULT_EXECUTE_SYNC_CALLBACK = _main.execute_sync_callback
+_JSON_PRIMITIVES = (str, int, float, bool, type(None))
+_AWAITED_FN = None
+_COPY_CTX_FN = None
+
+
+def _has_sync_callback(display_type: str) -> bool:
+    """Return True if a sync callback is registered for *display_type* (or patched)."""
+    if _main.execute_sync_callback is not _DEFAULT_EXECUTE_SYNC_CALLBACK:
+        return True
+    return display_type in _main.sync_display_callbacks
+
+
+def _is_ready_openai_schema(obj: Any, depth: int = 0) -> bool:
+    """Return True if *obj* is pure JSON-serializable data needing no array schema fixes."""
+    if depth > 32:
+        return False
+    t = type(obj)
+    if t in _JSON_PRIMITIVES:
+        return True
+    if t is dict:
+        if obj.get("type") == "array" and "items" not in obj:
+            return False
+        next_depth = depth + 1
+        for k, v in obj.items():
+            if type(k) is not str:
+                return False
+            if type(v) in _JSON_PRIMITIVES:
+                continue
+            if not _is_ready_openai_schema(v, next_depth):
+                return False
+        return True
+    if t is list:
+        next_depth = depth + 1
+        for item in obj:
+            if type(item) in _JSON_PRIMITIVES:
+                continue
+            if not _is_ready_openai_schema(item, next_depth):
+                return False
+        return True
+    return False
 
 # pydantic loads on first use: a plain text task never needs it, and it is a
 # large share of that task's first answer.
@@ -850,10 +897,7 @@ def _create_once(client: Any, responses: bool, once: bool = True) -> Callable:
     A client of another class, or one whose ``create`` was replaced (by a
     tracer), is used as it is: a copy would lose the replacement.
     """
-    def create_of(owner):
-        return (owner.responses if responses else owner.chat.completions).create
-
-    create = create_of(client)
+    create = (client.responses if responses else client.chat.completions).create
     if not once or getattr(client, "max_retries", 0) == 0:
         return create
     if hasattr(type(client), "without_retries"):  # the fast client
@@ -862,13 +906,209 @@ def _create_once(client: Any, responses: bool, once: bool = True) -> Callable:
         single = client.with_options(max_retries=0)
     else:
         return create
-    once = create_of(single)
-    same = type(once) is type(create) and getattr(once, "__func__", None) is getattr(create, "__func__", None)
-    return once if same else create
+    once_create = (single.responses if responses else single.chat.completions).create
+    same = type(once_create) is type(create) and getattr(once_create, "__func__", None) is getattr(create, "__func__", None)
+    return once_create if same else create
 
 
 async def _async_single_chunk(response: Any):
     yield _completion_to_stream_chunk(response)
+
+
+def _is_token_cancelled(cancel_token: Any) -> bool:
+    if cancel_token is None:
+        return False
+    is_set = getattr(cancel_token, "is_set", None)
+    return bool(is_set()) if is_set is not None else False
+
+
+def _record_stop_reason(client: Any, reason: str, on_stop_reason: Optional[Callable]) -> str:
+    client._last_stop_reason = reason
+    if on_stop_reason is not None:
+        on_stop_reason(reason)
+    return reason
+
+
+def _raise_if_token_cancelled(client: Any, cancel_token: Any, on_stop_reason: Optional[Callable]) -> None:
+    if _is_token_cancelled(cancel_token):
+        _record_stop_reason(client, "cancelled", on_stop_reason)
+        reason = getattr(cancel_token, "reason", None) or "cancelled"
+        raise InterruptedError(f"OpenAI request cancelled: {reason}")
+
+
+def _make_in_turn(client: Any, cancel_token: Any, model: str, agent_name: Optional[str], paid: Any, on_stop_reason: Optional[Callable]) -> Callable:
+    def _raise_if_cancelled() -> None:
+        _raise_if_token_cancelled(client, cancel_token, on_stop_reason)
+
+    def _count_late_reply(reply):
+        client._track_token_usage(reply, model, agent_name)
+        if paid.report is not None:
+            paid.report(reply)
+
+    def _in_turn(create):
+        # End the request, and each read of its stream, with the turn.
+        from ..utils.turn_limit import aopen
+
+        async def send(**params):
+            late = None
+            if getattr(cancel_token, "counts_cut_request", False) is True:
+                late = _count_late_reply
+                _end_retries_with_turn(client.async_client)
+            return await aopen(_raise_if_cancelled, create(**params), params.get("stream"), late)
+        return send
+
+    return _in_turn
+
+
+def _make_before_request(rate_limiter: Any, use_sync_rate_limiter: bool, client: Any, cancel_token: Any, on_stop_reason: Optional[Callable]) -> Callable:
+    # Synchronous Agent calls run on per-thread event loops. Keep
+    # shared limiters on their thread-safe synchronous acquisition.
+    acquire_async = None if use_sync_rate_limiter else getattr(
+        rate_limiter, "acquire_async", None
+    )
+
+    def _raise_if_cancelled() -> None:
+        _raise_if_token_cancelled(client, cancel_token, on_stop_reason)
+
+    def _stop_waiting() -> None:
+        # For another thread: only the loop sets the stop reason.
+        if _is_token_cancelled(cancel_token):
+            raise InterruptedError("cancelled")
+
+    async def _before_request() -> None:
+        if not _is_token_cancelled(cancel_token):
+            try:
+                if cancel_token is None:
+                    await (asyncio.to_thread(rate_limiter.acquire) if acquire_async is None
+                           else acquire_async())
+                else:
+                    from ..utils.turn_limit import acall, call
+                    # call(): a loop that closes waits for its pool, not for this limiter.
+                    await acall(_raise_if_cancelled, acquire_async() if acquire_async else
+                                asyncio.to_thread(call, _stop_waiting, rate_limiter.acquire))
+            except asyncio.CancelledError as cancelled:
+                raise _RequestLimitCancelled(*cancelled.args)
+        _raise_if_cancelled()
+
+    return _before_request
+
+
+def _make_wrap_followup(client, followup_backoff, cancel_token, in_turn, before_request, continuation, messages):
+    def _wrap_followup(create, responses=None):
+        # Only retry opening the request. Never replay tools or a partial stream.
+        # ``responses``: the error and parameters of a Responses request that failed
+        # just before. A model that Chat Completions does not serve waits for that one.
+        async def send(**params):
+            attempt, request, stream, on_responses = 0, create, params.get("stream"), False
+            while True:
+                try:
+                    req = continuation.prepare(params, messages)
+                    result = await (in_turn(request) if in_turn is not None else request)(**req)
+                    break
+                except Exception as exc:
+                    if continuation.retry_with_prompt(exc, params, messages):
+                        if before_request is not None:
+                            await before_request()
+                        continue
+                    if not followup_backoff:
+                        raise
+                    from .error_classifier import _refuses_to_stream
+                    if _refuses_to_stream(exc, params):
+                        raise  # do not wait after a 501: the caller asks again without streaming
+                    error = exc
+                    if responses and not on_responses:
+                        from .error_classifier import ErrorCategory, classify_error, is_unverified_stream_error
+                        if classify_error(exc) is ErrorCategory.INVALID_REQUEST and not is_unverified_stream_error(exc):
+                            error = responses[0]
+                    if not await followup_backoff(error, attempt, cancel_token):
+                        raise error if attempt else exc
+                    if error is not exc:
+                        on_responses, params = True, {k: v for k, v in responses[1].items() if k != "stream"}
+                    if before_request is not None:
+                        await before_request()
+                    # The SDK made its quick retries on the first try. Each later try is
+                    # one request, so the two budgets add up instead of multiplying.
+                    request = _create_once(client.async_client, on_responses)
+                    attempt += 1
+            if not on_responses:
+                return result
+            result = client._responses_to_chat_completion(result)
+            return _async_single_chunk(result) if stream else result
+        return send
+
+    return _wrap_followup
+
+
+def _extract_turn_messages(messages: List[Dict[str, Any]], initial_len: int, steering_notes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not steering_notes:
+        return [
+            message for message in messages[initial_len:]
+            if message.get("tool_calls") or message.get("role") == "tool"
+        ]
+    return [
+        message for message in messages[initial_len:]
+        if message.get("tool_calls") or message.get("role") == "tool"
+        or any(message is note for note in steering_notes)
+    ]
+
+
+def _attach_tool_turns(error: Exception, captured: Any, messages: List[Dict[str, Any]], initial_len: int, steering_notes: List[Dict[str, Any]]) -> Exception:
+    """Hand the tool rounds of this turn to the agent with the error that ends it."""
+    if captured is not None:
+        _answer_open_calls(error, messages)
+        error._praisonai_tool_turns = _extract_turn_messages(messages, initial_len, steering_notes)
+    return error
+
+
+async def _arun_tool_call(execute_tool_fn: Callable, name: str, args: Any, tcid: Optional[str], iteration: int):
+    # Execute the tool (async) - pass tool_call_id for event correlation.
+    # Capture failures and report them back to the model instead of
+    # aborting the whole run (safe-by-default, matching the streaming
+    # path chat_completion_with_tools_stream).
+    _kw = _durable_iteration_kwargs(execute_tool_fn, iteration)
+    _t0 = time.perf_counter()
+    try:
+        if asyncio.iscoroutinefunction(execute_tool_fn):
+            _res = await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
+        else:
+            # Run sync function in executor (preserve ContextVars e.g. SessionContext).
+            # Keep worker-thread isolation even on dedicated sync-turn event loops so
+            # sync tools that call asyncio.run(), block on I/O, or mutate ContextVars
+            # remain safe with cancellation, timeouts, and turn_lock.
+            global _AWAITED_FN, _COPY_CTX_FN
+            if _AWAITED_FN is None:
+                from ..agent.turn_lock import awaited as _awaited
+                from ..trace.context_events import copy_context_to_callable as _copy_ctx
+                _AWAITED_FN = _awaited
+                _COPY_CTX_FN = _copy_ctx
+            _res = await asyncio.get_running_loop().run_in_executor(
+                None,
+                _COPY_CTX_FN(_AWAITED_FN(
+                    lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
+                )),
+            )
+        return _res, time.perf_counter() - _t0, True
+    except ToolExecutionError:
+        raise
+    except Exception as tool_error:
+        logger.warning(f"Tool '{name}' failed: {tool_error}")
+        return {"error": str(tool_error) or type(tool_error).__name__}, time.perf_counter() - _t0, False
+
+
+async def _run_parallel_tool_calls(execute_tool_fn: Callable, specs: List[Any], iteration: int):
+    _sem = asyncio.Semaphore(_NATIVE_PARALLEL_TOOL_WORKERS)
+
+    async def _bounded(spec):
+        # Hold ToolExecutionError so every sibling finishes and
+        # its (deferred) result is registered before re-raising.
+        async with _sem:
+            try:
+                return await _arun_tool_call(execute_tool_fn, *spec, iteration)
+            except ToolExecutionError as exc:
+                return exc
+
+    from ..agent.turn_lock import awaited
+    return iter(await asyncio.gather(*(awaited(_bounded(s), batch=True) for s in specs)))
 
 
 def check_stream_end(chunks: List[Any], client: Any) -> None:
@@ -904,6 +1144,249 @@ def response_failed(response: Any) -> bool:
     answers = [item for item in items if _field(item, "type") == "function_call"
                or (_field(item, "type") == "message" and _field(item, "content"))]
     return not answers or any(_field(item, "status") in ("in_progress", "incomplete") for item in answers)
+
+
+def _unwrap_limited_stream(obj: Any) -> Any:
+    """Unwrap ``LimitedStream`` wrappers to inspect or handle the underlying object."""
+    while type(obj).__name__ == "LimitedStream" and hasattr(obj, "_stream"):
+        obj = obj._stream
+    return obj
+
+
+def _is_responses_stream(obj: Any, *, is_async: bool = False) -> bool:
+    """True when ``obj`` is an event stream from ``responses.create(stream=True)``.
+
+    Distinguishes real streams (SDK ``Stream``/``AsyncStream``, ``FastStream``/
+    ``AsyncFastStream``, generators, event lists) from plain non-streaming
+    Response objects (dicts, Pydantic ``Response`` models which define
+    ``__iter__``, ``ResponseView``, ``SimpleNamespace``, or ``MagicMock`` stubs),
+    including when wrapped in ``LimitedStream``.
+    """
+    inner = _unwrap_limited_stream(obj)
+    if inner is None or isinstance(inner, (dict, str, bytes, bytearray)):
+        return False
+    if hasattr(inner, "output") or hasattr(inner, "status"):
+        return False
+    return hasattr(inner, "__aiter__") if is_async else hasattr(inner, "__iter__")
+
+
+class _ResponsesStreamAccumulator:
+    """Shared SSE event accumulator for sync and async Responses API streaming."""
+
+    def __init__(self) -> None:
+        self.full_response_text: str = ""
+        self.reasoning_content: str = ""
+        self.refusal_text: str = ""
+        self.pending_tool_calls: Dict[int, Dict[str, str]] = {}
+        self.completed_tool_call_indices: set = set()
+        self.completed_response: Any = None
+        self.failed_response: Any = None
+        self.first_token_emitted: bool = False
+        self.last_content_time: Optional[float] = None
+        self.ttft_logged: bool = False
+        self.event_count: int = 0
+
+    def apply_event(
+        self,
+        event: Any,
+        *,
+        request_start_perf: float,
+        event_cls: Optional[Tuple[Any, Any]] = None,
+    ) -> Tuple[List[Any], Optional[str]]:
+        """Process one Responses SSE event; return ``(stream_events, live_kind)``."""
+        evt_type = _field(event, "type") or ""
+        self.event_count += 1
+        emitted: List[Any] = []
+        live_kind: Optional[str] = None
+
+        if evt_type == "response.failed":
+            self.failed_response = _field(event, "response") or {
+                "status": "failed",
+                "error": _field(event, "error"),
+                "output": None,
+            }
+            return emitted, None
+
+        if evt_type == "error":
+            err = _field(event, "error") or event
+            self.failed_response = {"status": "failed", "error": err, "output": None}
+            return emitted, None
+
+        if evt_type in ("response.completed", "response.incomplete"):
+            self.completed_response = _field(event, "response")
+            return emitted, None
+
+        if evt_type == "response.output_text.delta":
+            delta = _field(event, "delta") or ""
+            if delta:
+                self.full_response_text += delta
+                now = time.perf_counter()
+                self.last_content_time = now
+                if not self.ttft_logged:
+                    logger.debug(f"TTFT (Time To First Token): {(now - request_start_perf) * 1000:.0f}ms")
+                    self.ttft_logged = True
+                if event_cls is not None:
+                    StreamEvent, StreamEventType = event_cls
+                    if not self.first_token_emitted:
+                        emitted.append(StreamEvent(
+                            type=StreamEventType.FIRST_TOKEN,
+                            timestamp=now,
+                            content=delta,
+                        ))
+                        self.first_token_emitted = True
+                    else:
+                        emitted.append(StreamEvent(
+                            type=StreamEventType.DELTA_TEXT,
+                            timestamp=now,
+                            content=delta,
+                        ))
+                else:
+                    self.first_token_emitted = True
+                live_kind = "text"
+            return emitted, live_kind
+
+        if evt_type == "response.reasoning_summary_text.delta":
+            rc = _field(event, "delta") or ""
+            if rc:
+                self.reasoning_content += rc
+                if event_cls is not None:
+                    StreamEvent, StreamEventType = event_cls
+                    emitted.append(StreamEvent(
+                        type=StreamEventType.DELTA_TEXT,
+                        timestamp=time.perf_counter(),
+                        content=rc,
+                        is_reasoning=True,
+                    ))
+                live_kind = "reasoning"
+            return emitted, live_kind
+
+        if evt_type == "response.refusal.delta":
+            ref = _field(event, "delta") or ""
+            if ref:
+                self.refusal_text += ref
+            return emitted, None
+
+        if evt_type == "response.output_item.added":
+            item = _field(event, "item")
+            if _field(item, "type") == "function_call":
+                idx = _field(event, "output_index")
+                idx = 0 if idx is None else idx
+                call_id = _field(item, "call_id") or _field(item, "id") or f"tool_{idx}"
+                fn_name = _field(item, "name") or ""
+                fn_args = _field(item, "arguments") or ""
+                self.pending_tool_calls[idx] = {
+                    "id": call_id,
+                    "name": fn_name,
+                    "arguments": fn_args,
+                }
+                if event_cls is not None:
+                    StreamEvent, StreamEventType = event_cls
+                    emitted.append(StreamEvent(
+                        type=StreamEventType.DELTA_TOOL_CALL,
+                        timestamp=time.perf_counter(),
+                        tool_call={
+                            "index": idx,
+                            "id": call_id,
+                            "name": fn_name or None,
+                            "arguments": fn_args or None,
+                        },
+                    ))
+            return emitted, None
+
+        if evt_type == "response.function_call_arguments.delta":
+            idx = _field(event, "output_index")
+            idx = 0 if idx is None else idx
+            delta_args = _field(event, "delta") or ""
+            entry = self.pending_tool_calls.setdefault(
+                idx,
+                {"id": _field(event, "item_id") or f"tool_{idx}", "name": "", "arguments": ""},
+            )
+            entry["arguments"] += delta_args
+            if event_cls is not None:
+                StreamEvent, StreamEventType = event_cls
+                emitted.append(StreamEvent(
+                    type=StreamEventType.DELTA_TOOL_CALL,
+                    timestamp=time.perf_counter(),
+                    tool_call={
+                        "index": idx,
+                        "id": entry["id"],
+                        "name": entry["name"] or None,
+                        "arguments": delta_args,
+                    },
+                ))
+            return emitted, None
+
+        if evt_type == "response.output_item.done":
+            item = _field(event, "item")
+            if _field(item, "type") == "function_call":
+                idx = _field(event, "output_index")
+                idx = 0 if idx is None else idx
+                call_id = _field(item, "call_id") or _field(item, "id") or f"tool_{idx}"
+                fn_name = _field(item, "name") or ""
+                fn_args = _field(item, "arguments") or ""
+                entry = self.pending_tool_calls.get(idx)
+                if entry is not None:
+                    entry["id"] = call_id
+                    entry["name"] = fn_name
+                    if not entry["arguments"]:
+                        entry["arguments"] = fn_args
+                else:
+                    self.pending_tool_calls[idx] = {
+                        "id": call_id,
+                        "name": fn_name,
+                        "arguments": fn_args,
+                    }
+                self.completed_tool_call_indices.add(idx)
+            return emitted, None
+
+        return emitted, None
+
+    def build_completion(self, client: "OpenAIClient", model: str) -> "ChatCompletion":
+        """Build the final ``ChatCompletion`` from the accumulated stream state."""
+        from .llm import LLMResponseError
+
+        if self.failed_response is not None:
+            return client._responses_to_chat_completion(self.failed_response)
+        if self.completed_response is not None:
+            final = client._responses_to_chat_completion(self.completed_response)
+        else:
+            if self.event_count == 0:
+                raise LLMResponseError(
+                    "The model server sent no stream events; it may have sent an error or web page instead."
+                )
+            incomplete_tool_calls = set(self.pending_tool_calls) - self.completed_tool_call_indices
+            if _is_openai_url(getattr(client, "base_url", "unknown")) or incomplete_tool_calls:
+                raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
+            output_items: List[Dict[str, Any]] = []
+            if self.full_response_text or self.refusal_text:
+                content_blocks: List[Dict[str, Any]] = []
+                if self.full_response_text:
+                    content_blocks.append({"type": "output_text", "text": self.full_response_text})
+                if self.refusal_text:
+                    content_blocks.append({"type": "refusal", "refusal": self.refusal_text})
+                output_items.append({"type": "message", "role": "assistant", "content": content_blocks})
+            for idx in sorted(self.pending_tool_calls):
+                tc = self.pending_tool_calls[idx]
+                output_items.append({
+                    "type": "function_call",
+                    "call_id": tc["id"],
+                    "name": tc["name"],
+                    "arguments": tc["arguments"] or "{}",
+                })
+            if not output_items:
+                raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
+            logger.warning("The model stream ended without response.completed; the answer may be incomplete.")
+            final = client._responses_to_chat_completion({
+                "id": "resp_stream",
+                "model": model,
+                "status": "completed",
+                "output": output_items,
+            })
+
+        if self.reasoning_content and final.choices and final.choices[0].message is not None:
+            if not final.choices[0].message.reasoning_content:
+                final.choices[0].message.reasoning_content = self.reasoning_content
+        return final
 
 
 def process_stream_chunks(chunks):
@@ -1089,6 +1572,7 @@ class OpenAIClient:
         # Use provided values or fall back to environment variables
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
         self.base_url = base_url or _env_base_url()
+        self._prefill_base_url = os.getenv("PRAISONAI_PREFILL_BASE_URL", "").strip().rstrip("/")
 
         # Resolve retry configuration: explicit arg wins, else OPENAI_MAX_RETRIES env var.
         if max_retries is None:
@@ -1359,6 +1843,25 @@ class OpenAIClient:
         """
         if not tools:
             return None
+
+        # Fast path: when tools is already a list of valid, array-normalized
+        # OpenAI function dicts (the common case when Agent._format_tools_for_completion
+        # hands pre-formatted schemas to OpenAIClient), return shallow copies directly
+        # without json.dumps(sort_keys=True) + sha1 cache-key hashing.
+        if isinstance(tools, list):
+            all_ready = True
+            for tool in tools:
+                if (
+                    type(tool) is not dict
+                    or tool.get("type") != "function"
+                    or type(fn := tool.get("function")) is not dict
+                    or "name" not in fn
+                    or not _is_ready_openai_schema(tool)
+                ):
+                    all_ready = False
+                    break
+            if all_ready:
+                return [tool.copy() for tool in tools]
         
         from ..tools.schema import _has_dynamic_tool_schema
 
@@ -2082,11 +2585,103 @@ class OpenAIClient:
             
             # ── Responses API path ───────────────────────────────────────
             if self._use_responses_api(model):
+                responses_stream_opened = False
                 try:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
+                    resp_params["stream"] = True
                     raw = self._stream_or_fallback(self.sync_client.responses.create, resp_params, model, wrap=False)
+                    if _is_responses_stream(raw, is_async=False):
+                        responses_stream_opened = True
+                        if _emit:
+                            stream_callback(StreamEvent(
+                                type=StreamEventType.HEADERS_RECEIVED,
+                                timestamp=time.perf_counter(),
+                            ))
+                        acc = _ResponsesStreamAccumulator()
+                        stream_obj = raw
+                        event_cls = (StreamEvent, StreamEventType) if _emit else None
+
+                        def _consume_sync(live=None):
+                            nonlocal raw
+                            for evt in stream_obj:
+                                emitted, live_kind = acc.apply_event(
+                                    evt,
+                                    request_start_perf=request_start_perf,
+                                    event_cls=event_cls,
+                                )
+                                for sev in emitted:
+                                    stream_callback(sev)
+                                if live is not None and live_kind:
+                                    if live_kind == "text":
+                                        _live_update(live, display_fn, acc.full_response_text, start_time)
+                                    elif live_kind == "reasoning" and reasoning_steps:
+                                        _live_update(
+                                            live,
+                                            display_fn,
+                                            f"{acc.full_response_text}\n[Reasoning: {acc.reasoning_content}]",
+                                            start_time,
+                                        )
+                                if acc.failed_response is not None:
+                                    raw = acc.failed_response
+                                    break
+
+                        try:
+                            if display_fn:
+                                Live = _get_rich_live()
+                                with Live(
+                                    display_fn("", start_time),
+                                    console=console,
+                                    refresh_per_second=10,
+                                    transient=True,
+                                    vertical_overflow="ellipsis",
+                                    auto_refresh=True,
+                                ) as live:
+                                    _consume_sync(live)
+                                console.print()
+                            else:
+                                _consume_sync()
+                        finally:
+                            close_fn = getattr(stream_obj, "close", None)
+                            if callable(close_fn):
+                                close_fn()
+
+                        if acc.failed_response is not None:
+                            raw = acc.failed_response
+                        elif acc.completed_response is not None:
+                            raw = acc.completed_response
+                        else:
+                            raw = {"status": "failed", "output": None}
+                        final_response = acc.build_completion(self, model)
+                        if not final_response.choices or final_response.choices[0].message is None:
+                            raise ValueError("LLM returned empty or filtered response")
+                        response_text = final_response.choices[0].message.content or ""
+                        if display_fn and not acc.full_response_text and response_text:
+                            from rich.markdown import Markdown
+                            console.print(Markdown(response_text))
+                        if _emit:
+                            now = time.perf_counter()
+                            if not acc.first_token_emitted and response_text:
+                                stream_callback(StreamEvent(
+                                    type=StreamEventType.FIRST_TOKEN,
+                                    timestamp=now,
+                                    content=response_text,
+                                ))
+                                acc.last_content_time = now
+                            if acc.last_content_time is not None:
+                                stream_callback(StreamEvent(
+                                    type=StreamEventType.LAST_TOKEN,
+                                    timestamp=acc.last_content_time,
+                                ))
+                            stream_callback(StreamEvent(
+                                type=StreamEventType.STREAM_END,
+                                timestamp=time.perf_counter(),
+                                metadata={"responses_api": True, "event_count": acc.event_count},
+                            ))
+                        return final_response
+
+                    raw = _unwrap_limited_stream(raw)
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -2118,7 +2713,7 @@ class OpenAIClient:
                 except (FileNotFoundError, ValueError):
                     raise
                 except Exception as e:
-                    if response_failed(raw) or not _responses_error_should_fallback(e):
+                    if responses_stream_opened or response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
@@ -2345,9 +2940,9 @@ class OpenAIClient:
         # The agent retries and falls back itself: it needs the error, not None.
         raise_errors = kwargs.pop("_raise_errors", False)
         before_request = kwargs.pop("_before_request", None)
-        in_turn = kwargs.pop("_in_turn", lambda create: create)
-        wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
-        create_of = partial(_create_once, self.async_client, once=kwargs.pop("_single_try", False))
+        in_turn = kwargs.pop("_in_turn", None)
+        wrap_create = kwargs.pop("_wrap_create", None)
+        single_try = kwargs.pop("_single_try", False)
         raw = resp_params = responses_failure = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
@@ -2376,17 +2971,121 @@ class OpenAIClient:
             
             # ── Responses API path ───────────────────────────────────────
             if self._use_responses_api(model):
+                responses_stream_opened = False
                 try:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
+                    resp_params["stream"] = True
+                    create_fn = _create_once(self.async_client, True, once=single_try)
+                    if in_turn is not None:
+                        create_fn = in_turn(create_fn)
                     raw = await self._astream_or_fallback(
-                        in_turn(create_of(True)),
+                        create_fn,
                         resp_params,
                         model,
                         wrap=False,
                         before_request=before_request,
                     )
+
+                    async def _emit_event(evt):
+                        if asyncio.iscoroutinefunction(stream_callback):
+                            await stream_callback(evt)
+                        else:
+                            stream_callback(evt)
+
+                    if _is_responses_stream(raw, is_async=True):
+                        responses_stream_opened = True
+                        if _emit:
+                            await _emit_event(StreamEvent(
+                                type=StreamEventType.HEADERS_RECEIVED,
+                                timestamp=time.perf_counter(),
+                            ))
+                        acc = _ResponsesStreamAccumulator()
+                        stream_obj = raw
+                        event_cls = (StreamEvent, StreamEventType) if _emit else None
+
+                        async def _consume_async(live=None):
+                            nonlocal raw
+                            async for evt in stream_obj:
+                                emitted, live_kind = acc.apply_event(
+                                    evt,
+                                    request_start_perf=request_start_perf,
+                                    event_cls=event_cls,
+                                )
+                                for sev in emitted:
+                                    await _emit_event(sev)
+                                if live is not None and live_kind:
+                                    if live_kind == "text":
+                                        _live_update(live, display_fn, acc.full_response_text, start_time)
+                                    elif live_kind == "reasoning" and reasoning_steps:
+                                        _live_update(
+                                            live,
+                                            display_fn,
+                                            f"{acc.full_response_text}\n[Reasoning: {acc.reasoning_content}]",
+                                            start_time,
+                                        )
+                                if acc.failed_response is not None:
+                                    raw = acc.failed_response
+                                    break
+
+                        try:
+                            if display_fn:
+                                Live = _get_rich_live()
+                                with Live(
+                                    display_fn("", start_time),
+                                    console=console,
+                                    refresh_per_second=10,
+                                    transient=True,
+                                    vertical_overflow="ellipsis",
+                                    auto_refresh=True,
+                                ) as live:
+                                    await _consume_async(live)
+                                console.print()
+                            else:
+                                await _consume_async()
+                        finally:
+                            close_fn = getattr(stream_obj, "close", None) or getattr(stream_obj, "aclose", None)
+                            if callable(close_fn):
+                                closed = close_fn()
+                                if inspect.isawaitable(closed):
+                                    await closed
+
+                        if acc.failed_response is not None:
+                            raw = acc.failed_response
+                        elif acc.completed_response is not None:
+                            raw = acc.completed_response
+                        else:
+                            raw = {"status": "failed", "output": None}
+                        final_response = acc.build_completion(self, model)
+                        if not final_response.choices or final_response.choices[0].message is None:
+                            raise ValueError("LLM returned empty or filtered response")
+                        response_text = final_response.choices[0].message.content or ""
+                        if display_fn and not acc.full_response_text and response_text:
+                            from rich.markdown import Markdown
+                            console.print(Markdown(response_text))
+                        if _emit:
+                            now = time.perf_counter()
+                            if not acc.first_token_emitted and response_text:
+                                await _emit_event(StreamEvent(
+                                    type=StreamEventType.FIRST_TOKEN,
+                                    timestamp=now,
+                                    content=response_text,
+                                ))
+                                acc.last_content_time = now
+                            if acc.last_content_time is not None:
+                                await _emit_event(StreamEvent(
+                                    type=StreamEventType.LAST_TOKEN,
+                                    timestamp=acc.last_content_time,
+                                ))
+                            await _emit_event(StreamEvent(
+                                type=StreamEventType.STREAM_END,
+                                timestamp=time.perf_counter(),
+                                metadata={"responses_api": True, "event_count": acc.event_count},
+                            ))
+                        return final_response
+
+                    raw = _unwrap_limited_stream(raw)
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -2400,11 +3099,6 @@ class OpenAIClient:
                     # Emit stream events for compatibility
                     if _emit:
                         now = time.perf_counter()
-                        async def _emit_event(evt):
-                            if asyncio.iscoroutinefunction(stream_callback):
-                                await stream_callback(evt)
-                            else:
-                                stream_callback(evt)
                         if response_text:
                             await _emit_event(StreamEvent(
                                 type=StreamEventType.FIRST_TOKEN,
@@ -2423,10 +3117,12 @@ class OpenAIClient:
                 except (FileNotFoundError, InterruptedError, ValueError):
                     raise
                 except Exception as e:
-                    if response_failed(raw) or not _responses_error_should_fallback(e):
+                    if responses_stream_opened or response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API async streaming failed, falling back: {redact_outbound(str(e))}")
-                    responses_failure = resp_params and (e, resp_params)
+                    responses_failure = resp_params and (
+                        e, {k: v for k, v in resp_params.items() if k != "stream"}
+                    )
                     # Fall through to Chat Completions streaming
             
             # ── Chat Completions streaming path ─────────────────────────
@@ -2436,8 +3132,13 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
+            create_fn = _create_once(self.async_client, False, once=single_try)
+            if wrap_create is not None:
+                create_fn = wrap_create(create_fn, responses_failure)
+            elif in_turn is not None:
+                create_fn = in_turn(create_fn)
             response_stream = await self._astream_or_fallback(
-                wrap_create(create_of(False), responses_failure),
+                create_fn,
                 _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
@@ -2624,10 +3325,6 @@ class OpenAIClient:
         plus a collector add — the expensive HTTP call is already paid.
         """
         try:
-            from ..telemetry.token_collector import get_token_collector, TokenMetrics
-        except Exception:
-            return
-        try:
             usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
             if not usage:
                 # No usage on this response (e.g. assembled stream chunks): clear
@@ -2636,33 +3333,27 @@ class OpenAIClient:
                 self.last_token_metrics = None
                 return
 
-            def _val(*names: str) -> int:
-                return usage_value(usage, *names)
-
-            def _detail(detail_names: tuple, name: str) -> int:
-                return usage_detail(usage, detail_names, name)
-
-            metrics = TokenMetrics(
-                input_tokens=_val("prompt_tokens", "input_tokens"),
-                output_tokens=_val("completion_tokens", "output_tokens"),
-                cached_tokens=_val("cached_tokens") or _detail(
-                    ("prompt_tokens_details", "input_tokens_details"), "cached_tokens"
+            metrics = _token_collector.TokenMetrics(
+                input_tokens=usage_value(usage, "prompt_tokens", "input_tokens"),
+                output_tokens=usage_value(usage, "completion_tokens", "output_tokens"),
+                cached_tokens=usage_value(usage, "cached_tokens") or usage_detail(
+                    usage, ("prompt_tokens_details", "input_tokens_details"), "cached_tokens"
                 ),
-                reasoning_tokens=_val("reasoning_tokens") or _detail(
-                    ("completion_tokens_details", "output_tokens_details"), "reasoning_tokens"
+                reasoning_tokens=usage_value(usage, "reasoning_tokens") or usage_detail(
+                    usage, ("completion_tokens_details", "output_tokens_details"), "reasoning_tokens"
                 ),
-                audio_input_tokens=_val("audio_input_tokens") or _detail(
-                    ("prompt_tokens_details", "input_tokens_details"), "audio_tokens"
+                audio_input_tokens=usage_value(usage, "audio_input_tokens") or usage_detail(
+                    usage, ("prompt_tokens_details", "input_tokens_details"), "audio_tokens"
                 ),
-                audio_output_tokens=_val("audio_output_tokens") or _detail(
-                    ("completion_tokens_details", "output_tokens_details"), "audio_tokens"
+                audio_output_tokens=usage_value(usage, "audio_output_tokens") or usage_detail(
+                    usage, ("completion_tokens_details", "output_tokens_details"), "audio_tokens"
                 ),
             )
             if metrics.total_tokens == 0:
                 self.last_token_metrics = None
                 return
             self.last_token_metrics = metrics
-            get_token_collector().track_tokens(
+            _token_collector.get_token_collector().track_tokens(
                 model=model,
                 agent=agent_name,
                 metrics=metrics,
@@ -2771,9 +3462,9 @@ class OpenAIClient:
             ChatCompletion object or async stream iterator
         """
         before_request = kwargs.pop("_before_request", None)
-        in_turn = kwargs.pop("_in_turn", lambda create: create)
-        wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
-        create_of = partial(_create_once, self.async_client, once=kwargs.pop("_single_try", False))
+        in_turn = kwargs.pop("_in_turn", None)
+        wrap_create = kwargs.pop("_wrap_create", None)
+        single_try = kwargs.pop("_single_try", False)
         raw = resp_params = responses_failure = None
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
@@ -2784,7 +3475,10 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await in_turn(create_of(True))(**resp_params)
+                create_fn = _create_once(self.async_client, True, once=single_try)
+                if in_turn is not None:
+                    create_fn = in_turn(create_fn)
+                raw = await create_fn(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
@@ -2822,7 +3516,12 @@ class OpenAIClient:
         try:
             if before_request is not None:
                 await before_request()
-            return await wrap_create(create_of(False), responses_failure)(**_normalize_chat_params(params))
+            create_fn = _create_once(self.async_client, False, once=single_try)
+            if wrap_create is not None:
+                create_fn = wrap_create(create_fn, responses_failure)
+            elif in_turn is not None:
+                create_fn = in_turn(create_fn)
+            return await create_fn(**_normalize_chat_params(params))
         except InterruptedError:
             raise
         except Exception as e:
@@ -2940,111 +3639,28 @@ class OpenAIClient:
         on_stop_reason = kwargs.pop("_on_stop_reason", None)
         stop_reason = "completed"
 
-        def _set_stop_reason(reason: str) -> None:
-            nonlocal stop_reason
-            stop_reason = self._last_stop_reason = reason
-            if on_stop_reason is not None:
-                on_stop_reason(reason)
-
         # Agent(hooks=[...]) model middleware runs around each request of the loop.
         model_middleware = kwargs.pop("_model_middleware", None)
         stream_request, create_request = self.process_stream_response_async, self.acreate_completion
-        def _wrap_followup(create, responses=None):
-            # Only retry opening the request. Never replay tools or a partial stream.
-            # ``responses``: the error and parameters of a Responses request that failed
-            # just before. A model that Chat Completions does not serve waits for that one.
-            async def send(**params):
-                attempt, request, stream, on_responses = 0, create, params.get("stream"), False
-                while True:
-                    try:
-                        result = await (_in_turn(request) if cancel_token is not None else request)(**params)
-                        break
-                    except Exception as exc:
-                        from .error_classifier import _refuses_to_stream
-                        if _refuses_to_stream(exc, params):
-                            raise  # do not wait after a 501: the caller asks again without streaming
-                        error = exc
-                        if responses and not on_responses:
-                            from .error_classifier import ErrorCategory, classify_error, is_unverified_stream_error
-                            if classify_error(exc) is ErrorCategory.INVALID_REQUEST and not is_unverified_stream_error(exc):
-                                error = responses[0]
-                        if not await followup_backoff(error, attempt, cancel_token):
-                            raise error if attempt else exc
-                        if error is not exc:
-                            on_responses, params = True, responses[1]
-                        if rate_limiter is not None:
-                            await _before_request()
-                        # The SDK made its quick retries on the first try. Each later try is
-                        # one request, so the two budgets add up instead of multiplying.
-                        request = _create_once(self.async_client, on_responses)
-                        attempt += 1
-                if not on_responses:
-                    return result
-                result = self._responses_to_chat_completion(result)
-                return _async_single_chunk(result) if stream else result
-            return send
 
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
         if not stream:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
-        def _is_cancelled() -> bool:
-            return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
 
-        def _raise_if_cancelled() -> None:
-            if _is_cancelled():
-                _set_stop_reason("cancelled")
-                reason = getattr(cancel_token, "reason", None) or "cancelled"
-                raise InterruptedError(f"OpenAI request cancelled: {reason}")
-
-        def _stop_waiting() -> None:
-            # For another thread: only the loop sets the stop reason.
-            if _is_cancelled():
-                raise InterruptedError("cancelled")
-
-        def _count_late_reply(reply):
-            self._track_token_usage(reply, model, agent_name)
-            if paid.report is not None:
-                paid.report(reply)
-
-        def _in_turn(create):
-            # End the request, and each read of its stream, with the turn.
-            from ..utils.turn_limit import aopen
-
-            async def send(**params):
-                late = None
-                if getattr(cancel_token, "counts_cut_request", False) is True:
-                    late = _count_late_reply
-                    _end_retries_with_turn(self.async_client)
-                return await aopen(_raise_if_cancelled, create(**params), params.get("stream"), late)
-            return send
-
+        in_turn = None
         if cancel_token is not None:
-            kwargs["_in_turn"] = _in_turn
+            in_turn = _make_in_turn(self, cancel_token, model, agent_name, paid, on_stop_reason)
+            kwargs["_in_turn"] = in_turn
 
+        before_request = None
         if rate_limiter is not None:
-            # Synchronous Agent calls run on per-thread event loops. Keep
-            # shared limiters on their thread-safe synchronous acquisition.
-            acquire_async = None if use_sync_rate_limiter else getattr(
-                rate_limiter, "acquire_async", None
+            before_request = _make_before_request(
+                rate_limiter, use_sync_rate_limiter, self, cancel_token, on_stop_reason
             )
+            kwargs["_before_request"] = before_request
 
-            async def _before_request() -> None:
-                if not _is_cancelled():
-                    try:
-                        if cancel_token is None:
-                            await (asyncio.to_thread(rate_limiter.acquire) if acquire_async is None
-                                   else acquire_async())
-                        else:
-                            from ..utils.turn_limit import acall, call
-                            # call(): a loop that closes waits for its pool, not for this limiter.
-                            await acall(_raise_if_cancelled, acquire_async() if acquire_async else
-                                        asyncio.to_thread(call, _stop_waiting, rate_limiter.acquire))
-                    except asyncio.CancelledError as cancelled:
-                        raise _RequestLimitCancelled(*cancelled.args)
-                _raise_if_cancelled()
-
-            kwargs["_before_request"] = _before_request
+        wrap_followup = None
 
         if model_middleware is not None:
             stream_request = partial(model_middleware.acompletion, stream_request)
@@ -3059,21 +3675,8 @@ class OpenAIClient:
         # the queue, so when the agent sends a failed turn again, they come from there.
         captured = _captured_tool_turns.get()
         _steering_notes = [] if captured is None else captured.steering.setdefault(steering_drain, [])
-        messages.extend(_steering_notes)
-
-        def _turn_messages():
-            return [
-                message for message in messages[initial_len:]
-                if message.get("tool_calls") or message.get("role") == "tool"
-                or any(message is note for note in _steering_notes)
-            ]
-
-        def _with_tool_turns(error):
-            """Hand the tool rounds of this turn to the agent with the error that ends it."""
-            if captured is not None:
-                _answer_open_calls(error, messages)
-                error._praisonai_tool_turns = _turn_messages()
-            return error
+        if _steering_notes:
+            messages.extend(_steering_notes)
         
         # Format tools for OpenAI API
         formatted_tools = self.format_tools(tools)
@@ -3081,22 +3684,22 @@ class OpenAIClient:
         # Continue tool execution loop until no more tool calls are needed
         iteration_count = 0
         # Structured stop reason (unified with the sync/LiteLLM paths).
-        _set_stop_reason("completed")
+        stop_reason = _record_stop_reason(self, "completed", on_stop_reason)
         _wrapup_injected = False
         _answer_only = False
-        from ._continuation import OutputContinuation, is_structured
         # Schema-enforced output cannot be continued as a text suffix.
-        _continuation = OutputContinuation(False if is_structured(kwargs.get("response_format")) else output_continuation)
+        _continuation = _OutputContinuation(False if _is_structured(kwargs.get("response_format")) else output_continuation)
+        _continuation.client = self
         # Ensure a defined return value even if cancellation breaks the loop
         # before any model call is made.
         final_response = None
         
         while iteration_count < max_iterations:
             # G2: Check for cancellation at the top of each tool iteration.
-            if _is_cancelled():
-                _set_stop_reason("cancelled")
+            if cancel_token is not None and _is_token_cancelled(cancel_token):
+                stop_reason = _record_stop_reason(self, "cancelled", on_stop_reason)
                 if raise_when_cancelled:
-                    _raise_if_cancelled()
+                    _raise_if_token_cancelled(self, cancel_token, on_stop_reason)
                 if _continuation.text and final_response is not None:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
@@ -3106,15 +3709,16 @@ class OpenAIClient:
             try:
                 paid.settle()
             except Exception as exc:
-                raise _with_tool_turns(exc)
+                raise _attach_tool_turns(exc, captured, messages, initial_len, _steering_notes)
 
             # G2: Mid-run steering - inject pending steering notes before next call.
-            _steering_notes += inject_steering(messages, steering_drain)
+            if steering_drain is not None:
+                _steering_notes += inject_steering(messages, steering_drain)
             # Trigger LLM callback for status/trace output (mirrors the sync
             # tool-loop at chat_completion_with_tools so async runs emit the same
             # llm_start/llm_end lifecycle events consumed by trace/status output).
-            from ..main import execute_sync_callback
-            execute_sync_callback('llm_start', model=model, agent_name=agent_name)
+            if _has_sync_callback('llm_start'):
+                _main.execute_sync_callback('llm_start', model=model, agent_name=agent_name)
             # Per-iteration start so latency_ms measures THIS model request, not
             # the cumulative time since the method began (each tool-loop step is
             # a separate billed call).
@@ -3140,8 +3744,8 @@ class OpenAIClient:
                     reasoning_steps=reasoning_steps,
                     stream_callback=stream_callback,
                     emit_events=emit_events,
-                    **({"_raise_errors": True} if followup_backoff else {}),
-                    **kwargs
+                    **({"_raise_errors": True} if followup_backoff or _continuation.prefix else {}),
+                    **kwargs,
                 )
             else:
                 # Process as regular non-streaming response
@@ -3211,14 +3815,15 @@ class OpenAIClient:
                 # Pair the llm_start emitted above with an llm_end even on the
                 # failure path so traces/status telemetry never carry an
                 # unmatched lifecycle event when a provider returns nothing.
-                execute_sync_callback(
-                    'llm_end',
-                    model=model,
-                    tokens_in=0,
-                    tokens_out=0,
-                    cost=None,
-                    latency_ms=(time.time() - iteration_start_time) * 1000
-                )
+                if _has_sync_callback('llm_end'):
+                    _main.execute_sync_callback(
+                        'llm_end',
+                        model=model,
+                        tokens_in=0,
+                        tokens_out=0,
+                        cost=None,
+                        latency_ms=(time.time() - iteration_start_time) * 1000
+                    )
                 return None
 
             # Record usage for THIS billed completion. Every tool-loop iteration
@@ -3231,26 +3836,26 @@ class OpenAIClient:
             # Trigger llm_end callback with cost/latency metrics — mirrors the
             # sync tool-loop so async agents also emit LLM spans and cost figures
             # for --trace/status output (otherwise async cost tracking goes dark).
-            llm_latency_ms = (time.time() - iteration_start_time) * 1000
-            usage = getattr(final_response, 'usage', None)
-            tokens_in = getattr(usage, 'prompt_tokens', 0) if usage else 0
-            tokens_out = getattr(usage, 'completion_tokens', 0) if usage else 0
-            cost = None
-            try:
-                from ._cost import calculate_cost
-                cost = calculate_cost(final_response, model=model)
-            except Exception as e:
-                # Cost calculation is optional - log for debugging
-                get_logger(__name__).debug(f"Cost calculation failed: {e}")
-            execute_sync_callback(
-                'llm_end',
-                model=model,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                cost=cost,
-                latency_ms=llm_latency_ms,
-                usage=usage,
-            )
+            if _has_sync_callback('llm_end'):
+                llm_latency_ms = (time.time() - iteration_start_time) * 1000
+                usage = getattr(final_response, 'usage', None)
+                tokens_in = getattr(usage, 'prompt_tokens', 0) if usage else 0
+                tokens_out = getattr(usage, 'completion_tokens', 0) if usage else 0
+                cost = None
+                try:
+                    cost = _cost.calculate_cost(final_response, model=model)
+                except Exception as e:
+                    # Cost calculation is optional - log for debugging
+                    logger.debug(f"Cost calculation failed: {e}")
+                _main.execute_sync_callback(
+                    'llm_end',
+                    model=model,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost=cost,
+                    latency_ms=llm_latency_ms,
+                    usage=usage,
+                )
 
             # Check for tool calls
             if not final_response.choices or final_response.choices[0].message is None:
@@ -3260,26 +3865,26 @@ class OpenAIClient:
             # Emit llm_content for intermediate narrative display
             # (gpt-4.1+ models produce text alongside tool calls)
             response_content = getattr(final_response.choices[0].message, 'content', None)
-            if response_content and response_content.strip() and tool_calls:
+            if response_content and response_content.strip() and tool_calls and _has_sync_callback('llm_content'):
                 try:
-                    from ..main import execute_sync_callback as _esc
-                    _esc(
+                    _main.execute_sync_callback(
                         'llm_content',
                         content=response_content.strip(),
                         agent_name=None,
                     )
                 except Exception as e:
                     # Narrative display is optional - log for debugging
-                    get_logger(__name__).debug(f"Narrative display failed: {e}")
+                    logger.debug(f"Narrative display failed: {e}")
             
             if tool_calls and execute_tool_fn and not _answer_only:
                 # G2: Second cancel check before dispatching tools so a /stop
                 # mid-iteration skips running them.
-                if _is_cancelled():
-                    _set_stop_reason("cancelled")
+                if cancel_token is not None and _is_token_cancelled(cancel_token):
+                    stop_reason = _record_stop_reason(self, "cancelled", on_stop_reason)
                     if raise_when_cancelled:
-                        _raise_if_cancelled()
+                        _raise_if_token_cancelled(self, cancel_token, on_stop_reason)
                     break
+                _continuation.finish_tool_turn(messages, final_response.choices[0].message)
                 # Convert ToolCall dataclass objects to dict for JSON serialization
                 serializable_tool_calls = []
                 for tc in tool_calls:
@@ -3308,53 +3913,12 @@ class OpenAIClient:
                 # not run but still get a tool reply, so no tool_call_id is orphaned.
                 _parsed, _over_budget = split_at_tool_limit(_parsed, max_tool_calls_per_turn, tool_call_count)
                 if _over_budget:
-                    _set_stop_reason("max_steps")
+                    stop_reason = _record_stop_reason(self, "max_steps", on_stop_reason)
                 tool_call_count += len(_parsed)
                 _specs = [(n, a, t) for _, n, a, t, e in _parsed if e is None]
 
-                async def _arun_tool(name, args, tcid, _iteration=iteration_count):
-                    # Execute the tool (async) - pass tool_call_id for event correlation.
-                    # Capture failures and report them back to the model instead of
-                    # aborting the whole run (safe-by-default, matching the streaming
-                    # path chat_completion_with_tools_stream).
-                    _kw = _durable_iteration_kwargs(execute_tool_fn, _iteration)
-                    _t0 = time.perf_counter()
-                    try:
-                        if asyncio.iscoroutinefunction(execute_tool_fn):
-                            _res = await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                        else:
-                            # Run sync function in executor (preserve ContextVars e.g. SessionContext)
-                            from ..agent.turn_lock import awaited
-                            from ..trace.context_events import copy_context_to_callable
-                            _res = await asyncio.get_running_loop().run_in_executor(
-                                None,
-                                copy_context_to_callable(awaited(
-                                    lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                                )),
-                            )
-                        return _res, time.perf_counter() - _t0, True
-                    except ToolExecutionError:
-                        raise
-                    except Exception as tool_error:
-                        logger.warning(f"Tool '{name}' failed: {tool_error}")
-                        return {"error": str(tool_error) or type(tool_error).__name__}, time.perf_counter() - _t0, False
-
                 if _native_batch_parallel_ok(parallel_tool_calls, _specs):
-                    _sem = asyncio.Semaphore(_NATIVE_PARALLEL_TOOL_WORKERS)
-
-                    async def _bounded(spec):
-                        # Hold ToolExecutionError so every sibling finishes and
-                        # its (deferred) result is registered before re-raising.
-                        async with _sem:
-                            try:
-                                return await _arun_tool(*spec)
-                            except ToolExecutionError as exc:
-                                return exc
-
-                    from ..agent.turn_lock import awaited
-                    _results = iter(await (
-                        asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs))
-                    ))
+                    _results = await _run_parallel_tool_calls(execute_tool_fn, _specs, iteration_count)
                 else:
                     # Sequential: run each call in the loop below so it registers
                     # any deferred result before the next one starts.
@@ -3376,10 +3940,10 @@ class OpenAIClient:
                     try:
                         _raw_outcome = (
                             next(_results) if _results is not None
-                            else await (_arun_tool(function_name, arguments, _tool_call_id))
+                            else await _arun_tool_call(execute_tool_fn, function_name, arguments, _tool_call_id, iteration_count)
                         )
                     except ToolExecutionError as exc:
-                        raise _with_tool_turns(exc)
+                        raise _attach_tool_turns(exc, captured, messages, initial_len, _steering_notes)
                     if isinstance(_raw_outcome, ToolExecutionError):
                         _batch_error = _batch_error or _raw_outcome
                         continue
@@ -3453,7 +4017,7 @@ class OpenAIClient:
                     messages.append(tool_limit_message(_skipped_name, _skipped_id, max_tool_calls_per_turn))
 
                 if _batch_error is not None:
-                    raise _with_tool_turns(_batch_error)
+                    raise _attach_tool_turns(_batch_error, captured, messages, initial_len, _steering_notes)
                 if _deferred_media_followups:
                     messages.extend(_deferred_media_followups)
 
@@ -3467,11 +4031,15 @@ class OpenAIClient:
                 # The SDK gives up after about 1.5 s, so the agent waits on after it.
                 kwargs.pop("_single_try", None)
                 if followup_backoff:
-                    kwargs["_wrap_create"] = _wrap_followup
-                _set_stop_reason(stop_reason)  # not that of a turn a tool ran meanwhile
+                    if wrap_followup is None:
+                        wrap_followup = _make_wrap_followup(
+                            self, followup_backoff, cancel_token, in_turn, before_request, _continuation, messages
+                        )
+                    kwargs["_wrap_create"] = wrap_followup
+                stop_reason = _record_stop_reason(self, stop_reason, on_stop_reason)  # not that of a turn a tool ran meanwhile
                 iteration_count += 1
                 if iteration_count >= max_iterations:
-                    _set_stop_reason("max_steps")
+                    stop_reason = _record_stop_reason(self, "max_steps", on_stop_reason)
                     # The model has not seen these results: ask once more for an
                     # answer, without tools (as LLM._finalise_on_limit does).
                     _answer_only = True
@@ -3480,21 +4048,26 @@ class OpenAIClient:
             else:
                 # No tool calls, we're done -- unless the output-token limit cut
                 # the answer off, in which case ask the model to continue (bounded).
-                from ..agent.run_outcome import classify_finish_reason
                 _choice = final_response.choices[0]
-                _truncated = classify_finish_reason(getattr(_choice, "finish_reason", None)) == "length_truncated"
-                if _continuation.take(messages, _choice.message.content, _truncated):
+                _truncated = _classify_finish_reason(getattr(_choice, "finish_reason", None)) == "length_truncated"
+                prefill = _truncated and _choice.finish_reason == "length" and not tool_calls
+                prefill = prefill and not self._use_responses_api(model)
+                if _continuation.take(messages, _choice.message.content, _truncated, prefill=prefill):
                     kwargs.pop("_single_try", None)
-                    if followup_backoff:  # as after a tool: the agent cannot start the turn again
-                        kwargs["_wrap_create"] = _wrap_followup
+                    if followup_backoff or _continuation.prefix:
+                        if wrap_followup is None:
+                            wrap_followup = _make_wrap_followup(
+                                self, followup_backoff, cancel_token, in_turn, before_request, _continuation, messages
+                            )
+                        kwargs["_wrap_create"] = wrap_followup
                     continue
                 if _continuation.text:
                     _choice.message.content = _continuation.stitch(_choice.message.content)
                 if _truncated and _choice.message.content and stop_reason == "completed":
-                    _set_stop_reason("length_truncated")
+                    stop_reason = _record_stop_reason(self, "length_truncated", on_stop_reason)
                 if _answer_only:
                     _choice.message.tool_calls = None  # a server may call tools it was not offered
-                    if not _choice.message.content and classify_finish_reason(
+                    if not _choice.message.content and _classify_finish_reason(
                             getattr(_choice, "finish_reason", None), getattr(_choice.message, "refusal", None)) is None:
                         from .llm import LLM
                         _choice.message.content = LLM.STEP_LIMIT_FALLBACK_MESSAGE
@@ -3504,7 +4077,7 @@ class OpenAIClient:
         # completion (including intermediate tool-call rounds) is accounted for.
         captured = _captured_tool_turns.get()
         if captured is not None and final_response is not None:
-            captured.append((final_response, _turn_messages()))
+            captured.append((final_response, _extract_turn_messages(messages, initial_len, _steering_notes)))
         return final_response
         
     def chat_completion_with_tools_stream(

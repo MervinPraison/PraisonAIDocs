@@ -4,6 +4,8 @@ Project-scoped session management for CLI.
 Provides session continuity within project boundaries.
 """
 
+import json
+import logging
 import os
 import threading
 import time
@@ -11,6 +13,8 @@ from datetime import datetime
 from math import isclose
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 from praisonaiagents.session.store import DefaultSessionStore
 from ..utils.project import (
@@ -37,6 +41,16 @@ def _migrate_legacy_sessions(new_dir: Path, legacy_dir: Path) -> None:
         import shutil
 
         new_dir.mkdir(parents=True, exist_ok=True)
+        legacy = DefaultSessionStore(session_dir=str(legacy_dir), retention="keep_all")
+        for entry in list(legacy_dir.glob("*.json")):
+            if (new_dir / entry.name).exists():
+                continue
+            # Reading the session puts messages kept after a failed write back. It can
+            # also rename the file, so all are read before the first one is copied.
+            try:
+                legacy.get_session(json.loads(entry.read_text(encoding="utf-8"))["session_id"])
+            except Exception:  # an unreadable file is still copied
+                pass
         for entry in legacy_dir.iterdir():
             if not entry.is_file():
                 continue
@@ -541,6 +555,7 @@ def accumulate_session_usage(
     project_path: Optional[str] = None,
     *,
     agent_saves_totals: bool = True,
+    persist: bool = True,
 ) -> Dict[str, Any]:
     """Accumulate the global token collector's usage into a session record.
 
@@ -553,11 +568,16 @@ def accumulate_session_usage(
 
     Pass ``agent_saves_totals=False`` when the run's agents do not write their
     own totals to this session, as in YAML runs: earlier totals are then real.
+    Pass ``persist=False`` (e.g. ``--no-save``) to compute the in-memory usage
+    totals for display without mutating the on-disk session store.
 
     Best-effort: any failure leaves the session untouched and returns the
     current (possibly unchanged) totals.
     """
-    _flush_tool_stats(session_id, project_path)
+    if persist:
+        _flush_tool_stats(session_id, project_path)
+    else:
+        reset_tool_stats()
     current = read_session_usage(session_id, project_path)
     try:
         from praisonaiagents.telemetry.token_collector import get_token_collector
@@ -600,11 +620,12 @@ def accumulate_session_usage(
     # A session without a ``usage`` record only has the flat totals. The agent
     # has added this run to them after every turn (an older SDK has replaced
     # them with it), so adding it again would count it twice.
+    effective_agent_saves = agent_saves_totals and persist
     run_total = delta_total or (delta_in + delta_out)
     has_usage_record = any(
         current[key] for key in ("input_tokens", "output_tokens", "requests")
     )
-    if agent_saves_totals and not has_usage_record:
+    if effective_agent_saves and not has_usage_record:
         # Replace a matching full-rate estimate when the collector has a
         # discount. Other higher costs can be the provider's own figure.
         matches_full_rate_estimate = (
@@ -620,10 +641,10 @@ def accumulate_session_usage(
         # Chat turns since then are only in the flat totals. If the agent saved this run
         # at the full rate, the discount stays in the cost: better than to lose a chat.
         saved = _flat_totals(session_id, project_path)
-        other_tokens = saved["total_tokens"] - current["total_tokens"] - agent_saves_totals * run_total
+        other_tokens = saved["total_tokens"] - current["total_tokens"] - effective_agent_saves * run_total
         if other_tokens > 0:
             current["total_tokens"] += other_tokens
-            current["cost"] += max(0.0, saved["cost"] - current["cost"] - agent_saves_totals * delta_cost)
+            current["cost"] += max(0.0, saved["cost"] - current["cost"] - effective_agent_saves * delta_cost)
 
     updated = {
         "input_tokens": current["input_tokens"] + delta_in,
@@ -634,23 +655,31 @@ def accumulate_session_usage(
         "requests": current["requests"] + delta_requests,
     }
 
-    try:
-        # Write back to the same store the session lives in (project-scoped or
-        # the global fallback) so cumulative totals don't split after a resume
-        # of a globally-stored session (Issue #2421).
-        store = _resolve_usage_store(session_id, project_path) or get_project_session_store(project_path)
-        store.update_session_metadata(
-            session_id,
-            usage=updated,
-            total_tokens=updated["total_tokens"],
-            cost=updated["cost"],
-        )
-        # Avoid double-counting if accumulate is called again in-process.
-        from praisonaiagents.telemetry.token_collector import get_token_collector
+    if persist:
+        try:
+            # Write back to the same store the session lives in (project-scoped or
+            # the global fallback) so cumulative totals don't split after a resume
+            # of a globally-stored session (Issue #2421).
+            store = _resolve_usage_store(session_id, project_path) or get_project_session_store(project_path)
+            store.update_session_metadata(
+                session_id,
+                usage=updated,
+                total_tokens=updated["total_tokens"],
+                cost=updated["cost"],
+            )
+            # Avoid double-counting if accumulate is called again in-process.
+            from praisonaiagents.telemetry.token_collector import get_token_collector
 
-        get_token_collector().reset()
-    except Exception:
-        return current
+            get_token_collector().reset()
+        except Exception:
+            return current
+    else:
+        try:
+            from praisonaiagents.telemetry.token_collector import get_token_collector
+
+            get_token_collector().reset()
+        except Exception:
+            logger.debug("Failed to reset token collector after no-save run", exc_info=True)
 
     return updated
 

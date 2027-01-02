@@ -1888,6 +1888,16 @@ class BotSessionManager:
         return _restore
 
     @staticmethod
+    def _note_tool_policy(agent: "Agent", tool_policy: Optional[Any]) -> Optional[Callable[[], None]]:
+        """Let a job that the turn schedules keep *tool_policy*; returns the undo."""
+        try:
+            from praisonaiagents.agent.tool_execution import route_tool_policy
+        except ImportError:  # older core: no ``tool_policy`` on jobs
+            return None
+        limits = callable(getattr(tool_policy, "filter_tools", None))
+        return partial(route_tool_policy.reset, route_tool_policy.set((agent, tool_policy) if limits else None))
+
+    @staticmethod
     def _freeze_authority(agent: Any, tool_policy: Optional[Any]) -> Optional[Dict[str, Any]]:
         """Serialise the turn's admitted authority (Issue #7159).
 
@@ -2484,7 +2494,12 @@ class BotSessionManager:
                     return _TurnNotice(_rej.message)
                 # The gate is held for the full turn; released in the outer
                 # finally below so a slot is never leaked on any exit path.
-                async with user_lock:
+                from ._debounce import (
+                    acquire_with_turn_handoff,
+                    hold_lock_with_turn_handoff,
+                    release_turn_handoff,
+                )
+                async with hold_lock_with_turn_handoff(user_lock):
                     # Issue #3804: this session now has a live turn; record it so
                     # the pressure sweep skips it (never abort in-flight work).
                     _inflight_key = self._storage_key(user_id, **route)
@@ -2525,7 +2540,7 @@ class BotSessionManager:
                     # (not only the history swap) so concurrent users on a shared
                     # Agent instance never observe each other's chat_history.
                     try:
-                        await agent_lock.acquire()
+                        await acquire_with_turn_handoff(agent_lock)
                     except AdmissionRejected as rejection:
                         if claim_ctx is not None:
                             try:
@@ -2553,6 +2568,7 @@ class BotSessionManager:
                         _lent = None
                         _restore_tools = None
                         _restore_model = None
+                        _forget_policy = None
                         _clarify_token = None
                         _clarify_asked: List[Any] = []
                         _worker_future = None
@@ -2577,6 +2593,7 @@ class BotSessionManager:
                             # shared Agent instance never leaks a scoped toolset
                             # to another turn.
                             _restore_tools = self._apply_tool_policy(agent, tool_policy)
+                            _forget_policy = self._note_tool_policy(agent, tool_policy)
 
                             # Apply a per-user model override (set via the /model
                             # command) for the duration of this turn only. The
@@ -2651,7 +2668,6 @@ class BotSessionManager:
                             # and active-run registration: let any queued handler
                             # waiting on ArrivalOrders enter chat() immediately so
                             # durable ingress and busy_mode see it mid-turn.
-                            from ._debounce import release_turn_handoff
                             release_turn_handoff()
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter
@@ -2869,6 +2885,8 @@ class BotSessionManager:
                                 from praisonaiagents.tools.clarify import reset_clarify_handler
                                 reset_clarify_handler(_clarify_token)
                                 _clarify_token = None
+                            if _forget_policy is not None:
+                                _forget_policy()
                             # A cancelled/timed-out executor worker can still be
                             # running with this turn's messages. Do not restore
                             # the shared client or release the agent lock until
@@ -3725,14 +3743,25 @@ class BotSessionManager:
         self, user_id: str, chat_id: str, account: str, message_id: str
     ) -> Dict[str, str]:
         """What the ingress journal knows a message by."""
-        effective_account = (
-            account if account and account != "default" else (self._account or "default")
-        )
+        legacy_account = account if account and account != "default" else (self._account or "default")
+        effective_account = legacy_account
+        if self._bot_key and (not account or account == "default"):
+            effective_account = "default"
         bot_key = self._effective_bot_key()
+        platform = self._platform or "unknown"
+        if not bot_key and self._platform and effective_account.strip().lower() == platform.strip().lower():
+            effective_account = "default"
+        journal_account = ":".join(filter(None, (effective_account, bot_key)))
+        channel_id = chat_id or user_id
+        if legacy_account != effective_account and self._ingress_journal is not None:
+            journal_account = self._ingress_journal._account_for_redelivery(
+                platform, journal_account, ":".join(filter(None, (legacy_account, bot_key))),
+                channel_id, message_id,
+            )
         return {
-            "platform": self._platform or "unknown",
-            "account": ":".join(filter(None, (effective_account, bot_key))),
-            "channel_id": chat_id or user_id,
+            "platform": platform,
+            "account": journal_account,
+            "channel_id": channel_id,
             "message_id": message_id,
         }
 
@@ -3786,12 +3815,12 @@ class BotSessionManager:
             except Exception as e:
                 logger.warning("Failed to settle queued journal entry: %s", e)
 
-    def _note_burst(self, entry: Dict[str, str], others: List[str]) -> None:
+    def _note_burst(self, entry: Dict[str, str], others: List[Dict[str, str]]) -> None:
         """Remember which messages the turn of *entry* answers besides its own."""
         key = ":".join(entry.values())
         self._burst_others.pop(key, None)
         if others:
-            self._burst_others[key] = [{**entry, "message_id": other} for other in others]
+            self._burst_others[key] = others
             if len(self._burst_others) > 1024:
                 del self._burst_others[next(iter(self._burst_others))]
 

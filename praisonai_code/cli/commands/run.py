@@ -119,6 +119,8 @@ def _llm_spec_with_max_tokens(
     llm_spec: Any,
     model: Optional[str],
     max_tokens: Optional[int],
+    *,
+    explicit: bool = False,
 ) -> Any:
     """Add a resolved output budget to an LLM spec without losing options."""
     if max_tokens is None:
@@ -127,7 +129,7 @@ def _llm_spec_with_max_tokens(
     if not spec.get("model"):
         spec["model"] = llm_spec if isinstance(llm_spec, str) else model
     if not spec.get("model"):
-        if max_tokens == DEFAULT_MAX_TOKENS:
+        if not explicit and max_tokens == DEFAULT_MAX_TOKENS:
             return llm_spec  # nobody asked for a limit: the agent picks its own model
         from praisonaiagents import Agent
 
@@ -553,6 +555,7 @@ def _wire_run_agent_config(
     *,
     model: Optional[str],
     max_tokens: Optional[int],
+    max_tokens_explicit: bool = False,
     tools: Optional[str],
     toolset: Optional[str],
     mcp: Optional[str],
@@ -581,7 +584,10 @@ def _wire_run_agent_config(
     from ..state.project_sessions import build_cli_memory_config
 
     agent_config["llm"] = _llm_spec_with_max_tokens(
-        agent_config.get("llm") or model, model, max_tokens
+        agent_config.get("llm") or model,
+        model,
+        max_tokens,
+        explicit=max_tokens_explicit,
     )
 
     if approval or permissions_config:
@@ -2602,6 +2608,7 @@ def run_main(
             tools=tools,
             toolset=toolset,
             max_tokens=max_tokens,
+            max_tokens_explicit=max_tokens_explicit,
             output_mode=output_mode,
             approval=approval,
             approve_all_tools=approve_all_tools,
@@ -2805,6 +2812,7 @@ def run_main(
                 approve_all_tools=approve_all_tools,
                 approval_timeout=approval_timeout,
                 max_tokens=max_tokens,
+                max_tokens_explicit=max_tokens_explicit,
             )
         return
     
@@ -3154,9 +3162,18 @@ def _run_from_file(
         with _legacy_argv():
             result = praison.run()
         
-        _record_session_usage(
-            session_id or auto_save_name, model, output, agent_saves_totals=False
-        )
+        if no_save:
+            _record_session_usage(
+                session_id or auto_save_name,
+                model,
+                output,
+                agent_saves_totals=False,
+                persist=False,
+            )
+        else:
+            _record_session_usage(
+                session_id or auto_save_name, model, output, agent_saves_totals=False
+            )
         if not _run_succeeded(result):
             _report_run_failure(output)
         output.emit_result(
@@ -3473,6 +3490,7 @@ def _run_prompt(
                 agent_config,
                 model=model,
                 max_tokens=max_tokens,
+                max_tokens_explicit=has_explicit_max_tokens,
                 tools=tools,
                 toolset=toolset,
                 mcp=mcp,
@@ -3543,6 +3561,7 @@ def _run_prompt(
                 output,
                 suppress_info=_json_stdout,
                 agent_saves_totals=not no_save,
+                persist=not no_save,
             )
 
             # `--output json` is a scripting surface, so *every* terminal outcome
@@ -3689,6 +3708,8 @@ def _run_prompt(
             model,
             output,
             suppress_info=_json_stdout or getattr(output, "is_quiet", False),
+            agent_saves_totals=not no_save,
+            persist=not no_save,
         )
         succeeded = _run_succeeded(result)
         if not succeeded:
@@ -3811,7 +3832,13 @@ def _end_manifest_run(handle) -> None:
 
 
 def _record_session_usage(
-    session_id, model, output, *, suppress_info: bool = False, agent_saves_totals: bool = True
+    session_id,
+    model,
+    output,
+    *,
+    suppress_info: bool = False,
+    agent_saves_totals: bool = True,
+    persist: bool = True,
 ) -> None:
     """Accumulate this run's token/cost usage into the active session and show
     a compact running total footer (Issue #2421).
@@ -3821,7 +3848,10 @@ def _record_session_usage(
     extends that to ``run --output json``, where the per-command selector is the
     scripting contract but the controller is a human-facing one, so its
     ``is_json_mode`` alone would not catch the footer. ``agent_saves_totals``
-    is described on ``accumulate_session_usage``.
+    and ``persist`` are described on ``accumulate_session_usage``; when
+    ``persist`` is False (``--no-save``), the on-disk session store is left
+    untouched and auto-titling is skipped while the in-memory usage footer can
+    still be displayed.
     """
     if not session_id:
         return
@@ -3833,17 +3863,21 @@ def _record_session_usage(
         )
 
         usage = accumulate_session_usage(
-            session_id, model=model, agent_saves_totals=agent_saves_totals
+            session_id,
+            model=model,
+            agent_saves_totals=agent_saves_totals and persist,
+            persist=persist,
         )
     except Exception:
         return
 
     # Auto-title the session from its first exchange when unnamed so
     # `session list`/resume show meaningful names (Issue #5141). Best-effort.
-    try:
-        maybe_auto_title_session(session_id, background=True)
-    except Exception:
-        pass
+    if persist:
+        try:
+            maybe_auto_title_session(session_id, background=True)
+        except Exception:
+            pass
 
     if not usage or not usage.get("total_tokens"):
         return
@@ -4000,7 +4034,11 @@ def _run_from_file_profiled(
             _os_guard.environ[_IN_MODERN_RUN_ENV] = _prev_in_run
     
     _record_session_usage(
-        session_id or auto_save_name, model, None, agent_saves_totals=False
+        session_id or auto_save_name,
+        model,
+        None,
+        agent_saves_totals=False,
+        persist=not no_save,
     )
     
     profiler.stop()
@@ -4286,6 +4324,7 @@ def _run_custom_agent(
     *,
     create_session: bool = False,
     config_permissions: Optional[dict] = None,
+    max_tokens_explicit: bool = False,
 ):
     """Run a custom agent definition."""
     import sys
@@ -4307,7 +4346,10 @@ def _run_custom_agent(
             else:
                 agent_config["llm"] = model
         agent_config["llm"] = _llm_spec_with_max_tokens(
-            agent_config.get("llm"), model, max_tokens
+            agent_config.get("llm"),
+            model,
+            max_tokens,
+            explicit=max_tokens_explicit,
         )
 
         # Compose the agent's toolset: frontmatter ``tools:`` (name strings)
@@ -4479,9 +4521,14 @@ def _run_custom_agent(
             bridge.emit_run_result(
                 result, ok=succeeded and not truncated and not block_reason
             )
-        # With --no-save the agent keeps nothing in the session, totals included.
+        # With --no-save the agent keeps nothing in the session; compute in-memory
+        # usage for the footer without mutating the on-disk session store.
         _record_session_usage(
-            session_id or auto_save_name, model, output, agent_saves_totals=not no_save
+            session_id or auto_save_name,
+            model,
+            output,
+            agent_saves_totals=not no_save,
+            persist=not no_save,
         )
         # A provider block/refusal/truncation wins over a generic empty-result
         # failure so the specific, actionable reason is not masked.
@@ -4528,6 +4575,7 @@ def _run_prompt_profiled(
     max_tokens: Optional[int] = None,
     *,
     create_session: bool = False,
+    max_tokens_explicit: bool = False,
 ):
     """Run a direct prompt with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -4565,7 +4613,10 @@ def _run_prompt_profiled(
     if model:
         agent_config["llm"] = model
     agent_config["llm"] = _llm_spec_with_max_tokens(
-        agent_config.get("llm"), model, max_tokens
+        agent_config.get("llm"),
+        model,
+        max_tokens,
+        explicit=max_tokens_explicit,
     )
 
     # Thread the approval backend (e.g. --plan -> PermissionMode.PLAN) into the
@@ -4642,7 +4693,11 @@ def _run_prompt_profiled(
     profiler.mark_exec_end()
     
     _record_session_usage(
-        session_id or auto_save_name, model, None, agent_saves_totals=not no_save
+        session_id or auto_save_name,
+        model,
+        None,
+        agent_saves_totals=not no_save,
+        persist=not no_save,
     )
     
     profiler.stop()
