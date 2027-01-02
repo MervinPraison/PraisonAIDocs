@@ -184,6 +184,36 @@ A saved run resumes only when all of these match:
 
 ---
 
+## Completion Wins Over Doom-Loop
+
+A goal the judge accepts on any turn, including a late one, is never dropped by doom-loop detection.
+
+```mermaid
+graph TB
+    Turn[🔁 Turn finishes] --> Judge{⚖️ Judge verdict}
+    Judge -->|done| Met[✅ goal_met]
+    Judge -->|out of turns| Paused[⏸️ budget_paused]
+    Judge -->|continue| Doom{🔍 Doom loop?}
+    Doom -->|no| Next[📝 Next turn]
+    Doom -->|yes| Recover[🛑 Recover or stop]
+
+    classDef process fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef stop fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef fail fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Turn,Next process
+    class Judge,Doom check
+    class Met,Paused stop
+    class Recover fail
+```
+
+<Note>
+Applies to releases after PraisonAI 4.14.0 (`praisonaiagents` 1.14.0) — see [issue #9099](https://github.com/MervinPraison/PraisonAI/issues/9099). In earlier releases, doom-loop detection ran first and could discard a finished turn. A `continue` verdict can still end in a doom-loop stop.
+</Note>
+
+---
+
 ## Acceptance Criteria
 
 `GoalCriteria` describes what "done" means, how to check it, and what must never happen.
@@ -218,7 +248,7 @@ graph TB
 | `goal` | `str` | — | The goal text the judge evaluates against |
 | `criteria` | `Optional[GoalCriteria]` | `None` | Structured acceptance criteria (recommended) |
 | `max_turns` | `int` | `20` | Judged iterations before a recoverable pause |
-| `judge_model` | `Optional[str]` | `OPENAI_MODEL_NAME` env or `"gpt-6-luna"` | Independent judge model — use a **different** model from the actor to avoid self-enhancement bias |
+| `judge_model` | `Optional[str]` | `OPENAI_MODEL_NAME` env or `"gpt-6-luna"`; with a custom `base_url`, the agent's model | Independent judge model — use a **different** model from the actor to avoid self-enhancement bias. See [Judge credentials and endpoints](#judge-credentials-and-endpoints) |
 | `resume` | `bool` | `True` | Resume a persisted `paused` or still-`active` (crashed or timed out) run for the same goal instead of restarting. Works across processes — a fresh Agent sees state saved by an earlier process |
 | `deadline` | `Optional[Union[str, datetime]]` | `None` | Moment the goal must stop — a `datetime` with a time zone, or an ISO 8601 string with an offset or `Z`. Saved with the goal and kept on resume unless you pass a new one. Raises `ValueError` if it has no time zone or cannot be parsed |
 
@@ -231,7 +261,7 @@ The loop returns an `AutonomyResult` whose `completion_reason` tells you why it 
 | `completion_reason` | Meaning |
 |---|---|
 | `"goal_met"` | Judge returned `done` with concrete evidence — `success=True` |
-| `"budget_paused"` | `max_turns` exhausted, or the judge returned 3 consecutive unparseable responses — `success=False`, run is **recoverable** via a second `run_goal(..., resume=True)` call |
+| `"budget_paused"` | `max_turns` exhausted, or the judge was unparseable or (after PraisonAI 4.14.0, [PR #9109](https://github.com/MervinPraison/PraisonAI/pull/9109)) unavailable 3 times in a row — `success=False`, run is **recoverable** via a second `run_goal(..., resume=True)` call |
 | `"timeout"` | `deadline`, `timeout_seconds` or the agent's [`max_execution_time`](/features/execution-time-caps) was reached — `success=False`, run is **recoverable**. If `deadline` had already passed when you called, no model is called and `iterations` is `0` |
 | (other) | Falls back to the standard `run_autonomous` heuristics — see [Autonomy](/features/autonomy) |
 
@@ -282,7 +312,7 @@ The judge is deliberately simple, cheap, and safe to fail.
 
 <AccordionGroup>
 <Accordion title="Independent">
-Uses a separate judge model so the acting model never self-grades — this avoids self-enhancement bias.
+Judges in a separate model call to reduce self-enhancement bias. After PraisonAI 4.14.0, an agent with a custom `base_url` is judged by its own model unless you set `judge_model`.
 </Accordion>
 
 <Accordion title="Fail-open">
@@ -298,7 +328,9 @@ Any constraint listed in `GoalCriteria.constraints` blocks a `done` verdict.
 </Accordion>
 
 <Accordion title="Auto-pause safety valve">
-3 consecutive unparseable judge responses auto-pause the loop with `budget_paused`, so a wedged judge cannot silently burn the whole budget.
+3 unparseable or unavailable judge replies in a row auto-pause the loop with `budget_paused`, so a wedged judge cannot silently burn the whole budget. Unavailable replies (connection refused, 5xx, wrong key) count after PraisonAI 4.14.0 ([PR #9109](https://github.com/MervinPraison/PraisonAI/pull/9109)).
+
+`result.error` stays `None` for this pause — look for `Goal judge unavailable:` or `Goal judge response unparseable:` warnings in your logs.
 </Accordion>
 </AccordionGroup>
 
@@ -310,7 +342,50 @@ A verdict that spends the budget is still used, because it is paid for. If it is
 After PraisonAI 4.14.0, a `wrap_model_call` hook that calls `call_next(request)` again cannot send another judge request once `max_budget` is spent ([PR #9076](https://github.com/MervinPraison/PraisonAI/pull/9076)). The extra call raises `BudgetExceededError`. If your hook does not catch it, the judge answers `continue`, even when the first reply said `done`.
 </Note>
 
-If you call `judge_goal()` from `praisonaiagents.goal` yourself, releases after 4.13.0 accept an optional `on_reply(reply, judge_model)` callback, so your plugin can count what it paid for. A callback that raises makes the judge answer `continue`. Releases after 4.14.0 also accept `before_request()`, called before each paid request; raising from it refuses the request.
+If you call `judge_goal()` from `praisonaiagents.goal` yourself, releases after 4.13.0 accept an optional `on_reply(reply, judge_model)` callback, so your plugin can count what it paid for. A callback that raises makes the judge answer `continue`. Releases after 4.14.0 also accept `before_request()`, called before each paid request; raising from it refuses the request. After PraisonAI 4.14.0, it also accepts `api_key=` and `base_url=` ([PR #9109](https://github.com/MervinPraison/PraisonAI/pull/9109)).
+
+### Judge credentials and endpoints
+
+After PraisonAI 4.14.0, the judge reuses your agent's endpoint, so one `base_url` covers both ([PR #9109](https://github.com/MervinPraison/PraisonAI/pull/9109)).
+
+```python
+import os
+
+from praisonaiagents import Agent
+
+agent = Agent(
+    instructions="You are an ops assistant",
+    model="gpt-6-luna",
+    base_url="https://my-proxy.example.com/v1",
+    api_key=os.environ["PROXY_API_KEY"],
+    autonomy=True,
+)
+
+agent.run_goal("Tidy the repo", goal="A PR is open with green CI")
+```
+
+```mermaid
+graph TB
+    Q{Is judge_model set?}
+    Q -->|No, agent has base_url| Own[Agent model, key and endpoint]
+    Q -->|No base_url| Default[Default judge model]
+    Q -->|Yes| P{Same provider as agent?}
+    Default --> P
+    P -->|Yes| Share[Gets agent key and base_url, if set]
+    P -->|No| Apart[Gets neither]
+
+    classDef decision fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef option fill:#6366F1,stroke:#7C90A0,color:#fff
+
+    class Q,P decision
+    class Own,Default,Share,Apart option
+```
+
+- With `base_url=` set on the agent and no `judge_model`, the judge uses the agent's model, `api_key` and `base_url`. Setting only `OPENAI_BASE_URL` does not switch the judge model.
+- A `judge_model` from the same provider also goes to your endpoint, so the endpoint must serve it.
+- A `judge_model` from another provider never receives the agent's `api_key` or `base_url`.
+- The provider is read from the model name. On a proxy serving several vendors, a `judge_model` named like another vendor's model does not use your proxy.
+- The judge needs no `litellm` for bare OpenAI model names, or for OpenAI-compatible endpoints set with `base_url` (`openai/...` names, and bare names other than Claude and Gemini). Other providers still need it.
 
 ### Judge output formats
 
@@ -346,7 +421,7 @@ result = await agent.run_goal_async("Tidy the repo", goal="A PR is open with gre
 ```
 
 <Note>
-The completion judge's blocking `litellm.completion(...)` call is offloaded to a worker thread when awaited from `run_goal_async()` / `run_autonomous_async`, so it does **not** stall the shared event loop. Chatbots, gateways, and API servers typically share one event loop across many concurrent agents; before this change every autonomous iteration blocked that loop for a full LLM round-trip (hundreds of ms up to several seconds under rate-limiting or retries), stalling every other agent's `await` points for that window.
+The completion judge's blocking model call is offloaded to a worker thread when awaited from `run_goal_async()` / `run_autonomous_async`, so it does **not** stall the shared event loop. Chatbots, gateways, and API servers typically share one event loop across many concurrent agents; before this change every autonomous iteration blocked that loop for a full LLM round-trip (hundreds of ms up to several seconds under rate-limiting or retries), stalling every other agent's `await` points for that window.
 
 The gate is cancellation-safe: cancelling the awaiting task lets the in-flight gate finish its state mutations before the cancellation propagates, so the goal state and journal never end up half-written across a teardown or a subsequent run of the same agent. Added in [PR #5136](https://github.com/MervinPraison/PraisonAI/pull/5136).
 </Note>

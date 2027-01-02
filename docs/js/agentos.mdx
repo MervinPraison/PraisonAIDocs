@@ -98,7 +98,7 @@ sequenceDiagram
     AgentOS-->>Client: JSON
 ```
 
-The Agent object in your own code is only a template. Each conversation gets its own copy, so visitors never see each other's messages.
+The Agent object in your own code is only a template. Each conversation gets its own copy, so visitors never see each other's messages. In releases after 1.16.0, you can [give a function](#agent-subclasses-with-private-fields) instead, and AgentOS asks it for a new agent.
 
 ---
 
@@ -252,6 +252,81 @@ AgentOS has one API key and does not tell its clients apart. Every client can re
 
 ---
 
+## Agent Subclasses with Private Fields
+
+Give AgentOS a function that makes your agent, and `#private` fields work.
+
+```typescript
+import { Agent, AgentOS } from 'praisonai';
+
+class Greeter extends Agent {
+  #turns = 0;
+
+  constructor() {
+    super({ name: 'greeter', instructions: 'Greet the user.' });
+  }
+
+  async chat(prompt: any, previousResult?: any, signal?: AbortSignal): Promise<any> {
+    const answer = await super.chat(prompt, previousResult, signal);
+    return `Turn ${++this.#turns}: ${answer}`;
+  }
+}
+
+const app = new AgentOS({ agents: [() => new Greeter()] }); // a function, not new Greeter()
+await app.serve();
+```
+
+Each conversation counts its own turns. This needs a release after 1.16.0.
+
+AgentOS copies an `Agent` you pass in, and a copy cannot have `#private` fields or methods: only the constructor makes them.
+
+```mermaid
+graph TB
+    Start{What do you serve?} -->|An Agent, or a subclass without # members| Direct["agents: [agent]"]
+    Start -->|A subclass with # members| Factory["agents: [() => new MyAgent()]"]
+    Start -->|Your own object with chat| Plain{One for all conversations?}
+    Plain -->|Yes| Shared["agents: [chatObject]"]
+    Plain -->|No| Each["agents: [() => makeChatObject()]"]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Start,Plain question
+    class Direct,Factory,Shared,Each answer
+```
+
+AgentOS calls the function:
+
+| When | Why |
+|------|-----|
+| Once, at `new AgentOS()` | To read the agent's name, role and instructions |
+| For each new `session_id` | The conversation gets its own agent |
+| For each request without a `session_id` | The request stands alone |
+| For a conversation that is not in memory | To continue or read it, also when the id is unknown |
+
+- Each agent has what its constructor gives it, and gets ready on its first turn. So `maxBudget` limits one conversation, not all of them together. A request without a `session_id` starts with a fresh budget, and so does a conversation loaded again after it was dropped from memory, so this does not cap what your server spends.
+- Keep the function quick. Open a database once, outside it, and pass it in.
+- The function can also return your own `{ name, chat }` object. AgentOS uses it as it is, so that object keeps its own history.
+- `/api/chat/stream` does not call a `chat()` that you write in an `Agent` subclass.
+
+<Warning>
+Return a new agent every time. With `() => myAgent`, all conversations share one object, and visitors can see each other's messages.
+</Warning>
+
+<Warning>
+In releases after 1.16.0, without the function, a `chat()` that reads a `#private` field fails on `/api/chat` with status 500:
+
+```json
+{
+  "error": "AgentOS gives each conversation a copy of the agent, and a copy cannot have the #private members of the class Greeter. Declare them with TypeScript's `private` instead, or give AgentOS a function: agents: [() => new Greeter()]."
+}
+```
+
+The function may not be `async`. If it is, `new AgentOS()` throws ``A function in `agents` must return an agent, such as () => new MyAgent(). It may not be async.``
+</Warning>
+
+---
+
 ## Who May Call It
 
 ```mermaid
@@ -301,7 +376,7 @@ A key in a web page can be read by every visitor. For a public site, call AgentO
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `name` | `string` | `"PraisonAI App"` | Application name |
-| `agents` | `Agent[]` | `[]` | Agents to serve |
+| `agents` | `Array<Agent \| (() => Agent)>` | `[]` | Agents to serve, or [functions that make them](#agent-subclasses-with-private-fields) (releases after 1.16.0) |
 | `teams` | `AgentTeam[]` | `[]` | Teams to serve |
 | `flows` | `AgentFlow[]` | `[]` | Flows to serve |
 | `config.host` | `string` | `"127.0.0.1"` | Address to listen on. The default accepts calls from your own computer only |
@@ -370,6 +445,30 @@ const agent = new Agent({
 
 await new AgentOS({ agents: [agent] }).serve();
 ```
+</Tab>
+
+<Tab title="Subclass with #private fields">
+```typescript
+import { Agent, AgentOS, db } from 'praisonai';
+
+const database = db('sqlite:./chats.db'); // opened once, shared by all
+
+class Support extends Agent {
+  #queue = 'billing';
+
+  constructor() {
+    super({ name: 'support', instructions: 'Help customers', db: database });
+  }
+
+  async chat(prompt: any, previousResult?: any, signal?: AbortSignal): Promise<any> {
+    return super.chat(`[${this.#queue}] ${prompt}`, previousResult, signal);
+  }
+}
+
+await new AgentOS({ agents: [() => new Support()] }).serve();
+```
+
+`/api/chat/stream` does not call this `chat()`, so it adds no `[billing]` there. Needs a release after 1.16.0. See [Agent Subclasses with Private Fields](#agent-subclasses-with-private-fields).
 </Tab>
 
 </Tabs>

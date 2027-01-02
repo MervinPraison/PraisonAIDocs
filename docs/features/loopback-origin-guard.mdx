@@ -1,0 +1,160 @@
+---
+title: "Loopback Origin Guard"
+sidebarTitle: "Loopback Origin Guard"
+description: "Why a local PraisonAI server answers 403 cross-site request refused, and how to let callers in"
+icon: "shield-halved"
+---
+
+A local server without a token answers only requests that name this machine (the recipe registry also with one, unless the request carries it), so other websites in your browser cannot call your agent.
+
+```python
+from praisonaiagents import Agent
+
+agent = Agent(name="assistant", instructions="Help the user.")
+agent.launch(path="/ask", port=8000)  # this machine only, until you set a token
+```
+
+```mermaid
+graph LR
+    Local[💻 curl, SDK, local page] --> Check{🔒 Host and Origin<br/>name this machine?}
+    Other[🌐 Other site or host name] --> Check
+    Check -->|Yes| Agent[🤖 Agent]
+    Check -->|No| Refused[❌ 403]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Local,Other input
+    class Check check
+    class Agent,Refused agent
+```
+
+<Note>
+`Agent.launch()`, `AgentTeam.launch()`, `AgentServer`, the Jobs API and the recipe registry apply this rule in releases after PraisonAI 4.14.0 ([PR #9165](https://github.com/MervinPraison/PraisonAI/pull/9165)). Upgrade `praisonai` and `praisonaiagents` together.
+</Note>
+
+<Info>
+**Who is this for?** Anyone who reaches a local server through a reverse proxy, a tunnel (ngrok, Cloudflare Tunnel, Tailscale Funnel), a container calling `host.docker.internal`, or a custom host name in a dev setup.
+</Info>
+
+## Quick Start
+
+<Steps>
+<Step title="Call it from this machine">
+
+Nothing to set up.
+
+```bash
+curl -X POST http://localhost:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"query": "Hello"}'
+```
+
+</Step>
+
+<Step title="Call it from somewhere else">
+
+Set a token where the server runs, then send the same value with every request.
+
+```bash
+export PRAISONAI_LAUNCH_AUTH_TOKEN=$(openssl rand -hex 32)
+echo $PRAISONAI_LAUNCH_AUTH_TOKEN  # copy it to the caller
+python app.py
+```
+
+On the caller, with that value in `PRAISONAI_LAUNCH_AUTH_TOKEN`:
+
+```bash
+curl -X POST http://host.docker.internal:8000/ask \
+  -H "Authorization: Bearer $PRAISONAI_LAUNCH_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "Hello"}'
+```
+
+A container reaches a `127.0.0.1` server this way on Docker Desktop. On Linux, also bind an address the container can reach.
+
+</Step>
+</Steps>
+
+---
+
+## What Gets Through
+
+The rule applies when the server binds `127.0.0.1`, `::1` or `localhost` and has no token. The recipe registry keeps it with a token too, for requests that do not carry it.
+
+| Request | Result |
+|---------|--------|
+| `Host` is `localhost`, `*.localhost`, `127.0.0.1` or `[::1]` (any port), with no `Origin` | Served |
+| Same `Host`, and `Origin` also names this machine | Served |
+| `Host` names a LAN address, `host.docker.internal` or a public name | `403` |
+| `Origin` names another site, or is `null` (a page opened from a file) | `403`, unless the server lists it |
+| No `Host` header (HTTP/1.0) | `403` |
+
+A refused request gets `{"error": "cross-site request refused. <hint>"}` (the registry sends [its own body](/features/recipe-registry#local-only-by-default)), and a refused WebSocket closes with code `1008`. Health routes are checked too.
+
+A proxy that rewrites `Host` to `localhost` but keeps the page's `Origin` is still refused.
+
+---
+
+## Servers That Use It
+
+Each server names its own way in.
+
+| Server | Let other callers in | `403` hint |
+|--------|----------------------|------------|
+| [`Agent.launch()` / `AgentTeam.launch()`](/features/agent-api-launch#loopback-origin-guard) (HTTP) | `PRAISONAI_LAUNCH_AUTH_TOKEN` | `To use another host name, set PRAISONAI_LAUNCH_AUTH_TOKEN` |
+| [`AgentServer`](/features/agent-server#loopback-origin-guard) | `ServerConfig(auth_token=...)`; `cors_origins` for web pages | `Set ServerConfig(auth_token=...), or name the page in cors_origins` |
+| [Jobs API](/features/async-jobs#loopback-origin-guard) | `PRAISONAI_JOBS_API_KEY`; `JOBS_CORS_ORIGINS` or `create_app(cors_origins=[...])` for web pages | `Set PRAISONAI_JOBS_API_KEY, or name the page in JOBS_CORS_ORIGINS` |
+| [`praisonai serve registry`](/features/recipe-registry#local-only-by-default) | `--token` or `PRAISONAI_REGISTRY_TOKEN` | See the [registry response](/features/recipe-registry#local-only-by-default) |
+| [`A2A.serve()`](/features/a2a-security#loopback-origin-guard) | `auth_token` or `PRAISONAI_LAUNCH_AUTH_TOKEN` | None |
+
+```mermaid
+graph TB
+    Q{Who gets the 403?} -->|Proxy, tunnel or container| Token[🔑 Set the server's token and send it]
+    Q -->|Your web page on another site| Page{Server has<br/>cors_origins?}
+    Page -->|AgentServer, Jobs API| List[📋 List the page]
+    Page -->|Others| Token
+
+    classDef question fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef answer fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q,Page question
+    class Token,List answer
+```
+
+<Warning>
+[`praisonai recipe serve`](/cli/recipe-serve#host-binding-safety) and `praisonai serve` commands such as [`serve agents`](/features/serve-agents-auth) can keep this check on a loopback bind even with an API key. To reach them under another name, start with `--host 0.0.0.0 --api-key` and send the key.
+</Warning>
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Use a token behind a proxy or tunnel">
+    A token proves who is calling. Rewriting `Host` and dropping `Origin` in a proxy opens your agent to everyone who reaches the proxy.
+  </Accordion>
+  <Accordion title="Do not treat the guard as authentication">
+    Programs on your machine, and anything that sends a local `Host`, still get in. Set a token on shared machines.
+  </Accordion>
+  <Accordion title="List exact web page origins">
+    Write the scheme, host and port as the browser sends them, such as `https://ui.example`, with no trailing slash. The page must still call the server by a local name.
+  </Accordion>
+  <Accordion title="Give test clients a local base URL">
+    Starlette's `TestClient` sends `Host: testserver`. Pass `base_url="http://127.0.0.1:8005"` when you test a guarded app.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="API Server Authentication" icon="key" href="/features/api-server-auth">
+    Tokens for servers that other machines call
+  </Card>
+  <Card title="A2A Security" icon="shield" href="/features/a2a-security">
+    Secure agent-to-agent servers
+  </Card>
+</CardGroup>

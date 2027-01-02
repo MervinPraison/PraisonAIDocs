@@ -146,13 +146,70 @@ result = agent.start("Refactor the auth module")
 </CodeGroup>
 
 <Tip>
-**Unified API**: When `mode="iterative"`, `agent.start()` automatically runs the autonomous loop with a set of default tools for files, shell, web search and code search. In releases after PraisonAI 4.13.0, `Agent(tools=[])` gets none of them; functions you pass in `AutonomyConfig(default_tools=[...])` are still added.
+**Unified API**: When `mode="iterative"`, `agent.start()` automatically runs the autonomous loop with a set of default tools for files, shell, web search and code search. In releases after PraisonAI 4.13.0, `Agent(tools=[])` gets none of them; functions you pass in `AutonomyConfig(default_tools=[...])` are still added. See [Default Tools](#default-tools).
 </Tip>
 </Step>
 <Step title="With Configuration">
 Use an explicit autonomy dict for iterative mode, completion_promise, and optional clear_context — see the additional tabs in the code group above.
 </Step>
 </Steps>
+
+## Default Tools
+
+Turning autonomy on gives an agent tools, whether you set it on the `Agent` or, in releases after PraisonAI 4.14.0, on its `AgentTeam`.
+
+```mermaid
+graph TB
+    Q{default_tools set?}
+    Q -->|Yes| C[🔧 Add your functions]
+    Q -->|No| H{Agent passed tools=?}
+    H -->|No| D[🧰 Add default set]
+    H -->|Yes, even empty| K[✅ Keep its tools]
+
+    classDef question fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef tool fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef result fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class Q,H question
+    class C,D tool
+    class K result
+```
+
+```python
+from praisonaiagents import Agent, AgentTeam, AutonomyConfig, Task
+
+def lookup_order(order_id: str) -> str:
+    """Look up an order."""
+    return f"Order {order_id}: shipped"
+
+support = Agent(name="Support", instructions="Answer order questions.")
+
+team = AgentTeam(
+    agents=[support],
+    tasks=[Task(description="Where is order 42?", agent=support)],
+    autonomy=AutonomyConfig(default_tools=[lookup_order]),  # support gets lookup_order
+)
+team.start()
+```
+
+"Default set" below means the built-in autonomy bundle: files, shell, web search, code search, memory, learning and schedules.
+
+| Agent | `autonomy=` | Tools the agent gets |
+|---|---|---|
+| `Agent()` | `True` | Default set |
+| `Agent()` | `AutonomyConfig(default_tools=[a])` | `a` |
+| `Agent(tools=[])` | `True` | None |
+| `Agent(tools=[])` | `AutonomyConfig(default_tools=[a])` | `a` |
+| `Agent(tools=[a])` | `True` | `a` only |
+| `Agent(tools=[a])` | `AutonomyConfig(default_tools=[a, b])` | `a`, `b` (no duplicates) |
+
+Team-level `autonomy=` applies to members that don't have autonomy of their own, including agents the team creates from `Task(agent_config=...)`.
+
+<Warning>
+In releases after PraisonAI 4.14.0, `AgentTeam(autonomy=True)` gives a member without tools the default set, which includes shell and file-delete tools. By default these ask for approval in a terminal and are blocked in non-interactive runs. Pass `tools=[]` to that member to give it none. Earlier releases added no default tools through the team ([PR #9140](https://github.com/MervinPraison/PraisonAI/pull/9140)).
+</Warning>
+
+---
 
 ## How It Works
 
@@ -245,7 +302,7 @@ sequenceDiagram
 | `max_iterations` | int | 20 | Maximum loop iterations |
 | `completion_promise` | str | None | Text to detect in promise tags |
 | `clear_context` | bool | False | Clear chat history between iterations. The tool-loop detector window is kept for the whole run, so a loop spanning iterations is still caught |
-| `doom_loop_threshold` | int | 3 | Repeated actions before stopping |
+| `doom_loop_threshold` | int | 3 | Identical replies, or failed turns, in a row that count as a doom loop. Above `5`, identical replies are still flagged at 5 turns if no tool call succeeds in them |
 | `level` | str | `"suggest"` | Autonomy level: `suggest`, `auto_edit`, `full_auto` |
 | `auto_escalate` | bool | True | Automatically escalate task complexity |
 | `observe` | bool | False | Emit observability events |
@@ -262,6 +319,10 @@ See [Autonomy Budget](/features/autonomy-budget) for the full spend/token kill-s
 
 <Note>
 When `doom_loop_threshold` trips, the stop is now an approval decision rather than a hard block (default: stop). Set `doom_loop=allow` to let a legitimate repeat continue — see [Approval → Doom-loop safety gate](/features/approval#doom-loop-safety-gate).
+</Note>
+
+<Note>
+After PraisonAI 4.14.0 ([PR #9109](https://github.com/MervinPraison/PraisonAI/pull/9109)), turns with different, successful replies no longer count as a doom loop (unless one reply repeats the same text many times), and the hidden 5-minute time limit is gone. Limit total time with `timeout_seconds` and the number of turns with `max_iterations`; [`max_execution_time`](/features/execution-time-caps) caps each turn.
 </Note>
 
 <Note>
@@ -495,11 +556,15 @@ The bot gateway uses this when a [config reload removes a user's access](/featur
 
 How the loop decides it's done depends on whether `completion_promise` is set.
 
+In releases after PraisonAI 4.14.0, a `goal_met` verdict or a verified promise is checked **before** doom-loop detection, so a valid late completion isn't discarded. The other signals below are checked after it. While a [goal loop](/features/goal-loop) is running, the judge decides and the promise tag is ignored.
+
 <Tabs>
 <Tab title="No promise set">
 ```mermaid
 graph TB
-    Response["📝 Agent produces response"] --> ToolCheck{Used tools\nthis turn?}
+    Response["📝 Agent produces response"] --> Doom{Doom loop?}
+    Doom -->|Yes| DL["❌ recover or stop"]
+    Doom -->|No| ToolCheck{Used tools\nthis turn?}
     ToolCheck -->|"Yes + response > 100 chars"| TC["✅ tool_completion\n(most common)"]
     ToolCheck -->|No| Keyword{Completion\nkeywords?}
     Keyword -->|Yes| KW["✅ goal"]
@@ -511,7 +576,10 @@ graph TB
     classDef success fill:#10B981,stroke:#7C90A0,color:#fff
     classDef continue fill:#F59E0B,stroke:#7C90A0,color:#fff
 
-    class Response,ToolCheck,Keyword,NoTool check
+    classDef fail fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class Response,Doom,ToolCheck,Keyword,NoTool check
+    class DL fail
     class TC,KW,NT success
     class Continue continue
 ```
@@ -519,26 +587,30 @@ graph TB
 <Tab title="Promise set">
 ```mermaid
 graph TB
-    Response["📝 Agent produces response"] --> Judge{Goal judge\nsays done?}
-    Judge -->|Yes| GM["✅ goal_met"]
-    Judge -->|No| Hook{Verification hooks\npass?}
-    Hook -->|No| Limits{Hit a limit?}
-    Hook -->|Yes| Promise{Promise tag\nin response?}
+    Response["📝 Agent produces response"] --> Cap{Timeout or\nbudget hit?}
+    Cap -->|timeout| TO["❌ timeout"]
+    Cap -->|budget| BE["⚠️ budget_exhausted"]
+    Cap -->|No| Goal{Goal loop\nrunning?}
+    Goal -->|Yes| Judge{Judge\nverdict?}
+    Goal -->|No| Promise{Promise tag and\nhooks pass?}
+    Judge -->|done| GM["✅ goal_met"]
+    Judge -->|out of turns| BP["⚠️ budget_paused"]
+    Judge -->|continue| Doom{Doom loop?}
     Promise -->|Yes| PM["✅ promise"]
-    Promise -->|No| Limits
-    Limits -->|max_iterations| MI["❌ max_iterations"]
-    Limits -->|timeout| TO["❌ timeout"]
-    Limits -->|budget| BE["⚠️ budget_exhausted"]
-    Limits -->|No| Continue["🔄 Next iteration"]
+    Promise -->|No| Doom
+    Doom -->|Yes| DL["❌ recover or stop"]
+    Doom -->|No| Limits{Iterations\nleft?}
+    Limits -->|No| MI["❌ max_iterations"]
+    Limits -->|Yes| Continue["🔄 Next iteration"]
 
     classDef check fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef success fill:#10B981,stroke:#7C90A0,color:#fff
     classDef fail fill:#8B0000,stroke:#7C90A0,color:#fff
     classDef continue fill:#F59E0B,stroke:#7C90A0,color:#fff
 
-    class Response,Judge,Hook,Promise,Limits check
+    class Response,Cap,Goal,Judge,Promise,Doom,Limits check
     class GM,PM success
-    class MI,TO,BE fail
+    class BP,DL,MI,TO,BE fail
     class Continue continue
 ```
 </Tab>

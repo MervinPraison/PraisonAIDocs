@@ -19,7 +19,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
 | ✅ AI SDK | 39 | 8 | 1150 |
-| ✅ Agent | 132 | 7 | 3708 |
+| ✅ Agent | 132 | 7 | 3807 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
 | ✅ Approval | 20 | 1 | 617 |
@@ -28,7 +28,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Autonomy | 7 | 1 | 351 |
 | ✅ Bots | 23 | 1 | 840 |
 | ✅ Budget | 2 | 1 | 453 |
-| ✅ CLI | 14 | 1 | 289 |
+| ✅ CLI | 14 | 1 | 322 |
 | ✅ Caching | 2 | 1 | 108 |
 | ✅ Callbacks | 3 | 1 | 205 |
 | ✅ Chat | 9 | 1 | 245 |
@@ -41,7 +41,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Criteria | 1 | 1 | 191 |
 | ✅ Database | 18 | 2 | 343 |
 | ✅ Display | 22 | 1 | 243 |
-| ✅ Embeddings | 14 | 3 | 657 |
+| ✅ Embeddings | 14 | 3 | 661 |
 | ✅ Evaluation | 11 | 4 | 838 |
 | ✅ Events | 4 | 1 | 171 |
 | ✅ Execution | 6 | 1 | 203 |
@@ -57,15 +57,15 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Knowledge | 39 | 2 | 586 |
 | ✅ LLM | 29 | 2 | 344 |
 | ✅ Loops | 11 | 1 | 360 |
-| ✅ MCP | 26 | 5 | 1050 |
-| ✅ Memory | 24 | 4 | 890 |
+| ✅ MCP | 26 | 5 | 1053 |
+| ✅ Memory | 24 | 4 | 894 |
 | ✅ Middleware | 2 | 1 | 254 |
 | ✅ OCR | 7 | 1 | 199 |
 | ✅ Observability | 12 | 28 | 3530 |
 | ✅ Optimizer | 2 | 1 | 146 |
 | ✅ Output | 4 | 1 | 243 |
 | ✅ Parallel Execution | 12 | 2 | 223 |
-| ✅ Planning | 11 | 2 | 278 |
+| ✅ Planning | 11 | 2 | 323 |
 | ✅ Plugins | 9 | 2 | 579 |
 | ✅ Prompts | 4 | 2 | 261 |
 | ✅ Providers | 26 | 116 | 9860 |
@@ -79,7 +79,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Sandbox | 8 | 2 | 353 |
 | ✅ Scheduler | 2 | 2 | 434 |
 | ✅ Security | 2 | 1 | 206 |
-| ✅ Sessions | 22 | 2 | 334 |
+| ✅ Sessions | 22 | 2 | 410 |
 | ✅ Skills | 10 | 2 | 335 |
 | ✅ Streaming | 2 | 4 | 775 |
 | ✅ Tasks | 11 | 2 | 775 |
@@ -94,7 +94,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Vision | 4 | 1 | 182 |
 | ✅ Voice | 1 | 2 | 391 |
 | ✅ Web | 8 | 1 | 253 |
-| ✅ Workflows | 11 | 4 | 1440 |
+| ✅ Workflows | 11 | 4 | 1442 |
 
 ## Undocumented Categories (Need Documentation)
 

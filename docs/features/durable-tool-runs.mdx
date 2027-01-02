@@ -113,7 +113,14 @@ See [Gateway Durable Runs](/features/gateway-durable-runs) for the full operator
 
 The agent records one event per boundary. On resume the loop is re-driven from the top; journalled steps return their recorded payload instantly, and only un-journalled steps do real work.
 
-In releases after PraisonAI 4.13.0, a resumed run hands out each result journalled by an earlier process once, to a call with the same id, tool name and arguments. A result from the current process is never reused, so a polling tool runs again even when the model server repeats its call id.
+A resumed run matches a tool call differently, depending on whether its result was saved.
+
+| The earlier process | A call on resume matches when it has | What happens |
+|---------------------|--------------------------------------|--------------|
+| Saved the result | The same id, tool name **and** arguments | The saved result is handed out once (releases after PraisonAI 4.13.0) |
+| Stopped mid-call | The same tool name and arguments, **or** the same id and tool name (arguments ignored, [first resume only](#reworded-arguments-on-an-interrupted-call)) | [`NotSafelyResumable`](#when-resume-returns-notsafelyresumable), unless the tool may run again |
+
+A result from the current process is never reused, so a polling tool runs again even when the model server repeats its call id.
 
 ```mermaid
 sequenceDiagram
@@ -410,6 +417,60 @@ sequenceDiagram
     Journal-->>Agent: send_invoice was in-flight, not restart_safe
     Agent-->>User: {"error_type": "NotSafelyResumable", ...} — not re-executed
 ```
+
+### Reworded arguments on an interrupted call
+
+A model can reword arguments on resume, so matching cannot catch every repeat.
+
+```python
+from praisonaiagents import Agent, ExecutionConfig, tool
+from praisonaiagents.runtime import RunJournal
+
+@tool(restart_safe=False)
+def send_invoice(amount: int) -> str:
+    """Charge an invoice."""
+    return "charged"
+
+agent = Agent(
+    name="Billing",
+    instructions="Charge invoices.",
+    tools=[send_invoice],
+    execution=ExecutionConfig(durable=True, journal_path="./billing.db"),
+)
+
+journal = RunJournal("./billing.db")
+crashed = journal.interrupted_runs()
+if not crashed:
+    agent.start("Charge invoice #42 for $10")  # first run
+
+# After a crash during send_invoice, run again: each run resumes with its recorded task
+for run_id in crashed:
+    agent.execution.resume_run_id = run_id
+    agent.start(journal.run_meta(run_id).task)
+```
+
+The agent records `NotSafelyResumable` for the cut-off call before it asks the model again, so the model knows the call was made. On the first resume after the crash, these rules cover what it sends next:
+
+```mermaid
+graph TB
+    Call[🔁 send_invoice on resume] --> Id{Same call id?}
+    Id -->|Yes, any amount| Held[🛑 NotSafelyResumable]
+    Id -->|No| Args{Same amount?}
+    Args -->|Yes| Held
+    Args -->|No| Runs[⚠️ New call: runs]
+
+    classDef call fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Call call
+    class Id,Args check
+    class Held,Runs warn
+```
+
+- Many providers give each call a new id, so do not rely on the id match. A call with a new id **and** new arguments runs.
+- If the run is resumed a second time, only the same tool name and arguments are held back. The old id with new arguments runs.
+- For payments, dedupe inside your tool on your own id, such as an invoice number.
 
 ---
 

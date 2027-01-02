@@ -176,6 +176,10 @@ graph TB
 | `praisonai gateway channels` | List configured channels (add `--probe` to check creds) | `praisonai gateway channels --probe` |
 | `praisonai gateway channels {add,update,disable,remove}` | Edit one channel in place (validated before writing) | `praisonai gateway channels add discord --set group_policy=mention_only` |
 
+<Note>
+In releases newer than PraisonAI 4.14.0, a file outside `~/.praisonai` with an unlisted command is refused by `gateway start`, `doctor`, `test`, `send` and `channels` (including `add`, `update`, `disable` and `remove`), and `gateway schedule add --pre-run` saves the schedule but says the gateway does not start yet. See [YAML Command Trust](/features/yaml-command-trust).
+</Note>
+
 <Tip>
 For the full per-channel lifecycle (Python helper, validation rules, legacy-config migration), see [Gateway Channel Lifecycle](/features/gateway-channels-lifecycle).
 </Tip>
@@ -432,6 +436,10 @@ Examples:
 `praisonai gateway stop` performs a graceful drain — it waits up to **10 seconds** for in-flight agent turns and queued messages before closing. Use `--force` to skip the drain and terminate immediately.
 </Note>
 
+<Note>
+With a custom `PRAISONAI_HOME` that has no lock file for this host and port, `stop` also finds a gateway still running from `~/.praisonai` ([PR #9108](https://github.com/MervinPraison/PraisonAI/pull/9108)). A lock file in your folder comes first. See [Upgrading with `PRAISONAI_HOME`](/features/xdg-base-directories#upgrading-with-praisonai_home).
+</Note>
+
 <Tip>
 From version 1.15.0 of the TypeScript package, `praisonai-ts gateway stop` and `praisonai-ts gateway status` find a Python gateway too. See [the TypeScript commands](/js/advanced/gateway#status-and-stop).
 </Tip>
@@ -460,6 +468,10 @@ Examples:
 ```
 
 With `--probe`, each channel's result is printed last, with any [credential probe warnings](/features/gateway-readiness#credential-probe-warnings) under it.
+
+<Note>
+With a custom `PRAISONAI_HOME` that has no lock file for this host and port, `status` also finds a gateway still running from `~/.praisonai` ([PR #9108](https://github.com/MervinPraison/PraisonAI/pull/9108)). A lock file in your folder comes first. See [Upgrading with `PRAISONAI_HOME`](/features/xdg-base-directories#upgrading-with-praisonai_home).
+</Note>
 
 #### What it reports
 
@@ -1574,7 +1586,7 @@ The `doctor` verb uses a simpler `0` / `1` scheme (pass / fix-me) documented und
 
 ## Single-Instance Enforcement
 
-PraisonAI enforces two locks at gateway start: a **port lock** (one gateway per host:port) and a **state lock** (one gateway per shared state root, `~/.praisonai`). At most one gateway may own `~/.praisonai` at a time, whatever port it uses.
+PraisonAI enforces two locks at gateway start: a **port lock** (one gateway per host:port) and a **state lock** (one gateway per state folder: `PRAISONAI_HOME`, or `~/.praisonai` when unset). At most one gateway may own a state folder at a time, whatever port it uses.
 
 ```mermaid
 graph TB
@@ -1605,7 +1617,9 @@ graph TB
 | Lock | File | Keyed on |
 |---|---|---|
 | Port lock | `~/.praisonai/gateway-<safe_host>-<port>.pid` | host + port |
-| State lock | `~/.praisonai/gateway.state.pid` | home root (`~/.praisonai`) |
+| State lock | `~/.praisonai/gateway.state.pid` | state folder |
+
+With `PRAISONAI_HOME` set, both files are in that folder instead. This needs a `praisonai-bot` release that includes [PR #9021](https://github.com/MervinPraison/PraisonAI/pull/9021); earlier releases always use `~/.praisonai`.
 
 The `safe_host` replaces `:` and `.` with `_` (so `127.0.0.1` becomes `127_0_0_1`).
 
@@ -1624,7 +1638,7 @@ Error: another gateway already owns the state at /home/user/.praisonai (PID 1234
 ```
 
 - **Path:** `~/.praisonai/gateway.state.pid`, with a sidecar `gateway.state.pid.guard`.
-- **Keyed on the home root.** The state always lives at `~/.praisonai`. Changing `PRAISONAI_HOME` or the port does not move it, so a second gateway with only a different `PRAISONAI_HOME` or port is still refused.
+- **Keyed on the state folder.** Changing only the port does not move it, so a second gateway on another port is still refused. A different `PRAISONAI_HOME` does move it (PR #9021).
 - **Held for the whole run.** Claimed right after the port lock — or, when starting from `gateway.yaml`, before channels start (before the inbound journal is replayed). Released only after channels stop; a failed start releases it so restarts are not blocked.
 - **Exclusive claim.** A POSIX `flock` on the `.guard` file serialises the check, and the lock is created with `os.link` (falling back to `O_EXCL`), so two simultaneous starts can never both win. The port lock uses the same claim.
 - **Stale reclaim.** Uses the same PID + start-time check as the port lock, so a lock left by a crashed gateway is reclaimed on the next start.
@@ -1632,7 +1646,7 @@ Error: another gateway already owns the state at /home/user/.praisonai (PID 1234
 
 ### Run a second, isolated gateway
 
-To run two gateways on one host, give the second one its own `HOME` (so its own `~/.praisonai` state), its own bot tokens and its own port:
+To run two gateways on one host, give the second one its own `HOME` (so its own `~/.praisonai` state), its own bot tokens and its own port. A separate `PRAISONAI_HOME` also separates the locks, but copies saved data such as `.env` and pairings from `~/.praisonai` on first use:
 
 ```bash
 # Shell 1 — default gateway
@@ -1642,9 +1656,11 @@ praisonai gateway start
 HOME=/srv/gateway-b GATEWAY_PORT=8766 praisonai gateway start
 ```
 
+Pass the second gateway's `--port` to `stop` and `status`. With only `PRAISONAI_HOME` set and no lock for the port you name, they can reach the default gateway.
+
 <AccordionGroup>
 <Accordion title="I changed PRAISONAI_HOME but still get the state collision">
-`PRAISONAI_HOME` does not move the gateway state — the lock is keyed on `~/.praisonai`. Set `HOME=` instead.
+Releases without [PR #9021](https://github.com/MervinPraison/PraisonAI/pull/9021) keep gateway state in `~/.praisonai` whatever `PRAISONAI_HOME` says. Set `HOME=` instead.
 </Accordion>
 <Accordion title="Both isolated gateways still see 409 from Telegram">
 The state is isolated but both gateways use the same bot token. Each gateway needs its own bot and token.
@@ -1659,7 +1675,7 @@ The state is isolated but both gateways use the same bot token. Each gateway nee
 |---|---|
 | `Gateway PID lock: Process <pid> running (<host>:<port>)` | Lock file exists, PID responds to `os.kill(pid, 0)` **and** the recorded start-time fingerprint matches |
 | `Gateway PID lock: Stale lock (process <pid> not running)` | Lock file exists, but the PID no longer responds **or** its start time no longer matches the fingerprint (including Windows `SystemError`/`ValueError` cases) |
-| `Gateway PID lock: No lock file found` | No lock file at `~/.praisonai/gateway-<safe_host>-<port>.pid` |
+| `Gateway PID lock: No lock file found` | No lock file at `~/.praisonai/gateway-<safe_host>-<port>.pid` (or under `PRAISONAI_HOME`, with no live one in `~/.praisonai`) |
 | `PID lock status: Utilities not available` | `port_utils` import failed (`ImportError`) |
 | `PID lock status: Unavailable (<error>)` | Any other unexpected exception during PID-lock inspection; the `/health` probe still runs |
 
@@ -2069,5 +2085,8 @@ npx praisonai gateway stop
   </Card>
   <Card title="Tool Resolution" icon="screwdriver-wrench" href="/features/tool-resolution">
     Core-resolver `PRAISONAI_STRICT_TOOLS` — complementary to this start-time gate
+  </Card>
+  <Card title="YAML Command Trust" icon="shield-check" href="/features/yaml-command-trust">
+    List the commands a bot.yaml or gateway.yaml may run
   </Card>
 </CardGroup>

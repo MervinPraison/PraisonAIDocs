@@ -28,7 +28,7 @@ Two slash commands run inside the `praisonai code` interactive session:
 - `/code-review [file] [--staged]` — reviews the working-tree diff for bugs, logic errors, and edge cases.
 - `/security-review [file] [--staged]` — same pipeline with a **security rubric**: injection, authz, secrets, deserialization, path traversal, SSRF, and crypto.
 
-The review runs on the shipped **read-only `review` agent preset**. Its tool set excludes write and command-execution tools, so the command cannot touch your files even if the model tries.
+The review runs on a separate **read-only review agent** that is given only tools known to read. Any tool the CLI can't place on that list is silently dropped.
 
 ## Quick Start
 
@@ -66,8 +66,8 @@ The review agent is a plain composition of existing parts. The equivalent progra
 ```python
 from praisonaiagents import Agent
 
-# The /code-review and /security-review commands run a preset built like this:
-# a read-only reviewer that inspects a diff and never writes files.
+# A reviewer like the one behind /code-review and /security-review:
+# it inspects a diff and never writes files.
 reviewer = Agent(
     name="Reviewer",
     instructions=(
@@ -120,12 +120,78 @@ sequenceDiagram
 | Report | Each finding lists severity (high/medium/low), the `file:line`, and a short rationale. |
 
 <Warning>
-These commands are safe to run against untrusted diffs by design:
+These commands limit what an untrusted diff can do:
 
-- **Read-only at the capability level** — the review agent's tool set excludes write and command-execution tools. The command can't touch files even if the model attempts a write call.
-- **`@file` expansion is skipped** — a `@../../secret` token embedded in an untrusted diff cannot exfiltrate files.
+- **Read tools only** — the review agent is given only tools known to read. Tools added by plugins while the agent is built are filtered too.
+- **`@file` expansion is skipped** — a `@../../secret` token embedded in an untrusted diff does not attach that file.
 - **Failures are never masked** — if the diff can't be collected, the REPL raises `ReviewDiffError` and surfaces it as an error, not as a false "Working tree clean".
+
+The filter trusts tool names and MCP hints, so add only plugins and MCP servers you trust. Read-only is not offline: the reviewer can still read files and open web pages.
 </Warning>
+
+---
+
+## Which Tools the Reviewer Gets
+
+The review agent keeps a loaded tool only when it is known to read.
+
+| Purpose | Tools kept |
+|---------|------------|
+| Files | `read_file`, `list_files` |
+| Code intelligence | `lsp_list_symbols`, `lsp_find_definition`, `lsp_find_references`, `lsp_get_diagnostics` |
+| Web | `internet_search`, `web_crawl` |
+| Code search (when loaded) | `grep`, `glob`, `ast_grep_search` |
+| Questions (when loaded) | `clarify` |
+| MCP | Tools marked read-only by their server |
+
+A normal `praisonai code` session keeps every tool — filtering runs only for `/code-review` and `/security-review`.
+
+### How MCP and plugin tools are judged
+
+MCP tools are judged by their server's hints, all other tools by name.
+
+```mermaid
+graph TB
+    Tool["🔧 Loaded tool"] --> MCP{"MCP tool?"}
+    MCP -->|Yes| Hint{"readOnlyHint true and<br/>destructiveHint not true?"}
+    MCP -->|No| Name{"Name on the<br/>read list?"}
+    Hint -->|Yes| Keep["✅ Kept"]
+    Hint -->|No| Drop["⛔ Dropped"]
+    Name -->|Yes| Keep
+    Name -->|No| Drop
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef check fill:#189AB4,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+    classDef no fill:#F59E0B,stroke:#7C90A0,color:#fff
+
+    class Tool input
+    class MCP,Hint,Name check
+    class Keep ok
+    class Drop no
+```
+
+- **MCP tools** need `readOnlyHint: true` and must not set `destructiveHint: true`. A tool with no hints is dropped. See [MCP Approval Annotations](/features/mcp-approval-annotations).
+- **Plugin and `--tools` tools** are kept only when the name the model sees (`tool.name`, else the function name) is a known read tool. `--tools` replaces the default tools, so include the readers you want.
+
+<AccordionGroup>
+<Accordion title="Other known read-tool names">
+`list_directory`, `search_codebase`, `search_files`, `grep_search`, `find_files`, `get_file_content`, `get_context`, `read_document`, `web_search`, `search_web`, `duckduckgo_search`, `tavily_search`, `brave_search`, `google_search`, `read_url`, `fetch_url`
+</Accordion>
+</AccordionGroup>
+
+### See what was left out
+
+Turn on debug logging before your first review, then check `~/.praisonai/async_tui_debug.log`.
+
+```bash
+❯ /debug
+❯ /code-review
+```
+
+```text
+Review runs without: [...]. An MCP tool takes part when its server sets readOnlyHint.
+```
 
 ---
 
@@ -205,8 +271,8 @@ Auth, session, and credential code is where injection and authz flaws hide. Make
 The working tree may hold experiments you won't commit. Use `--staged` so the review matches the diff that will actually land.
 </Accordion>
 
-<Accordion title="Trust the read-only guarantee on untrusted diffs">
-The review agent has no write or command-execution tools, and `@file` tokens in the diff are never expanded. It's safe to review diffs from sources you don't fully trust.
+<Accordion title="Take care with untrusted diffs">
+The review agent gets only read tools, and `@file` tokens in the diff are never expanded. A diff can still contain instructions that ask the model to read a file or open a web page, so check findings from unfamiliar sources.
 </Accordion>
 
 <Accordion title="Treat a ReviewDiffError as a real problem">
