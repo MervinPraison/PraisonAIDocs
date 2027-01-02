@@ -1,0 +1,205 @@
+---
+title: "Partial Delivery Protection"
+sidebarTitle: "Partial Delivery Protection"
+description: "Never replay a chunk the user already received when a later chunk fails"
+icon: "shield-check"
+---
+
+When a split WhatsApp or Discord message fails partway through, PraisonAI does not start it again from the first part.
+
+```mermaid
+graph LR
+    subgraph "Partial Delivery Protection"
+        One[📤 Part 1 sent] --> Two[❌ Part 2 fails]
+        Two --> Mark{🔎 Marked uncertain}
+        Mark --> Stop[🛑 No full re-send]
+    end
+
+    classDef input fill:#8B0000,stroke:#7C90A0,color:#fff
+    classDef choice fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef stop fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
+
+    class One ok
+    class Two input
+    class Mark choice
+    class Stop stop
+```
+
+<Note>
+This is always on and there is no setting for it. It needs a `praisonai-bot` release that includes [PR #9105](https://github.com/MervinPraison/PraisonAI/pull/9105).
+</Note>
+
+## Quick Start
+
+<Steps>
+<Step title="Run your WhatsApp bot">
+There is nothing to switch on.
+
+```python
+import asyncio
+import os
+from praisonaiagents import Agent
+from praisonai_bot.bots import WhatsAppBot
+
+agent = Agent(name="support", instructions="Answer customer questions in WhatsApp.")
+
+bot = WhatsAppBot(
+    agent=agent,
+    token=os.environ["WHATSAPP_ACCESS_TOKEN"],
+    phone_number_id=os.environ["WHATSAPP_PHONE_NUMBER_ID"],
+    verify_token=os.environ["WHATSAPP_VERIFY_TOKEN"],
+    app_secret=os.environ["WHATSAPP_APP_SECRET"],
+)
+
+asyncio.run(bot.start())
+```
+</Step>
+
+<Step title="Protect your own adapter">
+If your adapter splits messages, raise `PartialDeliveryError` when a part after the first one fails.
+
+{/* check-samples: ignore (needs a praisonai-bot release with PR #9105) */}
+```python
+import asyncio
+from praisonaiagents import Agent
+from praisonai_bot.bots import DurableAdapterMixin
+from praisonai_bot.bots._delivery import PartialDeliveryError
+
+agent = Agent(name="Support Bot", instructions="Answer customer questions.")
+
+class MyChatAdapter(DurableAdapterMixin):
+    def __init__(self):
+        self.setup_durable_delivery(
+            outbox_path="~/.praisonai/state/my-chat-outbox.sqlite",
+            platform="my-chat",
+        )
+
+    async def send_part(self, channel_id, part):
+        print(part)  # replace with your platform call
+
+    async def send_message(self, channel_id, content, **kwargs):
+        for start in range(0, len(content), 1000):
+            try:
+                await self.send_part(channel_id, content[start:start + 1000])
+            except Exception as error:
+                if start:  # an earlier part already arrived
+                    raise PartialDeliveryError("a later part failed") from error
+                raise
+
+async def main():
+    reply = await agent.astart("Where is my order?")
+    print(await MyChatAdapter().send_durable("12345", reply))
+
+asyncio.run(main())
+```
+</Step>
+</Steps>
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant User as 👤 User
+    participant Delivery as 🚚 DurableDelivery
+    participant Bot as 📡 Bot
+    participant Platform as 📱 Platform
+
+    Delivery->>Bot: send_message(long reply)
+    Bot->>Platform: Part 1
+    Platform-->>User: Part 1
+    Bot->>Platform: Part 2
+    Platform-->>Bot: Error
+    Bot-->>Delivery: Error marked as partial
+    Note over Delivery: Uncertain: do not send the whole reply again
+```
+
+| Which part fails | How the failure is treated |
+|---|---|
+| The first part | By the error itself: `never_sent`, `uncertain` or `failed`, see [Uncertain Delivery](/features/uncertain-delivery) |
+| Any later part | Always `uncertain`, even for a `429` or a `401` |
+
+A built-in bot first retries the failing part, as set by [Outbound Resilience](/features/outbound-resilience). The error is marked only when that part still fails.
+
+### Where it applies
+
+| Send path | What happens to the parts that did not arrive |
+|---|---|
+| WhatsApp `send_message()`, Cloud mode (includes agent replies) | The failed part is kept in the [outbound store](/features/outbound-resilience). **Parts after it are not sent and not stored** |
+| WhatsApp `send_message()`, Web mode | The same. Agent replies in Web mode are not split by this method |
+| Discord `send_message()` | The failed part and all parts after it are kept in the outbound store |
+| `UnifiedDelivery.send_message()` | Stores nothing itself: the call raises the marked error |
+| `deliver_chunked()` | Stores nothing itself: the call raises the marked error |
+
+When an agent reply fails on WhatsApp Cloud, the user also gets the [failure reply](/features/failure-reply) after the parts that arrived.
+
+<Warning>
+Signal's `send_message()` splits a long message but sets no mark. If you wrap it in `DurableDelivery` or `deliver_with_retry`, a later part that fails can send the earlier parts again. Telegram and Slack `send_message()` do not split: they make one send call.
+</Warning>
+
+Telegram, Slack and Discord chat replies do not use this mark. From `praisonai-bot` 0.3.17 they [store all parts before the first send](/features/outbound-resilience#which-replies-are-stored). Split replies in the gateway's own outbox [resume at the first unsent part](/features/durable-delivery#resumable-chunk-delivery-multi-part-replies).
+
+### Discord: only the rest is sent again
+
+A stored Discord message starts at the first part that did not arrive.
+
+```mermaid
+sequenceDiagram
+    participant Bot as 📡 Discord bot
+    participant Store as 💾 Outbound store
+    participant Discord as 💬 Discord
+
+    Bot->>Discord: Part 1
+    Discord-->>Bot: Accepted
+    Bot->>Discord: Part 2
+    Discord-->>Bot: Error
+    Bot->>Store: Keep parts 2 and 3
+    Note over Bot: The gateway starts again
+    Store->>Bot: Parts 2 and 3
+    Bot->>Discord: Parts 2 and 3 only
+```
+
+The stored parts are joined with a line break, so the split can differ slightly when they are sent. If sending them again also fails partway, a later start can repeat some of them.
+
+---
+
+## Best Practices
+
+<AccordionGroup>
+<Accordion title="Do not call the send again after a partial failure">
+`deliver_chunked()` and `UnifiedDelivery.send_message()` raise the error to you. Calling them again with the same text sends part 1 again.
+</Accordion>
+
+<Accordion title="Check the chat before an outbox retry">
+A partial failure closes the [durable outbox](/features/durable-delivery) row with `Delivery uncertain:`. `outbox retry` sends the whole message, including the parts that already arrived.
+</Accordion>
+
+<Accordion title="A crash or a hung send can still repeat">
+The mark is set when a send raises an error. A process killed during a send, or a first durable send that hangs for about 5 minutes, can send the whole message again.
+</Accordion>
+
+<Accordion title="Keep the outbound store on">
+With `outbound_resilience.enabled: false`, WhatsApp and Discord keep none of the unsent parts.
+</Accordion>
+</AccordionGroup>
+
+---
+
+## Related
+
+<CardGroup cols={2}>
+<Card title="Uncertain Delivery" icon="shield-question" href="/features/uncertain-delivery">
+  When a send may already have arrived
+</Card>
+<Card title="Durable Outbound Delivery" icon="shield-check" href="/features/durable-delivery">
+  SQLite outbox for sends you queue yourself
+</Card>
+<Card title="Bot Reply Delivery Reliability" icon="paper-plane" href="/features/bot-reply-delivery-reliability">
+  How long replies are split
+</Card>
+<Card title="Outbound Resilience" icon="shield" href="/features/outbound-resilience">
+  Retry and replay for built-in bot replies
+</Card>
+</CardGroup>
