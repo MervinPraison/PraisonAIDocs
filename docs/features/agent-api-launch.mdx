@@ -77,26 +77,28 @@ graph TB
 ```mermaid
 graph TB
     Start[.launch called] --> Q1{PRAISONAI_LAUNCH_AUTH_TOKEN set?}
-    Q1 -->|Yes| Enforce[Every request needs the token, 401 otherwise]
+    Q1 -->|Yes| Enforce[Agent requests need the token, 401 otherwise]
     Q1 -->|No| Q2{host is loopback?}
-    Q2 -->|Yes 127.0.0.1 / ::1 / localhost| Keyless[Keyless dev flow]
+    Q2 -->|Yes 127.0.0.1 / ::1 / localhost| Q2a{Host/Origin names this machine?}
+    Q2a -->|Yes| Keyless[Keyless dev flow]
+    Q2a -->|No| Refused[403 cross-site request refused]
     Q2 -->|No 0.0.0.0 / LAN IP| Auto[Auto-generate one-time token, print to stdout, enforce it]
 
     classDef q fill:#6366F1,stroke:#7C90A0,color:#fff
     classDef ok fill:#10B981,stroke:#7C90A0,color:#fff
     classDef warn fill:#F59E0B,stroke:#7C90A0,color:#fff
 
-    class Q1,Q2 q
+    class Q1,Q2,Q2a q
     class Keyless,Enforce ok
-    class Auto warn
+    class Auto,Refused warn
 ```
 
 `.launch()` has three authentication states:
 
 | State | Trigger | Behaviour |
 |-------|---------|-----------|
-| **Keyless dev** | No token + loopback host | No auth needed. `agent.launch(port=8000)` just works locally. |
-| **Enforced** | `PRAISONAI_LAUNCH_AUTH_TOKEN` set | Every request must send the token or gets `401 Unauthorized`. |
+| **Keyless dev** | No token + loopback host | No auth needed. `agent.launch(port=8000)` just works locally. Requests must [name this machine](#loopback-origin-guard). |
+| **Enforced** | `PRAISONAI_LAUNCH_AUTH_TOKEN` set | Every agent request must send the token or gets `401 Unauthorized`. |
 | **Fail-closed** | No token + non-loopback host | The SDK auto-generates a one-time bearer token, prints it once to stdout, and enforces it. |
 
 Loopback hosts are `127.0.0.1`, `::1`, and `localhost`. Anything else (`0.0.0.0`, a LAN IP) is treated as non-loopback.
@@ -155,6 +157,44 @@ Loopback hosts are `127.0.0.1`, `::1`, and `localhost`. Anything else (`0.0.0.0`
 <Note>
 Clients that cannot set `Authorization` may send `X-Auth-Token: <token>` instead. Both headers are accepted and compared in constant time.
 </Note>
+
+### Loopback Origin Guard
+
+Without a token, a loopback server answers only requests whose `Host`, and `Origin` if there is one, name this machine.
+
+```mermaid
+graph LR
+    L[💻 Local client] --> G{🔒 Host and Origin<br/>name this machine?}
+    W[🌐 Other website] --> G
+    G -->|Yes| A[🤖 Agent]
+    G -->|No| D[❌ 403]
+
+    classDef input fill:#6366F1,stroke:#7C90A0,color:#fff
+    classDef check fill:#F59E0B,stroke:#7C90A0,color:#fff
+    classDef agent fill:#8B0000,stroke:#7C90A0,color:#fff
+
+    class L,W input
+    class G check
+    class A,D agent
+```
+
+This applies to `Agent.launch()` and `AgentTeam.launch()` in HTTP mode, in a release after PraisonAI 4.14.0 ([PR #9165](https://github.com/MervinPraison/PraisonAI/pull/9165)).
+
+| Request | Result |
+|---|---|
+| `Host` is `localhost`, `*.localhost` or a loopback IP, with no `Origin` (curl, SDKs) or a local one | Served |
+| A page at `https://foreign.example` calls `http://localhost:8000/ask` | `403` |
+| `Host` is a LAN name or `host.docker.internal`, or a proxy keeps the page's `Origin` | `403` |
+
+```json
+{"error": "cross-site request refused. To use another host name, set PRAISONAI_LAUNCH_AUTH_TOKEN"}
+```
+
+**Upgrading:** if a proxy, tunnel or container (such as one calling `http://host.docker.internal:8000/ask`) reaches your loopback server, set `PRAISONAI_LAUNCH_AUTH_TOKEN` and send it with every request.
+
+The token is read on each request, so one set in the running Python process after `launch()` counts at once. With a token the guard is off: agent routes need the token, while built-in routes such as `/health` and `/docs` answer any host.
+
+See [Loopback Origin Guard](/features/loopback-origin-guard) for the other servers.
 
 <Warning>
 **Migration from before this change:** if you ran `agent.launch(port=8000)` expecting `0.0.0.0`, connections from other hosts stop working after upgrade. Pass `host="0.0.0.0"` explicitly and set `PRAISONAI_LAUNCH_AUTH_TOKEN` (or use the printed one-time token). This mirrors the earlier `praisonai deploy` change in [API Server Authentication](/features/api-server-auth).
@@ -553,7 +593,7 @@ agent.launch(
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PRAISONAI_SERVER_READY_TIMEOUT` | `5.0` | Seconds `.launch()` waits for the shared HTTP server to become ready — used by both `Agent.launch()` and `AgentTeam.launch()`. Readiness is signalled only after uvicorn reports the socket is bound; on timeout, a warning is logged and execution continues. |
-| `PRAISONAI_LAUNCH_AUTH_TOKEN` | *(unset)* | Bearer token required by every request when set. Unset + loopback = keyless dev flow; unset + non-loopback = a one-time token is auto-generated, printed to stdout, and required on every request. See [Authentication](#authentication). |
+| `PRAISONAI_LAUNCH_AUTH_TOKEN` | *(unset)* | Bearer token required by every agent request when set. Unset + loopback = keyless dev flow; unset + non-loopback = a one-time token is auto-generated, printed to stdout, and required on every request. See [Authentication](#authentication). |
 
 ## Client Integration
 
@@ -706,6 +746,8 @@ WantedBy=multi-user.target
 ```
 
 ### Nginx Reverse Proxy
+
+Set `PRAISONAI_LAUNCH_AUTH_TOKEN` on the agent and send it from clients: this proxy forwards the public `Host`, which a keyless loopback server [refuses](#loopback-origin-guard).
 
 ```nginx
 server {
